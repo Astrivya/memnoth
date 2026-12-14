@@ -1,4 +1,4 @@
-//! P0-14 — restore stage + swap core: stage to temp, verify, then swap.
+//! Wave-6 P0-14 — restore stage + swap core: stage to temp, verify, then swap.
 //!
 //! The live vault must never be truncated in place before its replacement is
 //! proven good. This module is that proof-ordering core, std-only and
@@ -33,11 +33,16 @@
 //!
 //! The hidden `staged-restore` verb wires this core to one JSON argument
 //! (`store`/`live`/`staged`/`checksum`) at dispatch; it checks ordering
-//! only and writes no files. Real filesystem adoption in `vault.rs` is
-//! still a separate step: back this store with real files (a unique temp
-//! sibling, write + fsync, verify the staged file, rename-swap, fsync the
-//! directory) and keep this exact stage -> verify -> swap ordering and
-//! receipt shape.
+//! only and writes no files. The real filesystem path in `vault.rs::restore`
+//! now mirrors this exact stage -> verify -> swap ordering against real
+//! files: a unique sibling is written + fsynced, re-read and checksummed,
+//! and only then renamed over the live path with the parent fsynced. That
+//! path reuses [`Checksum`] so the FNV-1a-64 is the same algorithm here
+//! and there.
+//!
+//! This is a local integrity ordering, not a signature and not an audit
+//! checkpoint. An audit-log tail truncation stays undetectable; see the
+//! recorded limitation in `crates/memnoth-engine/src/audit.rs:809-816`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -57,16 +62,51 @@ const FNV_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a-64 prime.
 const FNV_PRIME_64: u64 = 0x0000_0100_0000_01b3;
 
+/// Incremental FNV-1a-64, for a caller that verifies a stream rather than a
+/// slice. `vault::restore` uses this to checksum a staged file as it is
+/// written and again as it is read back; it is the same algorithm as
+/// [`checksum`].
+#[derive(Clone, Copy)]
+pub struct Checksum {
+    hash: u64,
+}
+
+impl Checksum {
+    /// Start from the FNV offset basis.
+    pub fn new() -> Self {
+        Self {
+            hash: FNV_OFFSET_BASIS_64,
+        }
+    }
+
+    /// Absorb `bytes` into the running hash.
+    pub fn update(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.hash ^= u64::from(*byte);
+            self.hash = self.hash.wrapping_mul(FNV_PRIME_64);
+        }
+    }
+
+    /// Render the running hash as 16 lowercase hex digits.
+    pub fn finish(self) -> String {
+        format!("{:016x}", self.hash)
+    }
+}
+
+impl Default for Checksum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// FNV-1a-64 checksum of `bytes`, as 16 lowercase hex digits.
 ///
-/// This is the format [`restore`] expects in its `expected_checksum`.
+/// This is the format [`restore`] expects in its `expected_checksum`, and the
+/// algorithm the file-backed restore path reuses through [`Checksum`].
 pub fn checksum(bytes: &[u8]) -> String {
-    let mut hash = FNV_OFFSET_BASIS_64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME_64);
-    }
-    format!("{hash:016x}")
+    let mut hasher = Checksum::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 fn normalize_expected(expected_checksum: &str) -> String {

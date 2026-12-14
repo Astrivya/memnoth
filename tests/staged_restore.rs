@@ -11,7 +11,7 @@ mod staged_restore;
 
 use std::collections::BTreeMap;
 
-use staged_restore::{checksum, restore, Value};
+use staged_restore::{Value, checksum, restore};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
@@ -35,6 +35,21 @@ fn as_num(value: &Value) -> u64 {
     value
         .as_num()
         .unwrap_or_else(|| panic!("expected number, got {value:?}"))
+}
+
+#[test]
+fn incremental_checksum_matches_whole_slice() {
+    // The file-backed path in vault.rs streams bytes through Checksum; it
+    // must produce the same FNV-1a-64 as restore's whole-slice checksum.
+    let mut hasher = staged_restore::Checksum::new();
+    for chunk in [
+        b"restored-".as_slice(),
+        b"vault-".as_slice(),
+        b"bytes".as_slice(),
+    ] {
+        hasher.update(chunk);
+    }
+    assert_eq!(hasher.finish(), checksum(b"restored-vault-bytes"));
 }
 
 #[test]
@@ -72,9 +87,11 @@ fn good_stage_swaps_live_and_leaves_no_stage() {
     assert_eq!(as_num(field(&receipt, "staged_bytes")), staged.len() as u64);
     assert_eq!(as_str(field(&receipt, "computed_checksum")), expected);
     assert_eq!(as_str(field(&receipt, "expected_checksum")), expected);
-    assert!(receipt
-        .to_json_string()
-        .contains("\"outcome\":\"restored\""));
+    assert!(
+        receipt
+            .to_json_string()
+            .contains("\"outcome\":\"restored\"")
+    );
 }
 
 #[test]

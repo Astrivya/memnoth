@@ -3101,7 +3101,116 @@ pub fn backup(
     ))
 }
 
+/// Stage a restore candidate as a unique sibling of `live`, streaming from
+/// `source` (decoding gzip when the backup is compressed).
+///
+/// Returns the byte count, the expected FNV-1a-64 of the bytes written, and
+/// the stage path. The stage is flushed and fsynced before this returns, so a
+/// later swap only ever renames bytes that are already durable.
+fn stage_restore_bytes(
+    source: &Path,
+    live: &Path,
+    compressed: bool,
+) -> Result<(u64, String, PathBuf), ErrorOutcome> {
+    let parent = live.parent().unwrap_or_else(|| Path::new("."));
+    let name = live
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vault".to_owned());
+    let stage = parent.join(format!(".{name}.{}.stage", uuid::Uuid::new_v4()));
+    // A restored vault keeps the permissions of the vault it replaces.
+    let permissions = std::fs::metadata(live).ok().map(|meta| meta.permissions());
+
+    let mut hasher = crate::staged_restore::Checksum::new();
+    let mut written = 0u64;
+    {
+        use std::io::Write as _;
+        let file = std::fs::File::open(source)
+            .map_err(|e| vault_failure("restore", "failed to open the backup", e))?;
+        let mut reader: Box<dyn Read> = if compressed {
+            Box::new(flate2::read::GzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
+        let mut dest = std::fs::File::create(&stage)
+            .map_err(|e| vault_failure("restore", "failed to create the restore stage", e))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buf)
+                .map_err(|e| vault_failure("restore", "failed to read the backup", e))?;
+            if read == 0 {
+                break;
+            }
+            dest.write_all(&buf[..read])
+                .map_err(|e| vault_failure("restore", "failed to write the restore stage", e))?;
+            hasher.update(&buf[..read]);
+            written += read as u64;
+        }
+        dest.flush()
+            .map_err(|e| vault_failure("restore", "failed to flush the restore stage", e))?;
+        dest.sync_all()
+            .map_err(|e| vault_failure("restore", "failed to fsync the restore stage", e))?;
+    }
+    if let Some(permissions) = permissions {
+        std::fs::set_permissions(&stage, permissions)
+            .map_err(|e| vault_failure("restore", "failed to set restore stage permissions", e))?;
+    }
+    Ok((written, hasher.finish(), stage))
+}
+
+/// Re-read the staged file and compare its FNV-1a-64 with `expected`.
+///
+/// This hashes the bytes as they sit in the stage file, not the writer's
+/// buffer: the stage file is what the swap would install.
+fn verify_restore_stage(stage: &Path, expected: &str) -> Result<bool, ErrorOutcome> {
+    let file = std::fs::File::open(stage)
+        .map_err(|e| vault_failure("restore", "failed to re-read the restore stage", e))?;
+    let mut hasher = crate::staged_restore::Checksum::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut reader = std::io::BufReader::new(file);
+    loop {
+        let read = reader
+            .read(&mut buf)
+            .map_err(|e| vault_failure("restore", "failed to re-read the restore stage", e))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finish() == expected)
+}
+
+/// Atomically rename a verified stage over `live` and fsync the parent.
+fn swap_restore_stage(stage: &Path, live: &Path) -> Result<(), ErrorOutcome> {
+    std::fs::rename(stage, live)
+        .map_err(|e| vault_failure("restore", "failed to swap the verified stage into place", e))?;
+    // Make the rename durable. Windows std cannot open a directory as a File
+    // (it needs FILE_FLAG_BACKUP_SEMANTICS), so there the parent sync is
+    // best-effort; the staged file itself was already fsynced above.
+    if let Some(dir) = live
+        .parent()
+        .and_then(|parent| std::fs::File::open(parent).ok())
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// `memnoth vault restore` — replace the vault from a verified backup.
+///
+/// P0-14 adopts the `staged_restore` core against real files: the candidate
+/// is written to a unique sibling, flushed and fsynced, re-read and checked
+/// with the core's FNV-1a-64, and only then renamed over the live vault with
+/// the parent fsynced. Live is never truncated in place: a checksum mismatch
+/// discards the stage and leaves live byte-identical, and a missing live
+/// vault is refused before anything is created.
+///
+/// Honest limitation: this FNV check proves the staged bytes are the bytes
+/// we meant to write. It is not a signature and there is no signed tail
+/// checkpoint here, so an audit-log tail truncation remains undetectable
+/// (`crates/memnoth-engine/src/audit.rs:809-816`). "Restored" means the
+/// staged bytes are intact, not that the audit trail is complete.
 pub fn restore(
     ctx: &AppContext,
     input: &str,
@@ -3115,7 +3224,20 @@ pub fn restore(
             source.display()
         )));
     }
-    if ctx.vault_path.exists() && !force {
+    if !ctx.vault_path.exists() {
+        // `refused_missing_live`: no target to replace, so create nothing —
+        // no stage, no parent directory, no vault file.
+        return Err(ErrorOutcome::new(
+            ExitCode::Conflict,
+            format!(
+                "{}: no live vault at {} to restore over",
+                crate::staged_restore::OUTCOME_REFUSED_MISSING_LIVE,
+                ctx.vault_path.display()
+            ),
+        )
+        .with_fix("run `memnoth vault init` first, then re-run restore with --force"));
+    }
+    if !force {
         // The request is valid; the state is in the way. Retrying the same
         // command against the same vault will keep failing, while `--force`
         // (after checking the backup) succeeds, which is exit 6, not 2.
@@ -3126,7 +3248,7 @@ pub fn restore(
         .with_fix("re-run with --force after checking the backup"));
     }
     // A gzipped backup is recognised by its magic bytes, not its name; the
-    // pre-copy SQLite check cannot run on it, so the post-copy integrity
+    // pre-copy SQLite check cannot run on it, so the post-swap integrity
     // check below is the verification for that path.
     let compressed = is_gzip(&source);
     if verify && !compressed {
@@ -3134,10 +3256,8 @@ pub fn restore(
     }
 
     let safety = PathBuf::from(format!("{}.pre-restore", ctx.vault_path.display()));
-    if ctx.vault_path.exists() {
-        std::fs::copy(&ctx.vault_path, &safety)
-            .map_err(|e| vault_failure("restore", "failed to save the current vault", e))?;
-    }
+    std::fs::copy(&ctx.vault_path, &safety)
+        .map_err(|e| vault_failure("restore", "failed to save the current vault", e))?;
     for suffix in ["-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", ctx.vault_path.display()));
         let _ = std::fs::remove_file(sidecar);
@@ -3146,21 +3266,36 @@ pub fn restore(
         std::fs::create_dir_all(parent)
             .map_err(|e| vault_failure("restore", "failed to create the vault directory", e))?;
     }
-    let copied = if compressed {
-        let file = std::fs::File::open(&source)
-            .map_err(|e| vault_failure("restore", "failed to open the backup", e))?;
-        let mut decoder = flate2::read::GzDecoder::new(file);
-        let mut dest = std::fs::File::create(&ctx.vault_path)
-            .map_err(|e| vault_failure("restore", "failed to create the vault file", e))?;
-        std::io::copy(&mut decoder, &mut dest)
-            .map_err(|e| vault_failure("restore", "the backup is not a valid gzip file", e))?;
-        dest.metadata()
-            .map_err(|e| vault_failure("restore", "failed to stat the restored vault", e))?
-            .len()
-    } else {
-        std::fs::copy(&source, &ctx.vault_path)
-            .map_err(|e| vault_failure("restore", "failed to copy the backup into place", e))?
+
+    // Stage first. Live is untouched at this point, so anything that fails
+    // below leaves it byte-identical to its pre-restore contents.
+    let (copied, expected, stage) = stage_restore_bytes(&source, &ctx.vault_path, compressed)?;
+
+    let verified = match verify_restore_stage(&stage, &expected) {
+        Ok(verified) => verified,
+        Err(err) => {
+            let _ = std::fs::remove_file(&stage);
+            return Err(err);
+        }
     };
+    if !verified {
+        // Rollback: discard the rejected stage. Live was never written.
+        let _ = std::fs::remove_file(&stage);
+        return Err(ErrorOutcome::new(
+            ExitCode::Unexpected,
+            format!(
+                "{}: staged checksum mismatch; live vault at {} is unchanged",
+                crate::staged_restore::OUTCOME_REFUSED_CHECKSUM_MISMATCH,
+                ctx.vault_path.display()
+            ),
+        )
+        .with_fix("re-check the backup and retry; the rejected stage was discarded"));
+    }
+
+    if let Err(err) = swap_restore_stage(&stage, &ctx.vault_path) {
+        let _ = std::fs::remove_file(&stage);
+        return Err(err);
+    }
 
     if verify {
         let engine = open_for(ctx, "restore")?;
