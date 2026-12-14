@@ -1,4 +1,4 @@
-//! HA-48 — pinned context packs core: pinned packs with trim receipts.
+//! Wave-6 HA-48 — pinned context packs core: pinned packs with trim receipts.
 //!
 //! A pack is offered for publication as two lists: `items`, the entries
 //! kept in the pinned output, and `trimmed`, the entries cut from it. The

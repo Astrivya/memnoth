@@ -1,4 +1,4 @@
-//! MC-49 — registry presence verify core.
+//! Wave-6 MC-49 — registry presence verify core.
 //!
 //! Presence is proved by search plus detail: a search that returns this
 //! server is not enough on its own. [`verify`] is verified only when a

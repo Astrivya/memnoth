@@ -1,4 +1,4 @@
-//! F163 pricing policy pack notice core: advance notice for a price change.
+//! Wave-6 F163 pricing policy pack notice core: advance notice for a price change.
 //!
 //! A price change is compliant only when two conditions both hold: it was
 //! announced at least 90 days before it takes effect, and it grandfathers
