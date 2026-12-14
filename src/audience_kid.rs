@@ -1,4 +1,4 @@
-//! MC-28 — audience + `kid` admission core (fail-closed).
+//! Wave-6 MC-28 — audience + `kid` admission core (fail-closed).
 //!
 //! A token is admitted only when all three independent checks hold:
 //!

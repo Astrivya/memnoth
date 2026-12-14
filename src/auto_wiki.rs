@@ -1,4 +1,4 @@
-//! F149 — auto team wiki, regenerated from vault + graph sources.
+//! Wave-6 F149 — auto team wiki, regenerated from vault + graph sources.
 //!
 //! A wiki is only useful if a reader can trace every sentence back to the
 //! note or symbol it came from. This module takes a flat set of *sources*

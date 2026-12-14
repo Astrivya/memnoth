@@ -1,4 +1,4 @@
-//! F120 — backup / DR drills: tested restores with tombstone replay.
+//! Wave-6 F120 — backup / DR drills: tested restores with tombstone replay.
 //!
 //! A restore drill proves a backup can be read back without proving that
 //! deleted data can be brought back. Two kinds of deletion must survive a
