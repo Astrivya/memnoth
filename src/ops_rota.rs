@@ -1,4 +1,4 @@
-//! F160 — ops rota: incident-response runbooks exercised in game-days.
+//! Wave-6 F160 — ops rota: incident-response runbooks exercised in game-days.
 //!
 //! A runbook on a shelf is not a rehearsed runbook. This module measures
 //! only what a caller supplies: for each [`Runbook`], when it was last

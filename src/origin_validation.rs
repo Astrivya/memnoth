@@ -1,4 +1,4 @@
-//! MC-12 — Origin validation core for local transport (rebinding refused).
+//! Wave-6 MC-12 — Origin validation core for local transport (rebinding refused).
 //!
 //! A browser page on an attacker-controlled origin can point its DNS name at
 //! `127.0.0.1` and reach a loopback HTTP server (DNS rebinding). The browser

@@ -1,4 +1,4 @@
-//! F41 — org brain cited answers: only cited claims may be answered.
+//! Wave-6 F41 — org brain cited answers: only cited claims may be answered.
 //!
 //! A question put to the organisation's sources is answered from those
 //! sources alone. [`answer`] emits a claim only when the source text contains
