@@ -1,4 +1,4 @@
-//! F121 observability: SLO error budgets and rate limits, redaction-first.
+//! Wave-6 F121 observability: SLO error budgets and rate limits, redaction-first.
 //!
 //! A receipt reports an error rate only when the caller supplies the
 //! denominator it was counted over. With no total — or a total of zero —

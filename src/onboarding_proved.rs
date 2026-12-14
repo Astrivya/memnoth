@@ -1,4 +1,4 @@
-//! F151 — onboarding as proved state.
+//! Wave-6 F151 — onboarding as proved state.
 //!
 //! Onboarding is not finished because a checklist was written down. Each step
 //! carries a named proof, and a step counts only when that proof has been

@@ -1,4 +1,4 @@
-//! MC-04 — direct-JSON user-scope emission for one stdio server.
+//! Wave-6 MC-04 — direct-JSON user-scope emission for one stdio server.
 //!
 //! [`emit`] builds the compact JSON object string for a single named
 //! server: the server name is the outer key, the inner object carries an
