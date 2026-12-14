@@ -32,7 +32,7 @@ fn args(now_ms: u64, claims: Vec<Value>) -> Value {
 #[test]
 fn receipt_resolves_a_claim_to_its_artefact() {
     let backed = claim("claim-7", Some("artefact:sha256:aaa111"), NOW + 60_000);
-    let direct = resolve(&[backed.clone()], NOW);
+    let direct = resolve(std::slice::from_ref(&backed), NOW);
     assert_eq!(direct["claims"][0]["status"], "resolved");
     assert_eq!(direct["claims"][0]["demoted"], false);
 
@@ -78,7 +78,7 @@ fn receipt_resolves_a_claim_to_its_artefact() {
 #[test]
 fn receipt_demotes_an_unresolved_claim() {
     let unbacked = claim("claim-8", None, NOW + 60_000);
-    let direct = resolve(&[unbacked.clone()], NOW);
+    let direct = resolve(std::slice::from_ref(&unbacked), NOW);
     assert_eq!(direct["claims"][0]["status"], "demoted");
     assert_eq!(direct["claims"][0]["reason_code"], "unresolved");
 
@@ -122,7 +122,7 @@ fn receipt_demotes_an_unresolved_claim() {
 fn receipt_demotes_an_expired_claim() {
     let deadline = NOW - 1;
     let expired = claim("claim-9", Some("artefact:sha256:bbb222"), deadline);
-    let direct = resolve(&[expired.clone()], NOW);
+    let direct = resolve(std::slice::from_ref(&expired), NOW);
     assert_eq!(direct["claims"][0]["status"], "demoted");
     assert_eq!(direct["claims"][0]["reason_code"], "expired");
 

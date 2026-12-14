@@ -5,6 +5,9 @@
 //! subprocess is involved. Each test grades one honesty contract of the
 //! receipt: real denominators, named missing arms, and no invented score.
 
+#[path = "../src/retrieval_experiments.rs"]
+pub mod retrieval_experiments;
+
 #[path = "../src/retrieval_experiments_verb.rs"]
 mod verb;
 

@@ -7,7 +7,7 @@
 #[path = "../src/review_jury.rs"]
 mod review_jury;
 
-use review_jury::{beats_baseline, from_json, render_receipt, run, run_json, vote, Value, SCHEMA};
+use review_jury::{SCHEMA, Value, beats_baseline, from_json, render_receipt, run, run_json, vote};
 
 fn field<'a>(receipt: &'a Value, key: &str) -> &'a Value {
     receipt
