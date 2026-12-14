@@ -1,4 +1,4 @@
-//! HA-40 — signed tail checkpoint for a live audit trail, verified offline.
+//! Wave-6 HA-40 — signed tail checkpoint for a live audit trail, verified offline.
 //!
 //! An audit trail that stays open while it is written needs a way for a
 //! reader with no live service to check that the tail they are holding is

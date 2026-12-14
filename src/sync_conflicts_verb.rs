@@ -1,4 +1,4 @@
-//! F145 — offline team sync that merges safely.
+//! Wave-6 F145 — offline team sync that merges safely.
 //!
 //! The conflict core (`crate::sync_conflicts`) is pure: it never touches keys,
 //! ciphertext, the network or the filesystem. This module is its CLI-facing

@@ -1,4 +1,4 @@
-//! F125 — team completeness pack core: a trim receipt per surface, and
+//! Wave-6 F125 — team completeness pack core: a trim receipt per surface, and
 //! conflicts that preserve both sides.
 //!
 //! A team pack ships on many surfaces, and each one trims what it shows to a
