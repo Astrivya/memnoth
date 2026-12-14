@@ -1,4 +1,4 @@
-//! MC-46 — embed generator core.
+//! Wave-6 MC-46 — embed generator core.
 //!
 //! A pure core that turns an [`EmbedSpec`] into the serialised embed config
 //! for a host: the caller names a transport, a version and whether that

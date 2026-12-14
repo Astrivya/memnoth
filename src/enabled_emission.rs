@@ -1,4 +1,4 @@
-//! MC-10 — enabled/timeout emission core.
+//! Wave-6 MC-10 — enabled/timeout emission core.
 //!
 //! One narrow job: turn an [`Emit`] into the text lines a caller writes
 //! when registering a kind. Two rules shape every line:

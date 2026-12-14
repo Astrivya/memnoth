@@ -1,4 +1,4 @@
-//! HA-03 error envelope core for CLI and IPC automation.
+//! Wave-6 HA-03 error envelope core for CLI and IPC automation.
 //!
 //! Clap parse errors are answered inside the argument parser, before the
 //! dispatcher can wrap a failure in the versioned envelope the rest of the
