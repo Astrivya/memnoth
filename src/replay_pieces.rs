@@ -1,4 +1,4 @@
-//! HA-24 replay pieces: a settled turn is re-derived from the identities of
+//! Wave-6 HA-24 replay pieces: a settled turn is re-derived from the identities of
 //! its pieces, persisted in order — never from a count, which cannot name
 //! which pieces settled once an append is torn.
 //!

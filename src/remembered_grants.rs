@@ -1,4 +1,4 @@
-//! HA-38 remembered grants: the pure core that decides whether a
+//! Wave-6 HA-38 remembered grants: the pure core that decides whether a
 //! remembered approval lets a caller skip a prompt.
 //!
 //! A grant is remembered for one exact pattern at one tier, until an

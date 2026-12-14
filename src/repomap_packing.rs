@@ -1,4 +1,4 @@
-//! HA-51 repomap packing core: personalized ranking, tokenizer-aware
+//! Wave-6 HA-51 repomap packing core: personalized ranking, tokenizer-aware
 //! byte budgets, and per-model map-off honesty.
 //!
 //! The caller has already measured everything: each [`Sym`] carries the
