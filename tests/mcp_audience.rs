@@ -9,8 +9,8 @@
 #[path = "../src/mcp_audience.rs"]
 mod mcp_audience;
 
-use mcp_audience::{run, EMPTY_NOTE, SCHEMA};
-use serde_json::{json, Value};
+use mcp_audience::{EMPTY_NOTE, SCHEMA, run};
+use serde_json::{Value, json};
 
 fn evidence(mode: &str, scopes: &[&str], surface: &str) -> Value {
     json!({
