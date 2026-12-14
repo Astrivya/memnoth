@@ -1,4 +1,4 @@
-//! F124 — memory interchange conformance verb (pure core + real wiring).
+//! Wave-6 F124 — memory interchange conformance verb (pure core + real wiring).
 //!
 //! This module grades a set of hand-written conformance cases against the
 //! vault's interchange schema (`mem-interchange/1`, owned by

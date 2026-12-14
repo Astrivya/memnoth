@@ -1,4 +1,4 @@
-//! MC-58 — sync support bundle core (`mn-mcp-diagnostics/1`).
+//! Wave-6 MC-58 — sync support bundle core (`mn-mcp-diagnostics/1`).
 //!
 //! A bundle is the small, shareable diagnostic a person attaches to a sync
 //! report: which probe steps ran and whether each passed ([`bundle`] `steps`),

@@ -1,4 +1,4 @@
-//! F105 — symbol-query IR: one query shape for every legacy verb.
+//! Wave-6 F105 — symbol-query IR: one query shape for every legacy verb.
 //!
 //! The `kg` verbs (`def`, `refs`, `callers`, `callees`, `impact`,
 //! `tests-for`, `explore`) each grew a spelling of their own. This module is
