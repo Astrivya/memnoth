@@ -120,6 +120,10 @@ mod oauth;
 // W11-09 / P15-04: spec-conforming MCP client (stateless HTTP, _meta,
 // MRTR, JSON Schema 2020-12, outputSchema, OAuth scope consent).
 pub mod client;
+/// Production wiring for the pin gate at the `tools/list` dispatch site:
+/// loads the approved surface from `MEMNOTH_TOOL_PINS` and refuses drifted
+/// publication. Disabled unless that variable is set.
+mod pin_gate;
 /// Tool-definition pinning (`pinHash/v1`): hash a `tools/list` surface and
 /// gate publication on drift against an approved pin set.
 pub mod pinning;
@@ -1312,10 +1316,22 @@ pub(crate) fn handle_message_for_profile(
                 cache_ttl(CacheKind::Definitions),
             ))
         }
-        "tools/list" => Ok(cacheable(
-            json!({ "tools": crate::web::advertised_tools(profile) }),
-            cache_ttl(CacheKind::Definitions),
-        )),
+        "tools/list" => {
+            let tools = crate::web::advertised_tools(profile);
+            match pin_gate::gate_advertised(&tools) {
+                Err(error) => Err(error),
+                Ok(Some(decision)) if !decision.is_allowed() => {
+                    Err(pin_gate::refuse_error(&decision))
+                }
+                Ok(gate) => {
+                    let mut result = json!({ "tools": tools });
+                    if let Some(decision) = &gate {
+                        pin_gate::stamp_gate(&mut result, decision);
+                    }
+                    Ok(cacheable(result, cache_ttl(CacheKind::Definitions)))
+                }
+            }
+        }
         "tools/call" => {
             memnoth_mcp_auth::metrics::record_tool_call();
             // Whether this tool promised a typed result, read from the request
