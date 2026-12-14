@@ -2683,6 +2683,12 @@ impl<'a> Toolbox<'a> {
             }
         }
 
+        // Approval is a cancellation boundary: an approver that cancels the
+        // turn must stop the command before it starts, not rely on the watchdog
+        // to kill a child (a Windows grandchild can keep the stdout pipe open
+        // long after `cmd` is gone).
+        self.check_cancelled()?;
+
         let mut command_process =
             std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
         command_process

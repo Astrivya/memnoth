@@ -239,10 +239,3 @@ fn parse_controls(args: &Value) -> Result<Vec<Control>> {
         )),
     }
 }
-
-/// Convenience wrapper for callers holding a JSON string instead of a [`Value`].
-pub fn run_json(args_json: &str) -> Result<Value> {
-    let args: Value = serde_json::from_str(args_json)
-        .map_err(|err| anyhow!("invalid trust-ops arguments: {err}"))?;
-    run(&args)
-}
