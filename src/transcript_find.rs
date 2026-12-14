@@ -1,4 +1,4 @@
-//! Transcript find and scroll core (HA-13).
+//! Wave-6 HA-13 — Transcript find and scroll core.
 //!
 //! Pure model: no I/O, no clock, no global state. The caller owns the
 //! rendered transcript lines and how many of them it has already seen;

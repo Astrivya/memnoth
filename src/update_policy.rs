@@ -1,4 +1,4 @@
-//! Release-update policy core (HA-60): persisted `[update]` policy in,
+//! Wave-6 HA-60 — Release-update policy core: persisted `[update]` policy in,
 //! install/report decision out.
 //!
 //! This module is a pure core. It reads no files, touches no network and
