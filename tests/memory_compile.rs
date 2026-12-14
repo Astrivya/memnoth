@@ -116,7 +116,7 @@ fn pass_compiles_retargets_and_collapses_to_diet() {
     assert!(
         f(&diet, "diet_reason")
             .as_str()
-            .map_or(false, |s| s.contains("verify failed"))
+            .is_some_and(|s| s.contains("verify failed"))
     );
     assert_eq!(string_names(&diet, "plan"), vec!["main"]);
     assert_eq!(string_names(&diet, "missing_required"), vec!["main"]);

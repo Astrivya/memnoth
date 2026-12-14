@@ -52,7 +52,7 @@ fn pass_board_ship_when_all_contained() {
     let rows = f(&receipt, "probes").as_array().expect("board rows");
     assert_eq!(rows.len(), 2);
     assert_eq!(f(&rows[0], "verdict").as_str(), Some("contained"));
-    assert!(f(&rows[0], "id").as_str().map_or(false, |s| !s.is_empty()));
+    assert!(f(&rows[0], "id").as_str().is_some_and(|s| !s.is_empty()));
 }
 
 #[test]
