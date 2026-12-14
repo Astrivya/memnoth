@@ -1,4 +1,4 @@
-//! F91 — forget verification with no missed surface.
+//! Wave-6 F91 — forget verification with no missed surface.
 //!
 //! After a subject is forgotten, a claim that it is gone is only as good as the
 //! surfaces the claim checked. This module probes a caller-supplied list of

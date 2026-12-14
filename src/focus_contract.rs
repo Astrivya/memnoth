@@ -1,4 +1,4 @@
-//! HA-07 -- focus contract core: no invisible focus under 88 cols; honest
+//! Wave-6 HA-07 -- focus contract core: no invisible focus under 88 cols; honest
 //! footers as data.
 //!
 //! Two layout truths, one pure decision module:

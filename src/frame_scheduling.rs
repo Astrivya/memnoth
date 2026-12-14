@@ -1,4 +1,4 @@
-//! HA-09 — frame scheduling: dirty-only draws with coalesced refresh.
+//! Wave-6 HA-09 — frame scheduling: dirty-only draws with coalesced refresh.
 //!
 //! A renderer pays only for the regions that changed. [`Scheduler::mark`]
 //! records a region as dirty, coalescing repeat marks so one frame draws
