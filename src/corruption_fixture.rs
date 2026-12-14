@@ -1,3 +1,4 @@
+//! Wave-6 P0-15 — planted-placeholder fixture: a checker, not a full corruption-detection proof.
 //! Planted-corruption fixture core (P0-15).
 //!
 //! A test fixture that proves the answer path carries **no placeholder
