@@ -1,4 +1,4 @@
-//! MC-02 — timeout / disabled-tools emission core (`mn-timeout-policy/1`).
+//! Wave-6 MC-02 — timeout / disabled-tools emission core (`mn-timeout-policy/1`).
 //!
 //! * **Timeouts.** A registration carries a startup timeout and a per-call
 //!   timeout in milliseconds. The defaults are 30 s startup and 300 s per

@@ -1,4 +1,4 @@
-//! HA-11 — tui-themes resolver core: one resolve/apply seam.
+//! Wave-6 HA-11 — tui-themes resolver core: one resolve/apply seam.
 //!
 //! Theme selection used to be decided in several places (environment,
 //! `[ui] theme` in config, the picker), each with its own idea of what wins.

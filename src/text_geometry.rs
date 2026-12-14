@@ -1,4 +1,4 @@
-//! HA-59 -- i18n text geometry: display width and single-line ellipsizing.
+//! Wave-6 HA-59 -- i18n text geometry: display width and single-line ellipsizing.
 //!
 //! Terminal and TUI layout needs to know how many cells a string occupies
 //! before it can decide whether the string fits a pane, and it must shorten
