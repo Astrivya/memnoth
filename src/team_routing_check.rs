@@ -1,4 +1,4 @@
-//! P0-09 honest team-routing checker — a checker, not a routing fix.
+//! Wave-6 P0-09 honest team-routing checker — a checker, not a routing fix.
 //!
 //! Current hosted team routing is org-keyed: the tenant key is
 //! `org:<slug>+team` and carries no team id, so every team in the org

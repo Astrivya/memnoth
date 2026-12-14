@@ -1,4 +1,4 @@
-//! P0-13 — shelf honesty: named diff between the shelf and the wire.
+//! Wave-6 P0-13 — shelf honesty: named diff between the shelf and the wire.
 //!
 //! The shelf is the set of `(key, value)` pairs a caller displays or
 //! publishes; the wire is the set the caller actually received. [`diff`]
@@ -19,6 +19,11 @@
 //! `serde_json` and names no other module — so it can be compiled on
 //! its own or pulled into a test directly with `#[path]`. It does no
 //! I/O and holds no built-in values: both sides are caller inputs.
+//!
+//! This is a local shelf-vs-wire receipt checker only: it grades
+//! caller-supplied pairs and does not prove the P0-13 gap is fully
+//! closed end to end. The site receipt is a separate check in
+//! `marketing/scripts/pricing-receipt.mjs`.
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
