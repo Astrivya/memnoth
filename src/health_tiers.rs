@@ -1,4 +1,4 @@
-//! MCP server health tiers (MC-14).
+//! Wave-6 MC-14 — MCP server health tiers.
 //!
 //! Health is a ladder of evidence, not a single boolean. A server can be
 //! registered without being up, up without having launched, and launched

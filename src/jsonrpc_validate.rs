@@ -1,4 +1,4 @@
-//! JSON-RPC pre-dispatch validation (MC-29).
+//! Wave-6 MC-29 — JSON-RPC pre-dispatch validation.
 //!
 //! A request is validated before it is dispatched, and a failed validation is
 //! never dispatched. The refusal is structured: a JSON-RPC error code plus a

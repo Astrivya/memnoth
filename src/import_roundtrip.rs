@@ -1,4 +1,4 @@
-//! Generic import round-trip checker (HA-45).
+//! Wave-6 HA-45 — Generic import round-trip checker.
 //!
 //! A dry-run import receipt is checked by comparing the record ids present
 //! before the import with the ids present after it. The comparison is over
