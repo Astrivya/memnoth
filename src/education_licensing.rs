@@ -1,4 +1,4 @@
-//! F59 — education/research licensing: course/lab pilots publish receipts.
+//! Wave-6 F59 — education/research licensing: course/lab pilots publish receipts.
 //!
 //! The licence is not assumed from enrolment or intent. It stays live only
 //! on receipt evidence: at least [`MIN_PUBLISHED_PILOTS`] pilots, and every

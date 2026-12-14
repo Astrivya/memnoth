@@ -1,4 +1,4 @@
-//! MC-07 — dual-harness receipt: both harnesses list the server, and secrets
+//! Wave-6 MC-07 — dual-harness receipt: both harnesses list the server, and secrets
 //! travel as environment references, never as literal values.
 //!
 //! A dual-harness setup is only portable when the same server entry works from

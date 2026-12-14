@@ -1,4 +1,4 @@
-//! HA-39 egress redaction: one shared scrubber for text that is about to
+//! Wave-6 HA-39 egress redaction: one shared scrubber for text that is about to
 //! leave this machine — a log line, a receipt, a support bundle, a verbatim
 //! error.
 //!
