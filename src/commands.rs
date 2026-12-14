@@ -544,10 +544,10 @@ fn enabled_emission_args_value(
         }
         None => serde_json::Map::new(),
     };
-    if !object.contains_key("timeout_ms") {
-        if let Some(timeout) = object.remove("timeout") {
-            object.insert("timeout_ms".to_string(), timeout);
-        }
+    if !object.contains_key("timeout_ms")
+        && let Some(timeout) = object.remove("timeout")
+    {
+        object.insert("timeout_ms".to_string(), timeout);
     }
     if let Some(kind) = &args.kind {
         object.insert("kind".to_string(), json!(kind));
@@ -666,10 +666,10 @@ fn timeout_policy_args_value(args: &crate::cli::TimeoutPolicyArgs) -> Result<ser
         ("startup", "startup_timeout_ms"),
         ("call", "call_timeout_ms"),
     ] {
-        if !object.contains_key(long) {
-            if let Some(value) = object.remove(alias) {
-                object.insert(long.to_string(), value);
-            }
+        if !object.contains_key(long)
+            && let Some(value) = object.remove(alias)
+        {
+            object.insert(long.to_string(), value);
         }
     }
     if let Some(startup) = &args.startup_timeout_ms {
@@ -4110,8 +4110,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Why(args) => crate::tui::commands::why::run(ctx, &args.symbol, args.at.as_deref()),
         Verb::Impact(args) => crate::tui::commands::impact::run(ctx, args),
         Verb::Evidence(args) => {
-            let data = crate::evidence_links_verb::run(&args)
-                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::evidence_links_verb::run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
             let text = serde_json::to_string_pretty(&data)
                 .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
             Ok(Outcome::new("evidence", text, data))
@@ -4638,8 +4638,10 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             Ok(Outcome::new("env.explain", text, data))
         }
         Verb::RetrievalExperiments(args) => {
-            let mut run_args = crate::retrieval_experiments_verb::RetrievalArgs::default();
-            run_args.arm = args.arm.clone();
+            let mut run_args = crate::retrieval_experiments_verb::RetrievalArgs {
+                arm: args.arm.clone(),
+                ..Default::default()
+            };
             if let Some(fixture) = &args.fixture {
                 run_args.fixture = fixture.clone();
             }
@@ -6626,16 +6628,16 @@ fn run_session_lifecycle(args: &crate::cli::SessionLifecycleArgs) -> Result<Outc
     let mut value: serde_json::Value = serde_json::from_str(&args.input)
         .context("invalid session-lifecycle arguments")
         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-    if let Some(object) = value.as_object_mut() {
-        if !object.contains_key("session") {
-            let id = object
-                .get("id")
-                .or_else(|| object.get("name"))
-                .filter(|value| value.is_string())
-                .cloned();
-            if let (Some(id), Some(turns)) = (id, object.get("turns").cloned()) {
-                object.insert("session".to_string(), json!({ "id": id, "turns": turns }));
-            }
+    if let Some(object) = value.as_object_mut()
+        && !object.contains_key("session")
+    {
+        let id = object
+            .get("id")
+            .or_else(|| object.get("name"))
+            .filter(|value| value.is_string())
+            .cloned();
+        if let (Some(id), Some(turns)) = (id, object.get("turns").cloned()) {
+            object.insert("session".to_string(), json!({ "id": id, "turns": turns }));
         }
     }
     let data = crate::session_lifecycle::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -6651,74 +6653,73 @@ fn run_steering(args: &crate::cli::SteeringArgs) -> Result<Outcome, ErrorOutcome
     let mut value: serde_json::Value = serde_json::from_str(&args.input)
         .context("invalid steering arguments")
         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-    if let Some(object) = value.as_object_mut() {
-        if let Some(ops) = object.get("ops").cloned() {
-            let text = |item: &serde_json::Value, keys: &[&str]| {
-                keys.iter()
-                    .find_map(|key| item.get(key).and_then(serde_json::Value::as_str))
-                    .map(str::to_string)
-            };
-            let mut pending = object
-                .get("pending")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut staged = object
-                .get("staged")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut boundary = object
-                .get("boundary")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if let Some(entries) = ops.as_array() {
-                for entry in entries {
-                    if entry.as_str() == Some("boundary") {
-                        boundary = true;
-                        continue;
+    if let Some(object) = value.as_object_mut()
+        && let Some(ops) = object.get("ops").cloned()
+    {
+        let text = |item: &serde_json::Value, keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| item.get(key).and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+        };
+        let mut pending = object
+            .get("pending")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut staged = object
+            .get("staged")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut boundary = object
+            .get("boundary")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if let Some(entries) = ops.as_array() {
+            for entry in entries {
+                if entry.as_str() == Some("boundary") {
+                    boundary = true;
+                    continue;
+                }
+                match entry.get("op").and_then(serde_json::Value::as_str) {
+                    Some("enqueue" | "enqueue_steer") => {
+                        if let Some(msg) = text(entry, &["msg", "message", "text", "steer"]) {
+                            pending.push(json!(msg));
+                        }
                     }
-                    match entry.get("op").and_then(serde_json::Value::as_str) {
-                        Some("enqueue" | "enqueue_steer") => {
-                            if let Some(msg) = text(entry, &["msg", "message", "text", "steer"]) {
-                                pending.push(json!(msg));
-                            }
+                    Some("stage" | "stage_mode") => {
+                        if let Some(mode) = text(entry, &["mode", "name"]) {
+                            staged.push(json!(mode));
                         }
-                        Some("stage" | "stage_mode") => {
-                            if let Some(mode) = text(entry, &["mode", "name"]) {
-                                staged.push(json!(mode));
-                            }
-                        }
-                        Some("boundary") => boundary = true,
-                        _ => {
-                            if let Some(msg) =
-                                entry.get("enqueue").and_then(serde_json::Value::as_str)
-                            {
-                                pending.push(json!(msg));
-                            } else if let Some(mode) =
-                                entry.get("stage").and_then(serde_json::Value::as_str)
-                            {
-                                staged.push(json!(mode));
-                            } else if entry.get("boundary").and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                            {
-                                boundary = true;
-                            }
+                    }
+                    Some("boundary") => boundary = true,
+                    _ => {
+                        if let Some(msg) = entry.get("enqueue").and_then(serde_json::Value::as_str)
+                        {
+                            pending.push(json!(msg));
+                        } else if let Some(mode) =
+                            entry.get("stage").and_then(serde_json::Value::as_str)
+                        {
+                            staged.push(json!(mode));
+                        } else if entry.get("boundary").and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            boundary = true;
                         }
                     }
                 }
             }
-            if !pending.is_empty() {
-                object.insert("pending".to_string(), serde_json::Value::Array(pending));
-            }
-            if !staged.is_empty() {
-                object.insert("staged".to_string(), serde_json::Value::Array(staged));
-            }
-            if boundary {
-                object.insert("boundary".to_string(), json!(true));
-            }
-            object.remove("ops");
         }
+        if !pending.is_empty() {
+            object.insert("pending".to_string(), serde_json::Value::Array(pending));
+        }
+        if !staged.is_empty() {
+            object.insert("staged".to_string(), serde_json::Value::Array(staged));
+        }
+        if boundary {
+            object.insert("boundary".to_string(), json!(true));
+        }
+        object.remove("ops");
     }
     let data = crate::steering::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
     let text = serde_json::to_string_pretty(&data)

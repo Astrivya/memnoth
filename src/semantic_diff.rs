@@ -307,10 +307,10 @@ pub fn run(input: &Value) -> Result<Value> {
         ("fingerprint".to_owned(), Value::Str(String::new())),
     ]);
     let digest = fingerprint(&body.to_json_string());
-    if let Value::Obj(ref mut fields) = body {
-        if let Some((_, Value::Str(slot))) = fields.iter_mut().find(|(k, _)| k == "fingerprint") {
-            *slot = digest;
-        }
+    if let Value::Obj(ref mut fields) = body
+        && let Some((_, Value::Str(slot))) = fields.iter_mut().find(|(k, _)| k == "fingerprint")
+    {
+        *slot = digest;
     }
     Ok(body)
 }

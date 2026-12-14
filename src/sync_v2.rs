@@ -208,11 +208,11 @@ pub fn run(input: &Value) -> Result<Value> {
                 match held {
                     None => refused.push(decision(index, op, "refused", "no_reservation")),
                     Some(position) => {
-                        if let Some(Value::Num(base)) = event.get("base_head") {
-                            if *base != state.head {
-                                refused.push(decision(index, op, "refused", "stale_head"));
-                                continue;
-                            }
+                        if let Some(Value::Num(base)) = event.get("base_head")
+                            && *base != state.head
+                        {
+                            refused.push(decision(index, op, "refused", "stale_head"));
+                            continue;
                         }
                         let cost = num(event, "quota_cost");
                         if cost > state.quota_remaining {
