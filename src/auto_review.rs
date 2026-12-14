@@ -111,10 +111,10 @@ pub fn classify(changes: &[Change]) -> Value {
 
 /// Read the `changes` array (or a bare top-level array) from `args`.
 fn changes_from(args: &Value) -> Result<Vec<Change>> {
-    if let Some(action) = args.get("action").and_then(Value::as_str) {
-        if action != "classify" {
-            return Err(anyhow!("unknown auto-review action '{action}'"));
-        }
+    if let Some(action) = args.get("action").and_then(Value::as_str)
+        && action != "classify"
+    {
+        return Err(anyhow!("unknown auto-review action '{action}'"));
     }
     let array_value = if args.is_array() {
         args

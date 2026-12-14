@@ -267,10 +267,10 @@ pub fn run(input: &Value) -> Result<Value> {
     };
 
     let mut report = check(&custody);
-    if action == "leak" {
-        if let Some(object) = report.as_object_mut() {
-            object.insert("action".to_string(), json!("leak"));
-        }
+    if action == "leak"
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("action".to_string(), json!("leak"));
     }
     Ok(report)
 }

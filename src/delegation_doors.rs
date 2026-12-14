@@ -69,10 +69,10 @@ pub fn run(args: &Value) -> Result<Value> {
         Some(_) => bail!("write must be a string"),
     };
 
-    if let Some(write) = write {
-        if !slice_only(write) {
-            bail!("direct write refused: delegated memory is slice-only via {SLICE_WRITE}");
-        }
+    if let Some(write) = write
+        && !slice_only(write)
+    {
+        bail!("direct write refused: delegated memory is slice-only via {SLICE_WRITE}");
     }
 
     Ok(json!({
