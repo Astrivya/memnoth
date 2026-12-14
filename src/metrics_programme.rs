@@ -1,4 +1,4 @@
-//! Metrics programme from own data only (F165).
+//! Wave-6 F165 — Metrics programme from own data only.
 //!
 //! This slice computes a cohort's CAC/LTV payback multiple from that
 //! cohort's own totals. No external or borrowed rate is ever substituted:

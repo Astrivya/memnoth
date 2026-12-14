@@ -1,4 +1,4 @@
-//! Model-routing stamp core (HA-26).
+//! Wave-6 HA-26 — Model-routing stamp core.
 //!
 //! A routing decision stamps the pair it priced: the exact `model` and its
 //! `input_micros` / `output_micros` pair at decision time. Later, [`check`]

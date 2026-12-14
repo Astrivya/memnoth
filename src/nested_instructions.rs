@@ -1,4 +1,4 @@
-//! Nested instruction chain core (HA-44).
+//! Wave-6 HA-44 — Nested instruction chain core.
 //!
 //! Nested instruction files are layered from the root of a tree down to the
 //! leaf nearest the work. [`load`] orders them root first, so general rules
