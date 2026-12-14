@@ -1,4 +1,4 @@
-//! Services delivery (F167): hours tracked, conversion to a subscription measured.
+//! Wave-6 F167 — Services delivery: hours tracked, conversion to a subscription measured.
 //!
 //! A services engagement is delivered hours for one client, and it either
 //! converts that client to a subscription or it does not. This module is the

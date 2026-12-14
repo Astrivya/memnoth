@@ -1,4 +1,4 @@
-//! Host sandbox permission translation (MC-35).
+//! Wave-6 MC-35 — Host sandbox permission translation.
 //!
 //! There is one T0-T3 table, [`PERMISSION_TABLE`], and [`translate`] is the
 //! only function that reads it for a decision. Every known host kind is

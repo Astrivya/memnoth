@@ -1,4 +1,4 @@
-//! Session lifecycle core (HA-15): continue, fork/branch, and a
+//! Wave-6 HA-15 — Session lifecycle core: continue, fork/branch, and a
 //! torn-tail tolerant load for an append-shaped session file.
 //!
 //! [`continue_from`] is the pure half of `--continue`: given the file
