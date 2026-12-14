@@ -1,4 +1,4 @@
-//! F14 — architecture drift alarms.
+//! Wave-6 F14 — architecture drift alarms.
 //!
 //! This is a pure core. It answers one narrow question: when an architecture
 //! rule is reported as drifting, which alarms exist and what state is each one

@@ -1,4 +1,4 @@
-//! F02 — human-gated dreaming: a proposed dream stays invisible to recall
+//! Wave-6 F02 — human-gated dreaming: a proposed dream stays invisible to recall
 //! until a person approves it.
 //!
 //! A dream is a candidate reflection that nobody has accepted yet. [`propose`]

@@ -1,4 +1,4 @@
-//! F75 — docs as an MCP surface: public pages served, private pages absent.
+//! Wave-6 F75 — docs as an MCP surface: public pages served, private pages absent.
 //!
 //! A public page such as `pricing.md` is part of the published surface and
 //! [`serve`] returns its body. A private page is not hidden behind an error
