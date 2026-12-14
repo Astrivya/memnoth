@@ -1,4 +1,4 @@
-//! F54 — `mn bench display`: certification display for committed benchmark
+//! Wave-6 F54 — `mn bench display`: certification display for committed benchmark
 //! observations.
 //!
 //! [`crate::bench_display`] and [`crate::bench_stats`] are `std`-only pure

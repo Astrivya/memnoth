@@ -1,4 +1,4 @@
-//! F93 — bi-temporal proof packs, verifiable offline.
+//! Wave-6 F93 — bi-temporal proof packs, verifiable offline.
 //!
 //! A proof pack binds a claim to two independent instants: `valid_ms`, when the
 //! claim held in the world, and `known_ms`, when this process learned it. Those

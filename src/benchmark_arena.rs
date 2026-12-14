@@ -1,4 +1,4 @@
-//! F72 — public benchmark arena: a bundle schema and admission gate for
+//! Wave-6 F72 — public benchmark arena: a bundle schema and admission gate for
 //! external entrants.
 //!
 //! An entrant submits a bundle of [`Entry`] rows. Each row binds a runner name
