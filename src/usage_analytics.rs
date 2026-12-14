@@ -1,4 +1,4 @@
-//! F134 — context usage analytics: rank sources, never people.
+//! Wave-6 F134 — context usage analytics: rank sources, never people.
 //!
 //! A turn offers candidate context. Each candidate lands in exactly one of two
 //! dispositions: `shown` (admitted to the prompt) or `skipped` (dropped, with a

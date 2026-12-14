@@ -1,4 +1,4 @@
-//! MC-03 — V2 fields emission core (`mn-v2-fields/1`).
+//! Wave-6 MC-03 — V2 fields emission core (`mn-v2-fields/1`).
 //!
 //! Emits the post-write fields of a V2 server entry — timeout, protocol,
 //! working directory, disabled entries, and environment references — as

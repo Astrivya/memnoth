@@ -1,4 +1,4 @@
-//! F10 vault inheritance: a recorded transfer takes effect only after its
+//! Wave-6 F10 vault inheritance: a recorded transfer takes effect only after its
 //! grace period has passed and no veto stands against it.
 //!
 //! A [`Transfer`] names who a vault passes from and to, when it was recorded,
