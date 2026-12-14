@@ -1,4 +1,4 @@
-//! F100 — no-token-tax receipt: every offered token is accounted for.
+//! Wave-6 F100 — no-token-tax receipt: every offered token is accounted for.
 //!
 //! A turn offers candidates to the harness. Each candidate lands in exactly one
 //! of three disjoint dispositions: `served` (reached the wire), `blocked`

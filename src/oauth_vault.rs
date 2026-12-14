@@ -1,4 +1,4 @@
-//! F112 OAuth vault: per-grant custody where only a hash is kept.
+//! Wave-6 F112 OAuth vault: per-grant custody where only a hash is kept.
 //!
 //! A [`Grant`] names one credential grant by `id` and records only the
 //! SHA-256 hex digest of its secret in `secret_hash`, plus how many times

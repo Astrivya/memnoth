@@ -1,4 +1,4 @@
-//! F108 — monorepo sharding and language coverage matrix.
+//! Wave-6 F108 — monorepo sharding and language coverage matrix.
 //!
 //! A monorepo is supplied as shards: one [`Shard`] per repo/language slice,
 //! carrying how many files that slice holds. [`matrix`] rolls those slices up
