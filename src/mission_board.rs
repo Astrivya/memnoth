@@ -1,4 +1,4 @@
-//! HA-49 — mission board: the fleet home over the coordination DAG.
+//! Wave-6 HA-49 — mission board: the fleet home over the coordination DAG.
 //!
 //! A board partitions work items into three lanes: `running`, `queued` and
 //! `needs_you`. The partitioning rule is ordered and total:

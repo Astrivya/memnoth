@@ -1,4 +1,4 @@
-//! MC-42 — migration provenance core: a migration that keeps its receipts.
+//! Wave-6 MC-42 — migration provenance core: a migration that keeps its receipts.
 //!
 //! This is a pure, draft-only core. It answers one narrow question: given the
 //! records a migration offers, which of them could be carried forward with

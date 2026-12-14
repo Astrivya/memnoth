@@ -1,4 +1,4 @@
-//! F116 — model profiles: a requested model resolves to its exact profile,
+//! Wave-6 F116 — model profiles: a requested model resolves to its exact profile,
 //! or not at all.
 //!
 //! A turn names the model it wants. [`check`] resolves that name against the
