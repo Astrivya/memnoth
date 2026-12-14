@@ -61,7 +61,7 @@ impl Decision {
     ///
     /// `tier` and `needed` are the original ask; the decision supplies the
     /// leased tier (offer) or the counter tier (counter) beside them.
-    pub fn to_receipt(&self, tier: u8, needed: u8) -> Value {
+    pub fn to_receipt(self, tier: u8, needed: u8) -> Value {
         let mut receipt = json!({
             "schema": SCHEMA,
             "tier": tier,
@@ -69,7 +69,7 @@ impl Decision {
             "decision": self.as_str(),
             "reason": self.reason(),
         });
-        match *self {
+        match self {
             Self::Offer { tier: leased } => receipt["leased_tier"] = json!(leased),
             Self::Counter { tier: counter } => receipt["counter_tier"] = json!(counter),
             Self::Refuse { .. } => {}

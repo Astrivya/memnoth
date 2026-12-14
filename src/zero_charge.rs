@@ -54,8 +54,8 @@ impl CallOutcome {
     }
 
     /// Build the auditable receipt callers actually see.
-    pub fn to_receipt(&self) -> Value {
-        let charge = micros(self);
+    pub fn to_receipt(self) -> Value {
+        let charge = micros(&self);
         json!({
             "schema": SCHEMA,
             "outcome": self.as_str(),
