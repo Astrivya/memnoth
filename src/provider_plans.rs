@@ -1,4 +1,4 @@
-//! HA-25 — provider-abstraction plans consumer core.
+//! Wave-6 HA-25 — provider-abstraction plans consumer core.
 //!
 //! Callers supply the plans already obtained for every provider they know
 //! about; this module is the consumer over that list. It does not fetch,

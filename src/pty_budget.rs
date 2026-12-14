@@ -1,4 +1,4 @@
-//! HA-56 — PTY budget-token core: typed stable waits under one cumulative
+//! Wave-6 HA-56 — PTY budget-token core: typed stable waits under one cumulative
 //! budget, or a named timeout.
 //!
 //! A wait is typed, never an any-needle-once poll: each [`Wait`] names one

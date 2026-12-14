@@ -1,4 +1,4 @@
-//! F29 — alternate provenance-chain surface: a walkable id→hash receipt chain.
+//! Wave-6 F29 — alternate provenance-chain surface: a walkable id→hash receipt chain.
 //!
 //! This is the compact sibling of the wired F29 evidence surface. It answers
 //! three questions over values already in hand, with no I/O, no clock, no
