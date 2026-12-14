@@ -1,4 +1,4 @@
-//! F06 - shared dreaming (fleet): many origins propose, merging never approves.
+//! Wave-6 F06 - shared dreaming (fleet): many origins propose, merging never approves.
 //!
 //! Several members of a fleet can each propose a dream reflection. When the
 //! same content arrives from more than one origin it is one idea said twice,

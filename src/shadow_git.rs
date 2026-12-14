@@ -1,4 +1,4 @@
-//! HA-46 — shadow checkpoint over files: snapshot and byte-exact restore.
+//! Wave-6 HA-46 — shadow checkpoint over files: snapshot and byte-exact restore.
 //!
 //! A checkpoint here covers files, not just JSONL. The session checkpoint
 //! copies one session's JSONL transcript; this core snapshots every file

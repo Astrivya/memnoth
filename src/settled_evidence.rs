@@ -1,4 +1,4 @@
-//! HA-34 — provenance-live settled evidence capture core.
+//! Wave-6 HA-34 — provenance-live settled evidence capture core.
 //!
 //! When a turn settles, the ids that were used and the ids that were
 //! dropped are known at that moment and only then. [`capture`] snapshots
