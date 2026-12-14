@@ -15,13 +15,13 @@
 //! 1. **Nothing available** is an honest `none`: no target is invented and
 //!    the receipt says so.
 //! 2. **A pinned version that is available installs, and only that version
-//!     installs.** A pin is an explicit, persisted instruction naming one
-//!     version, so it outranks both the latest version and the auto-apply
-//!     gate. A pin that is *not* available installs nothing: the receipt is
-//!     `none` and never falls back to another version.
+//!    installs.** A pin is an explicit, persisted instruction naming one
+//!    version, so it outranks both the latest version and the auto-apply
+//!    gate. A pin that is *not* available installs nothing: the receipt is
+//!    `none` and never falls back to another version.
 //! 3. **Auto-apply off is report-only.** With no pin in force, nothing is
-//!     installed; the receipt lists every available version by name so the
-//!     caller can show them (the `--list` answer).
+//!    installed; the receipt lists every available version by name so the
+//!    caller can show them (the `--list` answer).
 //! 4. **Auto-apply on, unpinned, installs the latest available version** —
 //!    the numerically greatest one (`0.10.0` above `0.9.0`), not the
 //!    lexicographically greatest string and not merely the last entry.

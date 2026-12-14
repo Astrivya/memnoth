@@ -417,6 +417,11 @@ pub enum TasksCommand {
 /// type), so this enum does not derive one either; tests match on the variant
 /// they expect.
 #[derive(Debug)]
+// Boxing `Run` would allocate on every parsed slash line and break the
+// direct `Verb::...` patterns the parser and its tests match on; the enum
+// is returned once per input line, so the 320-byte move costs nothing
+// measurable there.
+#[allow(clippy::large_enum_variant)]
 pub enum Parsed {
     /// Nothing to do (blank line).
     Empty,
