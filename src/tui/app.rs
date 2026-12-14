@@ -4947,7 +4947,7 @@ fn chunk_chars(text: &str, width: usize) -> Vec<String> {
 /// resolve to something the session can say, and a hidden verb's honest answer
 /// is a pointer to a terminal rather than `Unknown`. `/session` is the one
 /// deliberate exception — `/sessions` is the single surface for conversations.
-fn terminal_only_verb(head: &str) -> bool {
+pub(crate) fn terminal_only_verb(head: &str) -> bool {
     static VERBS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
     VERBS
         .get_or_init(|| {
