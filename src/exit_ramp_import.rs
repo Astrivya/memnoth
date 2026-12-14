@@ -466,7 +466,7 @@ fn naive_line(line: &str) -> Value {
     let mut fields = Vec::new();
     for part in line.split(',') {
         let part = part.trim();
-        let Some(at) = part.find(|ch| ch == ':' || ch == '=') else {
+        let Some(at) = part.find([':', '=']) else {
             continue;
         };
         let key = part[..at]

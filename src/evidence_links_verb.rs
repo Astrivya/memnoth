@@ -209,10 +209,9 @@ pub fn verify_chain(chain: &ProvenanceChain) -> Value {
         );
     }
 
-    let mut expected_seq = 1u64;
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut seen: BTreeMap<u64, String> = BTreeMap::new();
-    for link in &chain.links {
+    for (expected_seq, link) in (1u64..).zip(chain.links.iter()) {
         if let Some(first) = seen.get(&link.seq)
             && first != &link.link_hash
         {
@@ -279,7 +278,6 @@ pub fn verify_chain(chain: &ProvenanceChain) -> Value {
             );
         }
         expected_prev.clone_from(&link.link_hash);
-        expected_seq += 1;
     }
 
     let head = chain.links.last().expect("links is not empty");

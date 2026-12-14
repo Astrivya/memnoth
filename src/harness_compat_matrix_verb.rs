@@ -20,8 +20,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-#[path = "harness_compat_matrix.rs"]
-mod matrix;
+use crate::harness_compat_matrix as matrix;
 
 /// Report schema emitted by [`run`].
 pub const SCHEMA: &str = "mn-harness-compat-report/1";
@@ -156,16 +155,16 @@ pub fn run(args: &CompatArgs) -> Result<Value> {
     let requested = args.protocol_version.as_deref();
 
     let mut skews = Vec::new();
-    if let Some(version) = requested {
-        if !supported.contains(&version) {
-            skews.push(skew_entry(
-                None,
-                version,
-                &supported,
-                modern,
-                "server-request",
-            ));
-        }
+    if let Some(version) = requested
+        && !supported.contains(&version)
+    {
+        skews.push(skew_entry(
+            None,
+            version,
+            &supported,
+            modern,
+            "server-request",
+        ));
     }
 
     let clients = matrix::get(&manifest, "clients")
