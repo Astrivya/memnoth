@@ -8,7 +8,7 @@
 #[path = "../src/semantic_diff.rs"]
 mod semantic_diff;
 
-use semantic_diff::{run, Value};
+use semantic_diff::{Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
@@ -132,11 +132,13 @@ fn ambiguous_identity_is_skipped_by_name_not_guessed() {
     // The ambiguous identity is not reported as a fabricated add/remove.
     assert!(as_arr(field(&result, "added")).is_empty());
     assert!(as_arr(field(&result, "removed")).is_empty());
-    assert!(!run(&Value::Obj(vec![(
-        "base".to_owned(),
-        snapshot("exact", Vec::new())
-    )]))
-    .is_ok());
+    assert!(
+        !run(&Value::Obj(vec![(
+            "base".to_owned(),
+            snapshot("exact", Vec::new())
+        )]))
+        .is_ok()
+    );
 }
 
 #[test]
