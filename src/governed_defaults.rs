@@ -1,4 +1,4 @@
-//! Governed-defaults equality (MC-45).
+//! Wave-6 MC-45 — Governed-defaults equality.
 //!
 //! The advertised set — the defaults a caller is told it may list and use —
 //! must be exactly the callable set — the defaults that can actually be

@@ -1,4 +1,4 @@
-//! Governance add-on pack (F60).
+//! Wave-6 F60 — Governance add-on pack.
 //!
 //! The pack's attach rate is measured in our own Team pilots and never
 //! borrowed from elsewhere: [`attach_rate`] divides only the pilot teams

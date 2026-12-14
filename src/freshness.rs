@@ -1,4 +1,4 @@
-//! Context freshness verification lifecycle (F133).
+//! Wave-6 F133 — Context freshness verification lifecycle.
 //!
 //! A [`Freshness`] record says when a named context was last observed and how
 //! long that observation stays valid. [`evaluate`] decides the current
