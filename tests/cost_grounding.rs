@@ -11,7 +11,7 @@ mod cost_grounding;
 
 use std::collections::BTreeMap;
 
-use cost_grounding::{check, run, Error, Figure, Value, COUNTER_SOURCE, SCHEMA};
+use cost_grounding::{COUNTER_SOURCE, Error, Figure, SCHEMA, Value, check, run};
 
 fn figures(entries: &[(&str, &str, u64, u64)]) -> Vec<Figure> {
     entries
@@ -122,9 +122,11 @@ fn ungrounded_figures_are_named_refusals() {
         field(&no_denominator, "status"),
         &Value::Str("refused".to_string())
     );
-    assert!(field(&no_denominator, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("denominator")));
+    assert!(
+        field(&no_denominator, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("denominator"))
+    );
 
     let duplicates = check(&figures(&[
         ("lane-a", COUNTER_SOURCE, 4, 100),
@@ -134,9 +136,11 @@ fn ungrounded_figures_are_named_refusals() {
         field(&duplicates, "status"),
         &Value::Str("refused".to_string())
     );
-    assert!(field(&duplicates, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("duplicate")));
+    assert!(
+        field(&duplicates, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("duplicate"))
+    );
 
     let malformed = Value::Obj(BTreeMap::from([(
         "figures".to_string(),
@@ -174,9 +178,11 @@ fn empty_figures_are_honest_unverified() {
         field(&receipt, "status"),
         &Value::Str("unverified".to_string())
     );
-    assert!(field(&receipt, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("unverified")));
+    assert!(
+        field(&receipt, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("unverified"))
+    );
 
     let missing = Value::Obj(BTreeMap::new());
     let receipt = run(&missing).expect("a missing array is honest empty evidence");

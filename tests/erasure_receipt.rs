@@ -13,7 +13,7 @@
 #[path = "../src/erasure_receipt.rs"]
 mod erasure_receipt;
 
-use erasure_receipt::{run, Value, SCHEMA};
+use erasure_receipt::{SCHEMA, Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     match value {

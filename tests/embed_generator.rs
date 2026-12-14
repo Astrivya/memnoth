@@ -9,7 +9,7 @@
 #[path = "../src/embed_generator.rs"]
 mod embed_generator;
 
-use embed_generator::{emit, run, schema_hash, EmbedSpec};
+use embed_generator::{EmbedSpec, emit, run, schema_hash};
 use serde_json::json;
 
 /// A pinned `stdio` spec serialises to exactly one config string — cache
