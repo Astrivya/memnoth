@@ -9,7 +9,7 @@
 #[path = "../src/continue_block.rs"]
 mod continue_block;
 
-use continue_block::{render, run, Server, SCHEMA};
+use continue_block::{SCHEMA, Server, render, run};
 use serde_json::json;
 
 fn server() -> Server {

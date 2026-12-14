@@ -7,8 +7,8 @@
 #[path = "../src/cliff_identity_probe.rs"]
 mod cliff_identity_probe;
 
-use cliff_identity_probe::{probe, run, Probe, SCHEMA};
-use serde_json::{json, Value};
+use cliff_identity_probe::{Probe, SCHEMA, probe, run};
+use serde_json::{Value, json};
 
 fn sample(repo: &str, vault: &str, at_ms: u64) -> Probe {
     Probe {

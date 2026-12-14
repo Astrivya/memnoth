@@ -12,9 +12,9 @@
 mod corruption_fixture;
 
 use corruption_fixture::{
-    answers_clean, detect, plant, run, Edge, PLACEHOLDER_KIND, PLANTED_FROM, PLANTED_TO, SCHEMA,
+    Edge, PLACEHOLDER_KIND, PLANTED_FROM, PLANTED_TO, SCHEMA, answers_clean, detect, plant, run,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn real_edges() -> Vec<Edge> {
     vec![
