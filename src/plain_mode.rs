@@ -1,4 +1,4 @@
-//! Plain-mode sweep (HA-10): zero decorative glyphs on a plain surface.
+//! Wave-6 HA-10 — Plain-mode sweep: zero decorative glyphs on a plain surface.
 //!
 //! Screen-reader plain mode still reaches lines drawn with box-drawing,
 //! block-element and geometric-shape glyphs — rules, corners, fills — that a

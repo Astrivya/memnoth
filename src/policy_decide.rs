@@ -1,4 +1,4 @@
-//! One decision point for tool calls: tier, class, and verdict (HA-17/F109
+//! Wave-6 HA-17 — One decision point for tool calls: tier, class, and verdict (F109
 //! slice 1, types only).
 //!
 //! This module is a pure core. It reads no files, touches no network, and

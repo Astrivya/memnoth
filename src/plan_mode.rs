@@ -1,4 +1,4 @@
-//! Plan-mode workflow core (HA-21): `/plan` enters Plan read-only, and the
+//! Wave-6 HA-21 — Plan-mode workflow core: `/plan` enters Plan read-only, and the
 //! only way out is plan -> approve -> build.
 //!
 //! The gate is code, not prompt text:
