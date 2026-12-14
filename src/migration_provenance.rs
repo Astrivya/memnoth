@@ -29,8 +29,8 @@
 //! * The receipt always reconciles: `record_count` equals
 //!   `preserved_count` plus `dropped_count`.
 
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 
 /// One record offered to a migration, with its source provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]

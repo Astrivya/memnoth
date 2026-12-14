@@ -9,8 +9,8 @@
 #[path = "../src/migration_provenance.rs"]
 mod migration_provenance;
 
-use migration_provenance::{migrate, run, Rec};
-use serde_json::{json, Value};
+use migration_provenance::{Rec, migrate, run};
+use serde_json::{Value, json};
 
 fn rec(id: &str, origin: &str, at_ms: u64) -> Rec {
     Rec {
