@@ -1,4 +1,4 @@
-//! MC-16 — tool browser completeness: a tool is only shown as usable when
+//! Wave-6 MC-16 — tool browser completeness: a tool is only shown as usable when
 //! its advertised metadata is complete, and only advertised tools may be
 //! called or spawned.
 //!

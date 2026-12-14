@@ -1,4 +1,4 @@
-//! HA-27 token budgeting: one estimator, stamped on every receipt, and
+//! Wave-6 HA-27 token budgeting: one estimator, stamped on every receipt, and
 //! ceilings that actually bind.
 //!
 //! Token figures are only comparable within one estimator, so this module

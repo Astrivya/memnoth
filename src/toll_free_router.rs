@@ -1,4 +1,4 @@
-//! F57 — toll-free inference router policy plane.
+//! Wave-6 F57 — toll-free inference router policy plane.
 //!
 //! A team may refuse token tolls in writing. When it has, routing is
 //! local-first in the strong sense: every request is forced onto the local
