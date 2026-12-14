@@ -484,65 +484,86 @@ mod startup_tests {
     use clap::Parser;
     use clap::error::ErrorKind;
 
+    /// The clap tree is deep enough that building and dropping it can exceed
+    /// libtest's default thread stack. Run these tests on a 32 MiB stack so a
+    /// parser/registry parity check is not a stack-size lottery in CI.
+    fn with_large_stack<F: FnOnce() + Send + 'static>(body: F) {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .expect("spawn large-stack startup test")
+            .join()
+            .expect("startup test panicked");
+    }
+
     /// `mn --version` is clap's built-in flag. It must be answered inside the
     /// parser, which is what lets it skip the harness runtime, the registry
     /// check and AppContext entirely. `mn version` is a real verb and goes
     /// through the dispatcher.
     #[test]
     fn version_flag_is_answered_by_the_parser_before_any_startup_work() {
-        let error = Cli::try_parse_from(["mn", "--version"]).expect_err("clap prints and exits");
-        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        with_large_stack(|| {
+            let error =
+                Cli::try_parse_from(["mn", "--version"]).expect_err("clap prints and exits");
+            assert_eq!(error.kind(), ErrorKind::DisplayVersion);
 
-        let parsed = Cli::try_parse_from(["mn", "version"]).expect("the verb still parses");
-        assert!(matches!(parsed.verb, Some(Verb::Version(_))));
+            let parsed = Cli::try_parse_from(["mn", "version"]).expect("the verb still parses");
+            assert!(matches!(parsed.verb, Some(Verb::Version(_))));
+        });
     }
 
     /// The clap tree is built once in `run` and reused for the parity check.
     /// `get_matches` on a clone must still yield the same verb surface.
     #[test]
     fn one_clap_tree_answers_both_parse_and_registry_validation() {
-        let cmd = Cli::command();
-        let matches = cmd.clone().get_matches_from(["mn", "doctor"]);
-        let cli = Cli::from_arg_matches(&matches).expect("doctor parses");
-        assert!(matches!(cli.verb, Some(Verb::Doctor(_))));
-        assert_eq!(validate_registry(&cmd, &cli), ExitCode::SUCCESS);
+        with_large_stack(|| {
+            let cmd = Cli::command();
+            let matches = cmd.clone().get_matches_from(["mn", "doctor"]);
+            let cli = Cli::from_arg_matches(&matches).expect("doctor parses");
+            assert!(matches!(cli.verb, Some(Verb::Doctor(_))));
+            assert_eq!(validate_registry(&cmd, &cli), ExitCode::SUCCESS);
+        });
     }
 
     #[test]
     fn turn_running_verbs_need_trust_so_their_dotenv_is_gated() {
-        for args in [
-            vec!["mn", "btw", "why?"],
-            vec!["mn", "compact"],
-            vec!["mn", "recap"],
-            vec!["mn", "delegate", "scout", "look"],
-        ] {
-            let cli = Cli::try_parse_from(args.clone()).expect("verb parses");
-            assert!(needs_trust(cli.verb.as_ref()), "{args:?} must need trust");
-        }
-        // `doctor` reads only ~/.memnoth: it must need no trust, and therefore
-        // (see env_load_allowed) must never load a cloned folder's `.env`.
-        let doctor = Cli::try_parse_from(["mn", "doctor"]).expect("doctor parses");
-        assert!(!needs_trust(doctor.verb.as_ref()));
-        assert!(!env_load_allowed(false));
-        assert!(env_load_allowed(true));
+        with_large_stack(|| {
+            for args in [
+                vec!["mn", "btw", "why?"],
+                vec!["mn", "compact"],
+                vec!["mn", "recap"],
+                vec!["mn", "delegate", "scout", "look"],
+            ] {
+                let cli = Cli::try_parse_from(args.clone()).expect("verb parses");
+                assert!(needs_trust(cli.verb.as_ref()), "{args:?} must need trust");
+            }
+            // `doctor` reads only ~/.memnoth: it must need no trust, and therefore
+            // (see env_load_allowed) must never load a cloned folder's `.env`.
+            let doctor = Cli::try_parse_from(["mn", "doctor"]).expect("doctor parses");
+            assert!(!needs_trust(doctor.verb.as_ref()));
+            assert!(!env_load_allowed(false));
+            assert!(env_load_allowed(true));
+        });
     }
 
     #[test]
     fn pure_output_verbs_skip_the_harness_handshake() {
-        for args in [
-            vec!["mn", "version"],
-            vec!["mn", "help"],
-            vec!["mn", "completion", "show"],
-            vec!["mn", "schema"],
-            vec!["mn", "watchdog", "--id", "vault-rot"],
-        ] {
-            let cli = Cli::try_parse_from(args).expect("verb parses");
-            assert!(!needs_harness(cli.verb.as_ref()));
-        }
-        for args in [vec!["mn"], vec!["mn", "ask", "hi"], vec!["mn", "doctor"]] {
-            let cli = Cli::try_parse_from(args).expect("verb parses");
-            assert!(needs_harness(cli.verb.as_ref()));
-        }
+        with_large_stack(|| {
+            for args in [
+                vec!["mn", "version"],
+                vec!["mn", "help"],
+                vec!["mn", "completion", "show"],
+                vec!["mn", "schema"],
+                vec!["mn", "watchdog", "--id", "vault-rot"],
+            ] {
+                let cli = Cli::try_parse_from(args).expect("verb parses");
+                assert!(!needs_harness(cli.verb.as_ref()));
+            }
+            for args in [vec!["mn"], vec!["mn", "ask", "hi"], vec!["mn", "doctor"]] {
+                let cli = Cli::try_parse_from(args).expect("verb parses");
+                assert!(needs_harness(cli.verb.as_ref()));
+            }
+        });
     }
 }
 

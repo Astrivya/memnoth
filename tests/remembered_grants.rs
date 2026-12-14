@@ -109,7 +109,12 @@ fn t3_never_skips_even_with_an_exact_fresh_grant() {
 fn revoked_grant_never_skips_and_deny_wins() {
     let revoked = grant("run_command", 2, 9_999, true);
     let fresh = grant("run_command", 2, 9_999, false);
-    assert!(!may_skip(std::slice::from_ref(&revoked), "run_command", 2, 1_500));
+    assert!(!may_skip(
+        std::slice::from_ref(&revoked),
+        "run_command",
+        2,
+        1_500
+    ));
     assert!(!may_skip(
         &[fresh.clone(), revoked.clone()],
         "run_command",
