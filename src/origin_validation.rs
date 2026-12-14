@@ -151,7 +151,7 @@ pub fn check_origin(origin: Option<&str>, allowed: &[&str]) -> Result<()> {
             return Err("missing_origin: Origin header is missing; refusing request".to_string());
         }
     };
-    if origin != "null" && allowed.iter().any(|entry| *entry == origin) {
+    if origin != "null" && allowed.contains(&origin) {
         return Ok(());
     }
     Err(format!(

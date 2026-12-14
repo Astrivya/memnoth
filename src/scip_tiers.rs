@@ -86,7 +86,7 @@ pub fn label(source: &str) -> Precision {
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
         .collect();
-    if tokens.iter().any(|token| *token == "lexical") {
+    if tokens.contains(&"lexical") {
         return Precision::Lexical;
     }
     let negated = tokens.iter().any(|token| {

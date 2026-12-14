@@ -114,8 +114,8 @@ pub fn run(args: &Value) -> Result<Value> {
         }));
     };
 
-    let has_read = credential.scopes.iter().any(|scope| *scope == "mcp:read");
-    let has_write = credential.scopes.iter().any(|scope| *scope == "mcp:write");
+    let has_read = credential.scopes.contains(&"mcp:read");
+    let has_write = credential.scopes.contains(&"mcp:write");
     let mcp_scope = credential
         .scopes
         .iter()
