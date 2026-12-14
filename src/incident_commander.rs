@@ -1,4 +1,4 @@
-//! F36 — autonomous incident commander: the write-approval wall.
+//! Wave-6 F36 — autonomous incident commander: the write-approval wall.
 //!
 //! An incident fleet may investigate and draft without asking, but it may not
 //! write. Every write-shaped action exists as a packet bound to the SHA-256 of

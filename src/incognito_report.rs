@@ -1,4 +1,4 @@
-//! F103 — incognito mode: the report half of the zero-trace proof.
+//! Wave-6 F103 — incognito mode: the report half of the zero-trace proof.
 //!
 //! An incognito session promises that nothing Memnoth controls is written. A
 //! promise is only worth as much as the probe behind it, so the post-session

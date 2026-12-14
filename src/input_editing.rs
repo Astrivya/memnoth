@@ -1,4 +1,4 @@
-//! HA-08 — line input editing core: word motions, kill, yank and undo
+//! Wave-6 HA-08 — line input editing core: word motions, kill, yank and undo
 //! on a single line buffer.
 //!
 //! Pure model: no I/O, no terminal handling, no global state. The
