@@ -1,4 +1,4 @@
-//! F70 — air-gapped team vaults: zero outbound attempts.
+//! Wave-6 F70 — air-gapped team vaults: zero outbound attempts.
 //!
 //! A team vault that runs air-gapped may not attempt a single outbound
 //! network connection: no sync endpoint, no telemetry, no provider call,

@@ -1,4 +1,4 @@
-//! MC-47 — policy allowlist translator core.
+//! Wave-6 MC-47 — policy allowlist translator core.
 //!
 //! One narrow job: turn a list of [`ToolPermit`]s into a generic allowlist
 //! export. Two rules shape every export:

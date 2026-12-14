@@ -1,4 +1,4 @@
-//! F01 ambient consent capture: a content-free receipt for a human-started,
+//! Wave-6 F01 ambient consent capture: a content-free receipt for a human-started,
 //! time-boxed, scoped capture session.
 //!
 //! This is the capture side of consent. A subject grants a scope at a clock
