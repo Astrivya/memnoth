@@ -1,4 +1,4 @@
-//! HA-04 — cli-config-profiles layering core.
+//! Wave-6 HA-04 — cli-config-profiles layering core.
 //!
 //! One choice (a profile name) can arrive from four layers. This module is
 //! the single place that decides which layer wins, so every caller reads

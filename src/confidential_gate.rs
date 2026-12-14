@@ -1,4 +1,4 @@
-//! F64 — confidential-compute sync measured-cost gate checker.
+//! Wave-6 F64 — confidential-compute sync measured-cost gate checker.
 //!
 //! This module is the ship/kill *gate checker only*. It is not confidential
 //! compute and it is not confidential sync: it performs no encrypted

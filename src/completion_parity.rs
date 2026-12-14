@@ -1,4 +1,4 @@
-//! HA-06 — completions parity between generated shells and expected shells.
+//! Wave-6 HA-06 — completions parity between generated shells and expected shells.
 //!
 //! This is a pure core. It answers one narrow question in both directions:
 //! is a completion generated for every expected shell, and is no completion
