@@ -1,4 +1,4 @@
-//! F166 — trial and pilot programme operations: a defined denominator.
+//! Wave-6 F166 — trial and pilot programme operations: a defined denominator.
 //!
 //! A pilot programme reports a success rate, and a rate is only as honest as
 //! its denominator. This module fixes both before any arithmetic happens:

@@ -1,4 +1,4 @@
-//! F140 permission-aware retrieval core: denied docs leave no trace.
+//! Wave-6 F140 permission-aware retrieval core: denied docs leave no trace.
 //!
 //! The bug this guards against is filtering too late. Counting or embedding
 //! every doc first and only then dropping denied hits still leaks that a

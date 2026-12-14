@@ -1,4 +1,4 @@
-//! MC-17 mcps permissions drill-down core: per-tool allow/ask/deny with
+//! Wave-6 MC-17 mcps permissions drill-down core: per-tool allow/ask/deny with
 //! floor locks, so a mutating tool is never reachable via auto-approve.
 //!
 //! Each tool carries two answers: the per-tool `decision` someone picked for
