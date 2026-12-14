@@ -8,8 +8,8 @@
 #[path = "../src/billing_authority.rs"]
 mod billing_authority;
 
-use billing_authority::{run, EMPTY_NOTE, SCHEMA};
-use serde_json::{json, Value};
+use billing_authority::{EMPTY_NOTE, SCHEMA, run};
+use serde_json::{Value, json};
 
 fn evidence(role: &str, scope: Option<&str>, bound: bool, action: &str) -> Value {
     json!({
