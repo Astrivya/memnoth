@@ -313,19 +313,21 @@ fn build_projection() -> Projection {
         }
         let command = format!("/{line}");
         // A hidden verb has a real CLI implementation but no inline session
-        // answer: the parser points it to a terminal, so it stays off this
+        // answer: the parser resolves it to `TerminalVerb`, so it stays off this
         // curated list unless the registry explicitly gives it a palette line.
         // Dropping it here keeps the palette honest without making the command
         // unreachable from the session parser.
-        if curated.is_none() {
-            let head = line.split_whitespace().next().unwrap_or("");
-            if crate::tui::app::terminal_only_verb(head) {
-                skipped.push(Skipped {
-                    id,
-                    reason: "a terminal-only verb with no palette line",
-                });
-                continue;
-            }
+        if curated.is_none()
+            && matches!(
+                crate::tui::app::parse_line_quietly(&command),
+                crate::tui::app::Parsed::TerminalVerb(_)
+            )
+        {
+            skipped.push(Skipped {
+                id,
+                reason: "a terminal-only verb with no palette line",
+            });
+            continue;
         }
         // `/sessions` (the picker) is the one surface for conversations. The
         // bare `/session` alias duplicates it in the palette and splits one

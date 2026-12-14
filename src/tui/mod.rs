@@ -4613,6 +4613,15 @@ fn submit(
             app.push(EntryRole::Info, message);
             None
         }
+        Parsed::TerminalVerb(verb) => {
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "`mn {verb}` runs in a terminal — /help lists the commands this session runs"
+                ),
+            );
+            None
+        }
         Parsed::Usage(message) => {
             // A known command with the wrong arguments: the usage line is the
             // answer, and the session stays open so it can be retyped.
