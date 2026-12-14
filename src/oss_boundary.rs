@@ -1,4 +1,4 @@
-//! Open-core boundary grep (F169).
+//! Wave-6 F169 — Open-core boundary grep.
 //!
 //! The public tree must never name a private path or crate. This module is
 //! the pure scanner behind that check: given the lines of a file and the

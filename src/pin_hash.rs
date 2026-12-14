@@ -1,4 +1,4 @@
-//! Sync-schema pin hash core (MC-53).
+//! Wave-6 MC-53 — Sync-schema pin hash core.
 //!
 //! A pin is the SHA-256 of one canonical, length-framed encoding of a
 //! definition's `name`, its `schema`, and its boolean `annotations`.

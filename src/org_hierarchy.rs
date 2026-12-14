@@ -1,4 +1,4 @@
-//! Org hierarchy inheritance: one boolean setting, resolved across
+//! Wave-6 F146 — Org hierarchy inheritance: one boolean setting, resolved across
 //! org → team → project (F146).
 //!
 //! This is a pure core. It reads no files, holds no state and consults no
