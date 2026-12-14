@@ -15,8 +15,8 @@
 //! There is no file, network, clock or model access, and no price is embedded:
 //! the thresholds are the pilot gate, not a commercial figure.
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 
 /// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-memory-api-pilots/1";

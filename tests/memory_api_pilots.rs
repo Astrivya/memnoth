@@ -14,9 +14,9 @@
 mod memory_api_pilots;
 
 use memory_api_pilots::{
-    run, run_json, verdict, KillReason, Pilot, MIN_CALLS_PER_WEEK, MIN_DAYS, SCHEMA,
+    KillReason, MIN_CALLS_PER_WEEK, MIN_DAYS, Pilot, SCHEMA, run, run_json, verdict,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn pilot(harness: &str, calls_per_week: u64, days: u64) -> Pilot {
     Pilot {
