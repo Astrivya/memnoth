@@ -122,6 +122,10 @@ pub enum BenchCommand {
     LocomoVerify(LocomoVerifyArgs),
     /// Validate committed benchmark results and the scoreboard before publication.
     Proof(ProofArgs),
+    /// Render a certification display receipt for a committed observation.
+    Display(crate::bench_display_verb::DisplayArgs),
+    /// Grade interchange records against the vault interchange schema.
+    InterchangeConformance(InterchangeConformanceArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -132,6 +136,23 @@ pub struct LocomoVerifyArgs {
     /// Published scoreboard document to reproduce from the raw artifacts.
     #[arg(long)]
     pub scoreboard: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct InterchangeConformanceArgs {
+    /// Interchange record JSON file to grade (repeatable; an object, or an
+    /// array of record objects).
+    #[arg(long)]
+    pub input: Vec<PathBuf>,
+    /// Inline interchange record JSON to grade (repeatable).
+    #[arg(long)]
+    pub record: Vec<String>,
+    /// Deny marker for the publish-bridge exclusion case (repeatable).
+    #[arg(long)]
+    pub deny_marker: Vec<String>,
+    /// Source label recorded in the receipt.
+    #[arg(long)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -242,6 +263,10 @@ pub fn run(_ctx: &AppContext, args: &BenchArgs) -> Result<Outcome> {
         BenchCommand::McpVerify(verify) => crate::bench_mcp::run(_ctx, verify),
         BenchCommand::LocomoVerify(verify) => validate_locomo_artifact(verify),
         BenchCommand::Proof(proof) => validate_proof(proof),
+        BenchCommand::Display(display) => show_display(display),
+        BenchCommand::InterchangeConformance(conformance) => {
+            run_interchange_conformance(conformance)
+        }
     }
 }
 
@@ -321,6 +346,64 @@ fn validate_proof(args: &ProofArgs) -> Result<Outcome> {
         format!("{} committed result(s) validated", validated.len()),
         json!({ "validated": validated }),
     ))
+}
+
+/// Render a certification display receipt for one committed observation (F54).
+fn show_display(args: &crate::bench_display_verb::DisplayArgs) -> Result<Outcome> {
+    let data = crate::bench_display_verb::run_with_path(&args.input)?;
+    let text = data["summary"]
+        .as_str()
+        .unwrap_or("bench display")
+        .to_string();
+    Ok(Outcome::new("bench.display", text, data))
+}
+
+/// Grade interchange records against the vault interchange schema (F124).
+///
+/// Adapts the clap arguments onto
+/// [`crate::symbol_conformance_verb::ConformanceArgs`]: `--input` files and
+/// inline `--record` JSON become the records under test. An empty record set
+/// is honest, not an error — every case is reported `unknown` by the verb.
+fn run_interchange_conformance(args: &InterchangeConformanceArgs) -> Result<Outcome> {
+    let mut records = Vec::new();
+    for path in &args.input {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read interchange record {}", path.display()))?;
+        let value: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse interchange record {}", path.display()))?;
+        match value {
+            Value::Array(rows) => records.extend(rows),
+            other => records.push(other),
+        }
+    }
+    for raw in &args.record {
+        let value: Value = serde_json::from_str(raw).context("parse --record interchange JSON")?;
+        match value {
+            Value::Array(rows) => records.extend(rows),
+            other => records.push(other),
+        }
+    }
+    let conformance = crate::symbol_conformance_verb::ConformanceArgs {
+        records,
+        deny_markers: args.deny_marker.clone(),
+        source: args.source.clone(),
+    };
+    let data = crate::symbol_conformance_verb::run(&conformance)?;
+    let text = format!(
+        "interchange conformance gate={} pass={}/{} fail={} unknown={} determinate={}/{}",
+        data["gate"].as_str().unwrap_or("unknown"),
+        data["passed"].as_u64().unwrap_or(0),
+        data["cases"].as_u64().unwrap_or(0),
+        data["failed"].as_u64().unwrap_or(0),
+        data["unknown"].as_u64().unwrap_or(0),
+        data["denominator"]["determinate"].as_u64().unwrap_or(0),
+        data["denominator"]["total"].as_u64().unwrap_or(0),
+    );
+    let mut outcome = Outcome::new("bench.interchange-conformance", text, data);
+    if outcome.data["failed"].as_u64().unwrap_or(0) > 0 {
+        outcome.exit_code = crate::output::ExitCode::Unexpected as u8;
+    }
+    Ok(outcome)
 }
 
 fn run_bench(args: &RunArgs) -> Result<Outcome> {

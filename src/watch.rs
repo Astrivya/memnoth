@@ -314,15 +314,35 @@ fn extract_paths(event: &Event) -> Vec<PathBuf> {
 
 /// Incrementally index only the changed files.
 ///
-/// `kg::index` already walks the graph incrementally when `full` is false. The
+/// Two passes, two jobs. The wire pass
+/// ([`crate::incremental_index_wire::reconcile_from_scan`]) re-hashes the
+/// changed bytes against the persisted fingerprints, so a notification that
+/// rewrote identical bytes is skipped here as well as downstream, and its
+/// one-line receipt goes through `progress`. The graph pass is still
+/// `kg::index` with `full` false, which walks the graph incrementally; the
 /// per-file extractor internals (`scan_refs`, `mtime_ms`, `root_label`) are
 /// private to `kg`, so going through the public entry point avoids a second
-/// copy of the extractor that could silently drift from the real one.
+/// copy of the extractor that could silently drift from the real one, and its
+/// report is the one the caller names in the event line.
 fn incremental_index(
     ctx: &AppContext,
-    _changed_files: &[PathBuf],
+    changed_files: &[PathBuf],
     progress: &mut dyn FnMut(&str),
 ) -> Result<kg::IndexReport> {
+    let mut scan: Vec<(crate::incremental_index::RelPath, String)> =
+        Vec::with_capacity(changed_files.len());
+    for path in changed_files {
+        // A file that vanished or stopped being text between the event and
+        // this read is simply not in the scan; the graph pass below still
+        // sees the workspace as it stands.
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let relative = path.strip_prefix(&ctx.root).unwrap_or(path);
+        scan.push((relative.display().to_string().replace('\\', "/"), content));
+    }
+    let report = crate::incremental_index_wire::reconcile_from_scan(&ctx.root, &scan)?;
+    progress(&crate::incremental_index_wire::report_line(&report));
     kg::index(ctx, false, false, progress)
 }
 

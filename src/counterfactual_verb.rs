@@ -20,6 +20,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,13 +41,16 @@ pub const RECEIPT_SCHEMA: &str = "mn-counterfactual-receipt/1";
 /// Kept as plain data so a CLI parser, an MCP tool, or a test can all build the
 /// same call. The `trunk` and `branch` fields are names, not indices: both are
 /// looked up in the scenario and both are echoed into the receipt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct CounterfactualArgs {
     /// Path to a `mn-counterfactual/1` scenario document.
+    #[arg(long, value_name = "PATH")]
     pub scenario: PathBuf,
     /// Name of the trunk state to fork from.
+    #[arg(long, value_name = "NAME")]
     pub trunk: String,
     /// Name of the branch overlay to replay.
+    #[arg(long, value_name = "NAME")]
     pub branch: String,
 }
 
