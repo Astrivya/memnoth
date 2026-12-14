@@ -345,7 +345,14 @@ fn run_session(ctx: &AppContext, cli: &Cli, json: bool) -> ExitCode {
 fn needs_harness(verb: Option<&Verb>) -> bool {
     !matches!(
         verb,
-        Some(Verb::Version(_) | Verb::Help(_) | Verb::Completion(_) | Verb::Schema(_))
+        Some(
+            Verb::Version(_)
+                | Verb::Help(_)
+                | Verb::Completion(_)
+                | Verb::Schema(_)
+                | Verb::Watchdog(_)
+                | Verb::HarnessCompatMatrix(_),
+        )
     )
 }
 
@@ -381,6 +388,7 @@ fn needs_trust(verb: Option<&Verb>) -> bool {
                 | Verb::Compact(_)
                 | Verb::Recap
                 | Verb::Delegate(_)
+                | Verb::Incognito(_)
         ),
     }
 }
@@ -504,6 +512,7 @@ mod startup_tests {
             vec!["mn", "help"],
             vec!["mn", "completion", "show"],
             vec!["mn", "schema"],
+            vec!["mn", "watchdog", "--id", "vault-rot"],
         ] {
             let cli = Cli::try_parse_from(args).expect("verb parses");
             assert!(!needs_harness(cli.verb.as_ref()));
@@ -522,6 +531,7 @@ pub mod auto_wiki;
 pub mod bench_display_verb;
 pub mod benchmark_arena;
 pub mod bitemporal_proof;
+pub mod bitemporal_proof_verb;
 pub mod calibration_verb;
 pub mod consent_receipts;
 pub mod context_access_audit;
@@ -550,6 +560,7 @@ pub mod no_token_tax;
 pub mod onboarding_proved;
 pub mod org_hierarchy;
 pub mod pack_passport;
+pub mod pack_passport_verb;
 pub mod prefetch_verb;
 pub mod proof_tours;
 pub mod registry_listings;
@@ -572,6 +583,7 @@ pub mod ambient_consent;
 pub mod antibiotics;
 pub mod apprenticeship;
 pub mod branch_tournaments;
+pub mod branch_tournaments_verb;
 pub mod breaking_oracle;
 pub mod capability_auctions;
 pub mod change_simulation;
@@ -598,3 +610,115 @@ pub mod tool_negotiation;
 pub mod tool_repair;
 pub mod tool_roaming;
 pub mod world_models;
+pub mod world_models_verb;
+
+// Feature tranche modules (second wave)
+pub mod airgapped_vault;
+pub mod backup_drills;
+pub mod causal_discovery;
+pub mod cliff_concierge;
+pub mod cloud_ops;
+pub mod community_governance;
+pub mod console_correctness;
+pub mod contradictions;
+pub mod cost_autopilot;
+pub mod cross_editor_twin;
+pub mod customer_bundles;
+pub mod data_trusts;
+pub mod decision_lineage;
+pub mod digital_twin;
+pub mod docs_drift;
+pub mod docs_mcp;
+pub mod education_licensing;
+pub mod egress_redactor;
+pub mod env_contract;
+pub mod error_envelope;
+pub mod eval_ops;
+pub mod evidence_packs;
+pub mod frame_scheduling;
+pub mod governance_addon;
+pub mod graph_time_machine;
+pub mod gtm_programmes;
+pub mod headless_registration;
+pub mod health_tiers;
+pub mod help_discovery;
+pub mod hook_contract;
+pub mod host_discovery;
+pub mod host_templates;
+pub mod input_editing;
+pub mod integration_directory;
+pub mod integrations;
+pub mod jsonrpc_validate;
+pub mod key_inheritance;
+pub mod key_stack;
+pub mod ledger;
+pub mod legal_brand_ops;
+pub mod local_custody;
+pub mod local_wiki;
+pub mod mcps_frame;
+pub mod meeting_memory;
+pub mod memory_admin;
+pub mod memory_api_pilots;
+pub mod memory_compiler;
+pub mod memory_dividends;
+pub mod metrics_programme;
+pub mod model_profiles;
+pub mod monorepo_sharding;
+pub mod neural_symbolic;
+pub mod oauth_vault;
+pub mod observability;
+pub mod offboarding_capsule;
+pub mod ops_rota;
+pub mod origin_validation;
+pub mod oss_boundary;
+pub mod outcome_settlements;
+pub mod pagination_follower;
+pub mod partner_federation;
+pub mod performance_leagues;
+pub mod pilot_programme;
+pub mod plain_mode;
+pub mod plan_mode;
+pub mod procurement_kit;
+pub mod prompt_gating;
+pub mod proof_summaries;
+pub mod protocol_negotiation;
+pub mod push_approvals;
+pub mod quarantine_service;
+pub mod red_team;
+pub mod reference_architecture;
+pub mod regulatory_packs;
+pub mod replay_pieces;
+pub mod resumability;
+pub mod review_bots;
+pub mod scip_tiers;
+pub mod selective_disclosure;
+pub mod services_delivery;
+pub mod session_lifecycle;
+pub mod shared_dreaming_fleet;
+pub mod shared_sessions;
+pub mod skill_evolution;
+pub mod skills_library;
+pub mod sponsored_packs;
+pub mod startup_budget;
+pub mod steering;
+pub mod streaming_retry;
+pub mod symbol_query_ir;
+pub mod synthetic_personas;
+pub mod team_completeness;
+pub mod team_context_api;
+pub mod telemetry_privacy;
+pub mod template_gallery;
+pub mod text_geometry;
+pub mod theme_resolver;
+pub mod token_budget;
+pub mod toll_free_router;
+pub mod tool_discovery;
+pub mod tool_filtering;
+pub mod transcript_find;
+pub mod trust_ops;
+pub mod vault_inheritance;
+pub mod version_skew;
+pub mod white_label;
+pub mod windows_quoting;
+pub mod workspace_resolver;
+pub mod zk_lane_matrix;
