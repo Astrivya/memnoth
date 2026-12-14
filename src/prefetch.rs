@@ -1,4 +1,4 @@
-//! Predictive context prefetch: the pure capsule and planning core
+//! Wave-6 F81 — Predictive context prefetch: the pure capsule and planning core
 //! (F81 slices 1-3).
 //!
 //! A prefetch capsule is a derived, expiring, generation-stamped bundle of

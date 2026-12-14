@@ -1,4 +1,4 @@
-//! Prefetch verb (F81 slice 4): the one wired path for predictive context
+//! Wave-6 F81 — Prefetch verb (slice 4): the one wired path for predictive context
 //! prefetch.
 //!
 //! [`crate::prefetch`] is the pure core: it plans candidate pointers from

@@ -1,4 +1,4 @@
-//! Proposals wall: memory writes enter only as proposals, never as direct asserts.
+//! Wave-6 HA-32 — Proposals wall: memory writes enter only as proposals, never as direct asserts.
 //!
 //! HA-32 core. A fact may reach memory only through the proposed path, where
 //! it can be reviewed, deduped and expired before it is stored. The direct
