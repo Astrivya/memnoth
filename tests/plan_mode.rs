@@ -56,7 +56,7 @@ fn unapproved_transition_stays_plan() {
     assert_eq!(receipt["may_write"], json!(false));
     assert_eq!(receipt["read_only"], json!(true));
     assert_eq!(receipt["chat_only"], json!(true));
-    assert!(!may_write(&receipt["mode"].as_str().expect("mode string")));
+    assert!(!may_write(receipt["mode"].as_str().expect("mode string")));
 
     // Already building stays building, approval or not.
     let building = transition("build", false);
