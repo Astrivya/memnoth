@@ -1,4 +1,4 @@
-//! MC-13 mcps overlay frame logic: the first frame before any probe, and
+//! Wave-6 MC-13 mcps overlay frame logic: the first frame before any probe, and
 //! the picker write set.
 //!
 //! This module does no I/O. It spawns no process, opens no socket, reads no

@@ -1,4 +1,4 @@
-//! MC-18 mcps logs diagnostics bundle: the last 20 redacted log lines, env
+//! Wave-6 MC-18 mcps logs diagnostics bundle: the last 20 redacted log lines, env
 //! key names only, and the host-launch steps (`HostLaunch` probe steps passed
 //! in by the caller as `(step name, ok)` pairs).
 //!

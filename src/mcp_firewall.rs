@@ -1,4 +1,4 @@
-//! F25 — MCP firewall: the deterministic, local decision core (T1–T12).
+//! Wave-6 F25 — MCP firewall: the deterministic, local decision core (T1–T12).
 //!
 //! This is the fail-closed admission rule for one tool call. It is a pure
 //! function of three values: the tool name, the class Memnoth itself assigned
