@@ -1,5 +1,5 @@
 {
-  "command_count": 185,
+  "command_count": 260,
   "commands": [
     {
       "cli_path": [
@@ -2073,6 +2073,1324 @@
       "tags": [
         "evidence",
         "memory"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "team-pack"
+      ],
+      "handler": "team_pack",
+      "id": "team-pack",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "team-pack"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Build, preview or apply a team context pack",
+        "examples": [
+          "team-pack build --name cohort --owner owner-1",
+          "team-pack preview --pack <JSON>",
+          "team-pack apply --pack <JSON> --vault <PATH>"
+        ],
+        "hidden": true,
+        "long_description": "Build validates a pack manifest and returns its canonical hash. Preview trims for one viewer and returns counts by reason only. Apply plans first and is a dry run unless --apply is given.",
+        "name": "team-pack",
+        "overlay": "none",
+        "palette": null,
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "team-pack",
+        "team"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "counterfactual"
+      ],
+      "handler": "counterfactual",
+      "id": "counterfactual",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "counterfactual"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Replay a named branch over a named trunk state",
+        "examples": [
+          "counterfactual --scenario scenario.json --trunk main@7 --branch port-fix"
+        ],
+        "hidden": true,
+        "long_description": "Reads a named scenario document, replays the branch overlay over the trunk declarations, and returns a receipt whose hash is a deterministic function of the recorded fields alone. Writes nothing.",
+        "name": "counterfactual",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Path to a mn-counterfactual/1 scenario document",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "scenario",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Name of the trunk state to fork from",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "trunk",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Name of the branch overlay to replay",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "branch",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "counterfactual"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "prefetch"
+      ],
+      "handler": "prefetch",
+      "id": "prefetch",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "watchdog"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "prefetch"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Shadow-mode predictive prefetch receipt from observed turn signals",
+        "examples": [
+          "prefetch --signals '[{\"piece_ref\":\"a\",\"kind\":\"fact\",\"used\":true,\"at_ms\":1}]' --used 1"
+        ],
+        "hidden": true,
+        "long_description": "Reads turn signals as a JSON array plus used, wasted and missed counters, plans candidates in shadow mode, and returns the receipt. Nothing is served or injected.",
+        "name": "prefetch",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Turn signals as a JSON array of {piece_ref,kind,used,at_ms} objects",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "signals",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 0,
+            "deprecated": null,
+            "description": "Offered pieces the next prompt actually used",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "used",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 0,
+            "deprecated": null,
+            "description": "Offered pieces that were given room but never used",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "wasted",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 0,
+            "deprecated": null,
+            "description": "Needed pieces that were not predicted at all",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "missed",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 0.5,
+            "deprecated": null,
+            "description": "Selection threshold in 0.0..=1.0",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "threshold",
+            "param_type": {
+              "max": 1.0,
+              "min": 0.0,
+              "type": "float"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 1,
+            "deprecated": null,
+            "description": "Minimum per-reference support before a candidate is emitted",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "min_support",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 0,
+            "deprecated": null,
+            "description": "Graph generation the candidates are compiled against",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "graph_generation",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Git HEAD the candidates are compiled against",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "git_head",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 0,
+            "deprecated": null,
+            "description": "Vault as-of time in Unix seconds the candidates are compiled against",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "vault_as_of",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "prefetch"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "watchdog"
+      ],
+      "handler": "watchdog",
+      "id": "watchdog",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "prefetch"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "watchdog"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Propose-only watchdog evaluation of watch signals",
+        "examples": [
+          "watchdog --id vault-rot --precision-floor medium --input signals.json"
+        ],
+        "hidden": true,
+        "long_description": "Reads signals (and any existing proposal pool) from a JSON file, runs one evaluate-only sweep at the given precision floor, and returns the receipt. No proposal is accepted, dismissed or executed.",
+        "name": "watchdog",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "watchdog",
+            "deprecated": null,
+            "description": "Identity of the watchdog contract being evaluated",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "medium",
+            "deprecated": null,
+            "description": "Precision bar for admitting a new proposal",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "precision_floor",
+            "param_type": {
+              "choices": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "type": "enum"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "JSON file with a signals array, or signals plus existing proposals",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "watchdog"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "proof-tours"
+      ],
+      "handler": "proof_tours",
+      "id": "proof-tours",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "evidence-room"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "proof"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Score community proof tours: only unaided reruns count",
+        "examples": [
+          "proof-tours '{\"tours\":[{\"steps\":[\"rerun: build\"],\"aide\":false}]}'"
+        ],
+        "hidden": true,
+        "long_description": "One JSON object: {\"tours\": [{\"steps\": [...], \"aide\": false}]}, or one flat tour. A step is a rerun when its label leads with `rerun:`; aided reruns are reported in their own field and stay in the denominator. Writes nothing.",
+        "name": "proof-tours",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: tours array, or one flat tour {steps, aide}",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "proof-tours",
+        "proof"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "evidence-room"
+      ],
+      "handler": "evidence_room",
+      "id": "evidence-room",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "proof-tours"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "evidence"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Resolve buyer evidence claims; demote unresolved or expired ones",
+        "examples": [
+          "evidence-room '{\"now_ms\":1800000000000,\"claims\":[{\"id\":\"claim-7\",\"artefact\":\"artefact:sha256:aaa\",\"expires_at_ms\":1800000060000}]}'"
+        ],
+        "hidden": true,
+        "long_description": "One JSON object: {\"now_ms\": ..., \"claims\": [{\"id\": ..., \"artefact\": ..., \"expires_at_ms\": ...}]}. Each claim resolves to its artefact or is demoted with a stable reason code; a demoted claim keeps its id, artefact slot and deadline. Writes nothing.",
+        "name": "evidence-room",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: now_ms plus a claims array of {id, artefact, expires_at_ms}",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "evidence-room",
+        "evidence"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "overnight-shifts"
+      ],
+      "handler": "overnight_shifts",
+      "id": "overnight-shifts",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "overnight-shifts"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Decide an overnight shift from its morning brief JSON",
+        "examples": [
+          "overnight-shifts '{\"action\":\"shift\",\"brief\":\"shelf candidate patches for morning review\"}'"
+        ],
+        "hidden": true,
+        "long_description": "One JSON object: action shift (optional brief; no brief means no action) or action merge (a src string; always refused, because there are zero overnight merges). Writes nothing.",
+        "name": "overnight-shifts",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": {},
+            "deprecated": null,
+            "description": "JSON object with action (shift or merge) plus brief or src",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "overnight-shifts"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "rehearsals"
+      ],
+      "handler": "rehearsals",
+      "id": "rehearsals",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "rehearsals"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Predict and replay a simulated incident rehearsal from JSON",
+        "examples": [
+          "rehearsals '{\"incident\":\"incident: checkout-latency\\nexpect: contained\\nsignal: retry-budget observed\\nsignal: rollback-ready observed\\nsignal: oncall-ack observed\"}'"
+        ],
+        "hidden": true,
+        "long_description": "One JSON object: an incident bundle string to predict and replay, or a whole mn-rehearsals/1 receipt to replay as-is. Below the evidence bar the rehearsal is report-only and never executed. Writes nothing and touches no live system.",
+        "name": "rehearsals",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": {},
+            "deprecated": null,
+            "description": "JSON object with an incident bundle string, or a prediction receipt",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "rehearsals"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "temporal-distill"
+      ],
+      "handler": "temporal_distill",
+      "id": "temporal-distill",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "temporal-distill"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Distill one bi-temporal assertion into its canonical statement",
+        "examples": [
+          "temporal-distill '{\"valid_ms\":1735689600123,\"known_ms\":1735689742987,\"text\":\"svc listens on 8080\"}'"
+        ],
+        "hidden": true,
+        "long_description": "One JSON object holding an assertion {valid_ms, known_ms, text} (flat or nested under assert), plus an optional raw answer. Returns the canonical believed(V,K) statement and, when raw is supplied, whether the raw answer is equivalent to it. Both clocks are compared exactly; nothing is written.",
+        "name": "temporal-distill",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with valid_ms, known_ms and text, plus optional raw",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "temporal-distill"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "tool-chaos"
+      ],
+      "handler": "tool_chaos",
+      "id": "tool-chaos",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "tool-chaos"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Inject named tool faults and name any governance invariant breach",
+        "examples": [
+          "tool-chaos '{\"faults\":[\"F1\",\"F4-bypass\"]}'"
+        ],
+        "hidden": true,
+        "long_description": "One JSON value naming the fault kinds to inject: a kind string, a faults array of strings (F1..F6, descriptive aliases, or a -bypass variant modelling an absent guard), or a bare array of kind strings. Returns the containment receipt naming every breach. No tool, model or network is involved.",
+        "name": "tool-chaos",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a kind string or a faults array of fault kinds",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "tool-chaos"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "bitemporal-proof"
+      ],
+      "handler": "bitemporal_proof",
+      "id": "bitemporal-proof",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "pack-passport"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "bitemporal-proof"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Seal or verify a bi-temporal proof pack from one JSON argument",
+        "examples": [
+          "bitemporal-proof '{\"valid_ms\":1,\"known_ms\":2,\"claim\":\"…\"}' --secret <SECRET>"
+        ],
+        "hidden": true,
+        "long_description": "An assertion object {valid_ms, known_ms, claim} is sealed into a canonical proof pack authenticated with HMAC-SHA256 under the shared secret; a pack carrying a tag field is verified offline instead and only the verdict is returned. The secret comes from --secret or $MEMNOTH_PROOF_SECRET and is never printed.",
+        "name": "bitemporal-proof",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Assertion JSON to seal, or proof-pack JSON (with tag) to verify",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "assertion",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Shared secret for HMAC-SHA256 (or $MEMNOTH_PROOF_SECRET)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "secret",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "bitemporal-proof"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "pack-passport"
+      ],
+      "handler": "pack_passport",
+      "id": "pack-passport",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "bitemporal-proof"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "pack-passport"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Run the pack passport exit drill over one JSON argument",
+        "examples": [
+          "pack-passport '{\"pack\":\"release\",\"grants\":[\"rules.core\"],\"cancelled\":true}'"
+        ],
+        "hidden": true,
+        "long_description": "Reads a pack passport {pack, grants} and an optional cancelled flag, then returns the exit-drill receipt: every issued grant is named as surviving or revoked, with counts that always close.",
+        "name": "pack-passport",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Passport JSON: nested under passport or flat, plus optional cancelled flag",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "passport",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "pack-passport"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "market-maker"
+      ],
+      "handler": "market_maker",
+      "id": "market-maker",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "market-maker"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Decide MCP market maker viability from an external pack set",
+        "examples": [
+          "market-maker '{\"packs\":[[\"external/a\",1],[\"external/b\",2]]}'"
+        ],
+        "hidden": true,
+        "long_description": "Counts the external packs in the JSON argument and returns a receipt: ten or more packs are live, fewer are killed with the named reason insufficient_external_packs. Weights never change the decision. Writes nothing.",
+        "name": "market-maker",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": {},
+            "deprecated": null,
+            "description": "JSON with a packs array of [name, weight] pairs or {name, weight} objects",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "market-maker"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "fleet-kernel"
+      ],
+      "handler": "fleet_kernel",
+      "id": "fleet-kernel",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "fleet-kernel"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Fleet kernel: integrate a worker only after verification",
+        "examples": [
+          "fleet-kernel '{\"spec\":\"worker-1\",\"verified\":true}'"
+        ],
+        "hidden": true,
+        "long_description": "Names the spawn receipt for the spec in the JSON argument and integrates the worker only when verified is true and the id is a named spawn receipt. An unverified worker is refused. Writes nothing.",
+        "name": "fleet-kernel",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": {},
+            "deprecated": null,
+            "description": "JSON object with a non-blank spec string and a boolean verified",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "fleet-kernel"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "audit-export"
+      ],
+      "handler": "audit_export_signed",
+      "id": "audit-export",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "audit.export"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "audit-export"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Wrap audit events in an anchored local-first export envelope",
+        "examples": [
+          "audit-export '[{\"seq\":1,\"action\":\"vault.revoke\"}]'"
+        ],
+        "hidden": true,
+        "long_description": "Reads a JSON array of audit events (or an object with an `events` array), folds them into a chain hash, and returns the export envelope: schema, honest event count, chain hash, the events, and a digest anchoring all four. Writes nothing.",
+        "name": "audit-export",
+        "overlay": "none",
+        "palette": "audit-export <JSON>",
+        "params": [
+          {
+            "default": {},
+            "deprecated": null,
+            "description": "JSON array of audit events, or an object with an `events` array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "audit-export",
+        "audit"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "ambient-consent"
+      ],
+      "handler": "ambient_consent",
+      "id": "ambient-consent",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "ambient-consent"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Content-free ambient consent receipt: capture, check, revoke or list",
+        "examples": [
+          "ambient-consent '{\"action\":\"check\",\"subject\":\"asha\"}'"
+        ],
+        "hidden": true,
+        "long_description": "Reads one JSON object with `action` (capture, check, revoke or list), a `subject`, a `scope` for capture, `now_ms`, and any stored `consents`, and returns a content-free receipt. A revoked subject stays revoked. Writes nothing.",
+        "name": "ambient-consent",
+        "overlay": "none",
+        "palette": "ambient-consent <JSON>",
+        "params": [
+          {
+            "default": {},
+            "deprecated": null,
+            "description": "JSON object describing the consent call",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "ambient-consent",
+        "consent"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "context-compile"
+      ],
+      "handler": "context_compile",
+      "id": "context-compile",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "context-verify"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "context"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Compile a task-context manifest into shown and trimmed pieces",
+        "examples": [
+          "context-compile --manifest manifest.json"
+        ],
+        "hidden": true,
+        "long_description": "Reads a task-context manifest JSON, lowers its candidates against the named target under the requested token budget, and returns one receipt per candidate: shown with its token charge and provenance, or skipped with the core's trim reason. Exact facts are preserved.",
+        "name": "context-compile",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Path to the task-context manifest JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "manifest",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "context",
+        "context-compile"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "context-verify"
+      ],
+      "handler": "context_verify",
+      "id": "context-verify",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "context-compile"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "context"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Re-derive a settled turn's context receipt from its session file",
+        "examples": [
+          "context-verify session.jsonl",
+          "context-verify session.jsonl --turn 0"
+        ],
+        "hidden": true,
+        "long_description": "Reads one settled turn from a session tape, re-hashes its recorded layer pieces, and reports whether the recorded prefix hash re-derives exactly. The report carries hashes, counts and reason labels only. Exits non-zero when the verdict is not rederived.",
+        "name": "context-verify",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Path to the .jsonl session file holding the settled turn",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "session",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Zero-based receipt index; omitted selects the most recent settled turn",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "turn",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "context",
+        "context-verify"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "team-rules"
+      ],
+      "handler": "team_rules",
+      "id": "team-rules",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "team-rules"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Fold team rule contributions into one gate verdict",
+        "examples": [
+          "team-rules <JSON>"
+        ],
+        "hidden": true,
+        "long_description": "Reads rule contributions as JSON (an array of {name, effect} objects or [name, effect] pairs, or an object with a rules array), folds them with deny over ask over allow, and returns a receipt naming the deciding rule. Empty input fails closed to ask. Writes nothing.",
+        "name": "team-rules",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of contributions, or an object with a rules array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "rules",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "team-rules",
+        "team"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "delegation-provenance"
+      ],
+      "handler": "delegation_provenance",
+      "id": "delegation-provenance",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "delegation-provenance"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Walk a subagent delegation chain and its grant budget",
+        "examples": [
+          "delegation-provenance <JSON>"
+        ],
+        "hidden": true,
+        "long_description": "Reads delegation links as JSON (an object with a links array, or a bare links array; each link carries parent, child and grant_ms), walks the root-to-leaf chain, and returns the chain, any orphans, and the chain-only grant budget. Writes nothing.",
+        "name": "delegation-provenance",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a links array, or a bare links array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "links",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "delegation-provenance",
+        "delegation"
       ],
       "timeout_secs": null
     },
@@ -11745,6 +13063,598 @@
     },
     {
       "cli_path": [
+        "harness-compat-matrix"
+      ],
+      "handler": "harness-compat-matrix",
+      "id": "harness-compat-matrix",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "harness-compat-matrix"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Report host compatibility against the bundled protocol manifest",
+        "examples": [
+          "harness-compat-matrix --required-only"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "harness-compat-matrix",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Protocol revision to evaluate host handshakes against",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "protocol_version",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Restrict the matrix to the required first-wave hosts only",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "required_only",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "harness-compat-matrix"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "sync-conflicts"
+      ],
+      "handler": "sync-conflicts",
+      "id": "sync-conflicts",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "sync-conflicts"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Merge offline and incoming sync logs into a conflict receipt",
+        "examples": [
+          "sync-conflicts --offline offline.json --incoming incoming.json"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "sync-conflicts",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "JSON file with the offline log; empty when omitted",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "offline",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "JSON file with the incoming log; empty when omitted",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "incoming",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Report only this belief key; repeat for more than one",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "key",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "sync-conflicts"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "team-context-search"
+      ],
+      "handler": "team_context_search",
+      "id": "team_context_search",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "glossary"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "team-context-search"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Search team context across supplied rows, with a per-repo receipt for every row",
+        "examples": [
+          "team-context-search exponential backoff --row repo-api=retry policy uses exponential backoff"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "team-context-search",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The org-wide question",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "query",
+            "param_type": {
+              "items": {
+                "completions": null,
+                "pattern": null,
+                "type": "string"
+              },
+              "max_items": null,
+              "min_items": 1,
+              "type": "array"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "One index row as SOURCE=CONTENT; repeat per repository in scope",
+            "env": null,
+            "hidden": false,
+            "long": "row",
+            "name": "row",
+            "param_type": {
+              "items": {
+                "completions": null,
+                "pattern": null,
+                "type": "string"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "team-context-search"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "glossary"
+      ],
+      "handler": "glossary",
+      "id": "glossary",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "team-context-search"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "glossary"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Sync glossary terms from the local vault, or accept or decline one proposal",
+        "examples": [
+          "glossary sync"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "glossary",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "sync",
+            "deprecated": null,
+            "description": "sync, accept or decline",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "action",
+            "param_type": {
+              "choices": [
+                "sync",
+                "accept",
+                "decline"
+              ],
+              "type": "enum"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Normalized term (accept/decline)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "term",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Team scope id; organization scope when omitted",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "scope",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Who attests (accept) or decides (decline)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "by",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "glossary"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "incognito"
+      ],
+      "handler": "incognito",
+      "id": "incognito",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "btw"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "incognito"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Run a named session whose passing leaves no trace",
+        "examples": [
+          "incognito"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "incognito",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Name of the in-memory session",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "name",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Use the strict incognito preset",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "strict",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "default",
+            "deprecated": null,
+            "description": "Vault namespace to probe",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "namespace",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "incognito"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "context-access-audit"
+      ],
+      "handler": "context-access-audit",
+      "id": "context-access-audit",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "incognito"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "context-access-audit"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show the context access audit ledger, recording the read itself",
+        "examples": [
+          "context-access-audit"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "context-access-audit",
+        "overlay": "none",
+        "palette": null,
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "context-access-audit"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "guest-sharing"
+      ],
+      "handler": "guest-sharing",
+      "id": "guest-sharing",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "incognito-report"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "guest-sharing"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Scoped guest or contractor sharing over one JSON argument: admit or deny with real expiry",
+        "examples": [
+          "guest-sharing '{\"grant\":{\"scope\":\"guest\",\"expires_at_ms\":2000},\"now_ms\":1000}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "guest-sharing",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a grant object (scope, expires_at_ms) or the same fields flat, plus now_ms",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "guest-sharing"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "incognito-report"
+      ],
+      "handler": "incognito-report",
+      "id": "incognito-report",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "guest-sharing"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "incognito-report"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Incognito zero-trace report over one JSON argument: probe surfaces in, receipt out",
+        "examples": [
+          "incognito-report '{\"surfaces\":[[\"vault\",0],[\"transcript\",0]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "incognito-report",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a surfaces array of [surface, residue] pairs or {surface, residue} objects; a bare array also works",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "incognito-report"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
         "import",
         "supermemory",
         "probe"
@@ -12026,6 +13936,2986 @@
       "streaming": false,
       "tags": [
         "import"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "world-models"
+      ],
+      "handler": "world-models",
+      "id": "world-models",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "branch-tournaments"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "world-models"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Rolling-origin world-model backtest over an observed history; nothing written",
+        "examples": [
+          "world-models --observed '[[1,10],[2,20]]' --baseline 10"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "world-models",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of [origin, outcome] pairs, or origin/outcome objects",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "observed",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Fixed base rate to beat",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "baseline",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "world-models"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "branch-tournaments"
+      ],
+      "handler": "branch-tournaments",
+      "id": "branch-tournaments",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "world-models"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "branch-tournaments"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Rank speculative branches by quality per token; zero-token branches are refused, nothing written",
+        "examples": [
+          "branch-tournaments --branches '[[\"a\",10,5]]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "branch-tournaments",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of [name, quality, tokens] triples, or name/quality/tokens objects",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "branches",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "branch-tournaments"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "dreaming"
+      ],
+      "handler": "dreaming",
+      "id": "dreaming",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "antibiotics"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "dreaming"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Human-gated dreaming over one JSON argument: propose, approve or recall drafts",
+        "examples": [
+          "dreaming '{\"action\":\"recall\",\"drafts\":[]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "dreaming",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: action, drafts, plus content (propose) or id (approve)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "dreaming"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "antibiotics"
+      ],
+      "handler": "antibiotics",
+      "id": "antibiotics",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "dreaming"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "antibiotics"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Poisoned-memory antibiotics over one JSON argument: detect, quarantine or rollback",
+        "examples": [
+          "antibiotics '{\"action\":\"detect\",\"corpus\":[]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "antibiotics",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: action, corpus of [key, text] pairs, or clean plus stash",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "antibiotics"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "breaking-oracle"
+      ],
+      "handler": "breaking-oracle",
+      "id": "breaking-oracle",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "capability-auctions"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "breaking-oracle"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Breaking-change oracle over one JSON argument: removed or reshaped capabilities break, additions pass, unreadable evidence is unknown",
+        "examples": [
+          "breaking-oracle '{\"before\":\"vault search\",\"after\":\"vault search\\nkg status\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "breaking-oracle",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: before and after declaration strings, one capability per line",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "breaking-oracle"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "capability-auctions"
+      ],
+      "handler": "capability-auctions",
+      "id": "capability-auctions",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "breaking-oracle"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "capability-auctions"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Capability auction over one JSON argument: highest bid wins, ties go to the smaller bidder name",
+        "examples": [
+          "capability-auctions '{\"bids\":[[\"alpha\",10],[\"beta\",50]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "capability-auctions",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: bids array of [name, amount] pairs or {name, amount} objects",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "capability-auctions"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "tool-genome"
+      ],
+      "handler": "tool-genome",
+      "id": "tool-genome",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "tool-negotiation"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "tool-genome"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Tool genome fingerprint over one JSON argument: name plus schema, drift blocked",
+        "examples": [
+          "tool-genome '{\"name\":\"notes\",\"schema\":\"{...}\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "tool-genome",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: name and schema strings, plus optional observed",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "tool-genome"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "tool-negotiation"
+      ],
+      "handler": "tool-negotiation",
+      "id": "tool-negotiation",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "tool-genome"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "tool-negotiation"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Agent-tool negotiation over one JSON argument: tier plus needed, tier 3 never leased downward",
+        "examples": [
+          "tool-negotiation '{\"tier\":2,\"needed\":1}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "tool-negotiation",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: integer tier and needed fields",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "tool-negotiation"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "incident-commander"
+      ],
+      "handler": "incident-commander",
+      "id": "incident-commander",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "review-jury"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "incident-commander"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Incident write-approval wall over one JSON argument: a write is admitted only when its hash still binds and a named human approved it",
+        "examples": [
+          "incident-commander '{\"write\":\"revert a1b2c3d4\",\"hash\":\"...\",\"human_approved\":true}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "incident-commander",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: write and hash strings, plus human_approved boolean",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "incident-commander"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "review-jury"
+      ],
+      "handler": "review-jury",
+      "id": "review-jury",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "incident-commander"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "review-jury"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Code-review jury over one JSON argument: counted verdict, dissent kept with each juror's rationale",
+        "examples": [
+          "review-jury '{\"jurors\":[[\"a\",true,\"ok\"],[\"b\",false,\"risky\"]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "review-jury",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: jurors array of rows or [name, approve, rationale] triples, plus optional score and baseline together",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "review-jury"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "exit-ramp"
+      ],
+      "handler": "exit-ramp",
+      "id": "exit-ramp",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "receipt"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "exit-ramp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Import a code-index export as a reconciled receipt; secret-shaped records are quarantined by field name only",
+        "examples": [
+          "exit-ramp export.json"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "exit-ramp",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Code-index export file to read and receipt",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "path",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "exit-ramp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "consent-receipts"
+      ],
+      "handler": "consent-receipts",
+      "id": "consent-receipts",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "receipt"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "consent-receipts"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Check, revoke or list consent receipts for retrieval; a revoked receipt vetoes retrieval at every later clock",
+        "examples": [
+          "consent-receipts '{\"action\":\"list\",\"consents\":[]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "consent-receipts",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: action (check, revoke or list), subject, now_ms, consents array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "consent-receipts"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "calibration"
+      ],
+      "handler": "calibration",
+      "id": "calibration",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "expert-routing"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "calibration"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Empirical calibration bins from labelled outcomes (report only; promotes nothing)",
+        "examples": [
+          "calibration --labels '[{...}]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "calibration",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of labelled observations",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "labels",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Optional JSON array of verified outcomes for the no-promotion check",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "outcomes",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "calibration"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "expert-routing"
+      ],
+      "handler": "expert-routing",
+      "id": "expert-routing",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "calibration"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "expert-routing"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Consent-aware routing of a question to candidate experts; declines are blameless and no ranking is emitted",
+        "examples": [
+          "expert-routing --question 'How should we retry?' --subject retry-backoff --candidates a.okafor --declined m.rivera"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "expert-routing",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The question being routed",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "question",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The subject the question is about; scopes every pair",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "subject",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Consented candidate names (comma-separated)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "candidates",
+            "param_type": {
+              "items": {
+                "completions": null,
+                "pattern": null,
+                "type": "string"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Candidate names who declined disclosure (comma-separated)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "declined",
+            "param_type": {
+              "items": {
+                "completions": null,
+                "pattern": null,
+                "type": "string"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "expert-routing"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "registry-listings"
+      ],
+      "handler": "registry-listings",
+      "id": "registry-listings",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "forget-proof"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "registry-listings"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Count live (verified) registry listings per shelf from a listings JSON batch",
+        "examples": [
+          "registry-listings --listings '{\"listings\":[{\"name\":\"skills/review\",\"version\":\"1.0.0\",\"verified\":true}]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "registry-listings",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Listings batch as JSON: an object with a listings array, or the array itself; each row is {name, version, verified}",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "listings",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "registry-listings"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "forget-proof"
+      ],
+      "handler": "forget-proof",
+      "id": "forget-proof",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "registry-listings"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "forget-proof"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Forget verification: probe every named surface for a forgotten subject and name any surface still retaining it",
+        "examples": [
+          "forget-proof --forgotten alice --surface vault:closed-row --surface kg:edge"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "forget-proof",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The forgotten subject to look for on every surface",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "forgotten",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "A named surface as name:content; repeat for each surface to probe",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "surface",
+            "param_type": {
+              "items": {
+                "completions": null,
+                "pattern": null,
+                "type": "string"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "forget-proof"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "deletion-certificate"
+      ],
+      "handler": "deletion-certificate",
+      "id": "deletion-certificate",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "verified-expiry"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "deletion-certificate"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Verifiable deletion certificates over one JSON argument: issue or verify",
+        "examples": [
+          "deletion-certificate '{\"op\":\"issue\",\"subject\":\"subject-42\",\"surfaces\":[\"vault\"],\"secret\":\"...\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "deletion-certificate",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: op (issue or verify), subject and surfaces for issue, or certificate for verify, plus secret",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "deletion-certificate"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "verified-expiry"
+      ],
+      "handler": "verified-expiry",
+      "id": "verified-expiry",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "deletion-certificate"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "verified-expiry"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Verified-fact expiry over one JSON argument: a fact and its current evidence",
+        "examples": [
+          "verified-expiry '{\"fact\":{\"id\":\"fact-7\",\"evidence_hash\":\"sha256:aaa111\",\"expires_at\":1800000000000},\"current_evidence_hash\":\"sha256:bbb222\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "verified-expiry",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: fact (id, evidence_hash, expires_at) plus current_evidence_hash",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "verified-expiry"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "zero-charge"
+      ],
+      "handler": "zero-charge",
+      "id": "zero-charge",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "no-token-tax"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "zero-charge"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Zero-charge metering over one JSON argument: admitted charges, refused and discovery are free",
+        "examples": [
+          "zero-charge '{\"outcome\":\"refused\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "zero-charge",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with an outcome string: admitted, refused or discovery",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "zero-charge"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "no-token-tax"
+      ],
+      "handler": "no-token-tax",
+      "id": "no-token-tax",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "zero-charge"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "no-token-tax"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "No-token-tax receipt over one JSON argument: the offer partitions into served, blocked and skipped, tax zero",
+        "examples": [
+          "no-token-tax '{\"offered\":8,\"served\":3,\"blocked\":2,\"skipped\":3}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "no-token-tax",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with offered, served, blocked and skipped counts, nested under offer or flat",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "no-token-tax"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "org-hierarchy"
+      ],
+      "handler": "org-hierarchy",
+      "id": "org-hierarchy",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "server-budget"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "org-hierarchy"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Resolve one setting across org, team and project scopes: narrower wins",
+        "examples": [
+          "org-hierarchy --scopes '[\"org:share=allow\",\"team:share=deny\"]' --key share"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "org-hierarchy",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of scope declarations, widest first: <scope>:<key>=<allow|deny>",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "scopes",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The setting key to resolve",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "key",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "org-hierarchy"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "server-budget"
+      ],
+      "handler": "server-budget",
+      "id": "server-budget",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "org-hierarchy"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "server-budget"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Admit or refuse one MCP server budget charge, with a receipt",
+        "examples": [
+          "server-budget --server filesystem --cost 40 --budget '{\"ceiling\":100,\"spent\":0}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "server-budget",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The MCP server being charged",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "server",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Tokens this charge asks to spend",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "cost",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Budget as a JSON object: ceiling, plus optional spent and server",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "budget",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "server-budget"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "freshness"
+      ],
+      "handler": "freshness",
+      "id": "freshness",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "onboarding-proved"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "freshness"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Evaluate one context freshness record: fresh or stale, with a reversible demote receipt",
+        "examples": [
+          "freshness '{\"owner\":\"session-42\",\"ttl_ms\":1000,\"observed_at\":10000,\"now_ms\":11000}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "freshness",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Freshness JSON object: owner, ttl_ms and observed_at, plus optional now_ms",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "freshness",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "freshness"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "review-inbox"
+      ],
+      "handler": "review-inbox",
+      "id": "review-inbox",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "guest-sharing"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "review-inbox"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Review inbox: approve, decline or undo one inferred memory",
+        "examples": [
+          "review-inbox --action approve --id inferred/stack --inbox '[{\"id\":\"inferred/stack\",\"disposition\":\"pending\"}]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "review-inbox",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Action: approve, decline or undo",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "action",
+            "param_type": {
+              "choices": [
+                "approve",
+                "decline",
+                "undo"
+              ],
+              "type": "enum"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Id of the inferred memory in the inbox",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Inbox as a JSON array of id/disposition rows",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "inbox",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "review-inbox"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "onboarding-proved"
+      ],
+      "handler": "onboarding-proved",
+      "id": "onboarding-proved",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "freshness",
+        "onboarding"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "onboarding-proved"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Report onboarding steps as proved state: written is not verified",
+        "examples": [
+          "onboarding-proved '[{\"name\":\"auth\",\"verified\":true}]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "onboarding-proved",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Steps JSON array of {name, verified} objects, or an object with a steps array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "steps",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "onboarding-proved"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "env"
+      ],
+      "handler": "env_explain",
+      "id": "env.explain",
+      "json_output": true,
+      "min_version": null,
+      "related": [],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "env"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Explain environment keys: names and provenance only, values never shown",
+        "examples": [
+          "env --names-only"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "env",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Render only key names, without provenance rows or precedence prose",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "names_only",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Directory to look for a .env file in",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "dir",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "env"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "retrieval-experiments"
+      ],
+      "handler": "retrieval_experiments",
+      "id": "retrieval_experiments",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "env.explain"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "retrieval-experiments"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Replay the offline retrieval experiments and print the receipt",
+        "examples": [
+          "retrieval-experiments --arm all"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "retrieval-experiments",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "all",
+            "deprecated": null,
+            "description": "Arm to replay, or all",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "arm",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "committed",
+            "deprecated": null,
+            "description": "Fixture to replay: committed, no-held-out or empty",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "fixture",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "retrieval-experiments"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "tool-repair"
+      ],
+      "handler": "tool-repair",
+      "id": "tool-repair",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "deprecation-radar"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "tool-repair"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Autonomous tool repair over one JSON argument: broken plus candidate in, canary-verified receipt out; installs nothing",
+        "examples": [
+          "tool-repair '{\"broken\":\"readFile(path)\",\"candidate\":\"readFile(filePath)\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "tool-repair",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with broken and candidate definitions, a bare proposal, or a {proposal, canary, approve} envelope",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "tool-repair"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "deprecation-radar"
+      ],
+      "handler": "deprecation-radar",
+      "id": "deprecation-radar",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "tool-repair"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "deprecation-radar"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Deprecation radar over one tools JSON argument: tools nearing sunset named, dry run only, writes nothing",
+        "examples": [
+          "deprecation-radar '{\"tools\":[[\"legacy-tool\",30]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "deprecation-radar",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a tools array of [name, days] pairs or {name, days} objects, plus optional threshold_days, migrate and target",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "deprecation-radar"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "auto-wiki"
+      ],
+      "handler": "auto-wiki",
+      "id": "auto-wiki",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "cross-host-namespace"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "auto-wiki"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Regenerate a cited team wiki from supplied vault and graph sources; uncited or unresolved claims are refused, stale-evidence claims demoted",
+        "examples": [
+          "auto-wiki --sources '[{\"id\":\"vault:team.md\",\"text\":\"Standup is daily [@vault:team.md]\"}]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "auto-wiki",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of {id, text} sources (or [id, text] pairs, an {id: text} map, or an object with a sources array)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "sources",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "auto-wiki"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "cross-host-namespace"
+      ],
+      "handler": "cross-host-namespace",
+      "id": "cross-host-namespace",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "auto-wiki"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "cross-host-namespace"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Resolve a committed repo binding to the one namespace vault it names; an unbound directory fails closed with no fallback vault",
+        "examples": [
+          "cross-host-namespace --bindings '[{\"repo\":\"/work/acme\",\"vault\":\"acme-vault\",\"hash\":\"h1\"}]' --cwd /work/acme/src"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "cross-host-namespace",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of {repo, vault, hash} bindings (or an object with a bindings array); explicit --bindings wins over --input",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "bindings",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Directory to resolve from; defaults to the workspace root",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "cwd",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with bindings and cwd as one argument",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "cross-host-namespace"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "host-recipe"
+      ],
+      "handler": "host-recipe",
+      "id": "host-recipe",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "cross-host-namespace",
+        "local-mcp-scan"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "host-recipe"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Render one embedded-host recipe from one JSON argument: env names only, as $NAME references, never verified at render",
+        "examples": [
+          "host-recipe '{\"host\":\"json-servers\",\"argv\":[\"mn\",\"mcp\",\"serve\"],\"env\":{\"MEMNOTH_MCP_TOKEN\":\"...\"}}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "host-recipe",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Recipe JSON object: host, argv and optional env (a name-to-value map, [name, value] pairs or {name, value} objects), or the same under a recipe key",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "host-recipe"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "local-mcp-scan"
+      ],
+      "handler": "local-mcp-scan",
+      "id": "local-mcp-scan",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "host-recipe"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "local-mcp-scan"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Score a local MCP fleet from one JSON argument: names, schema_bytes and canary; offline, deterministic, an unobserved canary is never clean",
+        "examples": [
+          "local-mcp-scan '{\"names\":[\"mem_search\"],\"schema_bytes\":512}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "local-mcp-scan",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Scan JSON object with optional names array, schema_bytes (one integer or a name-to-count map) and canary {target, launches, findings}",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "local-mcp-scan"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "benchmark-arena"
+      ],
+      "handler": "benchmark-arena",
+      "id": "benchmark-arena",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "local-mcp-scan"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "benchmark-arena"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Admit benchmark-arena bundle entries over JSON bundles: SHA-256 and honest-denominator gate only, no benchmark is run",
+        "examples": [
+          "benchmark-arena --bundle arena.json"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "benchmark-arena",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON bundle file to read: an array of entries, or an object with an entries array; repeatable",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "bundle",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Inline bundle JSON: an array of {runner, report, sha256} entries, or an object with an entries array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "benchmark-arena"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "team-mcp-registry"
+      ],
+      "handler": "team-mcp-registry",
+      "id": "team-mcp-registry",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "usage-analytics"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "team-mcp-registry"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Admit or refuse one MCP server call against the team approved catalog: install approval is evidence, the catalog is the gate",
+        "examples": [
+          "team-mcp-registry --server github --approved '[\"github\",\"linear\"]' --principal-approved"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "team-mcp-registry",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The MCP server whose call is checked",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "server",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Team approved catalog as JSON: an array of server names, or an object with an approved array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "approved",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "The principal installed or individually approved this server; evidence only, never call permission",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "principal_approved",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "team-mcp-registry"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "usage-analytics"
+      ],
+      "handler": "usage-analytics",
+      "id": "usage-analytics",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "team-mcp-registry"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "usage-analytics"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Rank context sources from one offer JSON argument: offered partitions into shown and skipped, with no identity fields",
+        "examples": [
+          "usage-analytics '{\"offered\":12,\"shown\":5,\"skipped\":7}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "usage-analytics",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with integer offered, shown and skipped counts, nested under offer or flat",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "usage-analytics"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "drift-alarms"
+      ],
+      "handler": "drift-alarms",
+      "id": "drift-alarms",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "drift"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "drift-alarms"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Architecture drift alarms over one JSON argument: raise a rule, acknowledge its alarm, or suppress it for good",
+        "examples": [
+          "drift-alarms '{\"rules\":[\"schema-split\"],\"actions\":[{\"op\":\"ack\",\"rule\":\"schema-split\"}]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "drift-alarms",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: rules array of rule names to raise, actions array of {op, rule} with op ack or suppress",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "drift-alarms"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp-firewall"
+      ],
+      "handler": "mcp-firewall",
+      "id": "mcp-firewall",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.doctor"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp-firewall"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "MCP firewall over one JSON argument: admit or refuse one tool call by tool, class and policy; deny wins, absent policy denies",
+        "examples": [
+          "mcp-firewall '{\"tool\":\"get_issue\",\"class\":\"read\",\"policy\":[[\"tool:get_issue\",true]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "mcp-firewall",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: tool and class strings, policy array of [key, allowed] rules, optional pivot boolean",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp-firewall"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "provenance-chain"
+      ],
+      "handler": "provenance-chain",
+      "id": "provenance-chain",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "self-healing-graph"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "provenance-chain"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Walk a sealed provenance receipt chain from steps JSON: genesis to terminal hashes in order, broken links refused",
+        "examples": [
+          "provenance-chain '[{\"id\":\"ingest\",\"from\":\"\",\"to\":\"extract\",\"hash\":\"h1:...\"}]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "provenance-chain",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Steps JSON array of {id, from, to, hash} objects, or an object with a steps array plus optional secret and verify_id",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "steps",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "provenance-chain"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "self-healing-graph"
+      ],
+      "handler": "self-healing-graph",
+      "id": "self-healing-graph",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "provenance-chain"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "self-healing-graph"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Heal a code-graph edge set from edges JSON: placeholder and model-suggested edges removed, nothing invented, no tier upgraded",
+        "examples": [
+          "self-healing-graph '[[\"a\",\"b\",\"tree-sitter\"],[\"a\",\"c\",\"placeholder\"]]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "self-healing-graph",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Edges JSON array of [source, target, tier] rows, or an object with an edges array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "edges",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "self-healing-graph"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "tool-roaming"
+      ],
+      "handler": "tool-roaming",
+      "id": "tool-roaming",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "cross-host-namespace"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "tool-roaming"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Reconcile per-host tool counts into one ledger: offered must equal served + blocked + skipped, or it fails closed naming the host",
+        "examples": [
+          "tool-roaming --hosts '[{\"host\":\"terminal\",\"offered\":4,\"served\":2,\"blocked\":1,\"skipped\":1}]'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "tool-roaming",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Per-host counts JSON: an array of {host, offered, served, blocked, skipped} objects, a host-to-counts map, or an object with a hosts array; explicit --hosts wins over --input",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "hosts",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Whole call as one JSON object with a hosts array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "tool-roaming"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "consolidation-scheduler"
+      ],
+      "handler": "consolidation-scheduler",
+      "id": "consolidation-scheduler",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "dead-resurrection"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "consolidation-scheduler"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Order consolidation proposals by a named policy from items JSON: propose only, team and org rows held, nothing committed",
+        "examples": [
+          "consolidation-scheduler --items '[[\"team/alpha\",9],[\"personal/a\",2]]' --policy priority"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "consolidation-scheduler",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with an items array and a policy string; explicit --items and --policy win over --input",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON array of [id, score] pairs or {id, score} objects (weight accepted for score)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "items",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Policy name: priority, recency, age, id and their aliases; an unknown policy is refused",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "policy",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "consolidation-scheduler"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "dead-resurrection"
+      ],
+      "handler": "dead-resurrection",
+      "id": "dead-resurrection",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "consolidation-scheduler"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "dead-resurrection"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Stage dead symbols as owner-labelled proposals, or accept one as its owner; staging alone never revives a symbol",
+        "examples": [
+          "dead-resurrection '{\"op\":\"stage\",\"symbols\":[\"alice:dead_fn\"]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "dead-resurrection",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: {op: stage, symbols: [...]} or {op: accept, staged: [...], name: ...}",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "dead-resurrection"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "apprenticeship"
+      ],
+      "handler": "apprenticeship",
+      "id": "apprenticeship",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "change-simulation"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "apprenticeship"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Learn lessons from repeated corrections over one JSON argument: a correction repeated in the same context becomes a lesson, a one-off stays a one-off with its honest count",
+        "examples": [
+          "apprenticeship '{\"corrections\":[[\"formatting\",\"use four spaces\"],[\"formatting\",\"use four spaces\"]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "apprenticeship",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a corrections array of [context, correction] pairs, or the bare corrections array",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Corrections array as JSON; explicit --corrections wins over the positional object",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "corrections",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "apprenticeship"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "change-simulation"
+      ],
+      "handler": "change-simulation",
+      "id": "change-simulation",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "apprenticeship"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "change-simulation"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Simulate a change over before/after declaration snapshots: added, removed and changed rows joined by declared name, each with a before/after witness; ambiguous identities are skipped, never guessed",
+        "examples": [
+          "change-simulation '{\"before\":[\"fn alpha(i32) {}\"],\"after\":[\"fn alpha(i64) {}\",\"fn beta() {}\"]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "change-simulation",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with before and after arrays of declaration strings",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Before snapshot as a JSON array of declaration strings; explicit --before wins over the positional object",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "before",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "After snapshot as a JSON array of declaration strings; explicit --after wins over the positional object",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "after",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "change-simulation"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "ownership-inference"
+      ],
+      "handler": "ownership-inference",
+      "id": "ownership-inference",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "parcel-shipping"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "ownership-inference"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Ownership inference from explicit attestations only: a path carrying |owner=<name> names that owner, every other path abstains and is listed unattested; nothing is guessed",
+        "examples": [
+          "ownership-inference --paths '{\"paths\":[\"src/payments/refund.rs|owner=alice\",\"src/payments/mod.rs\"]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "ownership-inference",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a paths array of strings (or the bare array); each string may carry an |owner=<name> attestation",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "paths",
+            "param_type": {
+              "type": "json"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "ownership-inference"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "parcel-shipping"
+      ],
+      "handler": "parcel-shipping",
+      "id": "parcel-shipping",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "ownership-inference"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "parcel-shipping"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Parcel shipping over one JSON argument: build a content-hashed manifest from paths rows, or verify one parcel against its content; a mismatch is stated, not dropped",
+        "examples": [
+          "parcel-shipping '{\"paths\":[[\"shard-a\",\"hello world\"]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "parcel-shipping",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object: {paths: [[shard, content], ...]} to build, or {verify: {id, shard, hash, content}} to verify",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "parcel-shipping"
       ],
       "timeout_secs": null
     }

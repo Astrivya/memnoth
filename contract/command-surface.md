@@ -90,6 +90,69 @@ memnoth agents unpack w-abc123
 
 ---
 
+## AMBIENT-CONSENT
+
+### `memnoth ambient-consent`
+
+Content-free ambient consent receipt: capture, check, revoke or list
+
+Reads one JSON object with `action` (capture, check, revoke or list), a `subject`, a `scope` for capture, `now_ms`, and any stored `consents`, and returns a content-free receipt. A revoked subject stays revoked. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth ambient-consent '{"action":"check","subject":"asha"}'
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON object describing the consent call (default: {})
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## ANTIBIOTICS
+
+### `memnoth antibiotics`
+
+Poisoned-memory antibiotics over one JSON argument: detect, quarantine or rollback
+
+**Examples:**
+
+```bash
+memnoth antibiotics '{"action":"detect","corpus":[]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: action, corpus of [key, text] pairs, or clean plus stash
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## APPRENTICESHIP
+
+### `memnoth apprenticeship`
+
+Learn lessons from repeated corrections over one JSON argument: a correction repeated in the same context becomes a lesson, a one-off stays a one-off with its honest count
+
+**Examples:**
+
+```bash
+memnoth apprenticeship '{"corrections":[["formatting","use four spaces"],["formatting","use four spaces"]]}'
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON object with a corrections array of [context, correction] pairs, or the bare corrections array
+- `--corrections` (json) — Corrections array as JSON; explicit --corrections wins over the positional object
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## AUDIT
 
 ### `memnoth audit show`
@@ -139,6 +202,28 @@ memnoth audit export --out audit.jsonl
 - `--out` (string) — Destination file; without it the JSONL goes to stdout (default: "")
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
+## AUDIT-EXPORT
+
+### `memnoth audit-export`
+
+Wrap audit events in an anchored local-first export envelope
+
+Reads a JSON array of audit events (or an object with an `events` array), folds them into a chain hash, and returns the export envelope: schema, honest event count, chain hash, the events, and a digest anchoring all four. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth audit-export '[{"seq":1,"action":"vault.revoke"}]'
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON array of audit events, or an object with an `events` array (default: {})
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -208,6 +293,26 @@ memnoth auth whoami
 ```
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
+
+---
+
+## AUTO-WIKI
+
+### `memnoth auto-wiki`
+
+Regenerate a cited team wiki from supplied vault and graph sources; uncited or unresolved claims are refused, stale-evidence claims demoted
+
+**Examples:**
+
+```bash
+memnoth auto-wiki --sources '[{"id":"vault:team.md","text":"Standup is daily [@vault:team.md]"}]'
+```
+
+**Required arguments:**
+
+- `--sources` (json) — JSON array of {id, text} sources (or [id, text] pairs, an {id: text} map, or an object with a sources array)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -311,6 +416,27 @@ memnoth automation ci index --full
 
 ---
 
+## BENCHMARK-ARENA
+
+### `memnoth benchmark-arena`
+
+Admit benchmark-arena bundle entries over JSON bundles: SHA-256 and honest-denominator gate only, no benchmark is run
+
+**Examples:**
+
+```bash
+memnoth benchmark-arena --bundle arena.json
+```
+
+**Optional arguments:**
+
+- `--bundle` (string) — JSON bundle file to read: an array of entries, or an object with an entries array; repeatable
+- `--input` (json) — Inline bundle JSON: an array of {runner, report, sha256} entries, or an object with an entries array
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## BILLING
 
 ### `memnoth cloud billing`
@@ -369,6 +495,72 @@ memnoth billing limits
 
 ---
 
+## BITEMPORAL-PROOF
+
+### `memnoth bitemporal-proof`
+
+Seal or verify a bi-temporal proof pack from one JSON argument
+
+An assertion object {valid_ms, known_ms, claim} is sealed into a canonical proof pack authenticated with HMAC-SHA256 under the shared secret; a pack carrying a tag field is verified offline instead and only the verdict is returned. The secret comes from --secret or $MEMNOTH_PROOF_SECRET and is never printed.
+
+**Examples:**
+
+```bash
+memnoth bitemporal-proof '{"valid_ms":1,"known_ms":2,"claim":"…"}' --secret <SECRET>
+```
+
+**Required arguments:**
+
+- `--assertion` (json) — Assertion JSON to seal, or proof-pack JSON (with tag) to verify
+
+**Optional arguments:**
+
+- `--secret` (string) — Shared secret for HMAC-SHA256 (or $MEMNOTH_PROOF_SECRET) (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## BRANCH-TOURNAMENTS
+
+### `memnoth branch-tournaments`
+
+Rank speculative branches by quality per token; zero-token branches are refused, nothing written
+
+**Examples:**
+
+```bash
+memnoth branch-tournaments --branches '[["a",10,5]]'
+```
+
+**Required arguments:**
+
+- `--branches` (json) — JSON array of [name, quality, tokens] triples, or name/quality/tokens objects
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## BREAKING-ORACLE
+
+### `memnoth breaking-oracle`
+
+Breaking-change oracle over one JSON argument: removed or reshaped capabilities break, additions pass, unreadable evidence is unknown
+
+**Examples:**
+
+```bash
+memnoth breaking-oracle '{"before":"vault search","after":"vault search\nkg status"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: before and after declaration strings, one capability per line
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## BTW
 
 ### `memnoth btw`
@@ -405,6 +597,50 @@ memnoth budget
 
 ---
 
+## CALIBRATION
+
+### `memnoth calibration`
+
+Empirical calibration bins from labelled outcomes (report only; promotes nothing)
+
+**Examples:**
+
+```bash
+memnoth calibration --labels '[{...}]'
+```
+
+**Required arguments:**
+
+- `--labels` (json) — JSON array of labelled observations
+
+**Optional arguments:**
+
+- `--outcomes` (json) — Optional JSON array of verified outcomes for the no-promotion check
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CAPABILITY-AUCTIONS
+
+### `memnoth capability-auctions`
+
+Capability auction over one JSON argument: highest bid wins, ties go to the smaller bidder name
+
+**Examples:**
+
+```bash
+memnoth capability-auctions '{"bids":[["alpha",10],["beta",50]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: bids array of [name, amount] pairs or {name, amount} objects
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## CD
 
 ### `memnoth cd`
@@ -422,6 +658,28 @@ memnoth cd ../other
 - `--directory` (string) — Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
+## CHANGE-SIMULATION
+
+### `memnoth change-simulation`
+
+Simulate a change over before/after declaration snapshots: added, removed and changed rows joined by declared name, each with a before/after witness; ambiguous identities are skipped, never guessed
+
+**Examples:**
+
+```bash
+memnoth change-simulation '{"before":["fn alpha(i32) {}"],"after":["fn alpha(i64) {}","fn beta() {}"]}'
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON object with before and after arrays of declaration strings
+- `--before` (json) — Before snapshot as a JSON array of declaration strings; explicit --before wins over the positional object
+- `--after` (json) — After snapshot as a JSON array of declaration strings; explicit --after wins over the positional object
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -810,6 +1068,180 @@ memnoth schema --check --output docs/cli/schema.json
 
 ---
 
+## CONSENT-RECEIPTS
+
+### `memnoth consent-receipts`
+
+Check, revoke or list consent receipts for retrieval; a revoked receipt vetoes retrieval at every later clock
+
+**Examples:**
+
+```bash
+memnoth consent-receipts '{"action":"list","consents":[]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: action (check, revoke or list), subject, now_ms, consents array
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CONSOLIDATION-SCHEDULER
+
+### `memnoth consolidation-scheduler`
+
+Order consolidation proposals by a named policy from items JSON: propose only, team and org rows held, nothing committed
+
+**Examples:**
+
+```bash
+memnoth consolidation-scheduler --items '[["team/alpha",9],["personal/a",2]]' --policy priority
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON object with an items array and a policy string; explicit --items and --policy win over --input
+- `--items` (json) — JSON array of [id, score] pairs or {id, score} objects (weight accepted for score)
+- `--policy` (string) — Policy name: priority, recency, age, id and their aliases; an unknown policy is refused
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CONTEXT
+
+### `memnoth context-compile`
+
+Compile a task-context manifest into shown and trimmed pieces
+
+Reads a task-context manifest JSON, lowers its candidates against the named target under the requested token budget, and returns one receipt per candidate: shown with its token charge and provenance, or skipped with the core's trim reason. Exact facts are preserved.
+
+**Examples:**
+
+```bash
+memnoth context-compile --manifest manifest.json
+```
+
+**Required arguments:**
+
+- `--manifest` (string) — Path to the task-context manifest JSON
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth context-verify`
+
+Re-derive a settled turn's context receipt from its session file
+
+Reads one settled turn from a session tape, re-hashes its recorded layer pieces, and reports whether the recorded prefix hash re-derives exactly. The report carries hashes, counts and reason labels only. Exits non-zero when the verdict is not rederived.
+
+**Examples:**
+
+```bash
+memnoth context-verify session.jsonl
+```
+
+```bash
+memnoth context-verify session.jsonl --turn 0
+```
+
+**Required arguments:**
+
+- `--session` (string) — Path to the .jsonl session file holding the settled turn
+
+**Optional arguments:**
+
+- `--turn` (integer) — Zero-based receipt index; omitted selects the most recent settled turn
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CONTEXT-ACCESS-AUDIT
+
+### `memnoth context-access-audit`
+
+Show the context access audit ledger, recording the read itself
+
+**Examples:**
+
+```bash
+memnoth context-access-audit
+```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## COUNTERFACTUAL
+
+### `memnoth counterfactual`
+
+Replay a named branch over a named trunk state
+
+Reads a named scenario document, replays the branch overlay over the trunk declarations, and returns a receipt whose hash is a deterministic function of the recorded fields alone. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth counterfactual --scenario scenario.json --trunk main@7 --branch port-fix
+```
+
+**Required arguments:**
+
+- `--scenario` (string) — Path to a mn-counterfactual/1 scenario document
+- `--trunk` (string) — Name of the trunk state to fork from
+- `--branch` (string) — Name of the branch overlay to replay
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CROSS-HOST-NAMESPACE
+
+### `memnoth cross-host-namespace`
+
+Resolve a committed repo binding to the one namespace vault it names; an unbound directory fails closed with no fallback vault
+
+**Examples:**
+
+```bash
+memnoth cross-host-namespace --bindings '[{"repo":"/work/acme","vault":"acme-vault","hash":"h1"}]' --cwd /work/acme/src
+```
+
+**Optional arguments:**
+
+- `--bindings` (json) — JSON array of {repo, vault, hash} bindings (or an object with a bindings array); explicit --bindings wins over --input
+- `--cwd` (string) — Directory to resolve from; defaults to the workspace root
+- `--input` (json) — JSON object with bindings and cwd as one argument
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## DEAD-RESURRECTION
+
+### `memnoth dead-resurrection`
+
+Stage dead symbols as owner-labelled proposals, or accept one as its owner; staging alone never revives a symbol
+
+**Examples:**
+
+```bash
+memnoth dead-resurrection '{"op":"stage","symbols":["alice:dead_fn"]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: {op: stage, symbols: [...]} or {op: accept, staged: [...], name: ...}
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## DELEGATION
 
 ### `memnoth delegate`
@@ -828,6 +1260,68 @@ memnoth delegate scout map auth entry points
 - `--task` (string) — Task description
 
 **Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## DELEGATION-PROVENANCE
+
+### `memnoth delegation-provenance`
+
+Walk a subagent delegation chain and its grant budget
+
+Reads delegation links as JSON (an object with a links array, or a bare links array; each link carries parent, child and grant_ms), walks the root-to-leaf chain, and returns the chain, any orphans, and the chain-only grant budget. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth delegation-provenance <JSON>
+```
+
+**Required arguments:**
+
+- `--links` (json) — JSON object with a links array, or a bare links array
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## DELETION-CERTIFICATE
+
+### `memnoth deletion-certificate`
+
+Verifiable deletion certificates over one JSON argument: issue or verify
+
+**Examples:**
+
+```bash
+memnoth deletion-certificate '{"op":"issue","subject":"subject-42","surfaces":["vault"],"secret":"..."}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: op (issue or verify), subject and surfaces for issue, or certificate for verify, plus secret
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## DEPRECATION-RADAR
+
+### `memnoth deprecation-radar`
+
+Deprecation radar over one tools JSON argument: tools nearing sunset named, dry run only, writes nothing
+
+**Examples:**
+
+```bash
+memnoth deprecation-radar '{"tools":[["legacy-tool",30]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a tools array of [name, days] pairs or {name, days} objects, plus optional threshold_days, migrate and target
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -922,6 +1416,135 @@ memnoth docs
 
 ---
 
+## DREAMING
+
+### `memnoth dreaming`
+
+Human-gated dreaming over one JSON argument: propose, approve or recall drafts
+
+**Examples:**
+
+```bash
+memnoth dreaming '{"action":"recall","drafts":[]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: action, drafts, plus content (propose) or id (approve)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## DRIFT-ALARMS
+
+### `memnoth drift-alarms`
+
+Architecture drift alarms over one JSON argument: raise a rule, acknowledge its alarm, or suppress it for good
+
+**Examples:**
+
+```bash
+memnoth drift-alarms '{"rules":["schema-split"],"actions":[{"op":"ack","rule":"schema-split"}]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: rules array of rule names to raise, actions array of {op, rule} with op ack or suppress
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## ENV
+
+### `memnoth env`
+
+Explain environment keys: names and provenance only, values never shown
+
+**Examples:**
+
+```bash
+memnoth env --names-only
+```
+
+**Optional arguments:**
+
+- `--names_only` (bool) — Render only key names, without provenance rows or precedence prose (default: false)
+- `--dir` (string) — Directory to look for a .env file in (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## EVIDENCE
+
+### `memnoth evidence-room`
+
+Resolve buyer evidence claims; demote unresolved or expired ones
+
+One JSON object: {"now_ms": ..., "claims": [{"id": ..., "artefact": ..., "expires_at_ms": ...}]}. Each claim resolves to its artefact or is demoted with a stable reason code; a demoted claim keeps its id, artefact slot and deadline. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth evidence-room '{"now_ms":1800000000000,"claims":[{"id":"claim-7","artefact":"artefact:sha256:aaa","expires_at_ms":1800000060000}]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: now_ms plus a claims array of {id, artefact, expires_at_ms}
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## EXIT-RAMP
+
+### `memnoth exit-ramp`
+
+Import a code-index export as a reconciled receipt; secret-shaped records are quarantined by field name only
+
+**Examples:**
+
+```bash
+memnoth exit-ramp export.json
+```
+
+**Required arguments:**
+
+- `--path` (string) — Code-index export file to read and receipt
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## EXPERT-ROUTING
+
+### `memnoth expert-routing`
+
+Consent-aware routing of a question to candidate experts; declines are blameless and no ranking is emitted
+
+**Examples:**
+
+```bash
+memnoth expert-routing --question 'How should we retry?' --subject retry-backoff --candidates a.okafor --declined m.rivera
+```
+
+**Required arguments:**
+
+- `--question` (string) — The question being routed
+- `--subject` (string) — The subject the question is about; scopes every pair
+
+**Optional arguments:**
+
+- `--candidates` (array) — Consented candidate names (comma-separated)
+- `--declined` (array) — Candidate names who declined disclosure (comma-separated)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## EXPORT
 
 ### `memnoth export`
@@ -962,6 +1585,95 @@ memnoth extension list
 
 ---
 
+## FLEET-KERNEL
+
+### `memnoth fleet-kernel`
+
+Fleet kernel: integrate a worker only after verification
+
+Names the spawn receipt for the spec in the JSON argument and integrates the worker only when verified is true and the id is a named spawn receipt. An unverified worker is refused. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth fleet-kernel '{"spec":"worker-1","verified":true}'
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON object with a non-blank spec string and a boolean verified (default: {})
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## FORGET-PROOF
+
+### `memnoth forget-proof`
+
+Forget verification: probe every named surface for a forgotten subject and name any surface still retaining it
+
+**Examples:**
+
+```bash
+memnoth forget-proof --forgotten alice --surface vault:closed-row --surface kg:edge
+```
+
+**Required arguments:**
+
+- `--forgotten` (string) — The forgotten subject to look for on every surface
+
+**Optional arguments:**
+
+- `--surface` (array) — A named surface as name:content; repeat for each surface to probe
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## FRESHNESS
+
+### `memnoth freshness`
+
+Evaluate one context freshness record: fresh or stale, with a reversible demote receipt
+
+**Examples:**
+
+```bash
+memnoth freshness '{"owner":"session-42","ttl_ms":1000,"observed_at":10000,"now_ms":11000}'
+```
+
+**Required arguments:**
+
+- `--freshness` (json) — Freshness JSON object: owner, ttl_ms and observed_at, plus optional now_ms
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## GLOSSARY
+
+### `memnoth glossary`
+
+Sync glossary terms from the local vault, or accept or decline one proposal
+
+**Examples:**
+
+```bash
+memnoth glossary sync
+```
+
+**Optional arguments:**
+
+- `--action` (enum) — sync, accept or decline (default: "sync")
+- `--term` (string) — Normalized term (accept/decline) (default: "")
+- `--scope` (string) — Team scope id; organization scope when omitted (default: "")
+- `--by` (string) — Who attests (accept) or decides (decline) (default: "")
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
 ## GOAL
 
 ### `memnoth goal`
@@ -977,6 +1689,26 @@ memnoth goal
 **Optional arguments:**
 
 - `--condition` (string) — The completion condition to set
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## GUEST-SHARING
+
+### `memnoth guest-sharing`
+
+Scoped guest or contractor sharing over one JSON argument: admit or deny with real expiry
+
+**Examples:**
+
+```bash
+memnoth guest-sharing '{"grant":{"scope":"guest","expires_at_ms":2000},"now_ms":1000}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a grant object (scope, expires_at_ms) or the same fields flat, plus now_ms
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1002,6 +1734,27 @@ memnoth handoff
 
 ---
 
+## HARNESS-COMPAT-MATRIX
+
+### `memnoth harness-compat-matrix`
+
+Report host compatibility against the bundled protocol manifest
+
+**Examples:**
+
+```bash
+memnoth harness-compat-matrix --required-only
+```
+
+**Optional arguments:**
+
+- `--protocol_version` (string) — Protocol revision to evaluate host handshakes against (default: "")
+- `--required_only` (bool) — Restrict the matrix to the required first-wave hosts only (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## HOME
 
 ### `memnoth brief`
@@ -1015,6 +1768,26 @@ memnoth brief
 ```
 
 **Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## HOST-RECIPE
+
+### `memnoth host-recipe`
+
+Render one embedded-host recipe from one JSON argument: env names only, as $NAME references, never verified at render
+
+**Examples:**
+
+```bash
+memnoth host-recipe '{"host":"json-servers","argv":["mn","mcp","serve"],"env":{"MEMNOTH_MCP_TOKEN":"..."}}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — Recipe JSON object: host, argv and optional env (a name-to-value map, [name, value] pairs or {name, value} objects), or the same under a recipe key
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -1077,6 +1850,68 @@ memnoth import supermemory apply --from-file export.json
 - `--external_namespace` (string) — External namespace to read over the API (not the vault namespace) (default: "")
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
+## INCIDENT-COMMANDER
+
+### `memnoth incident-commander`
+
+Incident write-approval wall over one JSON argument: a write is admitted only when its hash still binds and a named human approved it
+
+**Examples:**
+
+```bash
+memnoth incident-commander '{"write":"revert a1b2c3d4","hash":"...","human_approved":true}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: write and hash strings, plus human_approved boolean
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## INCOGNITO
+
+### `memnoth incognito`
+
+Run a named session whose passing leaves no trace
+
+**Examples:**
+
+```bash
+memnoth incognito
+```
+
+**Optional arguments:**
+
+- `--name` (string) — Name of the in-memory session
+- `--strict` (bool) — Use the strict incognito preset (default: false)
+- `--namespace` (string) — Vault namespace to probe (default: "default")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## INCOGNITO-REPORT
+
+### `memnoth incognito-report`
+
+Incognito zero-trace report over one JSON argument: probe surfaces in, receipt out
+
+**Examples:**
+
+```bash
+memnoth incognito-report '{"surfaces":[["vault",0],["transcript",0]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a surfaces array of [surface, residue] pairs or {surface, residue} objects; a bare array also works
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -1307,6 +2142,48 @@ memnoth kg semdiff v1.0 v1.1
 
 ---
 
+## LOCAL-MCP-SCAN
+
+### `memnoth local-mcp-scan`
+
+Score a local MCP fleet from one JSON argument: names, schema_bytes and canary; offline, deterministic, an unobserved canary is never clean
+
+**Examples:**
+
+```bash
+memnoth local-mcp-scan '{"names":["mem_search"],"schema_bytes":512}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — Scan JSON object with optional names array, schema_bytes (one integer or a name-to-count map) and canary {target, launches, findings}
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## MARKET-MAKER
+
+### `memnoth market-maker`
+
+Decide MCP market maker viability from an external pack set
+
+Counts the external packs in the JSON argument and returns a receipt: ten or more packs are live, fewer are killed with the named reason insufficient_external_packs. Weights never change the decision. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth market-maker '{"packs":[["external/a",1],["external/b",2]]}'
+```
+
+**Optional arguments:**
+
+- `--input` (json) — JSON with a packs array of [name, weight] pairs or {name, weight} objects (default: {})
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## MCP
 
 ### `memnoth mcp serve`
@@ -1411,6 +2288,26 @@ memnoth mcp selftest
 
 ---
 
+## MCP-FIREWALL
+
+### `memnoth mcp-firewall`
+
+MCP firewall over one JSON argument: admit or refuse one tool call by tool, class and policy; deny wins, absent policy denies
+
+**Examples:**
+
+```bash
+memnoth mcp-firewall '{"tool":"get_issue","class":"read","policy":[["tool:get_issue",true]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: tool and class strings, policy array of [key, allowed] rules, optional pivot boolean
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## MEMORY
 
 ### `memnoth lineage`
@@ -1503,6 +2400,26 @@ memnoth merge <branch>
 
 ---
 
+## NO-TOKEN-TAX
+
+### `memnoth no-token-tax`
+
+No-token-tax receipt over one JSON argument: the offer partitions into served, blocked and skipped, tax zero
+
+**Examples:**
+
+```bash
+memnoth no-token-tax '{"offered":8,"served":3,"blocked":2,"skipped":3}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with offered, served, blocked and skipped counts, nested under offer or flat
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## ONBOARDING
 
 ### `memnoth onboarding`
@@ -1514,6 +2431,26 @@ Replayable first-run onboarding card
 ```bash
 memnoth onboarding
 ```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## ONBOARDING-PROVED
+
+### `memnoth onboarding-proved`
+
+Report onboarding steps as proved state: written is not verified
+
+**Examples:**
+
+```bash
+memnoth onboarding-proved '[{"name":"auth","verified":true}]'
+```
+
+**Required arguments:**
+
+- `--steps` (json) — Steps JSON array of {name, verified} objects, or an object with a steps array
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1733,6 +2670,111 @@ memnoth org switch-org astrivya
 
 ---
 
+## ORG-HIERARCHY
+
+### `memnoth org-hierarchy`
+
+Resolve one setting across org, team and project scopes: narrower wins
+
+**Examples:**
+
+```bash
+memnoth org-hierarchy --scopes '["org:share=allow","team:share=deny"]' --key share
+```
+
+**Required arguments:**
+
+- `--scopes` (json) — JSON array of scope declarations, widest first: <scope>:<key>=<allow|deny>
+- `--key` (string) — The setting key to resolve
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## OVERNIGHT-SHIFTS
+
+### `memnoth overnight-shifts`
+
+Decide an overnight shift from its morning brief JSON
+
+One JSON object: action shift (optional brief; no brief means no action) or action merge (a src string; always refused, because there are zero overnight merges). Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth overnight-shifts '{"action":"shift","brief":"shelf candidate patches for morning review"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with action (shift or merge) plus brief or src
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## OWNERSHIP-INFERENCE
+
+### `memnoth ownership-inference`
+
+Ownership inference from explicit attestations only: a path carrying |owner=<name> names that owner, every other path abstains and is listed unattested; nothing is guessed
+
+**Examples:**
+
+```bash
+memnoth ownership-inference --paths '{"paths":["src/payments/refund.rs|owner=alice","src/payments/mod.rs"]}'
+```
+
+**Required arguments:**
+
+- `--paths` (json) — JSON object with a paths array of strings (or the bare array); each string may carry an |owner=<name> attestation
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## PACK-PASSPORT
+
+### `memnoth pack-passport`
+
+Run the pack passport exit drill over one JSON argument
+
+Reads a pack passport {pack, grants} and an optional cancelled flag, then returns the exit-drill receipt: every issued grant is named as surviving or revoked, with counts that always close.
+
+**Examples:**
+
+```bash
+memnoth pack-passport '{"pack":"release","grants":["rules.core"],"cancelled":true}'
+```
+
+**Required arguments:**
+
+- `--passport` (json) — Passport JSON: nested under passport or flat, plus optional cancelled flag
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## PARCEL-SHIPPING
+
+### `memnoth parcel-shipping`
+
+Parcel shipping over one JSON argument: build a content-hashed manifest from paths rows, or verify one parcel against its content; a mismatch is stated, not dropped
+
+**Examples:**
+
+```bash
+memnoth parcel-shipping '{"paths":[["shard-a","hello world"]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: {paths: [[shard, content], ...]} to build, or {verify: {id, shard, hash, content}} to verify
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## PLAN
 
 ### `memnoth plan`
@@ -1751,6 +2793,36 @@ memnoth plan
 - `--enable` (bool) — Enable plan mode (default: false)
 - `--disable` (bool) — Disable plan mode (default: false)
 - `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## PREFETCH
+
+### `memnoth prefetch`
+
+Shadow-mode predictive prefetch receipt from observed turn signals
+
+Reads turn signals as a JSON array plus used, wasted and missed counters, plans candidates in shadow mode, and returns the receipt. Nothing is served or injected.
+
+**Examples:**
+
+```bash
+memnoth prefetch --signals '[{"piece_ref":"a","kind":"fact","used":true,"at_ms":1}]' --used 1
+```
+
+**Optional arguments:**
+
+- `--signals` (string) — Turn signals as a JSON array of {piece_ref,kind,used,at_ms} objects (default: "")
+- `--used` (integer) — Offered pieces the next prompt actually used (default: 0)
+- `--wasted` (integer) — Offered pieces that were given room but never used (default: 0)
+- `--missed` (integer) — Needed pieces that were not predicted at all (default: 0)
+- `--threshold` (float) — Selection threshold in 0.0..=1.0 (default: 0.5)
+- `--min_support` (integer) — Minimum per-reference support before a candidate is emitted (default: 1)
+- `--graph_generation` (integer) — Graph generation the candidates are compiled against (default: 0)
+- `--git_head` (string) — Git HEAD the candidates are compiled against (default: "")
+- `--vault_as_of` (integer) — Vault as-of time in Unix seconds the candidates are compiled against (default: 0)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -2326,6 +3398,48 @@ memnoth projects set-visibility prj_123 restricted
 
 ---
 
+## PROOF
+
+### `memnoth proof-tours`
+
+Score community proof tours: only unaided reruns count
+
+One JSON object: {"tours": [{"steps": [...], "aide": false}]}, or one flat tour. A step is a rerun when its label leads with `rerun:`; aided reruns are reported in their own field and stay in the denominator. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth proof-tours '{"tours":[{"steps":["rerun: build"],"aide":false}]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: tours array, or one flat tour {steps, aide}
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## PROVENANCE-CHAIN
+
+### `memnoth provenance-chain`
+
+Walk a sealed provenance receipt chain from steps JSON: genesis to terminal hashes in order, broken links refused
+
+**Examples:**
+
+```bash
+memnoth provenance-chain '[{"id":"ingest","from":"","to":"extract","hash":"h1:..."}]'
+```
+
+**Required arguments:**
+
+- `--steps` (json) — Steps JSON array of {id, from, to, hash} objects, or an object with a steps array plus optional secret and verify_id
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## PROVIDER
 
 ### `memnoth connect add`
@@ -2524,6 +3638,48 @@ memnoth redo
 
 ---
 
+## REGISTRY-LISTINGS
+
+### `memnoth registry-listings`
+
+Count live (verified) registry listings per shelf from a listings JSON batch
+
+**Examples:**
+
+```bash
+memnoth registry-listings --listings '{"listings":[{"name":"skills/review","version":"1.0.0","verified":true}]}'
+```
+
+**Optional arguments:**
+
+- `--listings` (json) — Listings batch as JSON: an object with a listings array, or the array itself; each row is {name, version, verified}
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## REHEARSALS
+
+### `memnoth rehearsals`
+
+Predict and replay a simulated incident rehearsal from JSON
+
+One JSON object: an incident bundle string to predict and replay, or a whole mn-rehearsals/1 receipt to replay as-is. Below the evidence bar the rehearsal is report-only and never executed. Writes nothing and touches no live system.
+
+**Examples:**
+
+```bash
+memnoth rehearsals '{"incident":"incident: checkout-latency\nexpect: contained\nsignal: retry-budget observed\nsignal: rollback-ready observed\nsignal: oncall-ack observed"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with an incident bundle string, or a prediction receipt
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## RENAME
 
 ### `memnoth rename`
@@ -2544,6 +3700,69 @@ memnoth rename <name>
 
 ---
 
+## RETRIEVAL-EXPERIMENTS
+
+### `memnoth retrieval-experiments`
+
+Replay the offline retrieval experiments and print the receipt
+
+**Examples:**
+
+```bash
+memnoth retrieval-experiments --arm all
+```
+
+**Optional arguments:**
+
+- `--arm` (string) — Arm to replay, or all (default: "all")
+- `--fixture` (string) — Fixture to replay: committed, no-held-out or empty (default: "committed")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## REVIEW-INBOX
+
+### `memnoth review-inbox`
+
+Review inbox: approve, decline or undo one inferred memory
+
+**Examples:**
+
+```bash
+memnoth review-inbox --action approve --id inferred/stack --inbox '[{"id":"inferred/stack","disposition":"pending"}]'
+```
+
+**Required arguments:**
+
+- `--action` (enum) — Action: approve, decline or undo
+- `--id` (string) — Id of the inferred memory in the inbox
+- `--inbox` (json) — Inbox as a JSON array of id/disposition rows
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## REVIEW-JURY
+
+### `memnoth review-jury`
+
+Code-review jury over one JSON argument: counted verdict, dissent kept with each juror's rationale
+
+**Examples:**
+
+```bash
+memnoth review-jury '{"jurors":[["a",true,"ok"],["b",false,"risky"]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: jurors array of rows or [name, approve, rationale] triples, plus optional score and baseline together
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## SANDBOX
 
 ### `memnoth sandbox`
@@ -2559,6 +3778,48 @@ memnoth sandbox setup
 **Required arguments:**
 
 - `--command` (string) — Subcommand: test <cmd> or setup
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## SELF-HEALING-GRAPH
+
+### `memnoth self-healing-graph`
+
+Heal a code-graph edge set from edges JSON: placeholder and model-suggested edges removed, nothing invented, no tier upgraded
+
+**Examples:**
+
+```bash
+memnoth self-healing-graph '[["a","b","tree-sitter"],["a","c","placeholder"]]'
+```
+
+**Required arguments:**
+
+- `--edges` (json) — Edges JSON array of [source, target, tier] rows, or an object with an edges array
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## SERVER-BUDGET
+
+### `memnoth server-budget`
+
+Admit or refuse one MCP server budget charge, with a receipt
+
+**Examples:**
+
+```bash
+memnoth server-budget --server filesystem --cost 40 --budget '{"ceiling":100,"spent":0}'
+```
+
+**Required arguments:**
+
+- `--server` (string) — The MCP server being charged
+- `--cost` (integer) — Tokens this charge asks to spend
+- `--budget` (json) — Budget as a JSON object: ceiling, plus optional spent and server
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -2925,6 +4186,28 @@ memnoth sync restore --phrase '…' --force
 
 ---
 
+## SYNC-CONFLICTS
+
+### `memnoth sync-conflicts`
+
+Merge offline and incoming sync logs into a conflict receipt
+
+**Examples:**
+
+```bash
+memnoth sync-conflicts --offline offline.json --incoming incoming.json
+```
+
+**Optional arguments:**
+
+- `--offline` (string) — JSON file with the offline log; empty when omitted (default: "")
+- `--incoming` (string) — JSON file with the incoming log; empty when omitted (default: "")
+- `--key` (string) — Report only this belief key; repeat for more than one (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## TEAM
 
 ### `memnoth team`
@@ -2992,6 +4275,103 @@ Team memory status on this machine: not available
 ```bash
 memnoth team memory
 ```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TEAM-CONTEXT-SEARCH
+
+### `memnoth team-context-search`
+
+Search team context across supplied rows, with a per-repo receipt for every row
+
+**Examples:**
+
+```bash
+memnoth team-context-search exponential backoff --row repo-api=retry policy uses exponential backoff
+```
+
+**Required arguments:**
+
+- `--query` (array) — The org-wide question
+
+**Optional arguments:**
+
+- `--row` (array) — One index row as SOURCE=CONTENT; repeat per repository in scope
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TEAM-MCP-REGISTRY
+
+### `memnoth team-mcp-registry`
+
+Admit or refuse one MCP server call against the team approved catalog: install approval is evidence, the catalog is the gate
+
+**Examples:**
+
+```bash
+memnoth team-mcp-registry --server github --approved '["github","linear"]' --principal-approved
+```
+
+**Required arguments:**
+
+- `--server` (string) — The MCP server whose call is checked
+- `--approved` (json) — Team approved catalog as JSON: an array of server names, or an object with an approved array
+
+**Optional arguments:**
+
+- `--principal_approved` (bool) — The principal installed or individually approved this server; evidence only, never call permission (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TEAM-PACK
+
+### `memnoth team-pack`
+
+Build, preview or apply a team context pack
+
+Build validates a pack manifest and returns its canonical hash. Preview trims for one viewer and returns counts by reason only. Apply plans first and is a dry run unless --apply is given.
+
+**Examples:**
+
+```bash
+memnoth team-pack build --name cohort --owner owner-1
+```
+
+```bash
+memnoth team-pack preview --pack <JSON>
+```
+
+```bash
+memnoth team-pack apply --pack <JSON> --vault <PATH>
+```
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
+## TEAM-RULES
+
+### `memnoth team-rules`
+
+Fold team rule contributions into one gate verdict
+
+Reads rule contributions as JSON (an array of {name, effect} objects or [name, effect] pairs, or an object with a rules array), folds them with deny over ask over allow, and returns a receipt naming the deciding rule. Empty input fails closed to ask. Writes nothing.
+
+**Examples:**
+
+```bash
+memnoth team-rules <JSON>
+```
+
+**Required arguments:**
+
+- `--rules` (json) — JSON array of contributions, or an object with a rules array
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -3328,6 +4708,131 @@ memnoth teams audit --range 7d
 
 ---
 
+## TEMPORAL-DISTILL
+
+### `memnoth temporal-distill`
+
+Distill one bi-temporal assertion into its canonical statement
+
+One JSON object holding an assertion {valid_ms, known_ms, text} (flat or nested under assert), plus an optional raw answer. Returns the canonical believed(V,K) statement and, when raw is supplied, whether the raw answer is equivalent to it. Both clocks are compared exactly; nothing is written.
+
+**Examples:**
+
+```bash
+memnoth temporal-distill '{"valid_ms":1735689600123,"known_ms":1735689742987,"text":"svc listens on 8080"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with valid_ms, known_ms and text, plus optional raw
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TOOL-CHAOS
+
+### `memnoth tool-chaos`
+
+Inject named tool faults and name any governance invariant breach
+
+One JSON value naming the fault kinds to inject: a kind string, a faults array of strings (F1..F6, descriptive aliases, or a -bypass variant modelling an absent guard), or a bare array of kind strings. Returns the containment receipt naming every breach. No tool, model or network is involved.
+
+**Examples:**
+
+```bash
+memnoth tool-chaos '{"faults":["F1","F4-bypass"]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a kind string or a faults array of fault kinds
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TOOL-GENOME
+
+### `memnoth tool-genome`
+
+Tool genome fingerprint over one JSON argument: name plus schema, drift blocked
+
+**Examples:**
+
+```bash
+memnoth tool-genome '{"name":"notes","schema":"{...}"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: name and schema strings, plus optional observed
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TOOL-NEGOTIATION
+
+### `memnoth tool-negotiation`
+
+Agent-tool negotiation over one JSON argument: tier plus needed, tier 3 never leased downward
+
+**Examples:**
+
+```bash
+memnoth tool-negotiation '{"tier":2,"needed":1}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: integer tier and needed fields
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TOOL-REPAIR
+
+### `memnoth tool-repair`
+
+Autonomous tool repair over one JSON argument: broken plus candidate in, canary-verified receipt out; installs nothing
+
+**Examples:**
+
+```bash
+memnoth tool-repair '{"broken":"readFile(path)","candidate":"readFile(filePath)"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with broken and candidate definitions, a bare proposal, or a {proposal, canary, approve} envelope
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## TOOL-ROAMING
+
+### `memnoth tool-roaming`
+
+Reconcile per-host tool counts into one ledger: offered must equal served + blocked + skipped, or it fails closed naming the host
+
+**Examples:**
+
+```bash
+memnoth tool-roaming --hosts '[{"host":"terminal","offered":4,"served":2,"blocked":1,"skipped":1}]'
+```
+
+**Optional arguments:**
+
+- `--hosts` (json) — Per-host counts JSON: an array of {host, offered, served, blocked, skipped} objects, a host-to-counts map, or an object with a hosts array; explicit --hosts wins over --input
+- `--input` (json) — Whole call as one JSON object with a hosts array
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## TRUST
 
 ### `memnoth trust`
@@ -3397,6 +4902,26 @@ Undo the last turn (conversation only)
 ```bash
 memnoth undo
 ```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## USAGE-ANALYTICS
+
+### `memnoth usage-analytics`
+
+Rank context sources from one offer JSON argument: offered partitions into shown and skipped, with no identity fields
+
+**Examples:**
+
+```bash
+memnoth usage-analytics '{"offered":12,"shown":5,"skipped":7}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with integer offered, shown and skipped counts, nested under offer or flat
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -3540,6 +5065,50 @@ memnoth vault contradictions --name auth
 
 ---
 
+## VERIFIED-EXPIRY
+
+### `memnoth verified-expiry`
+
+Verified-fact expiry over one JSON argument: a fact and its current evidence
+
+**Examples:**
+
+```bash
+memnoth verified-expiry '{"fact":{"id":"fact-7","evidence_hash":"sha256:aaa111","expires_at":1800000000000},"current_evidence_hash":"sha256:bbb222"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object: fact (id, evidence_hash, expires_at) plus current_evidence_hash
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## WATCHDOG
+
+### `memnoth watchdog`
+
+Propose-only watchdog evaluation of watch signals
+
+Reads signals (and any existing proposal pool) from a JSON file, runs one evaluate-only sweep at the given precision floor, and returns the receipt. No proposal is accepted, dismissed or executed.
+
+**Examples:**
+
+```bash
+memnoth watchdog --id vault-rot --precision-floor medium --input signals.json
+```
+
+**Optional arguments:**
+
+- `--id` (string) — Identity of the watchdog contract being evaluated (default: "watchdog")
+- `--precision_floor` (enum) — Precision bar for admitting a new proposal (default: "medium")
+- `--input` (string) — JSON file with a signals array, or signals plus existing proposals (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## WORKTREE
 
 ### `memnoth worktree create`
@@ -3643,6 +5212,47 @@ memnoth worktree diff main spike
 
 - `--to` (string) — Target worktree/branch name (default: "")
 - `--paths` (string) — Paths to limit the diff to (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## WORLD-MODELS
+
+### `memnoth world-models`
+
+Rolling-origin world-model backtest over an observed history; nothing written
+
+**Examples:**
+
+```bash
+memnoth world-models --observed '[[1,10],[2,20]]' --baseline 10
+```
+
+**Required arguments:**
+
+- `--observed` (json) — JSON array of [origin, outcome] pairs, or origin/outcome objects
+- `--baseline` (integer) — Fixed base rate to beat
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## ZERO-CHARGE
+
+### `memnoth zero-charge`
+
+Zero-charge metering over one JSON argument: admitted charges, refused and discovery are free
+
+**Examples:**
+
+```bash
+memnoth zero-charge '{"outcome":"refused"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with an outcome string: admitted, refused or discovery
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
