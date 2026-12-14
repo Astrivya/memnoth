@@ -13,8 +13,8 @@
 #[path = "../src/query_verb_unifier.rs"]
 mod query_verb_unifier;
 
-use query_verb_unifier::{run, SCHEMA};
-use serde_json::{json, Value};
+use query_verb_unifier::{SCHEMA, run};
+use serde_json::{Value, json};
 
 fn aliases() -> Value {
     json!([
