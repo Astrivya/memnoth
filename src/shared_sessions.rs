@@ -1,4 +1,4 @@
-//! F148 — shared sessions: provenance packets and team memory review.
+//! Wave-6 F148 — shared sessions: provenance packets and team memory review.
 //!
 //! A shared session produces claims that many people can see. A claim becomes
 //! shared memory only when a second person has reviewed it: the packet that

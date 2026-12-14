@@ -1,4 +1,4 @@
-//! F148 — receipt checks for shared sessions and provenance packets.
+//! Wave-6 F148 — receipt checks for shared sessions and provenance packets.
 //!
 //! Pure, in-process checks: no network, no model, no filesystem. The module is
 //! included by path so this test needs no `lib.rs` wiring; the exact one-line
