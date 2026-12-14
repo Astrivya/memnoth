@@ -1,4 +1,4 @@
-//! MC-44 custody badges: generic header-env custody, names only.
+//! Wave-6 MC-44 custody badges: generic header-env custody, names only.
 //!
 //! An [`Entry`] names one slot whose secret is to be read from the
 //! environment variable named by `env_key` — for example a request header

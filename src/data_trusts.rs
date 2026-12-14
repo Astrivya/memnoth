@@ -1,4 +1,4 @@
-//! F55 — data trusts: a charter signed by at least two organisations, with
+//! Wave-6 F55 — data trusts: a charter signed by at least two organisations, with
 //! the pool funded.
 //!
 //! [`verdict`] is the whole gate. A trust is `live` only when at least

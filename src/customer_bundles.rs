@@ -1,4 +1,4 @@
-//! F48 — customer context bundles with zero cross-customer leakage.
+//! Wave-6 F48 — customer context bundles with zero cross-customer leakage.
 //!
 //! A bundle is built for exactly one customer from a mixed list of records,
 //! where each record is an `(owner, value)` pair naming the customer it
