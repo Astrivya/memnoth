@@ -1,4 +1,4 @@
-//! MC-60 — sync host upgrade matrix.
+//! Wave-6 MC-60 — sync host upgrade matrix.
 //!
 //! This is a pure core. It answers one narrow question: across hosts,
 //! versions, and features, which cells are broken after an upgrade? Every

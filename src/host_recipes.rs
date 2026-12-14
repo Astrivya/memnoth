@@ -1,4 +1,4 @@
-//! F74 — embedded-in-hosts recipes: one recipe, per-host verified installs.
+//! Wave-6 F74 — embedded-in-hosts recipes: one recipe, per-host verified installs.
 //!
 //! A [`Recipe`] is the single host-independent description of one registration:
 //! the command to launch, the environment it needs, and the host whose config

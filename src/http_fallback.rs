@@ -1,4 +1,4 @@
-//! MC-01 HTTP fallback typing core.
+//! Wave-6 MC-01 HTTP fallback typing core.
 //!
 //! An entry supplied by the caller is typed from its transport and
 //! resolved to a scope without any I/O: [`entry`] decides the `type` an
