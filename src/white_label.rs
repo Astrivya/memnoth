@@ -1,205 +1,177 @@
-//! F53 — white-label agency vaults: a bundle lives only on a positive spread.
+//! Wave-6 F53 - white-label agency vaults: a bundle lives only on a positive
+//! spread and a bounded support load.
 //!
-//! An agency resells vault capacity under its own brand, so the bundle is
-//! viable only when what the agency pays in exceeds what taken in pays out
-//! and the support load stays near the ordinary baseline. [`verdict`] is
-//! that gate, pure over its arguments: live only when the spread
-//! (`revenue_micros - cost_micros`, computed, never a stored price) is
-//! strictly positive *and* support hours are at most
-//! [`MAX_SUPPORT_MULTIPLE`] times the baseline. Every other bundle kills
-//! with a named [`KillReason`], checked spread first, so a killed bundle
-//! is auditable rather than silent. Live and kill are disjoint, and
-//! `reason` is non-null exactly when the verdict is kill.
+//! An agency resells vault capacity under its own brand. The bundle is viable
+//! only when what the agency takes in exceeds what it pays out and the support
+//! hours it consumes stay within a caller-declared multiple of the ordinary
+//! baseline. [`verdict`] is that gate, pure over its arguments: live only when
+//! the computed spread is strictly positive and support hours are at most
+//! [`MAX_SUPPORT_MULTIPLE`] times the baseline. Every other bundle kills with
+//! a named reason, spread checked first, so a killed bundle is auditable
+//! rather than silent.
 //!
-//! No price is embedded in this module: revenue, cost, support and
-//! baseline are all caller-supplied inputs, so the same gate prices any
-//! agency bundle without a code change.
-//!
-//! This module is self-contained (`anyhow`/`serde_json` only) so it can
-//! be included by path from `tests/white_label.rs` before any CLI wiring
-//! lands. The parent owns the `pub mod white_label;` line in `src/lib.rs`.
+//! No amount is embedded here: revenue, cost, support and baseline are all
+//! caller-supplied inputs, so the same gate prices any bundle without a code
+//! change. Empty input kills naming `no_bundle` instead of inventing zeros.
+//! There is no file, network, clock or model access.
 
-use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
 
-/// Receipt schema tag.
+/// Receipt schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-white-label/1";
 
 /// Support hours may reach at most this multiple of the baseline.
 pub const MAX_SUPPORT_MULTIPLE: u64 = 2;
 
-/// One white-label agency bundle, priced entirely by its inputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bundle {
-    /// What the bundle takes in, in micros.
-    pub revenue_micros: u64,
-    /// What the bundle pays out, in micros.
-    pub cost_micros: u64,
-    /// Support hours the bundle is expected to consume.
-    pub support_hours: u64,
-    /// Ordinary (pre-bundle) support hours for the same load.
-    pub baseline_support_hours: u64,
-}
-
-impl Bundle {
-    /// Revenue minus cost, computed in `i128` so a negative spread is a
-    /// value, not an underflow. Strictly positive is the live condition.
-    pub fn spread_micros(&self) -> i128 {
-        i128::from(self.revenue_micros) - i128::from(self.cost_micros)
-    }
-
-    /// The ceiling support load: [`MAX_SUPPORT_MULTIPLE`] times the
-    /// baseline, saturating so an absurd baseline cannot wrap.
-    pub fn support_limit_hours(&self) -> u64 {
-        self.baseline_support_hours
-            .saturating_mul(MAX_SUPPORT_MULTIPLE)
-    }
-
-    /// Whether the support load is within the ceiling.
-    pub fn support_within_limit(&self) -> bool {
-        self.support_hours <= self.support_limit_hours()
-    }
-}
-
-/// The two disjoint outcomes of the white-label gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// Positive spread and support within twice the baseline.
-    Live,
-    /// Spread not positive, or support above twice the baseline.
-    Kill,
-}
-
-impl Decision {
-    /// Stable snake-case name for the decision.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Live => "live",
-            Self::Kill => "kill",
-        }
-    }
-
-    /// Whether the bundle stays live.
-    pub fn is_live(self) -> bool {
-        matches!(self, Self::Live)
-    }
-}
-
-/// Why the white-label bundle was killed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Reason names written into a killed receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillReason {
-    /// Revenue did not exceed cost: the spread is zero or negative.
+    /// No bundle fields were supplied.
+    NoBundle,
+    /// Revenue did not exceed cost.
     NonPositiveSpread,
-    /// Support hours exceed [`MAX_SUPPORT_MULTIPLE`] times the baseline.
-    SupportAboveTwiceBaseline,
+    /// Support hours exceeded the permitted multiple of the baseline.
+    SupportLoadAboveBaseline,
+    /// Both the spread and the support load failed.
+    NonPositiveSpreadAndSupportLoadAboveBaseline,
 }
 
 impl KillReason {
-    /// Stable snake-case name for the reason.
+    /// Stable machine-readable name for this reason.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::NoBundle => "no_bundle",
             Self::NonPositiveSpread => "non_positive_spread",
-            Self::SupportAboveTwiceBaseline => "support_above_twice_baseline",
-        }
-    }
-
-    /// Human-readable detail for the reason.
-    pub fn detail(self) -> &'static str {
-        match self {
-            Self::NonPositiveSpread => "revenue does not exceed cost; the spread is not positive",
-            Self::SupportAboveTwiceBaseline => {
-                "support hours exceed twice the baseline support hours"
+            Self::SupportLoadAboveBaseline => "support_load_above_baseline",
+            Self::NonPositiveSpreadAndSupportLoadAboveBaseline => {
+                "non_positive_spread_and_support_load_above_baseline"
             }
         }
     }
 }
 
-/// Named kill reason for a bundle, or `None` when it is live. The spread
-/// is checked first, so a bundle failing both gates names the spread.
-pub fn kill_reason(bundle: &Bundle) -> Option<KillReason> {
-    if bundle.spread_micros() <= 0 {
-        Some(KillReason::NonPositiveSpread)
-    } else if !bundle.support_within_limit() {
-        Some(KillReason::SupportAboveTwiceBaseline)
-    } else {
-        None
-    }
+/// One bundle, priced entirely by its caller-supplied inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundle {
+    /// Amount taken in, in the caller's smallest unit.
+    pub revenue_micros: u64,
+    /// Amount paid out, in the same unit.
+    pub cost_micros: u64,
+    /// Support hours consumed by the bundle.
+    pub support_hours: u64,
+    /// Ordinary support baseline for comparison.
+    pub baseline_hours: u64,
 }
 
-/// Decide the bundle: live only on a positive spread with support at
-/// most [`MAX_SUPPORT_MULTIPLE`] times the baseline.
-pub fn decide(bundle: &Bundle) -> Decision {
-    match kill_reason(bundle) {
-        None => Decision::Live,
-        Some(_) => Decision::Kill,
-    }
+/// Whether the bundle's computed spread is strictly positive.
+pub fn spread_is_positive(bundle: &Bundle) -> bool {
+    bundle.revenue_micros > bundle.cost_micros
 }
 
-/// Build the verdict receipt for a bundle.
+/// Whether support hours stay within the permitted multiple of baseline.
 ///
-/// Pure: no network, no state, no clock. `spread_micros` is the computed
-/// `revenue_micros - cost_micros`; `verdict` and `decision` carry the
-/// same snake-case outcome; `reason` is non-null exactly on kill.
-#[must_use]
+/// A zero baseline admits only zero support hours; it never divides by zero.
+pub fn support_load_ok(bundle: &Bundle) -> bool {
+    if bundle.baseline_hours == 0 {
+        bundle.support_hours == 0
+    } else {
+        bundle.support_hours <= bundle.baseline_hours.saturating_mul(MAX_SUPPORT_MULTIPLE)
+    }
+}
+
+/// Build the verdict receipt for `bundle`.
+///
+/// Live and kill are disjoint, and `reason` is non-null exactly on kill. The
+/// spread is computed from the inputs and echoed as a signed value; support
+/// multiple is null when the baseline is zero, since there is nothing to
+/// divide by.
 pub fn verdict(bundle: &Bundle) -> Value {
-    let decision = decide(bundle);
-    let reason = kill_reason(bundle);
+    let spread_ok = spread_is_positive(bundle);
+    let support_ok = support_load_ok(bundle);
+    let spread = (bundle.revenue_micros as i128) - (bundle.cost_micros as i128);
+    let spread_micros = spread.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let support_multiple = if bundle.baseline_hours == 0 {
+        None
+    } else {
+        Some(bundle.support_hours / bundle.baseline_hours)
+    };
+
+    let reason = match (spread_ok, support_ok) {
+        (true, true) => None,
+        (false, true) => Some(KillReason::NonPositiveSpread),
+        (true, false) => Some(KillReason::SupportLoadAboveBaseline),
+        (false, false) => Some(KillReason::NonPositiveSpreadAndSupportLoadAboveBaseline),
+    };
+    let live = reason.is_none();
+
     json!({
         "schema": SCHEMA,
-        "verdict": decision.as_str(),
-        "decision": decision.as_str(),
-        "live": decision.is_live(),
+        "verdict": if live { "live" } else { "kill" },
+        "live": live,
         "reason": reason.map(KillReason::as_str),
-        "reason_detail": reason.map(KillReason::detail),
-        "revenue_micros": bundle.revenue_micros,
-        "cost_micros": bundle.cost_micros,
-        "spread_micros": spread_value(bundle.spread_micros()),
-        "spread_positive": bundle.spread_micros() > 0,
-        "support_hours": bundle.support_hours,
-        "baseline_support_hours": bundle.baseline_support_hours,
-        "support_limit_hours": bundle.support_limit_hours(),
-        "support_within_limit": bundle.support_within_limit(),
+        "spread_micros": spread_micros,
+        "support_multiple": support_multiple,
         "max_support_multiple": MAX_SUPPORT_MULTIPLE,
+        "bundle": {
+            "revenue_micros": bundle.revenue_micros,
+            "cost_micros": bundle.cost_micros,
+            "support_hours": bundle.support_hours,
+            "baseline_hours": bundle.baseline_hours,
+        },
     })
 }
 
-/// Render a computed spread as JSON without losing magnitude: a
-/// non-negative spread fits `u64` (it cannot exceed revenue), a negative
-/// one fits `i64` unless the cost itself exceeds it, in which case the
-/// exact integer is emitted as a string rather than clamped.
-fn spread_value(spread: i128) -> Value {
-    if spread >= 0 {
-        json!(spread as u64)
-    } else if spread >= i128::from(i64::MIN) {
-        json!(spread as i64)
-    } else {
-        json!(spread.to_string())
-    }
+/// Honest receipt for an input that supplied no bundle fields at all.
+fn no_bundle_verdict() -> Value {
+    json!({
+        "schema": SCHEMA,
+        "verdict": "kill",
+        "live": false,
+        "reason": KillReason::NoBundle.as_str(),
+        "spread_micros": Value::Null,
+        "support_multiple": Value::Null,
+        "max_support_multiple": MAX_SUPPORT_MULTIPLE,
+        "bundle": Value::Null,
+    })
 }
 
-/// CLI-shaped entry point: read one bundle object and return the verdict
-/// receipt.
+/// CLI-shaped entry point: read bundle fields from a JSON object and return
+/// the [`verdict`] receipt.
 ///
-/// Accepted shape: `{"revenue_micros": …, "cost_micros": …,
-/// "support_hours": …, "baseline_support_hours": …}`, optionally nested
-/// under `"bundle"`. Each field is required and must be an unsigned
-/// integer; a missing or malformed field is an error rather than a
-/// silently zeroed input, which could fabricate a spread.
+/// An object with none of the four fields is an honest `no_bundle` kill rather
+/// than a bundle of invented zeros. Once any field is present the others
+/// default to zero, so an incomplete bundle fails closed. A non-integer field
+/// is an error naming that field.
 pub fn run(args: &Value) -> Result<Value> {
-    let source = args.get("bundle").unwrap_or(args);
-    let bundle = Bundle {
-        revenue_micros: parse_u64(source, "revenue_micros")?,
-        cost_micros: parse_u64(source, "cost_micros")?,
-        support_hours: parse_u64(source, "support_hours")?,
-        baseline_support_hours: parse_u64(source, "baseline_support_hours")?,
-    };
-    Ok(verdict(&bundle))
+    if !args.is_object() {
+        bail!("white-label input must be a JSON object");
+    }
+    const FIELDS: [&str; 4] = [
+        "revenue_micros",
+        "cost_micros",
+        "support_hours",
+        "baseline_hours",
+    ];
+    if !FIELDS.iter().any(|key| args.get(key).is_some()) {
+        return Ok(no_bundle_verdict());
+    }
+    Ok(verdict(&Bundle {
+        revenue_micros: count_field(args, "revenue_micros")?,
+        cost_micros: count_field(args, "cost_micros")?,
+        support_hours: count_field(args, "support_hours")?,
+        baseline_hours: count_field(args, "baseline_hours")?,
+    }))
 }
 
-fn parse_u64(source: &Value, key: &str) -> Result<u64> {
-    source
-        .get(key)
-        .with_context(|| format!("missing '{key}'"))?
-        .as_u64()
-        .with_context(|| format!("'{key}' must be an unsigned integer"))
+/// An unsigned count defaulting to zero when absent or null; any other type is
+/// an error naming the field.
+fn count_field(obj: &Value, key: &str) -> Result<u64> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("`{key}` must be an unsigned integer")),
+        Some(_) => bail!("`{key}` must be an unsigned integer"),
+    }
 }
