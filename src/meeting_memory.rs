@@ -85,7 +85,7 @@ fn split_speaker_prefix(text: &str) -> Option<(String, String)> {
         && prefix
             .chars()
             .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '\'');
-    (looks_like_name && !rest.is_empty()).then(|| (prefix, rest))
+    (looks_like_name && !rest.is_empty()).then_some((prefix, rest))
 }
 
 /// Turn transcript turns into attributed `(speaker, statement)` pairs.

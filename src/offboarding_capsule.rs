@@ -66,7 +66,7 @@ fn encode_payload(reviver: &str, payload: &[u8]) -> String {
 /// Inverse of [`encode_payload`]; `None` for odd-length or non-hex input.
 fn decode_payload(reviver: &str, hex: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = hex.as_bytes().to_vec();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut payload = Vec::with_capacity(bytes.len() / 2);

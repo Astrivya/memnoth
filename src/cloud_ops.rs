@@ -149,7 +149,7 @@ pub fn cost_per_call(c: &Counter) -> Value {
     if c.calls == 0 {
         return Value::Null;
     }
-    if c.total_micros % c.calls == 0 {
+    if c.total_micros.is_multiple_of(c.calls) {
         Value::UInt(c.total_micros / c.calls)
     } else {
         Value::Float(c.total_micros as f64 / c.calls as f64)
