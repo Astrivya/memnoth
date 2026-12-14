@@ -1,4 +1,4 @@
-//! F69 — key inheritance and the dead-man switch: the timer alone never releases.
+//! Wave-6 F69 — key inheritance and the dead-man switch: the timer alone never releases.
 //!
 //! A switch names a deadline and the heirs who may receive a key after it.
 //! [`may_release`] is the whole rule and it is a conjunction: the deadline

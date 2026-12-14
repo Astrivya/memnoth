@@ -1,4 +1,4 @@
-//! F122 - integrations wave core: a connector importer framework.
+//! Wave-6 F122 - integrations wave core: a connector importer framework.
 //!
 //! A connector is caller-supplied data: a name and a `supported` flag naming
 //! whether this build can actually read that source. No connector name is

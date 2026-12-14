@@ -1,4 +1,4 @@
-//! F78 — integration directory presence.
+//! Wave-6 F78 — integration directory presence.
 //!
 //! A directory listing carries an `origin` tag naming where it came from.
 //! [`report`] counts *origin-tagged* activations against the denominator of
