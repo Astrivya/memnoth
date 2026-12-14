@@ -1,4 +1,4 @@
-//! HA-54 — startup-performance trace core: env-gated trace segments checked
+//! Wave-6 HA-54 — startup-performance trace core: env-gated trace segments checked
 //! against per-segment budgets; an over-budget segment is named.
 //!
 //! The trace this checks is the env-gated startup trace the binary already

@@ -1,4 +1,4 @@
-//! F56 — sponsored verified packs gate.
+//! Wave-6 F56 — sponsored verified packs gate.
 //!
 //! A sponsored pack lane is live only when at least one cohort is both
 //! prepaid and settled. A prepaid cohort that has not settled does not

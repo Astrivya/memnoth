@@ -1,4 +1,4 @@
-//! F153 — startup-latency budget core: budget met, or a named breach.
+//! Wave-6 F153 — startup-latency budget core: budget met, or a named breach.
 //!
 //! A startup budget is a promise about the worst start, not the average one.
 //! [`check`] therefore gates on `max`: when the slowest sample exceeds
