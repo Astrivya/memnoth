@@ -104,7 +104,7 @@ fn receipt_promotion_comes_only_from_a_verifier() {
     assert_eq!(as_num(field(&received, "abstained")), 1);
     assert_eq!(as_num(field(&received, "pending")), 1);
     assert_eq!(as_num(field(&received, "confidence_laundered")), 0);
-    assert_eq!(as_bool(field(&received, "reconciled")), true);
+    assert!(as_bool(field(&received, "reconciled")));
 
     let rows = as_arr(field(&received, "claims"));
     let score_only = &rows[0];
@@ -179,7 +179,7 @@ fn receipt_empty_claims_are_honest() {
     let received = run(&Value::Obj(vec![("claims".to_owned(), Value::Arr(vec![]))]))
         .expect("empty claims must produce a receipt");
     assert_eq!(as_str(field(&received, "schema")), SCHEMA);
-    assert_eq!(as_bool(field(&received, "empty")), true);
+    assert!(as_bool(field(&received, "empty")));
     for key in [
         "offered",
         "proven",
@@ -190,6 +190,6 @@ fn receipt_empty_claims_are_honest() {
     ] {
         assert_eq!(as_num(field(&received, key)), 0, "{key} must be zero");
     }
-    assert_eq!(as_bool(field(&received, "reconciled")), true);
+    assert!(as_bool(field(&received, "reconciled")));
     assert!(as_arr(field(&received, "claims")).is_empty());
 }

@@ -38,7 +38,7 @@ fn bearer_value_is_redacted_in_pipeline_receipt() {
         "receipt leaked the raw value: {receipt}"
     );
     assert_eq!(
-        pipeline(&[raw.clone()]),
+        pipeline(std::slice::from_ref(&raw)),
         vec!["Authorization: Bearer [REDACTED] request finished".to_string()]
     );
     assert!(!redact_line(&raw).contains(SYNTHETIC_BEARER_VALUE));
@@ -94,5 +94,5 @@ fn clean_line_is_byte_identical_in_pipeline_receipt() {
     assert_eq!(receipt["redacted_line_count"], json!(0));
     assert_eq!(receipt["changed"], json!(false));
     assert_eq!(redact_line(&raw), raw);
-    assert_eq!(pipeline(&[raw.clone()]), vec![raw]);
+    assert_eq!(pipeline(std::slice::from_ref(&raw)), vec![raw]);
 }

@@ -38,7 +38,7 @@ fn book_value(id: &str, exercised_at_ms: u64, steps: u64) -> Value {
     ])
 }
 
-fn row<'a>(receipt: &'a Value, index: usize) -> &'a Value {
+fn row(receipt: &Value, index: usize) -> &Value {
     &field(receipt, "runbooks").as_arr().expect("runbooks array")[index]
 }
 
