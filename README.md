@@ -44,7 +44,7 @@ git clone https://github.com/astrivya/memnoth && cd memnoth/CLI && cargo install
 # https://github.com/astrivya/memnoth/releases
 ```
 
-The installer verifies the release's SHA-256 digest and installs one binary under two names, `memnoth` and `mn`; it also installs `memnoth-mcp` beside it when the archive carries one. The published **0.1.1** release is **unsigned**: both one-liners still verify the checksum and install, but `mn update` refuses an unsigned release until a new signed release is published. On Windows the root `/install.ps1` serves the full installer in production (the small bootstrap in the web repo is only what a plain web build serves).
+The installer verifies the release's SHA-256 digest and installs one binary under two names, `memnoth` and `mn`; it also installs `memnoth-mcp` beside it when the archive carries one. The published **0.2.8** release is **unsigned**: both one-liners still verify the checksum and install, but `mn update` refuses an unsigned release until a new signed release is published. On Windows the root `/install.ps1` serves the full installer in production (the small bootstrap in the web repo is only what a plain web build serves).
 
 Add the MCP server to your editor without installing anything:
 

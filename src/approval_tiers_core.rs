@@ -36,7 +36,7 @@ const SURFACES: [&str; 4] = ["cli", "tui", "mcp", "cloud"];
 
 /// True when `value` is one of the declared vocabulary words.
 fn known(vocabulary: &[&str], value: &str) -> bool {
-    vocabulary.iter().any(|word| *word == value)
+    vocabulary.contains(&value)
 }
 
 /// Build the `mn-governed-tiers/1` receipt for one call.
