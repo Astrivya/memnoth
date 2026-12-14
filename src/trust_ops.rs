@@ -234,7 +234,9 @@ fn parse_controls(args: &Value) -> Result<Vec<Control>> {
     match list {
         None => Ok(expected_controls()),
         Some(Value::Array(items)) => items.iter().map(Control::from_value).collect(),
-        Some(_) => unreachable!("array shape checked above"),
+        Some(_) => Err(anyhow!(
+            "invalid_state_invariant: controls list was not an array"
+        )),
     }
 }
 

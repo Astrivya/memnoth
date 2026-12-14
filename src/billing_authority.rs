@@ -142,7 +142,7 @@ pub fn run(args: &Value) -> Result<Value> {
                 reasons.push("billing_excluded_from_create");
             }
         }
-        _ => unreachable!("action was validated while parsing"),
+        _ => bail!("invalid_state_invariant: action was not a declared action"),
     }
 
     let allowed = reasons.is_empty();
