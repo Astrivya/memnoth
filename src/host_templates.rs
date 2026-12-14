@@ -28,6 +28,7 @@ pub const KINDS: [&str; 7] = [
 
 /// Name of the environment variable a written config should reference for
 /// its credential. Only the name is ever emitted.
+#[allow(dead_code)]
 pub const TOKEN_ENV_VAR: &str = "MEMNOTH_MCP_TOKEN";
 
 /// The environment reference written in place of a credential value.

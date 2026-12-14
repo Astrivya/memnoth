@@ -68,10 +68,10 @@ fn unknown_tools_fail_closed_never_read() {
 /// the destructive row it was handed instead of reporting zero.
 #[test]
 fn destructive_tools_are_unreachable_without_elevation() {
-    assert_eq!(reachable(DESTRUCTIVE, false), false);
-    assert_eq!(reachable(DESTRUCTIVE, true), true);
-    assert_eq!(reachable(READ, false), true);
-    assert_eq!(reachable(WRITE, false), true);
+    assert!(!reachable(DESTRUCTIVE, false));
+    assert!(reachable(DESTRUCTIVE, true));
+    assert!(reachable(READ, false));
+    assert!(reachable(WRITE, false));
 
     let receipt = run(&json!({ "tool": "delete_file" })).expect("destructive tool must run");
     assert_eq!(receipt["classification"], json!(DESTRUCTIVE));

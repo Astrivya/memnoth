@@ -50,6 +50,9 @@ fn as_arr(value: &Value) -> &[Value] {
     }
 }
 
+// Test fixture mirrors the production Proposal shape field-for-field;
+// bundling would obscure which input each case exercises.
+#[allow(clippy::too_many_arguments)]
 fn proposal(
     id: &str,
     class: &str,
@@ -127,15 +130,15 @@ fn receipt_promotion_and_rollback_are_recorded() {
     assert_eq!(as_num(field(&received, "held")), 1);
     assert_eq!(as_num(field(&received, "precision_num")), 1);
     assert_eq!(as_num(field(&received, "precision_den")), 2);
-    assert_eq!(as_bool(field(&received, "reconciled")), true);
-    assert_eq!(as_bool(field(&received, "rollback_drill_clean")), true);
+    assert!(as_bool(field(&received, "reconciled")));
+    assert!(as_bool(field(&received, "rollback_drill_clean")));
 
     let rows = as_arr(field(&received, "proposals"));
     assert_eq!(as_str(field(&rows[0], "state")), "promoted");
     assert_eq!(as_str(field(&rows[1], "state")), "held");
     let events = as_arr(field(&received, "rollback_events"));
     assert_eq!(as_str(field(&events[0], "to_digest")), "d1");
-    assert_eq!(as_bool(field(&events[0], "bad_version_kept")), true);
+    assert!(as_bool(field(&events[0], "bad_version_kept")));
 }
 
 /// Named refusal: a proposer promoting its own patch, an untried patch, an
@@ -222,7 +225,7 @@ fn receipt_unsafe_promotions_are_refused() {
 fn receipt_empty_inputs_are_honest() {
     let received = receipt(vec![], vec![]);
     assert_eq!(as_str(field(&received, "schema")), SCHEMA);
-    assert_eq!(as_bool(field(&received, "empty")), true);
+    assert!(as_bool(field(&received, "empty")));
     for key in ["proposed", "promoted", "refused", "held"] {
         assert_eq!(as_num(field(&received, key)), 0, "{key} must be zero");
     }
@@ -232,5 +235,5 @@ fn receipt_empty_inputs_are_honest() {
         field(&received, "rollback_drill_clean"),
         Value::Null
     ));
-    assert_eq!(as_bool(field(&received, "reconciled")), true);
+    assert!(as_bool(field(&received, "reconciled")));
 }
