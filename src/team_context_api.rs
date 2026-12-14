@@ -1,4 +1,4 @@
-//! F144 — team context API: an external tool consumes team context under
+//! Wave-6 F144 — team context API: an external tool consumes team context under
 //! policy, and the eval suite that guards the answers is reported honestly.
 //!
 //! The gate is a [`Policy`]: a plain list of scopes an external caller may

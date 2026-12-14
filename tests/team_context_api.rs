@@ -1,4 +1,4 @@
-//! F144 — receipt tests for the team context API.
+//! Wave-6 F144 — receipt tests for the team context API.
 //!
 //! The module is included by path so this suite compiles and runs before the
 //! CLI wiring lands (another agent owns `lib.rs`). Once the module is
