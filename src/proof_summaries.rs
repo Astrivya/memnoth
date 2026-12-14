@@ -1,4 +1,4 @@
-//! F86 — proof-carrying summaries.
+//! Wave-6 F86 — proof-carrying summaries.
 //!
 //! A summary line is only useful if a reader can follow it back to the
 //! evidence it came from. Every line this module emits therefore carries a

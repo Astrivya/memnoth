@@ -1,4 +1,4 @@
-//! MC-24 prompts/resources profile gating: no instruction-bearing surface
+//! Wave-6 MC-24 prompts/resources profile gating: no instruction-bearing surface
 //! is exposed unless its profile matches the requested profile.
 //!
 //! Prompts, resources and resource templates carry instructions, so they

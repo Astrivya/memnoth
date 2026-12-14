@@ -1,4 +1,4 @@
-//! F79 — community proof tours (unaided reruns).
+//! Wave-6 F79 — community proof tours (unaided reruns).
 //!
 //! A proof tour is a short, recorded walkthrough a community member publishes
 //! so others can reproduce a result. A step is a *rerun* when its label leads
