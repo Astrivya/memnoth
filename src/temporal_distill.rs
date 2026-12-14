@@ -1,4 +1,4 @@
-//! F09 — temporal distillation: a canonical statement for `believed(V, K)`.
+//! Wave-6 F09 — temporal distillation: a canonical statement for `believed(V, K)`.
 //!
 //! A distilling vault grows compact, immutable statements of what it believed
 //! at two independent instants: `valid_ms`, when the claim held in the world,

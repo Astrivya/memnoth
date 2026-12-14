@@ -1,4 +1,4 @@
-//! F77 template gallery: named bodies with `{{name}}` placeholders.
+//! Wave-6 F77 template gallery: named bodies with `{{name}}` placeholders.
 //!
 //! A [`Template`] is a reusable text body. [`instantiate`] fills each
 //! placeholder from a caller-supplied variable list in a single pass over the

@@ -1,4 +1,4 @@
-//! HA-42 telemetry privacy: default-off collection, an org/MDM/env
+//! Wave-6 HA-42 telemetry privacy: default-off collection, an org/MDM/env
 //! kill-switch that outranks consent, absolute-path redaction, and an honest
 //! egress inventory.
 //!
