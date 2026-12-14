@@ -61,18 +61,32 @@ fn parse_lane(name: &str) -> Option<Lane> {
     }
 }
 
-/// One routing receipt, in the single shape every branch emits.
-fn receipt(
-    requested_lane: &str,
-    lane: &str,
-    decision: &str,
+/// One routing decision handed to [`receipt`].
+struct Receipt<'a> {
+    requested_lane: &'a str,
+    lane: &'a str,
+    decision: &'a str,
     admitted: bool,
     forced_local: bool,
     toll_refused_in_writing: bool,
     micros: u64,
-    charge: &str,
+    charge: &'a str,
     reason: String,
-) -> Value {
+}
+
+/// One routing receipt, in the single shape every branch emits.
+fn receipt(r: Receipt<'_>) -> Value {
+    let Receipt {
+        requested_lane,
+        lane,
+        decision,
+        admitted,
+        forced_local,
+        toll_refused_in_writing,
+        micros,
+        charge,
+        reason,
+    } = r;
     json!({
         "schema": SCHEMA,
         "requested_lane": requested_lane,
@@ -104,54 +118,54 @@ fn receipt(
 /// is total: every input yields a receipt naming what was decided.
 pub fn decide(lane: &str, toll_refused_in_writing: bool) -> Value {
     let Some(requested) = parse_lane(lane) else {
-        return receipt(
+        return receipt(Receipt {
+            requested_lane: lane,
             lane,
-            lane,
-            "refused",
-            false,
-            false,
+            decision: "refused",
+            admitted: false,
+            forced_local: false,
             toll_refused_in_writing,
-            LOCAL_MICROS,
-            "0 micros: refused, no call admitted",
-            format!("unknown lane '{lane}': expected 'local' or 'hosted'"),
-        );
+            micros: LOCAL_MICROS,
+            charge: "0 micros: refused, no call admitted",
+            reason: format!("unknown lane '{lane}': expected 'local' or 'hosted'"),
+        });
     };
     if toll_refused_in_writing {
-        return receipt(
-            requested.as_str(),
-            Lane::Local.as_str(),
-            "local",
-            true,
-            requested == Lane::Hosted,
-            true,
-            LOCAL_MICROS,
-            "0 micros: toll-free local lane",
-            "toll refused in writing: routed to the local lane at zero toll".to_string(),
-        );
+        return receipt(Receipt {
+            requested_lane: requested.as_str(),
+            lane: Lane::Local.as_str(),
+            decision: "local",
+            admitted: true,
+            forced_local: requested == Lane::Hosted,
+            toll_refused_in_writing: true,
+            micros: LOCAL_MICROS,
+            charge: "0 micros: toll-free local lane",
+            reason: "toll refused in writing: routed to the local lane at zero toll".to_string(),
+        });
     }
     match requested {
-        Lane::Local => receipt(
-            requested.as_str(),
-            Lane::Local.as_str(),
-            "local",
-            true,
-            false,
-            false,
-            LOCAL_MICROS,
-            "0 micros: toll-free local lane",
-            "local lane admitted at zero toll".to_string(),
-        ),
-        Lane::Hosted => receipt(
-            requested.as_str(),
-            Lane::Hosted.as_str(),
-            "hosted",
-            true,
-            false,
-            false,
-            HOSTED_MICROS,
-            "200 micros per hosted call",
-            "hosted lane admitted at the named charge of 200 micros per call".to_string(),
-        ),
+        Lane::Local => receipt(Receipt {
+            requested_lane: requested.as_str(),
+            lane: Lane::Local.as_str(),
+            decision: "local",
+            admitted: true,
+            forced_local: false,
+            toll_refused_in_writing: false,
+            micros: LOCAL_MICROS,
+            charge: "0 micros: toll-free local lane",
+            reason: "local lane admitted at zero toll".to_string(),
+        }),
+        Lane::Hosted => receipt(Receipt {
+            requested_lane: requested.as_str(),
+            lane: Lane::Hosted.as_str(),
+            decision: "hosted",
+            admitted: true,
+            forced_local: false,
+            toll_refused_in_writing: false,
+            micros: HOSTED_MICROS,
+            charge: "200 micros per hosted call",
+            reason: "hosted lane admitted at the named charge of 200 micros per call".to_string(),
+        }),
     }
 }
 

@@ -39,18 +39,31 @@ const RISK_CLASSES: &[&str] = &[
     "requires-change",
 ];
 
-/// Decide one proposal. A refusal reason is returned as data; malformed
-/// fields are rejected earlier, when the row is parsed.
-fn decide(
+/// One proposal handed to [`decide`].
+struct Proposal<'a> {
     attempted: bool,
-    shadow: &str,
+    shadow: &'a str,
     replay_nonempty: bool,
     counterevidence_open: bool,
-    proposer: &str,
-    promoter: Option<&str>,
-    risk_class: &str,
+    proposer: &'a str,
+    promoter: Option<&'a str>,
+    risk_class: &'a str,
     elevated_approval: bool,
-) -> (&'static str, Option<&'static str>) {
+}
+
+/// Decide one proposal. A refusal reason is returned as data; malformed
+/// fields are rejected earlier, when the row is parsed.
+fn decide(proposal: Proposal<'_>) -> (&'static str, Option<&'static str>) {
+    let Proposal {
+        attempted,
+        shadow,
+        replay_nonempty,
+        counterevidence_open,
+        proposer,
+        promoter,
+        risk_class,
+        elevated_approval,
+    } = proposal;
     if !attempted {
         return ("held", None);
     }
@@ -145,16 +158,16 @@ pub fn run(args: &Value) -> Result<Value> {
             Some(value) => bool_field(Some(value), &format!("{at}.attempted"))?,
         };
 
-        let (state, reason) = decide(
+        let (state, reason) = decide(Proposal {
             attempted,
             shadow,
             replay_nonempty,
             counterevidence_open,
-            &proposer,
+            proposer: &proposer,
             promoter,
             risk_class,
             elevated_approval,
-        );
+        });
         match state {
             "promoted" => promoted += 1,
             "refused" => refused += 1,
@@ -164,7 +177,7 @@ pub fn run(args: &Value) -> Result<Value> {
             field("id", s(&id)),
             field("risk_class", s(risk_class)),
             field("state", s(state)),
-            field("reason", reason.map_or(Value::Null, |reason| s(reason))),
+            field("reason", reason.map_or(Value::Null, s)),
         ]));
     }
 

@@ -531,19 +531,31 @@ fn record_pagination(
     pagination.insert(label.to_string(), Value::Object(entry));
 }
 
-/// Common finish for every API path, including the zero-budget early stop:
-/// parse, classify, optionally apply, and emit the same receipt contract as
-/// the file door with the walk metadata added.
-fn finish_api(
-    ctx: &AppContext,
+/// The fetched API export handed to [`finish_api`]: the walk metadata plus
+/// the parsed root it must classify and receipt.
+struct ApiFinish<'a> {
     mode: Mode,
-    base: &str,
+    base: &'a str,
     namespaces: Vec<String>,
     root: Value,
     pagination: Map<String, Value>,
     reason: String,
     warnings: Vec<String>,
-) -> Result<Outcome, ErrorOutcome> {
+}
+
+/// Common finish for every API path, including the zero-budget early stop:
+/// parse, classify, optionally apply, and emit the same receipt contract as
+/// the file door with the walk metadata added.
+fn finish_api(ctx: &AppContext, finish: ApiFinish<'_>) -> Result<Outcome, ErrorOutcome> {
+    let ApiFinish {
+        mode,
+        base,
+        namespaces,
+        root,
+        pagination,
+        reason,
+        warnings,
+    } = finish;
     let parsed = parse_export(&root);
     let shapes = parsed.unrecognised_shapes.clone();
     let truncated = parsed.truncated || reason != "complete";
@@ -596,16 +608,18 @@ fn run_api(
     if started.elapsed() > Duration::from_millis(budgets.max_time_ms) {
         return finish_api(
             ctx,
-            mode,
-            base,
-            Vec::new(),
-            Value::Object(Map::new()),
-            Map::new(),
-            "time-budget".to_string(),
-            vec![
-                "time-budget: the wall-clock cap admitted no request; nothing was fetched"
-                    .to_string(),
-            ],
+            ApiFinish {
+                mode,
+                base,
+                namespaces: Vec::new(),
+                root: Value::Object(Map::new()),
+                pagination: Map::new(),
+                reason: "time-budget".to_string(),
+                warnings: vec![
+                    "time-budget: the wall-clock cap admitted no request; nothing was fetched"
+                        .to_string(),
+                ],
+            },
         );
     }
 
@@ -668,13 +682,15 @@ fn run_api(
         .collect();
     finish_api(
         ctx,
-        mode,
-        base,
-        namespaces,
-        Value::Object(root),
-        pagination,
-        reason,
-        warnings,
+        ApiFinish {
+            mode,
+            base,
+            namespaces,
+            root: Value::Object(root),
+            pagination,
+            reason,
+            warnings,
+        },
     )
 }
 
