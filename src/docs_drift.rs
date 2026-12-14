@@ -1,4 +1,4 @@
-//! F162 — documentation drift: single-source docs, mirror parity, docs vs code.
+//! Wave-6 F162 — documentation drift: single-source docs, mirror parity, docs vs code.
 //!
 //! One claim, one code reference. A [`DocClaim`] records, in `path`, what the
 //! documentation says in `claim`, anchored to the code it describes in

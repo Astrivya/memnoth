@@ -1,4 +1,4 @@
-//! MC-48 — docker import plan core: a code-generated tools manifest
+//! Wave-6 MC-48 — docker import plan core: a code-generated tools manifest
 //! becomes an import plan.
 //!
 //! The manifest is the contract a generated image is imported under: the

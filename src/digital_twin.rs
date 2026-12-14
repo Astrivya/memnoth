@@ -1,4 +1,4 @@
-//! F83 — codebase digital twin (missed-event detection).
+//! Wave-6 F83 — codebase digital twin (missed-event detection).
 //!
 //! This module answers one narrow question: given the events a codebase
 //! should have produced and the events its twin actually recorded, which
