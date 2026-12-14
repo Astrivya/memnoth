@@ -1,4 +1,4 @@
-//! Notifications resumability (MC-27): bounded cursor replay plus
+//! Wave-6 MC-27 — Notifications resumability: bounded cursor replay plus
 //! `list_changed` subscription reporting.
 //!
 //! A client that disconnects keeps a cursor: the sequence number of the

@@ -1,4 +1,4 @@
-//! Protocol version negotiation for the MC-21 tranche.
+//! Wave-6 MC-21 — Protocol version negotiation for the MC-21 tranche.
 //!
 //! A client discovers what this server speaks, then offers the versions it
 //! can speak. This module is the single, pure source of truth for that

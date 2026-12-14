@@ -1,4 +1,4 @@
-//! Revision-token concurrent-write core (MC-43).
+//! Wave-6 MC-43 — Revision-token concurrent-write core.
 //!
 //! A document's revision token is the checksum of its content when a reader
 //! opened it. [`write`] is the write gate in its smallest form: it applies
