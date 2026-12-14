@@ -1,4 +1,4 @@
-//! Focused receipt tests for the shared skills library (F142).
+//! Wave-6 F142 — focused receipt tests for the shared skills library.
 //!
 //! The module is included by path so this suite compiles and runs before the
 //! CLI wiring lands. Every test reads the manifest/receipt the caller

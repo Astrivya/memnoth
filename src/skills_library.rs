@@ -1,4 +1,4 @@
-//! F142 — shared skills/playbooks library: a pinned export snapshot with
+//! Wave-6 F142 — shared skills/playbooks library: a pinned export snapshot with
 //! provenance, and an import that refuses a tampered manifest.
 //!
 //! A library of skills is only shareable if the receiving side can tell
