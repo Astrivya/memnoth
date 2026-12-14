@@ -1,5 +1,5 @@
-//! Wave-6 F131 — contradiction-live: surfacing and human resolution (F131).
-//! Wave-6 HA-35 — contradiction-live: surfacing and human resolution.
+//! Wave-6 F131 — contradiction-live: surfacing and human resolution (F131). | Wave-6 HA-35 — contradiction-live: surfacing and human resolution.
+//!
 //!
 //! Two claims can disagree about the same thing. This module names such a
 //! pair instead of deciding it: [`surface`] returns both sides verbatim, and
