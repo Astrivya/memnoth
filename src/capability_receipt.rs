@@ -1,4 +1,4 @@
-//! Hosted capability receipt (MC-50).
+//! Wave-6 MC-50 — Hosted capability receipt.
 //!
 //! A receipt proves two things about one hosted call: the token that carried
 //! it presented at least one scope, and the amount charged for the call is

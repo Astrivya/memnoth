@@ -1,4 +1,4 @@
-//! Calls-left for a ledger balance (HA-30).
+//! Wave-6 HA-30 — Calls-left for a ledger balance.
 //!
 //! The number a caller may show a user is derived, never stored and never
 //! guessed: calls left is the ledger balance divided by the per-call charge

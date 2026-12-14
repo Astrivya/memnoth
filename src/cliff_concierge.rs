@@ -1,4 +1,4 @@
-//! Cliff concierge (F73): waves must complete before their cliff deadlines.
+//! Wave-6 F73 — Cliff concierge: waves must complete before their cliff deadlines.
 //!
 //! An importer runs as a sequence of waves, and each wave carries the cliff
 //! deadline it has to land by. This module is the single, pure source of
