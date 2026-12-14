@@ -1,4 +1,4 @@
-//! F27 deprecation radar — a local, read-only radar over a tool inventory.
+//! Wave-6 F27 deprecation radar — a local, read-only radar over a tool inventory.
 //!
 //! Each inventory row is `(tool name, days until its scheduled sunset)`. A tool
 //! is *nearing deprecation* when that countdown is inside [`NEAR_WINDOW_DAYS`].

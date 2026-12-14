@@ -1,4 +1,4 @@
-//! F139 — provenance chains for subagent delegation.
+//! Wave-6 F139 — provenance chains for subagent delegation.
 //!
 //! This is a pure core. It answers one narrow question: given the parent→child
 //! edges minted when one agent delegates to another, what is the walkable chain

@@ -1,4 +1,4 @@
-//! F62 — verifiable deletion certificates, checkable offline.
+//! Wave-6 F62 — verifiable deletion certificates, checkable offline.
 //!
 //! A deletion claim is only worth as much as the proof that travels with it.
 //! This module signs a small, self-contained statement: the subject whose data
