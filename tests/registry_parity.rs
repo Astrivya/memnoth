@@ -33,30 +33,49 @@ fn registry_verbs() -> Vec<String> {
 
 #[test]
 fn every_verb_the_binary_parses_has_a_registry_row() {
-    let parsed = cli_verbs();
-    let registered = registry_verbs();
-    let missing: Vec<&String> = parsed
-        .iter()
-        .filter(|verb| !registered.contains(verb))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "these verbs parse but have no CommandSpec: {missing:?}"
-    );
+    // `build_clap()` and dropping the resulting command tree recurse deeper
+    // than the default test-thread stack allows. Run the body on a large-stack
+    // thread; `join().expect` still propagates any panic to fail the test.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let parsed = cli_verbs();
+            let registered = registry_verbs();
+            let missing: Vec<&String> = parsed
+                .iter()
+                .filter(|verb| !registered.contains(verb))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "these verbs parse but have no CommandSpec: {missing:?}"
+            );
+        })
+        .expect("failed to spawn large-stack test thread")
+        .join()
+        .expect("test thread panicked");
 }
 
 #[test]
 fn every_registry_row_names_a_verb_the_binary_parses() {
-    let parsed = cli_verbs();
-    let projected = registry_verbs();
-    let stray: Vec<&String> = projected
-        .iter()
-        .filter(|verb| !parsed.contains(verb))
-        .collect();
-    assert!(
-        stray.is_empty(),
-        "these registry rows name no verb in src/cli.rs: {stray:?}"
-    );
+    // See the note above: `build_clap()` needs a larger stack than the test
+    // harness gives by default, and `join().expect` preserves panic behavior.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let parsed = cli_verbs();
+            let projected = registry_verbs();
+            let stray: Vec<&String> = projected
+                .iter()
+                .filter(|verb| !parsed.contains(verb))
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "these registry rows name no verb in src/cli.rs: {stray:?}"
+            );
+        })
+        .expect("failed to spawn large-stack test thread")
+        .join()
+        .expect("test thread panicked");
 }
 
 /// Every destructive verb carries `--dry-run` and `--yes` and refuses to
