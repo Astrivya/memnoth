@@ -10,7 +10,7 @@
 #[path = "../src/labor_marketplace.rs"]
 mod labor_marketplace;
 
-use labor_marketplace::{run, settle, Listing, SCHEMA};
+use labor_marketplace::{Listing, SCHEMA, run, settle};
 use serde_json::json;
 
 /// Amount held in escrow by the test listings: a fixture, not a market rate.
