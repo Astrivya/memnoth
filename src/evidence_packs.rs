@@ -1,4 +1,4 @@
-//! F58 — enterprise evidence packs pilot gate.
+//! Wave-6 F58 — enterprise evidence packs pilot gate.
 //!
 //! The gate is deliberately narrow: the bundle stays live only when at
 //! least [`REQUIRED_PACK_CLOSES`] pilots closed *using* a pack. A pilot

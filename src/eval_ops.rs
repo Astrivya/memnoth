@@ -1,4 +1,4 @@
-//! F157 — eval harness operations: frozen universes, judge grids, bundle ops.
+//! Wave-6 F157 — eval harness operations: frozen universes, judge grids, bundle ops.
 //!
 //! An eval run is only worth citing when a rerun lands on exactly the bundle
 //! that was published. [`Bundle`] carries that identity: a frozen universe of

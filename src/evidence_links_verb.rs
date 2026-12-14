@@ -1,4 +1,4 @@
-//! F29 — tool provenance chain, wired to `mn evidence <subject>`.
+//! Wave-6 F29 — tool provenance chain, wired to `mn evidence <subject>`.
 //!
 //! [`crate::evidence_links`] is an unwired pure core: it records typed
 //! `evidence_for` links and a review queue, but no CLI path ever reaches it.
