@@ -1,4 +1,4 @@
-//! F89 — memory compiler receipt: pilots retarget/verify, else collapse to diet.
+//! Wave-6 F89 — memory compiler receipt: pilots retarget/verify, else collapse to diet.
 //!
 //! The compiler core takes measured counts, not text: `tokens` is the count a
 //! caller measured for the named `model`, and `budget` is the ceiling that

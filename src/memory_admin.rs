@@ -1,4 +1,4 @@
-//! F104 — memory admin: fact scope promotion, subscriptions, quality score.
+//! Wave-6 F104 — memory admin: fact scope promotion, subscriptions, quality score.
 //!
 //! A [`Fact`] carries a lifecycle `scope` and a `subscribers` count. The scope
 //! ladder is `draft -> reviewed -> promoted`, and [`transition`] moves a fact

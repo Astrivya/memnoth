@@ -1,4 +1,4 @@
-//! F47 — meeting to memory: attributed statements and the decisions in them.
+//! Wave-6 F47 — meeting to memory: attributed statements and the decisions in them.
 //!
 //! A meeting transcript becomes vault-ready memory only when two things stay
 //! attached to every line: *who* said it, and whether it was a decision or
