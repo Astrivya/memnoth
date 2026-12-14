@@ -8,8 +8,8 @@
 #[path = "../src/identity_denial.rs"]
 mod identity_denial;
 
-use identity_denial::{run, EMPTY_NOTE, SCHEMA};
-use serde_json::{json, Value};
+use identity_denial::{EMPTY_NOTE, SCHEMA, run};
+use serde_json::{Value, json};
 
 fn principal(role: &str, state: &str, grant: bool, claimed: &[&str]) -> Value {
     json!({
