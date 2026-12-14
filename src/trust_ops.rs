@@ -1,4 +1,4 @@
-//! Trust operations pack: SOC 2 readiness, penetration-test cadence, DPA
+//! Wave-6 F128 — Trust operations pack: SOC 2 readiness, penetration-test cadence, DPA
 //! schedule, vulnerability disclosure, and incident runbooks.
 //!
 //! This module does not certify anything and it does not audit the evidence

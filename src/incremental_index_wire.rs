@@ -1,4 +1,4 @@
-//! Wire adapter for [`crate::incremental_index`].
+//! Wave-6 F106 — Wire adapter for [`crate::incremental_index`].
 //!
 //! The core is pure: it decides what a scan changed, but it opens no file and
 //! keeps no state between passes. This module gives it a workspace — a
