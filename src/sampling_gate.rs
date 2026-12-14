@@ -1,4 +1,4 @@
-//! MC-25 sampling-elicitation-roots deny-unless-grant core.
+//! Wave-6 MC-25 sampling-elicitation-roots deny-unless-grant core.
 //!
 //! Sampling, roots and elicitation requests ask the host to do work on the
 //! caller's behalf, so they are refused explicitly unless both conditions

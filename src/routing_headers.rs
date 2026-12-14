@@ -1,4 +1,4 @@
-//! MC-22 — transports-deep routing-header decode core.
+//! Wave-6 MC-22 — transports-deep routing-header decode core.
 //!
 //! The decode core only: it reads the `Mcp-Method` and `Mcp-Name` routing
 //! headers an intermediary routes on, requires both, and checks the method

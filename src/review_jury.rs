@@ -1,4 +1,4 @@
-//! F37 — code-review jury: a counted verdict with the dissent kept.
+//! Wave-6 F37 — code-review jury: a counted verdict with the dissent kept.
 //!
 //! A juror is `(name, approve, rationale)`: who voted, which way, and why.
 //! [`vote`] counts the two sides and returns one receipt carrying the tally,
