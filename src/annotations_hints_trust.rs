@@ -172,7 +172,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 fn fnv1a(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= *byte as u64;
-        *hash = hash.wrapping_mul(0x1000_0001_b3);
+        *hash = hash.wrapping_mul(0x0010_0000_01b3);
     }
 }
 
@@ -252,7 +252,7 @@ fn tool_receipt(name: &str, hints: Vec<(String, bool)>, corrections: Vec<Value>)
     let destructive = hints
         .iter()
         .find(|(key, _)| key == "destructiveHint")
-        .map_or(false, |(_, value)| *value);
+        .is_some_and(|(_, value)| *value);
     let exclusion = if destructive {
         Value::Str(DESTRUCTIVE_EXCLUSION.to_owned())
     } else {

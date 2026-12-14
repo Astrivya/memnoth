@@ -142,7 +142,7 @@ fn redact_url_hosts(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find("://") {
-        let bytes = rest[..pos].as_bytes();
+        let bytes = &rest.as_bytes()[..pos];
         let mut scheme_start = pos;
         while scheme_start > 0
             && (bytes[scheme_start - 1].is_ascii_alphanumeric()
@@ -308,7 +308,7 @@ fn path_replacement(path: &[char]) -> String {
     let basename = token
         .split(['\\', '/'])
         .filter(|segment| !segment.is_empty())
-        .last()
+        .next_back()
         .filter(|segment| *segment != "." && *segment != ".." && !segment.ends_with(':'));
     match basename {
         Some(name) if name != "~" => format!("{WORKSPACE_PLACEHOLDER}/{name}"),
