@@ -12,7 +12,7 @@
 #[path = "../src/scip_separation.rs"]
 mod scip_separation;
 
-use scip_separation::{run, SCHEMA};
+use scip_separation::{SCHEMA, run};
 use serde_json::json;
 
 #[test]
