@@ -1,4 +1,4 @@
-//! F15 — breaking-change oracle.
+//! Wave-6 F15 — breaking-change oracle.
 //!
 //! Compare two declarations of a public surface and say whether the change is
 //! breaking: a *capability* (a named line) that disappears, or a declared

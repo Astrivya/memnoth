@@ -1,4 +1,4 @@
-//! F40 — speculative branch tournaments: rank competing branches by quality
+//! Wave-6 F40 — speculative branch tournaments: rank competing branches by quality
 //! per token.
 //!
 //! Several branches attempt the same goal. Each scorecard carries a branch

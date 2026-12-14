@@ -1,4 +1,4 @@
-//! F23 — capability auctions.
+//! Wave-6 F23 — capability auctions.
 //!
 //! A capability auction is a pure, local decision: a set of bidders each name a
 //! bidder name and a bid amount, and exactly one of them wins the capability.
