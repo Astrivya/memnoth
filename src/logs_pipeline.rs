@@ -536,12 +536,16 @@ fn path_qualifies(path: &[char]) -> bool {
 
 /// The workspace-relative id for one absolute path: placeholder plus the
 /// final component only, or the bare placeholder for a bare root.
+// The last non-empty segment is taken from a DoubleEndedIterator so the
+// result is identical for inputs with repeated or trailing separators;
+// clippy's `filter_next` and `double_ended_iterator_last` lints conflict here.
+#[allow(clippy::filter_next)]
 fn path_replacement(path: &[char]) -> String {
     let token: String = path.iter().collect();
     let basename = token
         .split(['\\', '/'])
         .filter(|segment| !segment.is_empty())
-        .last()
+        .next_back()
         .filter(|segment| *segment != "." && *segment != ".." && !segment.ends_with(':'));
     match basename {
         Some(name) if name != "~" => format!("{WORKSPACE_PLACEHOLDER}/{name}"),
