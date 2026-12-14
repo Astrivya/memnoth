@@ -137,7 +137,7 @@ fn unbacked_claim_is_refused() {
 
     // summarise itself drops nothing: the unbacked claim is reported,
     // flagged, and does not drill anywhere.
-    let summary = summarise(&[no_span.clone()]);
+    let summary = summarise(std::slice::from_ref(&no_span));
     assert_eq!(f(&summary, "unbacked_count").as_u64(), Some(1));
     let lines = f(&summary, "lines").as_array().expect("summary lines");
     assert_eq!(f(&lines[0], "backed").as_bool(), Some(false));
