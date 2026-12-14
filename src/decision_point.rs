@@ -1,4 +1,4 @@
-//! HA-17 — the single decision point for a tool-calling loop: one pure
+//! Wave-6 HA-17 — the single decision point for a tool-calling loop: one pure
 //! [`decide`] core that maps a consent tier and an autonomy level to
 //! `deny`, `allow` or `ask`.
 //!

@@ -1,4 +1,4 @@
-//! F43 — decision lineage timeline: decisions ordered by when they were
+//! Wave-6 F43 — decision lineage timeline: decisions ordered by when they were
 //! made, with outcome closure counted and reopening recorded.
 //!
 //! A decision is *closed* when it carries a recorded outcome and has not

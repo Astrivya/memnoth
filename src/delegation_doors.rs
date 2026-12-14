@@ -1,4 +1,4 @@
-//! HA-19 — one delegator behind every delegation door.
+//! Wave-6 HA-19 — one delegator behind every delegation door.
 //!
 //! A model-side delegate call, the TUI `/delegate` command and a headless
 //! caller are three doors into the same act: handing work to a subagent
