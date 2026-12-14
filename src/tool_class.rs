@@ -1,4 +1,4 @@
-//! HA-41 tool-class core: one table decides whether a tool reads, writes, or
+//! Wave-6 HA-41 tool-class core: one table decides whether a tool reads, writes, or
 //! destructively removes, and a destructive tool is unreachable without
 //! elevation.
 //!

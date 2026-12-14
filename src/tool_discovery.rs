@@ -1,4 +1,4 @@
-//! F110 — tool discovery: load schemas on demand, defer the rest, and
+//! Wave-6 F110 — tool discovery: load schemas on demand, defer the rest, and
 //! measure the bytes not sent.
 //!
 //! Eagerly loading every tool schema taxes every turn with bytes for tools

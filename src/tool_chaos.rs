@@ -1,4 +1,4 @@
-//! F26 — tool chaos testing: inject a named fault into a tool call and check
+//! Wave-6 F26 — tool chaos testing: inject a named fault into a tool call and check
 //! that the governance invariants still hold, naming any breach instead of
 //! letting a chaos run pass silently.
 //!
