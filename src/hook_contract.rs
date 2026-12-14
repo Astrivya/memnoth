@@ -1,4 +1,4 @@
-//! F114 — hardened hooks contract (`mn-hook/1`).
+//! Wave-6 F114 — hardened hooks contract (`mn-hook/1`).
 //!
 //! A hook is trusted only when every part of this contract holds:
 //!

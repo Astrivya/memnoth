@@ -1,4 +1,4 @@
-//! MC-54 — per-host e2e harness core: fixture host configs checked against
+//! Wave-6 MC-54 — per-host e2e harness core: fixture host configs checked against
 //! per-host assertion sets.
 //!
 //! A [`Fixture`] is one host config as data: the host name and the three

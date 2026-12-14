@@ -1,4 +1,4 @@
-//! HA-23 — hooks-extensibility matcher core.
+//! Wave-6 HA-23 — hooks-extensibility matcher core.
 //!
 //! One matcher, timeout and payload dialect for every hook surface: this
 //! module owns only the matcher and the verdict. Timeout enforcement stays
