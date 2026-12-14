@@ -63,7 +63,7 @@ fn data_fixture_assertions(data: &Value) {
             "a value reached the names: {line}"
         );
     }
-    let sorted: Vec<&str> = lines.iter().copied().collect();
+    let sorted: Vec<&str> = lines.to_vec();
     let mut expected = sorted.clone();
     expected.sort_unstable();
     expected.dedup();

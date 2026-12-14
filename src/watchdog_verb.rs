@@ -26,10 +26,9 @@ use serde_json::{Value, json};
 // core file through the path include.
 #[allow(dead_code)]
 #[rustfmt::skip]
-#[path = "watchdog.rs"]
-mod watchdog;
+use crate::watchdog as watchdog_mod;
 
-pub use watchdog::{
+pub use watchdog_mod::{
     ConfidenceRank, EvidenceRef, FutilityPolicy, FutilitySuggestion, ProposalKind, ProposalSpec,
     ProposalState, Signal, TickPolicy, WatchProposal, futility_suggestion, tick,
 };

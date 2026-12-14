@@ -113,7 +113,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Absolute difference without overflow, computed in `u128`.
 fn abs_diff(a: u128, b: u128) -> u128 {
-    if a >= b { a - b } else { b - a }
+    a.abs_diff(b)
 }
 
 /// Saturate a `u128` accumulator into the `u64` the receipt can carry.
@@ -168,14 +168,8 @@ pub fn backtest(observed: &[(u64, u64)], baseline: u64) -> Value {
 
     let denominator_u64 = to_u64(denominator);
     let skipped = u64::from(!observed.is_empty());
-    let (model_error, baseline_error) = if denominator == 0 {
-        (0, 0)
-    } else {
-        (
-            to_u64(model_total / denominator),
-            to_u64(baseline_total / denominator),
-        )
-    };
+    let model_error = to_u64(model_total.checked_div(denominator).unwrap_or(0));
+    let baseline_error = to_u64(baseline_total.checked_div(denominator).unwrap_or(0));
     let beats_baseline = denominator > 0 && model_total < baseline_total;
     let status = if denominator > 0 {
         "compared"
