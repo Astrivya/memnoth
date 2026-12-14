@@ -1,4 +1,4 @@
-//! HA-20 — fleet worktree spawn honesty.
+//! Wave-6 HA-20 — fleet worktree spawn honesty.
 //!
 //! A worker may be claimed only when its worktree was really created. The
 //! caller reports that fact as [`SpawnReq::create_ok`]: `true` means the

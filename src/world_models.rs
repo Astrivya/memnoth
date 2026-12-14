@@ -1,4 +1,4 @@
-//! F39 — per-repo world models (rolling-origin backtest core).
+//! Wave-6 F39 — per-repo world models (rolling-origin backtest core).
 //!
 //! This module answers one narrow question: does a rolling-origin predictor
 //! beat a fixed base rate on an observed history, and how many origins were

@@ -1,4 +1,4 @@
-//! F61 — zero-knowledge team memory: per-lane claim matrix, gate checker core.
+//! Wave-6 F61 — zero-knowledge team memory: per-lane claim matrix, gate checker core.
 //!
 //! This module is the checker core only. It does not implement
 //! zero-knowledge cryptography: it encrypts nothing, proves nothing to a
