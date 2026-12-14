@@ -1,4 +1,4 @@
-//! F143 — team context search over a cross-repo index, with per-repo receipts.
+//! Wave-6 F143 — team context search over a cross-repo index, with per-repo receipts.
 //!
 //! The index is the team knowledge graph in its simplest portable form: one row
 //! per `(source, content)` pair, where `source` names a repository (or a cited

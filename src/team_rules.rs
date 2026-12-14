@@ -1,4 +1,4 @@
-//! F141 — the team rules gate.
+//! Wave-6 F141 — the team rules gate.
 //!
 //! One effect vocabulary and one combination rule for every local source that
 //! can say something about an action: rules, skills, memory and projects. A

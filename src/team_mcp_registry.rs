@@ -1,4 +1,4 @@
-//! F137 — team MCP registry: an approved catalog per team, where installing a
+//! Wave-6 F137 — team MCP registry: an approved catalog per team, where installing a
 //! server is not the same as being allowed to call it.
 //!
 //! The team's approved catalog is the only source of call permission. A
