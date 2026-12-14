@@ -13,8 +13,8 @@
 #[path = "../src/memory_dividends.rs"]
 mod memory_dividends;
 
-use memory_dividends::{report, run, run_json, Dividend, GAMING_TRIPWIRE, NO_RECEIPTS, SCHEMA};
-use serde_json::{json, Value};
+use memory_dividends::{Dividend, GAMING_TRIPWIRE, NO_RECEIPTS, SCHEMA, report, run, run_json};
+use serde_json::{Value, json};
 
 fn dividend(contributor: &str, receipts: u64, behaviour_changes: u64) -> Dividend {
     Dividend {

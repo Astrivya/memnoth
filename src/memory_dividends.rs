@@ -18,8 +18,8 @@
 //! This module is pure: no files, no network, no clock and no model. A caller
 //! supplies the rows as JSON and reads the receipt from [`run`].
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 
 /// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-memory-dividends/1";
