@@ -8,8 +8,8 @@
 #[path = "../src/claim_gate.rs"]
 mod claim_gate;
 
-use claim_gate::{run, EMPTY_NOTE, SCHEMA, UNGATED};
-use serde_json::{json, Value};
+use claim_gate::{EMPTY_NOTE, SCHEMA, UNGATED, run};
+use serde_json::{Value, json};
 
 /// Conforming evidence: every lane carries the caller's gate flag.
 #[test]

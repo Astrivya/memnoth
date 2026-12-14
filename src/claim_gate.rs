@@ -16,8 +16,8 @@
 //! This module owns no files, clock, network or process. It is a pure function
 //! of the JSON value passed to [`run`].
 
-use anyhow::{anyhow, bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
 
 /// Schema tag on every receipt this module emits.
 pub const SCHEMA: &str = "mn-p0-01-claim-gate/1";
