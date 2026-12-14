@@ -6015,7 +6015,7 @@ memnoth update --check
 
 - `--check` (bool) — Only check for updates, don't apply (default: false)
 - `--channel` (string) — Release channel to check/use (default: "")
-- `--version` (string) — Specific version to install (e.g. 0.2.0) (default: "")
+- `--version` (string) — Specific version to install (e.g. 0.2.8) (default: "")
 - `--no-verify` (bool) — Install without verifying the release signature (default: false)
 - `--list` (bool) — List the versions this release host advertises, without installing (default: false)
 - `--history` (bool) — Show the updates recorded on this machine, without installing (default: false)
