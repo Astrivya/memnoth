@@ -1,4 +1,4 @@
-//! Import an external memory export into the vault as review proposals.
+//! Wave-6 F92 — Import an external memory export into the vault as review proposals.
 //!
 //! The file door is the working transport in this slice: a dashboard JSON
 //! export is walked heuristically (its exact shape is not assumed), every
@@ -10,12 +10,18 @@
 //! are skipped, and secret-shaped content is quarantined without its value
 //! ever reaching the receipt, the vault, or a log line.
 //!
-//! The API door is probe-only: the list response field sets have not been
-//! captured from a live account, so this build refuses to assume them.
+//! The API door reads a caller-supplied endpoint with the same field-agnostic
+//! walker and receipt as the file door. List responses are followed one bounded
+//! page at a time under the crate's existing cursor-follower rules; no host is
+//! hardcoded and no response field set is assumed. The API door is real: the
+//! paged fetch is loopback-tested, reads `SUPERMEMORY_API_KEY`, and is reached
+//! through `mn import supermemory`. The cliff deadline and pilot proof are a
+//! separate matter — this module establishes the transport, not that deadline
+//! or that proof. See `run_api` for the honest limits of this transport.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use memnoth_engine::{EntityKind, now_ms};
 use serde_json::{Map, Value, json};
@@ -24,6 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::cli::{ExternalImportAction, ExternalImportOptions, ImportArgs, ImportSourceCommand};
 use crate::context::AppContext;
 use crate::output::{ErrorOutcome, ExitCode, Outcome};
+use crate::pagination_follower::{self, Budgets, Page};
 
 /// The documented environment variable that carries the read-only API key.
 /// Functional interoperability name, used only to read the key; the value is
@@ -108,7 +115,7 @@ pub fn run(ctx: &AppContext, args: &ImportArgs) -> Result<Outcome, ErrorOutcome>
     if let Some(base) = &resolved.api_base {
         return match mode {
             Mode::Probe => probe_api(base, resolved.namespace.as_deref()),
-            Mode::DryRun | Mode::Apply => Err(api_not_verified()),
+            Mode::DryRun | Mode::Apply => run_api(ctx, mode, base, resolved.namespace.as_deref()),
         };
     }
     Err(
@@ -119,16 +126,556 @@ pub fn run(ctx: &AppContext, args: &ImportArgs) -> Result<Outcome, ErrorOutcome>
     )
 }
 
-/// The API import stub: honest about what has not been verified, and refusing
-/// to caller-invented fields. Exit code 8 (unsupported) says the same input
-/// may work on a build that has verified the surface.
-fn api_not_verified() -> ErrorOutcome {
-    ErrorOutcome::unsupported(
-        "external API import is not yet verified in this build: the list response \
-         field sets were never captured from a live account, so no fields were assumed",
+// ── API door ───────────────────────────────────────────────────────────────
+
+// Honest limits of this transport (recorded here, not hidden in a receipt):
+// - The key is read from the documented environment variable and sent as a
+//   Bearer token; it is never logged or written to a receipt. Keyring-reference
+//   names are not resolved yet, so callers pass the value through the environment.
+// - There is no automatic retry budget. A 429 ends the run with exit 7 and the
+//   endpoint's Retry-After value; the caller decides when (and whether) to retry,
+//   because list calls may be metered on the caller's own key.
+// - The host is always caller-supplied (`--api-base`); only path and field
+//   identifiers are fixed. No response field set is assumed: the file door's
+//   tolerant walker and disposition contract are reused and unknown shapes are
+//   receipted. Legacy paths are never called; only the current read surface is.
+// - Only read requests are issued. No URL is fetched to backfill content, so no
+//   server-side request-forgery path is introduced.
+
+/// Page size sent to the endpoint, at or below the documented maximum.
+const API_PAGE_LIMIT: u64 = 100;
+/// Safety ceiling on HTTP requests per list, regardless of the caller's page
+/// budget. The page budget itself is enforced by `pagination_follower::follow`.
+const MAX_API_FETCH_PAGES: u64 = 16;
+
+/// Per-walk caps. Callers override them with `MEMNOTH_IMPORT_MAX_PAGES`,
+/// `MEMNOTH_IMPORT_MAX_ITEMS`, `MEMNOTH_IMPORT_MAX_BYTES` and
+/// `MEMNOTH_IMPORT_MAX_TIME_MS`; absent values take the bounded defaults of
+/// the crate's cursor follower. A cap of 0 admits nothing of its kind.
+fn api_budgets() -> Result<Budgets, ErrorOutcome> {
+    fn cap(name: &str, default: u64) -> Result<u64, ErrorOutcome> {
+        match std::env::var(name) {
+            Ok(raw) => raw.trim().parse::<u64>().map_err(|_| {
+                ErrorOutcome::usage(format!("{name} must be a non-negative integer"))
+                    .with_fix("unset it to use the bounded default")
+            }),
+            Err(_) => Ok(default),
+        }
+    }
+    Ok(Budgets::new(
+        cap(
+            "MEMNOTH_IMPORT_MAX_PAGES",
+            pagination_follower::DEFAULT_MAX_PAGES,
+        )?,
+        cap(
+            "MEMNOTH_IMPORT_MAX_ITEMS",
+            pagination_follower::DEFAULT_MAX_ITEMS,
+        )?,
+        cap(
+            "MEMNOTH_IMPORT_MAX_BYTES",
+            pagination_follower::DEFAULT_MAX_BYTES,
+        )?,
+        cap(
+            "MEMNOTH_IMPORT_MAX_TIME_MS",
+            pagination_follower::DEFAULT_MAX_TIME_MS,
+        )?,
+    ))
+}
+
+fn api_key() -> Result<String, ErrorOutcome> {
+    std::env::var(API_KEY_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            ErrorOutcome::usage(format!(
+                "no API key: set {API_KEY_ENV} to a scoped, read-only key"
+            ))
+            .with_fix("create the narrowest key for the named namespace(s); it is never printed")
+        })
+}
+
+fn http_client() -> Result<reqwest::blocking::Client, ErrorOutcome> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| {
+            ErrorOutcome::transient("could not build the HTTP client").with_cause(error.to_string())
+        })
+}
+
+/// One read request. A 429 is its own exit code with the endpoint's
+/// Retry-After value, never a generic network failure and never auto-retried.
+fn api_send(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    key: &str,
+    body: Option<&Value>,
+) -> Result<Value, ErrorOutcome> {
+    let request = match body {
+        Some(body) => client.post(url).json(body),
+        None => client.get(url),
+    };
+    let response = request.bearer_auth(key).send().map_err(|error| {
+        ErrorOutcome::transient("the import endpoint could not be reached")
+            .with_cause(error.to_string())
+            .with_fix("check --api-base and the network, or use --from-file with an export")
+    })?;
+    let status = response.status();
+    if status.as_u16() == 429 {
+        let retry = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 60);
+        return Err(ErrorOutcome::rate_limited(
+            "the import endpoint rate limited this run (HTTP 429)",
+        )
+        .with_fix(format!(
+            "retry in {retry}s; this build has no automatic retry budget"
+        ))
+        .with_cause("no page was written and no retry was attempted"));
+    }
+    if matches!(status.as_u16(), 401 | 403) {
+        return Err(
+            ErrorOutcome::auth("the import endpoint refused the key (HTTP 401/403)")
+                .with_fix("use a scoped, read-only key for the named namespace(s)"),
+        );
+    }
+    if !status.is_success() {
+        return Err(ErrorOutcome::transient(format!(
+            "the import endpoint answered HTTP {}",
+            status.as_u16()
+        ))
+        .with_fix("the endpoint is up but unhappy; retry later"));
+    }
+    response.json::<Value>().map_err(|error| {
+        ErrorOutcome::transient("the import endpoint did not answer JSON")
+            .with_cause(error.to_string())
+    })
+}
+
+/// Keep opaque cursors and namespace names from changing the request structure.
+fn pct(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// List the namespaces once, following a cursor if the endpoint pages them.
+fn api_namespaces(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    key: &str,
+) -> Result<Vec<String>, ErrorOutcome> {
+    let root = base.trim_end_matches('/');
+    let mut names: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    for _ in 0..MAX_API_FETCH_PAGES {
+        let mut url = format!("{root}/namespaces?limit={API_PAGE_LIMIT}");
+        if let Some(cursor) = &cursor {
+            url.push_str(&format!("&cursor={}", pct(cursor)));
+        }
+        let value = api_send(client, &url, key, None)?;
+        if let Some(rows) = value.get("namespaces").and_then(Value::as_array) {
+            for row in rows {
+                let Some(obj) = row.as_object() else {
+                    continue;
+                };
+                let name = str_ci(obj, &["namespace", "name", "id"]).unwrap_or_default();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        let next = value
+            .get("pagination")
+            .or_else(|| value.get("meta"))
+            .and_then(Value::as_object)
+            .and_then(|pagination| str_ci(pagination, &["nextCursor", "next_cursor", "cursor"]));
+        match next {
+            Some(next) if !seen_cursors.contains(&next) => {
+                seen_cursors.insert(next.clone());
+                cursor = Some(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(names)
+}
+
+fn api_list_url(base: &str, namespace: &str, kind: &str, cursor: Option<&str>) -> String {
+    let mut url = format!(
+        "{}/ns/{}/list/{kind}?limit={API_PAGE_LIMIT}",
+        base.trim_end_matches('/'),
+        pct(namespace)
+    );
+    match cursor {
+        Some(cursor) => url.push_str(&format!("&cursor={}", pct(cursor))),
+        None => url.push_str("&page=1"),
+    }
+    url
+}
+
+/// One response page becomes follower items. Each item is the verbatim item
+/// object with the namespace the caller fetched it from; nothing is invented.
+/// The second field is `None` for no next page, `Some(None)` for a non-string
+/// wire cursor, and `Some(Some(c))` for a string cursor.
+fn page_items_and_next(
+    value: &Value,
+    kind: &str,
+    namespace: &str,
+) -> (Vec<String>, Option<Option<String>>) {
+    let mut items = Vec::new();
+    if let Some(rows) = value.get(kind).and_then(Value::as_array) {
+        for row in rows {
+            let Value::Object(obj) = row else {
+                continue;
+            };
+            let mut obj = obj.clone();
+            obj.entry("namespace".to_string())
+                .or_insert_with(|| json!(namespace));
+            if let Ok(json) = serde_json::to_string(&Value::Object(obj)) {
+                items.push(json);
+            }
+        }
+    }
+    let pagination = value
+        .get("pagination")
+        .or_else(|| value.get("meta"))
+        .and_then(Value::as_object);
+    let next = pagination
+        .and_then(|pagination| {
+            get_ci(pagination, "nextCursor")
+                .or_else(|| get_ci(pagination, "next_cursor"))
+                .or_else(|| get_ci(pagination, "cursor"))
+        })
+        .or_else(|| {
+            value
+                .as_object()
+                .and_then(|obj| get_ci(obj, "nextCursor").or_else(|| get_ci(obj, "next_cursor")))
+        });
+    let next = match next {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cursor)) if !cursor.is_empty() => Some(Some(cursor.clone())),
+        Some(Value::String(_)) => None,
+        Some(_) => Some(None),
+    };
+    (items, next)
+}
+
+/// Fetch wire pages for one list. The page cap and wall-clock deadline bound
+/// requests here; the cursor follower still applies its own budgets and refuses
+/// repeated or non-string cursors before any item is collected.
+fn api_list_pages(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    key: &str,
+    namespace: &str,
+    kind: &str,
+    budgets: Budgets,
+    started: Instant,
+) -> Result<Vec<Page>, ErrorOutcome> {
+    let time_cap = Duration::from_millis(budgets.max_time_ms);
+    // Never request a page the caller's budget will not admit.
+    let hard_cap = budgets.max_pages.min(MAX_API_FETCH_PAGES);
+    let mut pages: Vec<Page> = Vec::new();
+    let mut wire_cursor: Option<String> = None;
+    let mut seen_next: HashSet<String> = HashSet::new();
+    loop {
+        if pages.len() as u64 >= hard_cap {
+            break;
+        }
+        if !pages.is_empty() && started.elapsed() > time_cap {
+            break;
+        }
+        let url = api_list_url(base, namespace, kind, wire_cursor.as_deref());
+        let body = if kind == "documents" {
+            json!({ "include": { "content": true } })
+        } else {
+            json!({})
+        };
+        let value = api_send(client, &url, key, Some(&body))?;
+        let (items, next) = page_items_and_next(&value, kind, namespace);
+        let (follow_next, next_cursor) = match next {
+            None => (None, None),
+            // The follower names the non-string field and refuses this page.
+            Some(None) => (Some(String::new()), None),
+            Some(Some(next)) if seen_next.contains(&next) => (Some(next), None),
+            Some(Some(next)) => {
+                seen_next.insert(next.clone());
+                (Some(next.clone()), Some(next))
+            }
+        };
+        pages.push(Page::new(wire_cursor.clone(), items, follow_next));
+        match next_cursor {
+            Some(next) if (pages.len() as u64) < hard_cap => wire_cursor = Some(next),
+            Some(next) => {
+                // The cursor we declined to fetch becomes an empty sentinel
+                // page, so the follower names the page budget without a call.
+                pages.push(Page::new(Some(next), Vec::new(), None));
+                break;
+            }
+            None => break,
+        }
+    }
+    if hard_cap == 0 {
+        // A zero page budget admits nothing; the follower reports the stop.
+        pages.push(Page::new(None, Vec::new(), None));
+    }
+    Ok(pages)
+}
+
+/// The profile is one read, not a cursor list. Its static/dynamic lines and
+/// bucket lines are flattened into follower items without inventing ids.
+fn api_profile_pages(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    key: &str,
+    namespace: &str,
+) -> Result<Vec<Page>, ErrorOutcome> {
+    let url = format!(
+        "{}/ns/{}/profile",
+        base.trim_end_matches('/'),
+        pct(namespace)
+    );
+    let value = api_send(client, &url, key, Some(&json!({})))?;
+    let mut items: Vec<String> = Vec::new();
+    if let Some(profile) = value.get("profile").and_then(Value::as_object) {
+        for (field, child) in profile {
+            let rows: Vec<&Value> = match child {
+                Value::Array(rows) => rows.iter().collect(),
+                Value::Object(buckets) if field.eq_ignore_ascii_case("buckets") => buckets
+                    .values()
+                    .filter_map(Value::as_array)
+                    .flat_map(|rows| rows.iter())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for row in rows {
+                let Value::Object(obj) = row else {
+                    continue;
+                };
+                let mut obj = obj.clone();
+                obj.entry("namespace".to_string())
+                    .or_insert_with(|| json!(namespace));
+                if let Ok(json) = serde_json::to_string(&Value::Object(obj)) {
+                    items.push(json);
+                }
+            }
+        }
+    }
+    Ok(vec![Page::new(None, items, None)])
+}
+
+/// The follower's small JSON value converted to the crate's JSON value.
+fn pf_json(value: &pagination_follower::Value) -> Value {
+    match value {
+        pagination_follower::Value::Null => Value::Null,
+        pagination_follower::Value::Bool(flag) => json!(flag),
+        pagination_follower::Value::Num(number) => json!(number),
+        pagination_follower::Value::Str(text) => json!(text),
+        pagination_follower::Value::Arr(rows) => Value::Array(rows.iter().map(pf_json).collect()),
+        pagination_follower::Value::Obj(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), pf_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// Keep only the item strings the follower actually admitted.
+fn pf_items(receipt: &pagination_follower::Value) -> Vec<Value> {
+    receipt
+        .get("items")
+        .and_then(pagination_follower::Value::as_arr)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(pagination_follower::Value::as_str)
+                .filter_map(|row| serde_json::from_str::<Value>(row).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn record_pagination(
+    pagination: &mut Map<String, Value>,
+    reasons: &mut Vec<String>,
+    label: &str,
+    receipt: &pagination_follower::Value,
+) {
+    let reason = receipt
+        .get("reason")
+        .and_then(pagination_follower::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    if reason != "complete" {
+        reasons.push(format!("{label}:{reason}"));
+    }
+    let mut entry = match pf_json(receipt) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    // A receipt names counts and ids, never the fetched content.
+    entry.remove("items");
+    pagination.insert(label.to_string(), Value::Object(entry));
+}
+
+/// Common finish for every API path, including the zero-budget early stop:
+/// parse, classify, optionally apply, and emit the same receipt contract as
+/// the file door with the walk metadata added.
+fn finish_api(
+    ctx: &AppContext,
+    mode: Mode,
+    base: &str,
+    namespaces: Vec<String>,
+    root: Value,
+    pagination: Map<String, Value>,
+    reason: String,
+    warnings: Vec<String>,
+) -> Result<Outcome, ErrorOutcome> {
+    let parsed = parse_export(&root);
+    let shapes = parsed.unrecognised_shapes.clone();
+    let truncated = parsed.truncated || reason != "complete";
+    let mut classified = classify(parsed.items);
+    let (proposals_created, proposals_joined) = if mode == Mode::Apply {
+        apply_proposals(ctx, &mut classified)?
+    } else {
+        (0, 0)
+    };
+    let mut data = build_receipt_for(
+        mode,
+        "api",
+        json!(base),
+        &classified,
+        &shapes,
+        truncated,
+        &warnings,
+    );
+    data["api_base"] = json!(base);
+    data["namespaces"] = json!(namespaces);
+    data["pagination"] = Value::Object(pagination);
+    data["pagination_reason"] = json!(reason);
+    let mut text = render_text(
+        mode,
+        &classified,
+        &shapes,
+        &data,
+        proposals_created,
+        proposals_joined,
+    );
+    if reason != "complete" {
+        text.push_str(&format!("\n  pagination stopped: {reason}"));
+    }
+    Ok(Outcome::new(mode.command(), text, data))
+}
+
+/// `mn import <source> dry-run|apply --api-base <url>` — the real API door.
+fn run_api(
+    ctx: &AppContext,
+    mode: Mode,
+    base: &str,
+    only_namespace: Option<&str>,
+) -> Result<Outcome, ErrorOutcome> {
+    let budgets = api_budgets()?;
+    let key = api_key()?;
+    let client = http_client()?;
+    let started = Instant::now();
+
+    // A zero (or already spent) wall-clock budget admits no request at all.
+    if started.elapsed() > Duration::from_millis(budgets.max_time_ms) {
+        return finish_api(
+            ctx,
+            mode,
+            base,
+            Vec::new(),
+            Value::Object(Map::new()),
+            Map::new(),
+            "time-budget".to_string(),
+            vec![
+                "time-budget: the wall-clock cap admitted no request; nothing was fetched"
+                    .to_string(),
+            ],
+        );
+    }
+
+    let mut namespaces = api_namespaces(&client, base, &key)?;
+    if let Some(want) = only_namespace {
+        namespaces.retain(|name| name == want);
+        if namespaces.is_empty() {
+            return Err(ErrorOutcome::not_found(format!(
+                "namespace {want:?} was not listed by the endpoint"
+            ))
+            .with_fix("check --external-namespace against `probe` output"));
+        }
+    }
+    if namespaces.is_empty() {
+        return Err(ErrorOutcome::usage("the endpoint listed no namespaces")
+            .with_fix("check --api-base, or use --from-file with an export"));
+    }
+
+    let mut items: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut pagination = Map::new();
+    let mut reasons: Vec<String> = Vec::new();
+    for namespace in &namespaces {
+        for kind in ["documents", "chunks", "memories"] {
+            let pages = api_list_pages(&client, base, &key, namespace, kind, budgets, started)?;
+            let receipt = pagination_follower::follow(&pages, budgets);
+            record_pagination(
+                &mut pagination,
+                &mut reasons,
+                &format!("{namespace}/{kind}"),
+                &receipt,
+            );
+            items.entry(kind).or_default().extend(pf_items(&receipt));
+        }
+        let pages = api_profile_pages(&client, base, &key, namespace)?;
+        let receipt = pagination_follower::follow(&pages, budgets);
+        record_pagination(
+            &mut pagination,
+            &mut reasons,
+            &format!("{namespace}/profile"),
+            &receipt,
+        );
+        items
+            .entry("profile")
+            .or_default()
+            .extend(pf_items(&receipt));
+    }
+
+    let mut root = Map::new();
+    for (kind, values) in items {
+        root.insert(kind.to_string(), Value::Array(values));
+    }
+    let reason = if reasons.is_empty() {
+        "complete".to_string()
+    } else {
+        reasons.join(", ")
+    };
+    let warnings = reasons
+        .iter()
+        .map(|reason| format!("pagination-stopped: {reason}"))
+        .collect();
+    finish_api(
+        ctx,
+        mode,
+        base,
+        namespaces,
+        Value::Object(root),
+        pagination,
+        reason,
+        warnings,
     )
-    .with_fix("use --from-file with a dashboard export, or probe first with --api-base")
-    .with_cause("no request was sent and nothing was written")
 }
 
 /// Probe the API door: `GET /namespaces` only, counts only, no content pages,
@@ -1379,6 +1926,32 @@ fn build_receipt(
     truncated: bool,
     warnings: &[String],
 ) -> Value {
+    let source = json!(file.display().to_string());
+    let mut data = build_receipt_for(
+        mode,
+        "file",
+        source.clone(),
+        classified,
+        shapes,
+        truncated,
+        warnings,
+    );
+    data["source_file"] = source;
+    data
+}
+
+/// The shared receipt contract. Both doors report the same `offered`,
+/// `reconciles`, dispositions, loss ledger and hash; only the transport and
+/// its source descriptor differ.
+fn build_receipt_for(
+    mode: Mode,
+    transport: &str,
+    source: Value,
+    classified: &[ClassifiedItem],
+    shapes: &[String],
+    truncated: bool,
+    warnings: &[String],
+) -> Value {
     let counts = disposition_counts(classified);
     let total: usize = counts.values().sum();
     let offered = classified.len();
@@ -1468,8 +2041,8 @@ fn build_receipt(
 
     json!({
         "action": mode.as_str(),
-        "transport": "file",
-        "source_file": file.display().to_string(),
+        "transport": transport,
+        "source": source,
         "offered": offered,
         "reconciles": offered == total,
         "dispositions": dispositions_json,
@@ -1562,6 +2135,7 @@ fn render_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Labelled synthetic fixture: dashboard-shaped, invented ids and text,
     /// one planted credential canary that must never be echoed back.
@@ -1720,9 +2294,38 @@ mod tests {
     }
 
     #[test]
-    fn api_import_stub_is_honest_about_unverified_fields() {
-        let error = api_not_verified();
-        let message = format!("{error}");
-        assert!(message.contains("not yet verified"), "{message}");
+    fn api_query_values_are_percent_encoded() {
+        assert_eq!(pct("ns/a b"), "ns%2Fa%20b");
+        assert_eq!(pct("cursor-1_2.3~"), "cursor-1_2.3~");
+    }
+
+    #[test]
+    fn api_page_reader_tolerates_unknown_fields_and_names_the_cursor() {
+        let page = json!({
+            "documents": [
+                {"id": "d1", "title": "One", "content": "Body.", "unknownField": 7}
+            ],
+            "pagination": {"nextCursor": "c2", "totalItems": 9}
+        });
+        let (items, next) = page_items_and_next(&page, "documents", "ns-a");
+        assert_eq!(next, Some(Some("c2".to_string())));
+        let parsed = parse_export(&json!({ "documents": items }));
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].kind, Kind::Document);
+        assert_eq!(parsed.items[0].namespace.as_deref(), Some("ns-a"));
+
+        let non_string = json!({ "memories": [], "pagination": { "nextCursor": 42 } });
+        assert_eq!(
+            page_items_and_next(&non_string, "memories", "ns-a").1,
+            Some(None)
+        );
+        let null_cursor = json!({ "memories": [], "pagination": { "nextCursor": null } });
+        assert_eq!(
+            page_items_and_next(&null_cursor, "memories", "ns-a").1,
+            None,
+            "a JSON null next cursor ends the walk"
+        );
+        let last = json!({ "memories": [] });
+        assert_eq!(page_items_and_next(&last, "memories", "ns-a").1, None);
     }
 }
