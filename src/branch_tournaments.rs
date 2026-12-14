@@ -117,12 +117,11 @@ fn reduce(numerator: u64, denominator: u64) -> (u64, u64) {
         b = remainder;
     }
     // When both are zero the divisor is zero; callers only reduce an eligible
-    // (positive-denominator) branch, so `a` is a real gcd here.
-    if a == 0 {
-        (0, 1)
-    } else {
-        (numerator / a, denominator / a)
-    }
+    // (positive-denominator) branch, so `a` is a real gcd here. A zero divisor
+    // yields the sentinel `(0, 1)` rather than a panic.
+    let quotient = numerator.checked_div(a).unwrap_or(0);
+    let divisor = denominator.checked_div(a).unwrap_or(1);
+    (quotient, divisor)
 }
 
 /// Compare two branches by quality-per-token, highest first.

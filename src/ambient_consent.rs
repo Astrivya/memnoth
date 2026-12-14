@@ -96,7 +96,7 @@ pub fn capture(consents: &mut Vec<Consent>, subject: &str, scope: &str, now: u64
 /// A blank subject matches nothing. Unrevoked receipts get
 /// `revoked_at_ms = Some(now)`; receipts already revoked keep their first
 /// timestamp. Nothing is removed.
-pub fn revoke(consents: &mut Vec<Consent>, subject: &str, now: u64) {
+pub fn revoke(consents: &mut [Consent], subject: &str, now: u64) {
     if subject.trim().is_empty() {
         return;
     }

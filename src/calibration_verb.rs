@@ -105,7 +105,7 @@ impl CalibrationBin {
     }
 }
 
-fn required_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Result<String> {
+fn required_str(obj: &serde_json::Map<String, Value>, key: &str) -> Result<String> {
     let value = obj
         .get(key)
         .and_then(Value::as_str)
@@ -200,7 +200,7 @@ pub fn calibration_bins(labels: &[LabelledObservation]) -> Vec<CalibrationBin> {
             mean_predicted: None,
         })
         .collect();
-    let mut predicted_sum = vec![0.0f64; BIN_COUNT];
+    let mut predicted_sum = [0.0f64; BIN_COUNT];
 
     for obs in labels {
         let Some(correct) = obs.outcome else { continue };
