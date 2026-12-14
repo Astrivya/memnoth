@@ -6,6 +6,9 @@
 //! receipt — including the promise that no proposal is ever decided or
 //! executed by the watchdog itself.
 
+#[path = "../src/watchdog.rs"]
+pub mod watchdog;
+
 #[path = "../src/watchdog_verb.rs"]
 mod watchdog_verb;
 

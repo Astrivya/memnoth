@@ -51,7 +51,7 @@ fn beats_baseline_is_reported_when_model_error_is_lower() {
     let receipt = run(&args(&rows, 10)).expect("a backtest must produce a receipt");
 
     assert_eq!(field_str(&receipt, "kind"), "world_models");
-    assert_eq!(field_bool(&receipt, "beats_baseline"), true);
+    assert!(field_bool(&receipt, "beats_baseline"));
     let model_error = field_num(&receipt, "model_error_milli");
     let baseline_error = field_num(&receipt, "baseline_error_milli");
     assert!(
@@ -63,7 +63,7 @@ fn beats_baseline_is_reported_when_model_error_is_lower() {
 
     // The direct pure call agrees with the CLI-shaped entry point.
     let direct = backtest(&rows, 10);
-    assert_eq!(field_bool(&direct, "beats_baseline"), true);
+    assert!(field_bool(&direct, "beats_baseline"));
 }
 
 /// No history is not a win: the denominator is zero, both errors are zero and
@@ -73,7 +73,7 @@ fn no_data_is_honest() {
     let receipt = run(&args(&[], 10)).expect("an empty history still produces a receipt");
     assert_eq!(field_num(&receipt, "observed_n"), 0);
     assert_eq!(field_num(&receipt, "denominator"), 0);
-    assert_eq!(field_bool(&receipt, "beats_baseline"), false);
+    assert!(!field_bool(&receipt, "beats_baseline"));
     assert_eq!(field_str(&receipt, "status"), "no_data");
     assert_eq!(field_num(&receipt, "model_error_milli"), 0);
     assert_eq!(field_num(&receipt, "baseline_error_milli"), 0);
@@ -81,11 +81,11 @@ fn no_data_is_honest() {
     // One row has no prior history either, so it scores no origin.
     let one = run(&args(&[(1, 7)], 10)).expect("one row still produces a receipt");
     assert_eq!(field_num(&one, "denominator"), 0);
-    assert_eq!(field_bool(&one, "beats_baseline"), false);
+    assert!(!field_bool(&one, "beats_baseline"));
 
     let direct = backtest(&[], 10);
     assert_eq!(field_num(&direct, "denominator"), 0);
-    assert_eq!(field_bool(&direct, "beats_baseline"), false);
+    assert!(!field_bool(&direct, "beats_baseline"));
 }
 
 /// The denominator is present and accounts for every supplied row: one leading

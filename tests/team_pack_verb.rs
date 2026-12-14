@@ -251,7 +251,7 @@ fn json_round_trip_of_verb_args() {
     assert_eq!(
         serde_json::to_value(&decoded).expect("re-encoded"),
         json!({ "action": { "preview": { "viewer": {
-            "pack": serde_json::to_value(&sample_pack()).expect("pack value"),
+            "pack": serde_json::to_value(sample_pack()).expect("pack value"),
             "team_ids": [],
             "project_ids": [],
             "denied_ids": [],
