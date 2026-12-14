@@ -1,417 +1,163 @@
-//! F51 — outcome-based pricing settlement core: the settlement gate.
+//! Wave-6 F51 - outcome-based pricing settlement core: a voluntary-settlement
+//! gate.
 //!
-//! The gate answers one question: is there evidence that outcomes are being
-//! settled voluntarily, at an attribution-dispute rate the caller is willing
-//! to tolerate? [`verdict`] is live only when at least one row in the slice
-//! is marked `settled` **and** the dispute rate across the whole slice is at
-//! or below the caller's bar. Anything else is killed, and every kill carries
-//! a named [`KillReason`] so a refused lane is auditable rather than silent.
-//! Live and kill are disjoint, and `reason` is non-null exactly when the
-//! decision is kill.
+//! The gate answers one question: is there evidence that outcomes settle
+//! voluntarily, at an attribution-dispute rate the caller is willing to
+//! tolerate? [`verdict`] is live only when at least one row is marked
+//! `settled` and the dispute rate over the whole slice is at or below the
+//! caller's bar. Anything else is killed, with a named [`KillReason`] so a
+//! refused lane is auditable rather than silent.
 //!
-//! The dispute rate is integer permille over an explicit denominator: the
-//! number of rows submitted. A rate is reported only when that denominator
-//! is non-zero; with no rows there is nothing to divide by, so
+//! The rate is integer permille over an explicit denominator: the number of
+//! rows submitted. With no rows there is nothing to divide by, so
 //! `dispute_rate_permille` is null rather than a flattering zero. Rows are
-//! taken as declared — this module counts them, it does not verify that a
-//! settlement actually occurred or that a dispute is well founded.
+//! taken as declared; this module counts them and does not verify that a
+//! settlement occurred or that a dispute is well founded.
 //!
-//! This module records no amount and names no price. It is the gate in front
-//! of any pricing conversation, not the conversation itself.
-//!
-//! This module runs no model, process, network, clock, or file access. It
-//! is std-only and defines its own JSON-shaped [`Value`] and [`Result`] so
-//! it can be compiled on its own (`rustc --test tests/outcome_settlements.rs`)
-//! and included by path from the receipt tests without any crate wiring.
-//! The crate wires it in with `pub mod outcome_settlements;` in `src/lib.rs`.
+//! No amount is recorded and no price is embedded. The bar is supplied by the
+//! caller, so the same gate prices any settlement lane without a code change.
+//! There is no file, network, clock or model access here.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
 
 /// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-outcome-settlements/1";
 
-/// One declared settlement row: whether it settled, and whether the
-/// attribution of its outcome was disputed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settlement {
-    /// Caller-supplied row identity, reported verbatim.
-    pub id: String,
-    /// Whether this row settled voluntarily.
-    pub settled: bool,
-    /// Whether this row's attribution was disputed by either side.
-    pub disputed: bool,
-}
-
-/// The two disjoint outcomes of a settlement check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// At least one voluntary settlement occurred and the dispute rate is
-    /// at or below the bar; the lane stays open.
-    Live,
-    /// No voluntary settlement occurred, or the dispute rate is above the
-    /// bar; the lane is killed.
-    Kill,
-}
-
-impl Decision {
-    /// Stable snake-case name for the decision.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Live => "live",
-            Self::Kill => "kill",
-        }
-    }
-
-    /// Whether the lane stays open.
-    pub fn is_live(self) -> bool {
-        matches!(self, Self::Live)
-    }
-
-    /// Whether the lane is killed.
-    pub fn is_kill(self) -> bool {
-        matches!(self, Self::Kill)
-    }
-
-    /// Named reason for a kill, or `None` when the lane is live.
-    pub fn reason(self, settled: usize, rate: Option<u64>, bar: u64) -> Option<KillReason> {
-        match self {
-            Self::Live => None,
-            Self::Kill => Some(kill_reason(settled, rate, bar)),
-        }
-    }
-}
-
-/// Why a settlement slice was killed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Dispute-rate reasons used when the gate is killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillReason {
-    /// No row was marked settled, so there is no voluntary settlement to
-    /// stand on — checked first, ahead of the dispute rate.
-    NoVoluntarySettlement,
-    /// At least one row settled, but the dispute rate is above the bar.
+    /// No rows were submitted, so the denominator is zero.
+    NoRows,
+    /// Rows exist but none records a voluntary settlement.
+    NoVoluntarySettlements,
+    /// The dispute rate is strictly above the caller's bar.
     DisputeRateAboveBar,
 }
 
 impl KillReason {
-    /// Stable snake-case name for the reason.
+    /// Stable machine-readable name written into the receipt.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::NoVoluntarySettlement => "no_voluntary_settlement",
+            Self::NoRows => "no_rows",
+            Self::NoVoluntarySettlements => "no_voluntary_settlements",
             Self::DisputeRateAboveBar => "dispute_rate_above_bar",
         }
     }
 }
 
-/// The kill cause for a slice that does not pass. The voluntary-settlement
-/// check comes first, so a slice with no settled rows names
-/// `no_voluntary_settlement` even when its dispute rate is also too high.
-fn kill_reason(settled: usize, rate: Option<u64>, bar: u64) -> KillReason {
-    if settled == 0 {
-        KillReason::NoVoluntarySettlement
-    } else if rate.is_some_and(|value| value > bar) {
-        KillReason::DisputeRateAboveBar
-    } else {
-        // Unreachable through `verdict`: a slice with a settled row always
-        // has a non-zero denominator, hence a rate; and a rate at or below
-        // the bar with a settled row is live, not killed. Named anyway so
-        // the fallback never invents a cause.
-        KillReason::NoVoluntarySettlement
-    }
-}
-
-/// A compact, self-contained JSON-shaped value.
-///
-/// Objects are `BTreeMap`s, so canonical serialisation is independent of
-/// insertion order and the receipt hash is reproducible for the same rows.
+/// One declared settlement row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
-    Null,
-    Bool(bool),
-    Num(u64),
-    Str(String),
-    Arr(Vec<Value>),
-    Obj(BTreeMap<String, Value>),
+pub struct Settlement {
+    /// Caller's identifier for the outcome. Echoed in the receipt.
+    pub reference: String,
+    /// Whether the outcome was settled voluntarily.
+    pub settled: bool,
+    /// Whether an attribution dispute was raised on this row.
+    pub disputed: bool,
 }
 
-impl Value {
-    /// Read a field from an object value.
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        match self {
-            Self::Obj(map) => map.get(key),
-            _ => None,
-        }
-    }
-
-    /// Borrow as a string, when that is the variant.
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(text) => Some(text),
-            _ => None,
-        }
-    }
-
-    /// Borrow as an unsigned integer, when that is the variant.
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Num(number) => Some(*number),
-            _ => None,
-        }
-    }
-
-    /// Borrow as a boolean, when that is the variant.
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(flag) => Some(*flag),
-            _ => None,
-        }
-    }
-
-    /// Borrow as an array, when that is the variant.
-    pub fn as_array(&self) -> Option<&[Value]> {
-        match self {
-            Self::Arr(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    /// Compact canonical JSON: object keys sorted, no insignificant whitespace.
-    pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        write_canonical(self, &mut out);
-        out
-    }
-}
-
-/// Why CLI-shaped arguments could not be read as settlement rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SettlementError {
-    /// A field was the wrong type or the arguments were not an object.
-    Invalid(String),
-}
-
-impl fmt::Display for SettlementError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(detail) => write!(f, "invalid settlement input: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for SettlementError {}
-
-/// Result type used by this module, so the public entry reads
-/// `run(args: &Value) -> Result<Value>`.
-pub type Result<T> = std::result::Result<T, SettlementError>;
-
-/// Judge a slice of declared settlements and return the gate receipt.
+/// Evaluate `rows` against `bar_permille` and return the gate receipt.
 ///
-/// The lane is live only when at least one row is marked `settled` and the
-/// dispute rate — disputed rows out of all rows submitted, in permille with
-/// integer division — is at or below `dispute_bar_permille`. With no rows
-/// the denominator is zero, the rate is reported as null, and the verdict
-/// is an honest kill named `no_voluntary_settlement`; an empty slice can
-/// never read as a zero-dispute success.
-pub fn verdict(ss: &[Settlement], dispute_bar_permille: u64) -> Value {
-    let total = ss.len();
-    let settled = ss.iter().filter(|row| row.settled).count();
-    let disputed = ss.iter().filter(|row| row.disputed).count();
-    let rate: Option<u64> = if total == 0 {
+/// At most [`u64`] counts are read; the rate uses a wider intermediate so a
+/// large slice cannot overflow. The caller's bar is echoed verbatim and never
+/// replaced by a default.
+pub fn verdict(rows: &[Settlement], bar_permille: u64) -> Value {
+    let settlements = rows.iter().filter(|row| row.settled).count();
+    let disputes = rows.iter().filter(|row| row.disputed).count();
+    let rate = if rows.is_empty() {
         None
     } else {
-        // `disputed <= total`, so the permille value lies in `0..=1000`
-        // and the cast from the wider intermediate cannot truncate.
-        Some((u128::from(disputed as u64) * 1000 / u128::from(total as u64)) as u64)
+        Some(((disputes as u128 * 1_000) / rows.len() as u128) as u64)
     };
-    let decision = if settled >= 1 && rate.is_some_and(|value| value <= dispute_bar_permille) {
-        Decision::Live
+
+    let reason = if rows.is_empty() {
+        Some(KillReason::NoRows)
+    } else if settlements == 0 {
+        Some(KillReason::NoVoluntarySettlements)
+    } else if rate.is_some_and(|value| value > bar_permille) {
+        Some(KillReason::DisputeRateAboveBar)
     } else {
-        Decision::Kill
+        None
     };
-    let rows: Vec<Value> = ss
-        .iter()
-        .map(|row| {
-            obj(&[
-                ("id", Value::Str(row.id.clone())),
-                ("settled", Value::Bool(row.settled)),
-                ("disputed", Value::Bool(row.disputed)),
-            ])
-        })
-        .collect();
-    let mut receipt = obj(&[
-        ("schema", Value::Str(SCHEMA.to_string())),
-        (
-            "note",
-            Value::Str(
-                "Settlement gate only; counts declared rows, records no amount.".to_string(),
-            ),
-        ),
-        ("decision", Value::Str(decision.as_str().to_string())),
-        ("live", Value::Bool(decision.is_live())),
-        ("total", Value::Num(total as u64)),
-        ("settled", Value::Num(settled as u64)),
-        ("disputed", Value::Num(disputed as u64)),
-        ("denominator", Value::Num(total as u64)),
-        (
-            "dispute_rate_permille",
-            rate.map_or(Value::Null, Value::Num),
-        ),
-        ("dispute_bar_permille", Value::Num(dispute_bar_permille)),
-        (
-            "reason",
-            decision
-                .reason(settled, rate, dispute_bar_permille)
-                .map_or(Value::Null, |reason| {
-                    Value::Str(reason.as_str().to_string())
-                }),
-        ),
-        ("settlements", Value::Arr(rows)),
-    ]);
-    let digest = receipt_hash(&receipt.to_json());
-    if let Value::Obj(map) = &mut receipt {
-        map.insert("receipt_hash".to_string(), Value::Str(digest));
-    }
-    receipt
-}
+    let live = reason.is_none();
 
-/// CLI-shaped entry point: read `settlements` and `dispute_bar_permille`
-/// from an object and return the gate receipt for those rows.
-///
-/// Absent evidence is absent, not invented: a missing or null `settlements`
-/// counts as no rows and a missing or null bar counts as zero, so
-/// [`verdict`] kills the lane with the matching named reason instead of
-/// admitting it on an assumed threshold. A field of the wrong type is an
-/// error naming the field — a string count is never coerced to a number,
-/// and a string flag is never coerced to a boolean.
-pub fn run(args: &Value) -> Result<Value> {
-    if !matches!(args, Value::Obj(_)) {
-        return Err(SettlementError::Invalid(
-            "arguments must be an object with `settlements` and `dispute_bar_permille`".to_string(),
-        ));
-    }
-    let settlements = match args.get("settlements") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Arr(items)) => items.iter().map(parse_row).collect::<Result<Vec<_>>>()?,
-        Some(_) => {
-            return Err(SettlementError::Invalid(
-                "`settlements` must be an array".to_string(),
-            ));
-        }
-    };
-    let bar = match args.get("dispute_bar_permille") {
-        None | Some(Value::Null) => 0,
-        Some(value) => value.as_u64().ok_or_else(|| {
-            SettlementError::Invalid(
-                "`dispute_bar_permille` must be an unsigned integer".to_string(),
-            )
-        })?,
-    };
-    Ok(verdict(&settlements, bar))
-}
-
-/// Decode one settlement row. Absent or null fields read as the empty id
-/// or a false flag; a field of the wrong type is an error naming it.
-fn parse_row(value: &Value) -> Result<Settlement> {
-    if !matches!(value, Value::Obj(_)) {
-        return Err(SettlementError::Invalid(
-            "each settlement row must be an object".to_string(),
-        ));
-    }
-    let id = match value.get("id") {
-        None | Some(Value::Null) => String::new(),
-        Some(field) => field
-            .as_str()
-            .ok_or_else(|| {
-                SettlementError::Invalid("settlement `id` must be a string".to_string())
-            })?
-            .to_string(),
-    };
-    let settled = flag(value, "settled")?;
-    let disputed = flag(value, "disputed")?;
-    Ok(Settlement {
-        id,
-        settled,
-        disputed,
+    json!({
+        "schema": SCHEMA,
+        "verdict": if live { "live" } else { "kill" },
+        "live": live,
+        "reason": reason.map(KillReason::as_str),
+        "rows": rows.len(),
+        "settlements": settlements,
+        "disputes": disputes,
+        "dispute_rate_permille": rate,
+        "bar_permille": bar_permille,
+        "settlement_rows": rows.iter().map(|row| json!({
+            "reference": row.reference,
+            "settled": row.settled,
+            "disputed": row.disputed,
+        })).collect::<Vec<_>>(),
     })
 }
 
-/// Read a boolean flag from a row; absent or null reads as false.
-fn flag(row: &Value, key: &str) -> Result<bool> {
-    match row.get(key) {
+/// CLI-shaped entry point: read a `settlements` array and a caller-supplied
+/// `bar_permille` from a JSON object, then return the [`verdict`] receipt.
+///
+/// Missing or null rows is an empty slice, which kills naming `no_rows`. A
+/// missing bar is an error rather than an invented tolerance. A blank
+/// reference or a non-boolean flag is likewise an error, so a disputed row can
+/// never be mistaken for a settled one.
+pub fn run(args: &Value) -> Result<Value> {
+    if !args.is_object() {
+        bail!("settlement input must be a JSON object");
+    }
+    let bar_permille = match args.get("bar_permille") {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| anyhow!("`bar_permille` must be an unsigned integer"))?,
+        _ => bail!("`bar_permille` must be supplied by the caller"),
+    };
+    let raw = args.get("settlements").unwrap_or(&Value::Null);
+    let rows = match raw {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items.iter().map(parse_row).collect::<Result<Vec<_>>>()?,
+        _ => bail!("`settlements` must be an array"),
+    };
+    Ok(verdict(&rows, bar_permille))
+}
+
+/// Convenience wrapper for callers holding a JSON string instead of a [`Value`].
+pub fn run_json(args_json: &str) -> Result<Value> {
+    let args: Value = serde_json::from_str(args_json).context("invalid settlement arguments")?;
+    run(&args)
+}
+
+/// Decode one `{reference, settled, disputed}` row. Flags default to false
+/// when absent; the reference is required and must not be blank.
+fn parse_row(value: &Value) -> Result<Settlement> {
+    if !value.is_object() {
+        bail!("each settlement row must be an object");
+    }
+    let reference = value
+        .get("reference")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("row.reference must be a string"))?;
+    if reference.trim().is_empty() {
+        bail!("row.reference must not be blank");
+    }
+    Ok(Settlement {
+        reference: reference.to_string(),
+        settled: bool_field(value, "settled")?,
+        disputed: bool_field(value, "disputed")?,
+    })
+}
+
+/// A boolean field defaulting to false when absent or null; any other type is
+/// an error naming the field.
+fn bool_field(obj: &Value, key: &str) -> Result<bool> {
+    match obj.get(key) {
         None | Some(Value::Null) => Ok(false),
-        Some(field) => field.as_bool().ok_or_else(|| {
-            SettlementError::Invalid(format!("settlement `{key}` must be a boolean"))
-        }),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => bail!("`{key}` must be a boolean"),
     }
-}
-
-/// Build an object value from key/value pairs.
-fn obj(entries: &[(&str, Value)]) -> Value {
-    Value::Obj(
-        entries
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), value.clone()))
-            .collect(),
-    )
-}
-
-/// Deterministic 64-bit FNV-1a receipt hash, lowercase hex.
-fn receipt_hash(text: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
-
-/// Write one value as compact canonical JSON.
-fn write_canonical(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Value::Num(number) => out.push_str(&number.to_string()),
-        Value::Str(text) => write_quoted(text, out),
-        Value::Arr(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_canonical(item, out);
-            }
-            out.push(']');
-        }
-        Value::Obj(map) => {
-            out.push('{');
-            for (index, (key, item)) in map.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_quoted(key, out);
-                out.push(':');
-                write_canonical(item, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-/// Write a quoted JSON string, escaping the characters that must not appear
-/// literally.
-fn write_quoted(text: &str, out: &mut String) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
 }

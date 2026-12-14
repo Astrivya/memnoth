@@ -1,142 +1,116 @@
-#![allow(dead_code)] // Included by #[path] here and (once wired) by the library.
-
-//! F51 — receipt tests for the outcome settlement gate.
+//! Wave-6 F51 - receipt tests for the outcome settlement gate.
 //!
-//! Compiled with plain `rustc --test` as well as under `cargo test`: the
-//! module is pulled in by path, so no change to `src/lib.rs` is needed to
-//! run these. Each test inspects the receipt returned by `run` or `verdict`,
-//! because the receipt is the contract a caller actually sees.
+//! The module is included by path because another change owns the `pub mod`
+//! line in `src/lib.rs`. Each test reads the receipt returned by `verdict` or
+//! `run`, since the receipt is the contract a caller actually sees.
+//!
+//! Three cases pin the contract: a voluntary settlement inside the caller's
+//! dispute bar goes live, disputes above the bar name their refusal, and an
+//! empty slice kills with a null rate rather than a flattering zero.
+
+#![allow(dead_code)]
 
 #[path = "../src/outcome_settlements.rs"]
 mod outcome_settlements;
 
-use std::collections::BTreeMap;
+use outcome_settlements::{run, run_json, verdict, KillReason, Settlement, SCHEMA};
+use serde_json::{json, Value};
 
-use outcome_settlements::{KillReason, SCHEMA, Settlement, Value, run, verdict};
-
-const BAR: u64 = 200;
-
-fn row(id: &str, settled: bool, disputed: bool) -> Settlement {
+fn settlement(reference: &str, settled: bool, disputed: bool) -> Settlement {
     Settlement {
-        id: id.to_string(),
+        reference: reference.to_string(),
         settled,
         disputed,
     }
 }
 
-fn rows() -> Vec<Settlement> {
-    vec![
-        row("s-0", true, true),
-        row("s-1", true, false),
-        row("s-2", true, false),
-        row("s-3", true, false),
-        row("s-4", true, false),
-        row("s-5", true, false),
-        row("s-6", true, false),
-        row("s-7", true, false),
-        row("s-8", true, false),
-        row("s-9", false, false),
-    ]
+fn wire(row: &Settlement) -> Value {
+    json!({
+        "reference": row.reference,
+        "settled": row.settled,
+        "disputed": row.disputed,
+    })
 }
 
-fn input(rows: &[Settlement], bar: u64) -> Value {
-    let items: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            Value::Obj(BTreeMap::from([
-                ("id".to_string(), Value::Str(row.id.clone())),
-                ("settled".to_string(), Value::Bool(row.settled)),
-                ("disputed".to_string(), Value::Bool(row.disputed)),
-            ]))
-        })
-        .collect();
-    Value::Obj(BTreeMap::from([
-        ("settlements".to_string(), Value::Arr(items)),
-        ("dispute_bar_permille".to_string(), Value::Num(bar)),
-    ]))
-}
-
-fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
-    value
-        .get(key)
-        .unwrap_or_else(|| panic!("receipt is missing `{key}`"))
-}
-
-/// Voluntary settlements occurred and the dispute rate sits below the bar:
-/// the lane is live, through `verdict` and through `run` alike.
 #[test]
-fn receipt_settled_below_bar_live() {
-    let direct = verdict(&rows(), BAR);
-    let receipt = run(&input(&rows(), BAR)).expect("valid rows produce a receipt");
-    assert_eq!(direct, receipt, "run and verdict agree exactly");
+fn voluntary_settlements_inside_the_bar_go_live() {
+    let rows = vec![settlement("outcome-a", true, false)];
 
-    assert_eq!(field(&receipt, "schema"), &Value::Str(SCHEMA.to_string()));
-    assert_eq!(field(&receipt, "decision").as_str(), Some("live"));
-    assert_eq!(field(&receipt, "live"), &Value::Bool(true));
-    assert_eq!(field(&receipt, "reason"), &Value::Null);
-    assert_eq!(field(&receipt, "total"), &Value::Num(10));
-    assert_eq!(field(&receipt, "settled"), &Value::Num(9));
-    assert_eq!(field(&receipt, "disputed"), &Value::Num(1));
-    assert_eq!(field(&receipt, "denominator"), &Value::Num(10));
-    assert_eq!(field(&receipt, "dispute_rate_permille"), &Value::Num(100));
-    assert_eq!(field(&receipt, "dispute_bar_permille"), &Value::Num(BAR));
-    let digest = field(&receipt, "receipt_hash")
-        .as_str()
-        .expect("receipt carries a hash");
-    assert_eq!(digest.len(), 16, "the receipt is bound to its rows");
-}
+    let receipt = verdict(&rows, 0);
+    assert_eq!(receipt["schema"], SCHEMA);
+    assert_eq!(receipt["verdict"], "live");
+    assert_eq!(receipt["live"], true);
+    assert!(receipt["reason"].is_null());
+    assert_eq!(receipt["rows"], 1);
+    assert_eq!(receipt["settlements"], 1);
+    assert_eq!(receipt["disputes"], 0);
+    assert_eq!(receipt["dispute_rate_permille"], 0);
+    assert_eq!(receipt["bar_permille"], 0);
 
-/// Settlements occurred but the dispute rate is above the bar: killed, with
-/// the rate and the bar both on the receipt so the refusal is auditable.
-#[test]
-fn receipt_above_bar_killed_with_reason() {
-    let mut contested = rows();
-    for row in contested.iter_mut().take(4) {
-        row.disputed = true;
-    }
-    let receipt = verdict(&contested, BAR);
+    // A rate exactly at the bar is still inside it.
+    let four = vec![
+        settlement("a", true, true),
+        settlement("b", true, false),
+        settlement("c", true, false),
+        settlement("d", true, false),
+    ];
+    let at_bar = verdict(&four, 250);
+    assert_eq!(at_bar["verdict"], "live");
+    assert_eq!(at_bar["dispute_rate_permille"], 250);
 
-    assert_eq!(field(&receipt, "decision").as_str(), Some("kill"));
-    assert_eq!(field(&receipt, "live"), &Value::Bool(false));
-    assert_eq!(field(&receipt, "total"), &Value::Num(10));
-    assert_eq!(field(&receipt, "settled"), &Value::Num(9));
-    assert_eq!(field(&receipt, "disputed"), &Value::Num(4));
-    assert_eq!(field(&receipt, "denominator"), &Value::Num(10));
-    assert_eq!(field(&receipt, "dispute_rate_permille"), &Value::Num(400));
-    assert_eq!(field(&receipt, "dispute_bar_permille"), &Value::Num(BAR));
-    let reason = field(&receipt, "reason")
-        .as_str()
-        .expect("a kill names its reason");
-    assert_eq!(reason, KillReason::DisputeRateAboveBar.as_str());
-    assert_eq!(reason, "dispute_rate_above_bar");
-}
-
-/// Zero settlements is an honest kill, never a zero-dispute success: the
-/// denominator is zero, so the rate is null rather than a flattering zero.
-#[test]
-fn receipt_zero_settlements_honest_kill() {
-    let receipt = verdict(&[], BAR);
-
-    assert_eq!(field(&receipt, "decision").as_str(), Some("kill"));
-    assert_eq!(field(&receipt, "live"), &Value::Bool(false));
-    assert_eq!(field(&receipt, "total"), &Value::Num(0));
-    assert_eq!(field(&receipt, "settled"), &Value::Num(0));
-    assert_eq!(field(&receipt, "disputed"), &Value::Num(0));
-    assert_eq!(field(&receipt, "denominator"), &Value::Num(0));
-    assert_eq!(field(&receipt, "dispute_rate_permille"), &Value::Null);
-    assert_eq!(field(&receipt, "dispute_bar_permille"), &Value::Num(BAR));
-    let reason = field(&receipt, "reason")
-        .as_str()
-        .expect("a kill names its reason");
-    assert_eq!(reason, KillReason::NoVoluntarySettlement.as_str());
-    assert_eq!(reason, "no_voluntary_settlement");
-
-    // The same honest kill arrives through `run` with no rows supplied.
-    let empty = run(&input(&[], BAR)).expect("an empty slice produces a receipt");
-    assert_eq!(field(&empty, "decision").as_str(), Some("kill"));
-    assert_eq!(field(&empty, "dispute_rate_permille"), &Value::Null);
+    let rendered: Vec<Value> = rows.iter().map(wire).collect();
+    let args = json!({ "bar_permille": 0, "settlements": &rendered });
+    assert_eq!(run(&args).expect("a well-formed gate passes"), receipt);
     assert_eq!(
-        field(&empty, "reason").as_str(),
-        Some(KillReason::NoVoluntarySettlement.as_str())
+        run_json(&args.to_string()).expect("a JSON string passes"),
+        receipt
     );
+}
+
+#[test]
+fn disputes_above_the_bar_name_the_refusal() {
+    let rows = vec![settlement("a", true, true), settlement("b", true, false)];
+
+    let receipt = verdict(&rows, 100);
+    assert_eq!(receipt["schema"], SCHEMA);
+    assert_eq!(receipt["verdict"], "kill");
+    assert_eq!(receipt["live"], false);
+    assert_eq!(receipt["reason"], KillReason::DisputeRateAboveBar.as_str());
+    assert_eq!(receipt["dispute_rate_permille"], 500);
+    assert_eq!(receipt["bar_permille"], 100);
+
+    // Rows but no voluntary settlement kill under a different named reason.
+    let unsettled = verdict(&[settlement("a", false, false)], 1_000);
+    assert_eq!(
+        unsettled["reason"],
+        KillReason::NoVoluntarySettlements.as_str()
+    );
+    assert_eq!(unsettled["dispute_rate_permille"], 0);
+
+    let rendered: Vec<Value> = rows.iter().map(wire).collect();
+    let args = json!({ "bar_permille": 100, "settlements": &rendered });
+    assert_eq!(
+        run(&args).expect("a killed gate is still a receipt"),
+        receipt
+    );
+
+    // A bar the caller never supplied is an error, not an invented tolerance.
+    assert!(run(&json!({ "settlements": &rendered })).is_err());
+    assert!(run(&json!({ "bar_permille": 0, "settlements": [{ "settled": true }] })).is_err());
+}
+
+#[test]
+fn no_rows_kills_honestly_with_a_null_rate() {
+    let receipt = run(&json!({ "bar_permille": 0 })).expect("an empty slice is a valid kill");
+
+    assert_eq!(receipt["schema"], SCHEMA);
+    assert_eq!(receipt["verdict"], "kill");
+    assert_eq!(receipt["live"], false);
+    assert_eq!(receipt["reason"], KillReason::NoRows.as_str());
+    assert_eq!(receipt["rows"], 0);
+    assert_eq!(receipt["settlements"], 0);
+    assert_eq!(receipt["disputes"], 0);
+    assert!(receipt["dispute_rate_permille"].is_null());
+    assert_eq!(receipt["settlement_rows"], json!([]));
+    assert_eq!(verdict(&[], 0), receipt);
 }
