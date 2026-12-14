@@ -13,7 +13,7 @@
 #[path = "../src/audit_dual_write_receipt.rs"]
 mod audit_dual_write_receipt;
 
-use audit_dual_write_receipt::{run, Value, SCHEMA};
+use audit_dual_write_receipt::{SCHEMA, Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     match value {

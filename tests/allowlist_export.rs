@@ -12,7 +12,7 @@
 #[path = "../src/allowlist_export.rs"]
 mod allowlist_export;
 
-use allowlist_export::{export, run, ToolPermit, Value, SCHEMA};
+use allowlist_export::{SCHEMA, ToolPermit, Value, export, run};
 
 fn permit(name: &str, destructive: bool, hint: &str) -> ToolPermit {
     ToolPermit {

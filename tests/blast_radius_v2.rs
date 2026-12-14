@@ -8,7 +8,7 @@
 #[path = "../src/blast_radius_v2.rs"]
 mod blast_radius_v2;
 
-use blast_radius_v2::{run, Value};
+use blast_radius_v2::{Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
@@ -123,18 +123,22 @@ fn unevidenced_and_untyped_edges_are_refused_by_name() {
     let paths = as_arr(field(&result, "paths"));
     assert_eq!(paths.len(), 1);
     assert_eq!(node(&paths[0]), "real");
-    assert!(!paths
-        .iter()
-        .any(|p| node(p) == "ghost" || node(p) == "weird"));
+    assert!(
+        !paths
+            .iter()
+            .any(|p| node(p) == "ghost" || node(p) == "weird")
+    );
     assert!(as_bool(field(
         field(&result, "invariant"),
         "no_fabricated_edges"
     )));
-    assert!(run(&Value::Obj(vec![(
-        "target".to_owned(),
-        Value::Str("sym".to_owned())
-    )]))
-    .is_err());
+    assert!(
+        run(&Value::Obj(vec![(
+            "target".to_owned(),
+            Value::Str("sym".to_owned())
+        )]))
+        .is_err()
+    );
 }
 
 #[test]
