@@ -205,6 +205,9 @@ _memnoth() {
             memnoth,consent-receipts)
                 cmd="memnoth__subcmd__consent__subcmd__receipts"
                 ;;
+            memnoth,console-correctness)
+                cmd="memnoth__subcmd__console__subcmd__correctness"
+                ;;
             memnoth,consolidation-scheduler)
                 cmd="memnoth__subcmd__consolidation__subcmd__scheduler"
                 ;;
@@ -610,6 +613,9 @@ _memnoth() {
             memnoth,nested-instructions)
                 cmd="memnoth__subcmd__nested__subcmd__instructions"
                 ;;
+            memnoth,neural-symbolic)
+                cmd="memnoth__subcmd__neural__subcmd__symbolic"
+                ;;
             memnoth,neural-symbolic-promotion)
                 cmd="memnoth__subcmd__neural__subcmd__symbolic__subcmd__promotion"
                 ;;
@@ -621,6 +627,9 @@ _memnoth() {
                 ;;
             memnoth,observability)
                 cmd="memnoth__subcmd__observability"
+                ;;
+            memnoth,offboarding-capsule)
+                cmd="memnoth__subcmd__offboarding__subcmd__capsule"
                 ;;
             memnoth,omp-config)
                 cmd="memnoth__subcmd__omp__subcmd__config"
@@ -784,6 +793,9 @@ _memnoth() {
             memnoth,pwd)
                 cmd="memnoth__subcmd__pwd"
                 ;;
+            memnoth,quarantine-service)
+                cmd="memnoth__subcmd__quarantine__subcmd__service"
+                ;;
             memnoth,query-verb-unifier)
                 cmd="memnoth__subcmd__query__subcmd__verb__subcmd__unifier"
                 ;;
@@ -798,6 +810,9 @@ _memnoth() {
                 ;;
             memnoth,redo)
                 cmd="memnoth__subcmd__redo"
+                ;;
+            memnoth,reference-architecture)
+                cmd="memnoth__subcmd__reference__subcmd__architecture"
                 ;;
             memnoth,registry-listings)
                 cmd="memnoth__subcmd__registry__subcmd__listings"
@@ -877,6 +892,9 @@ _memnoth() {
             memnoth,scip-separation)
                 cmd="memnoth__subcmd__scip__subcmd__separation"
                 ;;
+            memnoth,scip-tiers)
+                cmd="memnoth__subcmd__scip__subcmd__tiers"
+                ;;
             memnoth,scope-subscriptions)
                 cmd="memnoth__subcmd__scope__subcmd__subscriptions"
                 ;;
@@ -937,6 +955,9 @@ _memnoth() {
             memnoth,skill-discovery)
                 cmd="memnoth__subcmd__skill__subcmd__discovery"
                 ;;
+            memnoth,skill-evolution)
+                cmd="memnoth__subcmd__skill__subcmd__evolution"
+                ;;
             memnoth,skill-evolution-gate)
                 cmd="memnoth__subcmd__skill__subcmd__evolution__subcmd__gate"
                 ;;
@@ -978,6 +999,9 @@ _memnoth() {
                 ;;
             memnoth,sync-v2)
                 cmd="memnoth__subcmd__sync__subcmd__v2"
+                ;;
+            memnoth,synthetic-personas)
+                cmd="memnoth__subcmd__synthetic__subcmd__personas"
                 ;;
             memnoth,tail-checkpoint)
                 cmd="memnoth__subcmd__tail__subcmd__checkpoint"
@@ -1589,7 +1613,7 @@ _memnoth() {
 
     case "${cmd}" in
         memnoth)
-            opts="-h -V --root --vault --namespace --json --quiet --resume --help --version session vault kg mcp doctor drift simulate lineage why impact evidence team-pack counterfactual prefetch watchdog proof-tours evidence-room overnight-shifts rehearsals temporal-distill tool-chaos bitemporal-proof pack-passport market-maker fleet-kernel approval-tiers-core oauth-grant-core hook-scrub-core profile-caps-core audit-export ambient-consent context-compile context-verify team-rules delegation-provenance cloud sync config ask version bench help schema completion docs update install uninstall setup open serve batch parallel agents auth telemetry privacy audit receipt set-theme set-screen-reader worktree skills billing connect feedback automation commit-msg watch demo checkpoint delegate brief keys projects org teams team undo redo merge handoff compact btw recap export rename keymap onboarding acp extension plan goal sandbox budget trust cd pwd harness-compat-matrix sync-conflicts team-context-search glossary incognito context-access-audit guest-sharing incognito-report import world-models branch-tournaments dreaming antibiotics breaking-oracle capability-auctions tool-genome tool-negotiation incident-commander review-jury exit-ramp consent-receipts calibration expert-routing registry-listings forget-proof deletion-certificate verified-expiry zero-charge no-token-tax org-hierarchy server-budget freshness review-inbox onboarding-proved env retrieval-experiments tool-repair deprecation-radar auto-wiki cross-host-namespace host-recipe host-templates host-discovery headless-registration windows-quoting local-mcp-scan benchmark-arena team-mcp-registry usage-analytics drift-alarms env-contract workspace-resolver tool-filtering version-skew mcp-firewall provenance-chain self-healing-graph allowlist-export custody-badges capability-receipt revision-guard session-lease migration-provenance observability contradictions integrations dual-harness enabled-emission v2-fields timeout-policy tool-roaming consolidation-scheduler dead-resurrection apprenticeship change-simulation ownership-inference parcel-shipping sampling-gate routing-headers origin-validation http-fallback stdio-only project-template metrics-programme pilot-programme services-delivery permission-retrieval zk-lane-matrix catalogue-probe catalogue-entry cliff-identity-probe audience-kid pin-hash schema-tax mcps-frame protocol-negotiation prompt-gating schema-lint governed-defaults health-tiers tool-browser mission-board pinned-packs performance-leagues gtm-programmes oss-boundary procurement-kit nested-instructions trust-ops review-bots shared-dreaming vault-inheritance graph-time-machine team-completeness cost-autopilot push-approvals auto-review leaf-parity completion-parity omp-config cline-writer goose-writer continue-block embed-generator governance-addon sponsored-packs team-routing-check help-discovery input-editing presence-verify plan-mode replay-pieces docker-import-plan streaming-retry remembered-grants proposals-wall frame-scheduling plain-mode tool-discovery price-notice tax-breakup update-policy token-budget calls-left telemetry-privacy text-geometry theme-resolver import-roundtrip transcript-find key-stack egress-redactor legal-brand-ops ops-rota docs-drift staged-restore shelf-diff corruption-fixture acp-handshake lsp-tools error-envelope repomap-packing session-lifecycle steering comparison-pages temporal-rectangle shadow-git policy-decide remedy-table sandbox-corpus startup-trace worktree-spawn permission-class hook-matcher tool-class tail-checkpoint delegation-doors focus-contract pty-budget logs-pipeline provider-plans model-stamp decision-point context-loader settled-evidence graph-query confidential-gate cross-host-receipts charter-gate toll-refusal pack-closings pilot-receipts mcp-diagnostics config-layers config-migration connect-flow failure-recovery host-e2e-harness host-upgrade-matrix labor-marketplace live-host-smoke org-brain-answers orphan-reaper permissions-drill profile-intent sandbox-perms skill-discovery support-bundle airgapped-vault docs-mcp template-gallery integration-directory memory-dividends outcome-settlements memory-api-pilots white-label cliff-concierge backup-drills eval-ops routing-consent lineage-timeline onboarding-ladder disclosure-proof poison-quarantine evidence-pack deadman-switch capsule-seal annotations-hints-trust resumability jsonrpc-validate pagination-follower memory-forensics epistemic-calibration meeting-to-memory customer-isolation partner-federation-core graph-sync-roundtrip transcript-visibility cost-grounding claim-revision claim-gate identity-denial billing-authority mcp-audience device-approval-receipt credential-confinement-receipt scim-org-scope-receipt session-pk-receipt paid-window-receipt audit-dual-write-receipt money-leak-receipt erasure-receipt host-fixture-gate metering-liability palette-honesty evidence-change-expiry task-context-manifest skills-library team-context-api shared-sessions community-governance summary-proof teammate-persona sandbox-red-team memory-compile watchdog-proposals twin-receipt-parity index-exit-receipt wiki-citation-gate custody-grants scope-subscriptions query-verb-unifier scip-separation coverage-envelope neural-symbolic-promotion twin-reconcile-gate skill-evolution-gate causal-tier-gate install-gate help-dedupe key-source semantic-diff receipt-artifacts sync-v2 blast-radius-v2 release-signature"
+            opts="-h -V --root --vault --namespace --json --quiet --resume --help --version session vault kg mcp doctor drift simulate lineage why impact evidence team-pack counterfactual prefetch watchdog proof-tours evidence-room overnight-shifts rehearsals temporal-distill tool-chaos bitemporal-proof pack-passport market-maker fleet-kernel approval-tiers-core oauth-grant-core hook-scrub-core profile-caps-core audit-export ambient-consent context-compile context-verify team-rules delegation-provenance cloud sync config ask version bench help schema completion docs update install uninstall setup open serve batch parallel agents auth telemetry privacy audit receipt set-theme set-screen-reader worktree skills billing connect feedback automation commit-msg watch demo checkpoint delegate brief keys projects org teams team undo redo merge handoff compact btw recap export rename keymap onboarding acp extension plan goal sandbox budget trust cd pwd harness-compat-matrix sync-conflicts team-context-search glossary incognito context-access-audit guest-sharing incognito-report import world-models branch-tournaments dreaming antibiotics breaking-oracle capability-auctions tool-genome tool-negotiation incident-commander review-jury exit-ramp consent-receipts calibration expert-routing registry-listings forget-proof deletion-certificate verified-expiry zero-charge no-token-tax org-hierarchy server-budget freshness review-inbox onboarding-proved env retrieval-experiments tool-repair deprecation-radar auto-wiki cross-host-namespace host-recipe host-templates host-discovery headless-registration windows-quoting local-mcp-scan benchmark-arena team-mcp-registry usage-analytics drift-alarms env-contract workspace-resolver tool-filtering version-skew mcp-firewall provenance-chain self-healing-graph allowlist-export custody-badges capability-receipt revision-guard session-lease migration-provenance observability contradictions integrations dual-harness enabled-emission v2-fields timeout-policy tool-roaming consolidation-scheduler dead-resurrection apprenticeship change-simulation ownership-inference parcel-shipping sampling-gate routing-headers origin-validation http-fallback stdio-only project-template metrics-programme pilot-programme services-delivery permission-retrieval zk-lane-matrix catalogue-probe catalogue-entry cliff-identity-probe audience-kid pin-hash schema-tax mcps-frame protocol-negotiation prompt-gating schema-lint governed-defaults health-tiers tool-browser mission-board pinned-packs performance-leagues gtm-programmes oss-boundary procurement-kit nested-instructions trust-ops review-bots shared-dreaming vault-inheritance graph-time-machine team-completeness cost-autopilot push-approvals auto-review leaf-parity completion-parity omp-config cline-writer goose-writer continue-block embed-generator governance-addon sponsored-packs team-routing-check help-discovery input-editing presence-verify plan-mode replay-pieces docker-import-plan streaming-retry remembered-grants proposals-wall frame-scheduling plain-mode tool-discovery price-notice tax-breakup update-policy token-budget calls-left telemetry-privacy text-geometry theme-resolver import-roundtrip transcript-find key-stack egress-redactor legal-brand-ops ops-rota docs-drift staged-restore shelf-diff corruption-fixture acp-handshake lsp-tools error-envelope repomap-packing session-lifecycle steering comparison-pages temporal-rectangle shadow-git policy-decide remedy-table sandbox-corpus startup-trace worktree-spawn permission-class hook-matcher tool-class tail-checkpoint delegation-doors focus-contract pty-budget logs-pipeline provider-plans model-stamp decision-point context-loader settled-evidence graph-query confidential-gate cross-host-receipts charter-gate toll-refusal pack-closings pilot-receipts mcp-diagnostics config-layers config-migration connect-flow failure-recovery host-e2e-harness host-upgrade-matrix labor-marketplace live-host-smoke org-brain-answers orphan-reaper permissions-drill profile-intent sandbox-perms skill-discovery support-bundle airgapped-vault docs-mcp template-gallery integration-directory memory-dividends outcome-settlements memory-api-pilots white-label cliff-concierge backup-drills eval-ops routing-consent lineage-timeline onboarding-ladder disclosure-proof poison-quarantine evidence-pack deadman-switch capsule-seal annotations-hints-trust resumability jsonrpc-validate pagination-follower memory-forensics epistemic-calibration meeting-to-memory customer-isolation partner-federation-core graph-sync-roundtrip transcript-visibility cost-grounding claim-revision claim-gate identity-denial billing-authority mcp-audience device-approval-receipt credential-confinement-receipt scim-org-scope-receipt session-pk-receipt paid-window-receipt audit-dual-write-receipt money-leak-receipt erasure-receipt host-fixture-gate metering-liability palette-honesty evidence-change-expiry task-context-manifest skills-library team-context-api shared-sessions community-governance summary-proof teammate-persona sandbox-red-team memory-compile watchdog-proposals twin-receipt-parity index-exit-receipt wiki-citation-gate custody-grants scope-subscriptions query-verb-unifier scip-separation coverage-envelope neural-symbolic-promotion twin-reconcile-gate skill-evolution-gate scip-tiers skill-evolution synthetic-personas console-correctness neural-symbolic offboarding-capsule quarantine-service reference-architecture causal-tier-gate install-gate help-dedupe key-source semantic-diff receipt-artifacts sync-v2 blast-radius-v2 release-signature"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4839,6 +4863,36 @@ _memnoth() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__console__subcmd__correctness)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -9944,6 +9998,36 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        memnoth__subcmd__neural__subcmd__symbolic)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         memnoth__subcmd__neural__subcmd__symbolic__subcmd__promotion)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -10065,6 +10149,36 @@ _memnoth() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__offboarding__subcmd__capsule)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -12734,6 +12848,36 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        memnoth__subcmd__quarantine__subcmd__service)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         memnoth__subcmd__query__subcmd__verb__subcmd__unifier)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -12961,6 +13105,36 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__redo)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__reference__subcmd__architecture)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -13810,6 +13984,36 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        memnoth__subcmd__scip__subcmd__tiers)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         memnoth__subcmd__scope__subcmd__subscriptions)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -14624,6 +14828,36 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        memnoth__subcmd__skill__subcmd__evolution)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         memnoth__subcmd__skill__subcmd__evolution__subcmd__gate)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -15323,6 +15557,36 @@ _memnoth() {
         memnoth__subcmd__sync__subcmd__status)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__synthetic__subcmd__personas)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi

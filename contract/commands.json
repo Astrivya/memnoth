@@ -1,5 +1,5 @@
 {
-  "command_count": 493,
+  "command_count": 501,
   "commands": [
     {
       "cli_path": [
@@ -30197,6 +30197,438 @@
       "streaming": false,
       "tags": [
         "skill-evolution-gate"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "scip-tiers"
+      ],
+      "handler": "scip-tiers",
+      "id": "scip-tiers",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "neural-symbolic"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "scip-tiers"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "SCIP precision tiers over one JSON argument (F107): only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown",
+        "examples": [
+          "scip-tiers '{\"sources\":[\"scip-index\",\"lexical-fallback\"]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "scip-tiers",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a sources array of strings, a single source string, or a bare array of source strings",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "scip-tiers"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "skill-evolution"
+      ],
+      "handler": "skill-evolution",
+      "id": "skill-evolution",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "skill-evolution-gate"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "skill-evolution"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Skill-evolution precision core over one JSON argument (F84): per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version",
+        "examples": [
+          "skill-evolution '{\"uses\":[{\"skill\":\"review\",\"correct\":true}],\"history\":[\"v1\",\"v2\"]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "skill-evolution",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a uses array of {skill, correct} rows and an optional history array of version strings",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "skill-evolution"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "synthetic-personas"
+      ],
+      "handler": "synthetic-personas",
+      "id": "synthetic-personas",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "console-correctness"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "synthetic-personas"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Synthetic personas over one JSON argument (F87): a labelled persona renders text with a synthetic marker and a real person id is refused",
+        "examples": [
+          "synthetic-personas '{\"id\":\"reviewer\",\"label\":\"Synthetic reviewer\"}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "synthetic-personas",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a persona id and label (flat or nested under persona) plus an optional text, message or body to render",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "synthetic-personas"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "console-correctness"
+      ],
+      "handler": "console-correctness",
+      "id": "console-correctness",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "synthetic-personas"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "console-correctness"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Console correctness over one JSON argument (F154): transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny",
+        "examples": [
+          "console-correctness '{\"route_responds\":true,\"cli_responds\":true,\"role\":\"viewer\",\"target_private_to_role\":false}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "console-correctness",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with route_responds, cli_responds, role and target_private_to_role fields",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "console-correctness"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "neural-symbolic"
+      ],
+      "handler": "neural-symbolic",
+      "id": "neural-symbolic",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "scip-tiers"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "neural-symbolic"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Neural-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked with its reason",
+        "examples": [
+          "neural-symbolic '{\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"score\":0.9,\"verified\":true}]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "neural-symbolic",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with an edges array of {from, to, score, verified} rows",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "neural-symbolic"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "offboarding-capsule"
+      ],
+      "handler": "offboarding-capsule",
+      "id": "offboarding-capsule",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "quarantine-service"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "offboarding-capsule"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Offboarding capsule over one JSON argument (F45): a seal names its owner and items, and a revival restores only for the matching reviver",
+        "examples": [
+          "offboarding-capsule '{\"op\":\"seal\",\"owner\":\"alice\",\"items\":[\"doc\"]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "offboarding-capsule",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with an op of seal (owner and items string array) or revive (reviver and a capsule object)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "offboarding-capsule"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "quarantine-service"
+      ],
+      "handler": "quarantine-service",
+      "id": "quarantine-service",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "offboarding-capsule"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "quarantine-service"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate, with a verdict per key",
+        "examples": [
+          "quarantine-service '{\"local\":[[\"a\",0.1]],\"hosted\":[[\"a\",0.9]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "quarantine-service",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with local and hosted arrays of [key, score] pairs and an optional action of evaluate",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "quarantine-service"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "reference-architecture"
+      ],
+      "handler": "reference-architecture",
+      "id": "reference-architecture",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "neural-symbolic"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "reference-architecture"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Reference architecture drift over one JSON argument (F156): documented claims are checked against shipped lanes and every gap is named",
+        "examples": [
+          "reference-architecture '{\"claims\":[[\"docs\",true]],\"lanes\":[[\"docs\",true]]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "reference-architecture",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with claims and lanes matrices of {name, shipped} rows or [name, boolean] pairs",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "reference-architecture"
       ],
       "timeout_secs": null
     },

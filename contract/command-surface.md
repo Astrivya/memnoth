@@ -1703,6 +1703,26 @@ memnoth consent-receipts '{"action":"list","consents":[]}'
 
 ---
 
+## CONSOLE-CORRECTNESS
+
+### `memnoth console-correctness`
+
+Console correctness over one JSON argument (F154): transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny
+
+**Examples:**
+
+```bash
+memnoth console-correctness '{"route_responds":true,"cli_responds":true,"role":"viewer","target_private_to_role":false}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with route_responds, cli_responds, role and target_private_to_role fields
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## CONSOLIDATION-SCHEDULER
 
 ### `memnoth consolidation-scheduler`
@@ -4755,6 +4775,26 @@ memnoth nested-instructions '{"docs":[{"path":"AGENTS.md","body":"mode=base"},{"
 
 ---
 
+## NEURAL-SYMBOLIC
+
+### `memnoth neural-symbolic`
+
+Neural-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked with its reason
+
+**Examples:**
+
+```bash
+memnoth neural-symbolic '{"edges":[{"from":"a","to":"b","score":0.9,"verified":true}]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with an edges array of {from, to, score, verified} rows
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## NEURAL-SYMBOLIC-PROMOTION
 
 ### `memnoth neural-symbolic-promotion`
@@ -4836,6 +4876,26 @@ memnoth observability --total 1000 --failures 5
 - `--failures` (integer) — Requests that failed
 - `--requests` (integer) — Requests in the rate-limit window; given with rate-limit only
 - `--rate_limit` (integer) — Maximum requests allowed in the window; given with requests only
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## OFFBOARDING-CAPSULE
+
+### `memnoth offboarding-capsule`
+
+Offboarding capsule over one JSON argument (F45): a seal names its owner and items, and a revival restores only for the matching reviver
+
+**Examples:**
+
+```bash
+memnoth offboarding-capsule '{"op":"seal","owner":"alice","items":["doc"]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with an op of seal (owner and items string array) or revive (reviver and a capsule object)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -6705,6 +6765,26 @@ memnoth pwd
 
 ---
 
+## QUARANTINE-SERVICE
+
+### `memnoth quarantine-service`
+
+Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate, with a verdict per key
+
+**Examples:**
+
+```bash
+memnoth quarantine-service '{"local":[["a",0.1]],"hosted":[["a",0.9]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with local and hosted arrays of [key, score] pairs and an optional action of evaluate
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## QUERY-VERB-UNIFIER
 
 ### `memnoth query-verb-unifier`
@@ -6848,6 +6928,26 @@ Redo the last undone turn
 ```bash
 memnoth redo
 ```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## REFERENCE-ARCHITECTURE
+
+### `memnoth reference-architecture`
+
+Reference architecture drift over one JSON argument (F156): documented claims are checked against shipped lanes and every gap is named
+
+**Examples:**
+
+```bash
+memnoth reference-architecture '{"claims":[["docs",true]],"lanes":[["docs",true]]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with claims and lanes matrices of {name, shipped} rows or [name, boolean] pairs
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -7353,6 +7453,26 @@ memnoth scip-separation '{"occurrences":[{"symbol":"kg.status","tier":"scip","so
 **Required arguments:**
 
 - `--input` (json) — JSON object with an occurrences array of {symbol, tier, source} rows; tier is scip or lexical and source is compiler or lexical
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## SCIP-TIERS
+
+### `memnoth scip-tiers`
+
+SCIP precision tiers over one JSON argument (F107): only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown
+
+**Examples:**
+
+```bash
+memnoth scip-tiers '{"sources":["scip-index","lexical-fallback"]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a sources array of strings, a single source string, or a bare array of source strings
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -7934,6 +8054,26 @@ memnoth skill-discovery '{"files":[{"path":"SKILL.md","valid":true,"trusted":tru
 
 ---
 
+## SKILL-EVOLUTION
+
+### `memnoth skill-evolution`
+
+Skill-evolution precision core over one JSON argument (F84): per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version
+
+**Examples:**
+
+```bash
+memnoth skill-evolution '{"uses":[{"skill":"review","correct":true}],"history":["v1","v2"]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a uses array of {skill, correct} rows and an optional history array of version strings
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## SKILL-EVOLUTION-GATE
 
 ### `memnoth skill-evolution-gate`
@@ -8238,6 +8378,26 @@ memnoth sync-v2 '{"state":{"head":0,"quota_remaining":10,"reservations":[]},"eve
 **Required arguments:**
 
 - `--input` (json) — JSON object with a state object of head, quota_remaining and reservations, plus an ordered events array
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## SYNTHETIC-PERSONAS
+
+### `memnoth synthetic-personas`
+
+Synthetic personas over one JSON argument (F87): a labelled persona renders text with a synthetic marker and a real person id is refused
+
+**Examples:**
+
+```bash
+memnoth synthetic-personas '{"id":"reviewer","label":"Synthetic reviewer"}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a persona id and label (flat or nested under persona) plus an optional text, message or body to render
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
