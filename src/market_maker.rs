@@ -1,4 +1,4 @@
-//! F30 — MCP market maker kill lane.
+//! Wave-6 F30 — MCP market maker kill lane.
 //!
 //! A market maker needs a minimum supply of external MCP packs to be worth
 //! running. [`viability`] is the whole gate: the caller passes the external pack

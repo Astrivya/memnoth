@@ -1,4 +1,4 @@
-//! HA-57 `mn-logs` pipeline core: one unified redacting pipeline for log
+//! Wave-6 HA-57 `mn-logs` pipeline core: one unified redacting pipeline for log
 //! lines, applied in order, with corpus parity.
 //!
 //! [`redact_line`] is the whole contract. Shaped secrets are replaced with

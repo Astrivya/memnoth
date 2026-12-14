@@ -1,4 +1,4 @@
-//! HA-52 — LSP tools callable core.
+//! Wave-6 HA-52 — LSP tools callable core.
 //!
 //! Three methods, dispatched by name through [`run`] or [`call`]:
 //!
