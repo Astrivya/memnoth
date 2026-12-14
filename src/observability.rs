@@ -308,7 +308,7 @@ fn path_replacement(path: &[char]) -> String {
     let basename = token
         .split(['\\', '/'])
         .filter(|segment| !segment.is_empty())
-        .next_back()
+        .last()
         .filter(|segment| *segment != "." && *segment != ".." && !segment.ends_with(':'));
     match basename {
         Some(name) if name != "~" => format!("{WORKSPACE_PLACEHOLDER}/{name}"),
