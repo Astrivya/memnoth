@@ -1,4 +1,4 @@
-//! F155 — cloud ops pack: capacity and cost measured from real counters.
+//! Wave-6 F155 — cloud ops pack: capacity and cost measured from real counters.
 //!
 //! A [`Counter`] is a pair of measured totals an operator already collected:
 //! how many calls happened (`calls`) and what those calls actually cost in

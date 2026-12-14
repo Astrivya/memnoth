@@ -1,4 +1,4 @@
-//! HA-50 — comparison pages engine core.
+//! Wave-6 HA-50 — comparison pages engine core.
 //!
 //! A comparison page is only as honest as its weakest row, so
 //! [`page`] renders a row as fact only when the caller marks it

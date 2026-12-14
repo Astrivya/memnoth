@@ -1,4 +1,4 @@
-//! F12 — change simulation over declaration snapshots, with witnesses.
+//! Wave-6 F12 — change simulation over declaration snapshots, with witnesses.
 //!
 //! This is the small, pure core behind "what would this change do": it compares
 //! a `before` and an `after` snapshot of declarations and reports the three
