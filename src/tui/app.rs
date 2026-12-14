@@ -524,6 +524,11 @@ pub enum Parsed {
     /// A true statement that is not an error: e.g. a long-running server that
     /// belongs in its own terminal. Shown as an info entry, not a failure.
     Info(String),
+    /// A real CLI verb with no inline session implementation. It resolves
+    /// instead of being `Unknown`, but the honest answer points to a terminal.
+    /// Distinct from `Info` so the command projection can tell a documented
+    /// verb from one the session actually runs.
+    TerminalVerb(String),
     /// `/login`: start the cloud device flow on a worker thread.
     Login,
     /// `/logout`: forget this machine's cloud credentials.
@@ -4941,15 +4946,14 @@ fn chunk_chars(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Heads of CLI verbs the session has no inline implementation for.
+/// Whether a head names a real CLI verb with no inline session implementation.
 ///
-/// The registry is the single source of truth: every documented verb must
-/// resolve to something the session can say, and a hidden verb's honest answer
-/// is a pointer to a terminal rather than `Unknown`. `/session` is the one
-/// deliberate exception — `/sessions` is the single surface for conversations.
-pub(crate) fn terminal_only_verb(head: &str) -> bool {
-    static VERBS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
-    VERBS
+/// The registry is the single source of truth, so a newly added hidden verb is
+/// reachable from the session without editing a second list. `/session` is the
+/// deliberate exception: `/sessions` is the one surface for conversations.
+fn is_registered_verb_head(head: &str) -> bool {
+    static HEADS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    HEADS
         .get_or_init(|| {
             memnoth_command::build_p0_registry()
                 .build()
@@ -5559,9 +5563,12 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // honest pointer to the terminal instead of `Unknown`, so a documented
         // command is never a dead end. `/session` is excluded above because
         // `/sessions` is the one surface for conversations.
-        other if terminal_only_verb(other) => Parsed::Info(format!(
-            "`mn {other}` runs in a terminal — type /help for the commands this session runs"
-        )),
+        // A hidden registry verb has no inline session implementation, but the
+        // command list, completions and `/help` still name it. Resolve to a
+        // typed answer that points at the terminal instead of `Unknown`, so a
+        // documented command is never a dead end. `/session` stays deliberately
+        // unknown: `/sessions` is the one surface for conversations.
+        other if is_registered_verb_head(other) => Parsed::TerminalVerb(other.to_string()),
         other => Parsed::Unknown(if suggest {
             unknown_command(other)
         } else {
