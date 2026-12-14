@@ -1,4 +1,4 @@
-//! HA-58 — the wired report over `harness_compat_matrix`'s pure manifest core.
+//! Wave-6 HA-58 — the wired report over `harness_compat_matrix`'s pure manifest core.
 //!
 //! The core validates a hand-authored manifest and refuses to claim a live
 //! client run. This module turns that manifest into a checkable host × feature

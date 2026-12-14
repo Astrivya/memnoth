@@ -1,4 +1,4 @@
-//! MC-39 headless registration for CI: non-interactive, idempotent intent.
+//! Wave-6 MC-39 headless registration for CI: non-interactive, idempotent intent.
 //!
 //! A CI job declares the entries it wants registered and the entries already
 //! present. [`register`] applies that intent without prompting, without a

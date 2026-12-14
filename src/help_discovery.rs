@@ -1,4 +1,4 @@
-//! HA-02 — help discoverability core: grouped, counted, keyword-searchable.
+//! Wave-6 HA-02 — help discoverability core: grouped, counted, keyword-searchable.
 //!
 //! The default help listing shows the public verbs only. That is right, but
 //! only if a reader can tell how much is being withheld and can reach the
