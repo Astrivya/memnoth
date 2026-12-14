@@ -1,4 +1,4 @@
-//! F21 — tool genome fingerprint: identify a tool by a canonical hash of its
+//! Wave-6 F21 — tool genome fingerprint: identify a tool by a canonical hash of its
 //! name and schema instead of trusting the text it publishes.
 //!
 //! A definition pin over the declared description alone cannot catch a sleeper

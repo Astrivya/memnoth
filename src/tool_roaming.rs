@@ -1,4 +1,4 @@
-//! F28 — cross-host tool roaming: one honest ledger across every host.
+//! Wave-6 F28 — cross-host tool roaming: one honest ledger across every host.
 //!
 //! A Memnoth session can be reached from more than one host (a terminal, an
 //! editor, an IDE). Each host reports how many of the tools it was offered it

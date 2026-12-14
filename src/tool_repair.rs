@@ -1,4 +1,4 @@
-//! F22 — autonomous tool repair: propose a canary-verified, human-approved
+//! Wave-6 F22 — autonomous tool repair: propose a canary-verified, human-approved
 //! adapter for a broken or drifted tool.
 //!
 //! The machine detects, classifies, drafts and proves; a named human approves.
