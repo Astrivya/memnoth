@@ -129,7 +129,7 @@ pub fn run(args: &Value) -> Result<Value> {
             "rs256_session" => {}
             "hs256_hosted" => reasons.push("hosted_jwt_rejected_on_cloud_api"),
             "static_bearer" => reasons.push("static_bearer_rejected"),
-            _ => unreachable!("mode was validated while parsing"),
+            _ => bail!("invalid_state_invariant: mode was not a declared mode"),
         },
         "metering" => {
             if credential.mode == "static_bearer" {
@@ -156,7 +156,7 @@ pub fn run(args: &Value) -> Result<Value> {
                 reasons.push("read_only_cannot_mint_write");
             }
         }
-        _ => unreachable!("surface was validated while parsing"),
+        _ => bail!("invalid_state_invariant: surface was not a declared surface"),
     }
 
     let allowed = reasons.is_empty();

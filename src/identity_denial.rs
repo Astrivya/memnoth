@@ -111,7 +111,7 @@ pub fn run(args: &Value) -> Result<Value> {
         "absent" => reasons.push("absent_principal"),
         "expired_guest" => reasons.push("expired_guest"),
         "active" => {}
-        _ => unreachable!("state was validated while parsing"),
+        _ => bail!("invalid_state_invariant: state was not a declared state"),
     }
     if principal.db_role == "guest" {
         reasons.push("guest_role");
