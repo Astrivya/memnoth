@@ -13,7 +13,7 @@
 #[path = "../src/coverage_envelope.rs"]
 mod coverage_envelope;
 
-use coverage_envelope::{run, SCHEMA};
+use coverage_envelope::{SCHEMA, run};
 use serde_json::json;
 
 #[test]
