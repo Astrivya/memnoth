@@ -1,4 +1,4 @@
-//! F04 — the production path over the pure [`crate::counterfactual`] core.
+//! Wave-6 F04 — the production path over the pure [`crate::counterfactual`] core.
 //!
 //! The core is deliberately impure-free: it replays overlay ops over a list of
 //! facts and diffs two fact lists, but it owns no ledger and decides no names.

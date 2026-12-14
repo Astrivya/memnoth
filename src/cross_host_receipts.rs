@@ -1,4 +1,4 @@
-//! MC-51 — cross-host namespace receipts: per-host receipts proving one vault.
+//! Wave-6 MC-51 — cross-host namespace receipts: per-host receipts proving one vault.
 //!
 //! Each host that resolves a shared namespace can present a receipt: the host
 //! name, the vault key it resolved, and the binding hash it pinned. This module

@@ -1,4 +1,4 @@
-//! F94 — cross-editor twin: receipts equal across two or more editors.
+//! Wave-6 F94 — cross-editor twin: receipts equal across two or more editors.
 //!
 //! The same work can be driven from more than one editor. A *twin* claim says
 //! every editor produced the same receipt. That claim is only honest when it
