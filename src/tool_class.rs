@@ -36,8 +36,8 @@
 //! This module is pure: no files, no network, no clock, no state. [`run`] is
 //! the JSON-shaped entry point a caller wires to a transport.
 
-use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
 
 /// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-tool-class/1";

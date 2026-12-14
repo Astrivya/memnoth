@@ -11,7 +11,7 @@
 mod tool_class;
 
 use serde_json::json;
-use tool_class::{classify, reachable, run, DESTRUCTIVE, READ, SCHEMA, WRITE};
+use tool_class::{DESTRUCTIVE, READ, SCHEMA, WRITE, classify, reachable, run};
 
 /// Destructive names are classified `destructive` — listed rows and
 /// unlisted variants of the delete/remove/drop/forget/purge shapes alike —
