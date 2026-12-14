@@ -1,4 +1,4 @@
-//! Local-first audit export: a signed-shaped envelope over audit events.
+//! Wave-6 F67 — Local-first audit export: a signed-shaped envelope over audit events.
 //!
 //! This is a distinct surface from `audit_cmd`, which copies the engine's
 //! hash-chained JSONL unchanged. Here an in-memory slice of events is wrapped

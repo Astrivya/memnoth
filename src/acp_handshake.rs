@@ -1,4 +1,4 @@
-//! Client interop handshake core for driving an external agent.
+//! Wave-6 F113 — Client interop handshake core for driving an external agent.
 //!
 //! The handshake is pure: no network, no files, no clock. An external
 //! agent is attached only when the offered protocol is exactly `acp/1`

@@ -1,4 +1,4 @@
-//! Cliff identity probe: the same repo must resolve to the same vault
+//! Wave-6 MC-41 — Cliff identity probe: the same repo must resolve to the same vault
 //! before the cliff deadline.
 //!
 //! An export runs in waves against a cliff deadline. Before a wave can be
@@ -12,8 +12,8 @@
 //! This module is pure — no files, no network, no clock reads of its own.
 //! The caller supplies the probes and `deadline_ms` and gets back a receipt.
 
-use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema tag written into every receipt this module emits.
