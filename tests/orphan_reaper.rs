@@ -9,8 +9,8 @@
 #[path = "../src/orphan_reaper.rs"]
 mod orphan_reaper;
 
-use orphan_reaper::{reap, run, Proc, SCHEMA};
-use serde_json::{json, Value};
+use orphan_reaper::{Proc, SCHEMA, reap, run};
+use serde_json::{Value, json};
 
 fn args(procs: &[Proc], live_hosts: &[&str]) -> Value {
     json!({

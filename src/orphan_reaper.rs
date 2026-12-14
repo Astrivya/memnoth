@@ -8,8 +8,8 @@
 //! its `owner_host` is not among the live hosts. A live-host process is
 //! never named, and a dead process is never named either.
 
-use anyhow::{anyhow, bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
 
 /// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-orphan-reaper/1";
