@@ -102,11 +102,7 @@ fn destructive_from(args: &Value) -> Result<Vec<&str>> {
 ///
 /// A non-object tool fails the checks that need structure rather than being
 /// dropped, so a malformed tool can never pass the lint by disappearing.
-fn failures_for<'a>(
-    tool: &'a Value,
-    name: &str,
-    honest: &[&str],
-) -> Vec<(&'static str, &'static str)> {
+fn failures_for(tool: &Value, name: &str, honest: &[&str]) -> Vec<(&'static str, &'static str)> {
     let mut out = Vec::new();
 
     // closed inputs: an object schema carrying `additionalProperties: false`.
@@ -126,7 +122,7 @@ fn failures_for<'a>(
         .get("destructiveHint")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let listed = honest.iter().any(|entry| *entry == name);
+    let listed = honest.contains(&name);
     match (declared, listed) {
         (true, false) => out.push(("honest_destructive", "destructive_claim_not_in_honest_set")),
         (false, true) => out.push(("honest_destructive", "destructive_tool_missing_hint")),

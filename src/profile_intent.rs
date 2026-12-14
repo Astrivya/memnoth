@@ -60,7 +60,7 @@ fn specificity(scope: &str) -> Option<u8> {
 }
 
 /// The most specific recognized layer present, if any.
-fn most_specific<'a>(layers: &'a [Layer]) -> Option<&'a Layer> {
+fn most_specific(layers: &[Layer]) -> Option<&Layer> {
     layers
         .iter()
         .filter(|layer| specificity(&layer.scope).is_some())

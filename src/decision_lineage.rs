@@ -163,7 +163,7 @@ pub fn timeline(ds: &[Decision]) -> Value {
 /// Returns `true` when such a decision exists (reopening an already
 /// reopened decision is an idempotent `true`). An unknown or blank id
 /// returns `false` and changes nothing.
-pub fn reopen(ds: &mut Vec<Decision>, id: &str) -> bool {
+pub fn reopen(ds: &mut [Decision], id: &str) -> bool {
     if id.trim().is_empty() {
         return false;
     }
