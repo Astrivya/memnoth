@@ -1,4 +1,4 @@
-//! F46 — glossary auto-sync, wired to the local vault.
+//! Wave-6 F46 — glossary auto-sync, wired to the local vault.
 //!
 //! `src/glossary.rs` is a pure core: it decides which lifecycle transitions are
 //! legal, but it never opens a vault, reads a clock or stores a byte. This module

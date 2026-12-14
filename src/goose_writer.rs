@@ -1,4 +1,4 @@
-//! MC-09 — surgical YAML extensions writer.
+//! Wave-6 MC-09 — surgical YAML extensions writer.
 //!
 //! A single host configuration file carries an `extensions:` mapping, and
 //! this module is the writer core for entries under it: [`render`] emits one

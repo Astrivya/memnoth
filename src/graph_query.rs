@@ -1,4 +1,4 @@
-//! HA-33 — graph-query precision floor core.
+//! Wave-6 HA-33 — graph-query precision floor core.
 //!
 //! One small IR for answering a graph query against in-memory rows: a
 //! caller supplies [`Row`]s, a `floor`, and optionally a `cap` and a
