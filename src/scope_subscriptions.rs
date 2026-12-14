@@ -21,8 +21,8 @@
 //! `anyhow` and `serde_json` are used, so a test includes this file by
 //! path and compiles it with plain `rustc --test` before `lib.rs` wiring.
 
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 
 /// Receipt schema tag for the JSON this module emits.
 pub const SCHEMA: &str = "mn-scope-subscriptions/1";

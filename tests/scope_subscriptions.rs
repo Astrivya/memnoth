@@ -13,8 +13,8 @@
 #[path = "../src/scope_subscriptions.rs"]
 mod scope_subscriptions;
 
-use scope_subscriptions::{run, QUALITY_BASIS, SCHEMA};
-use serde_json::{json, Value};
+use scope_subscriptions::{QUALITY_BASIS, SCHEMA, run};
+use serde_json::{Value, json};
 
 fn scopes() -> Value {
     json!(["private", "shared", "public"])
