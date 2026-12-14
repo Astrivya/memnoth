@@ -8,7 +8,7 @@
 #[path = "../src/graph_query.rs"]
 mod graph_query;
 
-use graph_query::{precision_rank, run, run_query, run_query_capped, Row, Value};
+use graph_query::{Row, Value, precision_rank, run, run_query, run_query_capped};
 
 fn f<'a>(receipt: &'a Value, key: &str) -> &'a Value {
     receipt

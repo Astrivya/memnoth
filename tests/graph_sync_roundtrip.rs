@@ -11,7 +11,7 @@ mod graph_sync_roundtrip;
 
 use std::collections::BTreeMap;
 
-use graph_sync_roundtrip::{check, run, Error, Operation, Value, SCHEMA};
+use graph_sync_roundtrip::{Error, Operation, SCHEMA, Value, check, run};
 
 fn operations(pairs: &[(&str, &str)]) -> Vec<Operation> {
     pairs

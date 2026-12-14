@@ -9,8 +9,8 @@
 #[path = "../src/governed_defaults.rs"]
 mod governed_defaults;
 
-use governed_defaults::{run, SCHEMA};
-use serde_json::{json, Value};
+use governed_defaults::{SCHEMA, run};
+use serde_json::{Value, json};
 
 fn args(advertised: Value, callable: Value) -> Value {
     json!({ "advertised": advertised, "callable": callable })
