@@ -28,8 +28,7 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
 #[allow(dead_code)]
-#[path = "retrieval_experiments.rs"]
-mod core;
+use crate::retrieval_experiments as core;
 
 /// The receipt schema this verb emits.
 pub const SCHEMA: &str = "mn-retrieval-experiment/1";

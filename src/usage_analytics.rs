@@ -69,7 +69,7 @@ pub fn report(o: &Offer) -> Value {
         ("shown", "admitted", o.shown),
         ("skipped", "dropped", o.skipped),
     ];
-    rows.sort_by(|a, b| b.2.cmp(&a.2));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.2));
     let ranked_sources: Vec<Value> = rows
         .into_iter()
         .map(|(source, disposition, count)| {

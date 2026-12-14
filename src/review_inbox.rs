@@ -100,7 +100,7 @@ pub fn render_inbox(inbox: &[(String, Disposition)]) -> Value {
 /// row that was already decided both return a receipt that says so, rather
 /// than a panic or a silent overwrite. The receipt carries the resulting inbox
 /// alongside the transition, so a caller can persist exactly what it decided.
-pub fn decide(inbox: &mut Vec<(String, Disposition)>, id: &str, approve: bool) -> Value {
+pub fn decide(inbox: &mut [(String, Disposition)], id: &str, approve: bool) -> Value {
     let action = if approve { "approve" } else { "decline" };
     let effect = if approve {
         "inferred memory approved: the claim is now a belief"
@@ -162,7 +162,7 @@ pub fn decide(inbox: &mut Vec<(String, Disposition)>, id: &str, approve: bool) -
 /// names the decision it reverses and appends a new entry — it never rewrites
 /// the decision it reverses. A card that is still `Pending` has no decision to
 /// undo and is reported as a named no-op.
-pub fn undo(inbox: &mut Vec<(String, Disposition)>, id: &str) -> Value {
+pub fn undo(inbox: &mut [(String, Disposition)], id: &str) -> Value {
     let Some((_, current)) = inbox.iter_mut().find(|(candidate, _)| candidate == id) else {
         return json!({
             "schema": SCHEMA,
