@@ -291,6 +291,233 @@ pub enum Verb {
     /// Print this session's working directory.
     #[command(hide = true)]
     Pwd(PwdArgs),
+    /// Resolve one setting across org, team and project scopes (F146).
+    #[command(hide = true)]
+    OrgHierarchy(OrgHierarchyArgs),
+    /// Admit or refuse one MCP server budget charge (F111).
+    #[command(hide = true)]
+    ServerBudget(ServerBudgetArgs),
+    /// Run a named session whose passing leaves no trace.
+    #[command(hide = true)]
+    Incognito(crate::incognito::IncognitoArgs),
+    /// Show the context access audit ledger, recording the read itself.
+    #[command(hide = true)]
+    ContextAccessAudit,
+    /// Build, preview or apply a team context pack.
+    #[command(hide = true)]
+    TeamPack(crate::team_pack_verb::TeamPackArgs),
+    /// Replay a named counterfactual branch over a named trunk state.
+    #[command(hide = true)]
+    Counterfactual(crate::counterfactual_verb::CounterfactualArgs),
+    /// Search team context across supplied rows, with a receipt per row.
+    #[command(hide = true)]
+    TeamContextSearch(TeamContextSearchArgs),
+    /// Glossary: sync terms from the local vault; accept or decline a proposal.
+    #[command(hide = true)]
+    Glossary(GlossaryArgs),
+    /// Seal or verify a bi-temporal proof pack from one JSON argument.
+    #[command(hide = true)]
+    BitemporalProof(crate::bitemporal_proof_verb::BitemporalProofArgs),
+    /// Run the pack passport exit drill over one JSON argument.
+    #[command(hide = true)]
+    PackPassport(crate::pack_passport_verb::PackPassportArgs),
+    /// Human-gated dreaming over one JSON argument: propose, approve, recall.
+    #[command(hide = true)]
+    Dreaming(DreamingArgs),
+    /// Poisoned-memory antibiotics over one JSON argument: detect, quarantine, rollback.
+    #[command(hide = true)]
+    Antibiotics(AntibioticsArgs),
+    /// Breaking-change oracle over one JSON argument: before and after declarations.
+    #[command(hide = true)]
+    BreakingOracle(BreakingOracleArgs),
+    /// Capability auction over one JSON argument: bids in, winner receipt out.
+    #[command(hide = true)]
+    CapabilityAuctions(CapabilityAuctionsArgs),
+    /// Overnight agent shifts over one JSON argument: a brief gates the morning decision.
+    #[command(hide = true)]
+    OvernightShifts(OvernightShiftsArgs),
+    /// Simulated incident rehearsals over one JSON argument: predict, then replay.
+    #[command(hide = true)]
+    Rehearsals(RehearsalsArgs),
+    /// Distill one bi-temporal assertion into its canonical believed(V,K) statement.
+    #[command(hide = true)]
+    TemporalDistill(TemporalDistillArgs),
+    /// Inject named tool faults over one JSON argument and name any invariant breach.
+    #[command(hide = true)]
+    ToolChaos(ToolChaosArgs),
+    /// MCP market maker viability over one JSON argument: packs in, receipt out.
+    #[command(hide = true)]
+    MarketMaker(MarketMakerArgs),
+    /// Fleet kernel verify-before-integrate over one JSON argument: spec, verified.
+    #[command(hide = true)]
+    FleetKernel(FleetKernelArgs),
+    /// Empirical calibration bins from labelled outcomes (report only).
+    #[command(hide = true)]
+    Calibration(CalibrationArgs),
+    /// Consent-aware routing of a question to candidate experts.
+    #[command(hide = true)]
+    ExpertRouting(ExpertRoutingArgs),
+    /// Import a code-index export as a reconciled receipt (exit ramp).
+    #[command(hide = true)]
+    ExitRamp(ExitRampArgs),
+    /// Check, revoke or list consent receipts for retrieval, from one JSON argument.
+    #[command(hide = true)]
+    ConsentReceipts(ConsentReceiptsArgs),
+    /// Shadow-mode predictive prefetch receipt from observed turn signals.
+    #[command(hide = true)]
+    Prefetch(PrefetchArgs),
+    /// Propose-only watchdog evaluation of watch signals from a JSON file.
+    #[command(hide = true)]
+    Watchdog(WatchdogArgs),
+    /// Compile a task-context manifest into shown and trimmed pieces.
+    #[command(hide = true)]
+    ContextCompile(crate::context_compile_verb::CompileArgs),
+    /// Re-derive a settled turn's context receipt from its session file.
+    #[command(hide = true)]
+    ContextVerify(ContextVerifyArgs),
+    /// Rolling-origin world-model backtest over an observed history.
+    #[command(hide = true)]
+    WorldModels(WorldModelsArgs),
+    /// Rank speculative branches by quality per token.
+    #[command(hide = true)]
+    BranchTournaments(BranchTournamentsArgs),
+    /// Local-first audit export over one JSON argument: events in, anchored envelope out.
+    #[command(hide = true)]
+    AuditExport(SignedAuditExportArgs),
+    /// Ambient consent receipt over one JSON argument: capture, check, revoke or list.
+    #[command(hide = true)]
+    AmbientConsent(AmbientConsentArgs),
+    /// Community proof tours over one JSON argument: unaided reruns only count.
+    #[command(hide = true)]
+    ProofTours(ProofToursArgs),
+    /// Buyer evidence room over one claims JSON argument: stale claims demote.
+    #[command(hide = true)]
+    EvidenceRoom(EvidenceRoomArgs),
+    /// Tool genome fingerprint over one JSON argument: name plus schema.
+    #[command(hide = true)]
+    ToolGenome(ToolGenomeArgs),
+    /// Report host compatibility against the bundled protocol manifest.
+    #[command(hide = true)]
+    HarnessCompatMatrix(crate::harness_compat_matrix_verb::CompatArgs),
+    /// Merge offline and incoming sync logs into a conflict receipt.
+    #[command(hide = true)]
+    SyncConflicts(crate::sync_conflicts_verb::SyncConflictsArgs),
+    /// Agent-tool negotiation over one JSON argument: tier plus needed.
+    #[command(hide = true)]
+    ToolNegotiation(ToolNegotiationArgs),
+    /// Incident write-approval wall over one JSON argument: write, hash, approval.
+    #[command(hide = true)]
+    IncidentCommander(IncidentCommanderArgs),
+    /// Code-review jury over one JSON argument: jurors, plus optional score/baseline.
+    #[command(hide = true)]
+    ReviewJury(ReviewJuryArgs),
+    /// Count live registry listings per shelf from a listings JSON batch.
+    #[command(hide = true)]
+    RegistryListings(RegistryListingsArgs),
+    /// Forget verification: probe named surfaces for a forgotten subject.
+    #[command(hide = true)]
+    ForgetProof(ForgetProofArgs),
+    /// Context freshness verdict over one JSON argument: fresh or stale, with a reversible demote receipt.
+    #[command(hide = true)]
+    Freshness(FreshnessArgs),
+    /// Onboarding as proved state over one JSON steps argument: written is not verified.
+    #[command(hide = true)]
+    OnboardingProved(OnboardingProvedArgs),
+    /// Fold team rule contributions into one gate verdict from JSON.
+    #[command(hide = true)]
+    TeamRules(TeamRulesArgs),
+    /// Walk a delegation provenance chain from links JSON.
+    #[command(hide = true)]
+    DelegationProvenance(DelegationProvenanceArgs),
+    /// Autonomous tool repair over one JSON argument: broken plus candidate in, receipt out.
+    #[command(hide = true)]
+    ToolRepair(ToolRepairArgs),
+    /// Deprecation radar over one tools JSON argument: nearing sunsets named, nothing written.
+    #[command(hide = true)]
+    DeprecationRadar(DeprecationRadarArgs),
+    /// Scoped guest or contractor sharing over one JSON argument: admit or deny with real expiry.
+    #[command(hide = true)]
+    GuestSharing(GuestSharingArgs),
+    /// Incognito zero-trace report over one JSON argument: probe surfaces in, receipt out.
+    #[command(hide = true)]
+    IncognitoReport(IncognitoReportArgs),
+    /// Review inbox over action, id and inbox JSON: approve, decline or undo an inferred memory.
+    #[command(hide = true)]
+    ReviewInbox(ReviewInboxArgs),
+    /// Verifiable deletion certificates over one JSON argument: issue or verify.
+    #[command(hide = true)]
+    DeletionCertificate(DeletionCertificateArgs),
+    /// Verified-fact expiry over one JSON argument: a fact and its current evidence.
+    #[command(hide = true)]
+    VerifiedExpiry(VerifiedExpiryArgs),
+    /// Zero-charge metering over one JSON argument: admitted charges,
+    /// refused and discovery are free.
+    #[command(hide = true)]
+    ZeroCharge(ZeroChargeArgs),
+    /// No-token-tax receipt over one JSON argument: the offer partitions
+    /// into served, blocked and skipped, and the tax is zero.
+    #[command(hide = true)]
+    NoTokenTax(NoTokenTaxArgs),
+    /// Explain environment keys: names and provenance only, never values.
+    #[command(hide = true)]
+    Env(EnvArgs),
+    /// Replay the offline retrieval experiments and print the receipt.
+    #[command(hide = true)]
+    RetrievalExperiments(RetrievalExperimentsArgs),
+    /// Regenerate a cited team wiki from supplied vault and graph sources.
+    #[command(hide = true)]
+    AutoWiki(AutoWikiArgs),
+    /// Resolve a committed repo binding to the one namespace vault it names.
+    #[command(hide = true)]
+    CrossHostNamespace(CrossHostNamespaceArgs),
+    /// Reconcile per-host tool counts into one ledger: offered must equal served + blocked + skipped.
+    #[command(hide = true)]
+    ToolRoaming(ToolRoamingArgs),
+    /// Order consolidation proposals by policy; propose only, nothing committed (F03).
+    #[command(hide = true)]
+    ConsolidationScheduler(ConsolidationSchedulerArgs),
+    /// Stage or owner-accept dead symbols for resurrection; staging alone never revives (F20).
+    #[command(hide = true)]
+    DeadResurrection(DeadResurrectionArgs),
+    /// Render one embedded-host recipe from one JSON argument (F74).
+    #[command(hide = true, alias = "host-recipes")]
+    HostRecipe(HostRecipeArgs),
+    /// Score a local MCP fleet from one JSON argument (F135).
+    #[command(hide = true)]
+    LocalMcpScan(LocalMcpScanArgs),
+    /// Admit benchmark-arena bundle entries: hash and denominator gate only.
+    #[command(hide = true)]
+    BenchmarkArena(BenchmarkArenaArgs),
+    /// Admit or refuse one MCP server call against the team catalog (F137).
+    #[command(hide = true)]
+    TeamMcpRegistry(TeamMcpRegistryArgs),
+    /// Rank context sources from one offer JSON argument (F134).
+    #[command(hide = true)]
+    UsageAnalytics(UsageAnalyticsArgs),
+    /// Architecture drift alarms over one JSON argument: raise, ack, suppress (F14).
+    #[command(hide = true)]
+    DriftAlarms(DriftAlarmsArgs),
+    /// MCP firewall admission over one JSON argument: tool, class and policy (F25).
+    #[command(hide = true)]
+    McpFirewall(McpFirewallArgs),
+    /// Learn lessons from repeated corrections over one JSON argument (F38).
+    #[command(hide = true)]
+    Apprenticeship(ApprenticeshipArgs),
+    /// Simulate a change over before/after declaration snapshots (F12).
+    #[command(hide = true)]
+    ChangeSimulation(ChangeSimulationArgs),
+    /// Ownership inference from explicit attestations only (F18).
+    #[command(hide = true)]
+    OwnershipInference(OwnershipInferenceArgs),
+    /// Parcel shipping: build or verify one content-hashed shard manifest (F19).
+    #[command(hide = true)]
+    ParcelShipping(ParcelShippingArgs),
+    /// Walk a sealed provenance receipt chain from steps JSON: genesis to terminal.
+    #[command(hide = true)]
+    ProvenanceChain(ProvenanceChainArgs),
+    /// Heal a code-graph edge set from edges JSON: placeholders removed, nothing invented.
+    #[command(hide = true)]
+    SelfHealingGraph(SelfHealingGraphArgs),
 }
 
 /// Arguments for `mn cd` / `/cd`.
@@ -312,6 +539,823 @@ pub struct CdArgs {
 /// previous directory when there is one).
 #[derive(Debug, Args, Default)]
 pub struct PwdArgs {}
+
+/// Arguments for `mn auto-wiki --sources '<json>'`: the vault and graph
+/// sources to regenerate the cited wiki from. Converted to
+/// `crate::auto_wiki::Args` at dispatch.
+#[derive(Debug, Args)]
+pub struct AutoWikiArgs {
+    /// Sources as JSON: an array of `{"id": "...", "text": "..."}` objects
+    /// (or `[id, text]` pairs, or an `{"id": "text"}` map, or an object with
+    /// a `sources` array). Uncited and unresolved claims are refused.
+    #[arg(long, value_name = "JSON")]
+    pub sources: String,
+}
+
+/// Arguments for `mn cross-host-namespace`: committed repo bindings as JSON
+/// plus the directory to resolve from. Converted to
+/// `crate::cross_host_namespace::Args` at dispatch.
+#[derive(Debug, Args)]
+pub struct CrossHostNamespaceArgs {
+    /// Bindings as a JSON array of `{"repo": "...", "vault": "...", "hash":
+    /// "..."}` objects (or an object with a `bindings` array). Explicit
+    /// `--bindings` wins over `--input`.
+    #[arg(long, value_name = "JSON")]
+    pub bindings: Option<String>,
+    /// Directory to resolve from; defaults to the workspace root. Explicit
+    /// `--cwd` wins over `--input`.
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<String>,
+    /// Whole call as one JSON object: `{"bindings": [...], "cwd": "..."}`.
+    #[arg(long, value_name = "JSON")]
+    pub input: Option<String>,
+}
+
+/// Arguments for `mn tool-roaming`: per-host tool counts as JSON. Converted
+/// to `crate::tool_roaming` counts ([offered, served, blocked, skipped] per
+/// host) at dispatch.
+#[derive(Debug, Args)]
+pub struct ToolRoamingArgs {
+    /// Per-host counts as JSON: an array of `{"host": "...", "offered": N,
+    /// "served": N, "blocked": N, "skipped": N}` objects, a
+    /// `{"host": {"offered": ...}}` map, or an object with a `hosts` array.
+    /// Explicit `--hosts` wins over `--input`.
+    #[arg(long, value_name = "JSON")]
+    pub hosts: Option<String>,
+    /// Whole call as one JSON object: `{"hosts": [...]}`.
+    #[arg(long, value_name = "JSON")]
+    pub input: Option<String>,
+}
+
+/// Arguments for `mn consolidation-scheduler`: consolidation items plus a
+/// named policy, as one JSON object or as explicit `--items`/`--policy`.
+/// Converted to `crate::consolidation_scheduler::Value` at dispatch.
+#[derive(Debug, Args)]
+pub struct ConsolidationSchedulerArgs {
+    /// Whole call as one JSON object: `{"items": [...], "policy": "..."}`.
+    /// Each item is an `[id, score]` pair or an `{"id": "...", "score": N}`
+    /// object (`weight` is accepted for `score`). Explicit `--items` and
+    /// `--policy` win over this object.
+    #[arg(value_name = "JSON")]
+    pub input: Option<String>,
+    /// Items as a JSON array of `[id, score]` pairs or `{id, score}` objects.
+    #[arg(long, value_name = "JSON")]
+    pub items: Option<String>,
+    /// Policy name: `priority`, `recency`, `age`, `id` and their aliases.
+    /// An unknown policy is refused; it is never guessed.
+    #[arg(long, value_name = "POLICY")]
+    pub policy: Option<String>,
+}
+
+/// Arguments for `mn dead-resurrection '<json>'`: one JSON object for the
+/// dead-resurrection core. `{"op": "stage", "symbols": [...]}` stages
+/// owner-labelled proposals; `{"op": "accept", "staged": [...], "name":
+/// "..."}` accepts one as its owner. Staging alone never revives a symbol.
+#[derive(Debug, Args)]
+pub struct DeadResurrectionArgs {
+    /// JSON object with `op` (`stage` or `accept`) plus `symbols` for stage,
+    /// or `staged` and `name` for accept.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn benchmark-arena`: JSON bundle files and/or one inline
+/// bundle JSON to run through the arena admission gate. Converted to
+/// `crate::benchmark_arena::ArenaArgs` at dispatch.
+#[derive(Debug, Args)]
+pub struct BenchmarkArenaArgs {
+    /// JSON bundle file to read: an array of entries, or an object with an
+    /// `entries` array. Repeat for each bundle.
+    #[arg(long, value_name = "PATH")]
+    pub bundle: Vec<PathBuf>,
+    /// Inline bundle as JSON: an array of `{"runner", "report", "sha256"}`
+    /// entries, or an object with an `entries` array.
+    #[arg(long, value_name = "JSON")]
+    pub input: Option<String>,
+}
+
+/// Arguments for `mn host-recipe '<json>'`: one embedded-host recipe as
+/// JSON. Converted to `crate::host_recipes::RunArgs` at dispatch.
+#[derive(Debug, Args)]
+pub struct HostRecipeArgs {
+    /// Recipe as a JSON object: `{"host": "...", "argv": ["mn", ...],
+    /// "env": {"NAME": "value"}}`, or the same object under a `recipe` key.
+    /// `env` may also be `[name, value]` pairs or `{name, value}` objects.
+    /// Only env names are rendered, as `$NAME` references.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn local-mcp-scan '<json>'`: one scan as JSON, passed to
+/// `crate::local_mcp_scan::run` at dispatch.
+#[derive(Debug, Args)]
+pub struct LocalMcpScanArgs {
+    /// Scan as a JSON object with optional `names` (array of tool names),
+    /// `schema_bytes` (one integer for every name, or a name-to-count map)
+    /// and `canary` (a `{target, launches, findings}` observation).
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn apprenticeship '<json>'`: corrections as JSON, passed
+/// to `crate::apprenticeship::run` at dispatch.
+#[derive(Debug, Args)]
+pub struct ApprenticeshipArgs {
+    /// Corrections as one JSON object: `{"corrections": [[context,
+    /// correction], ...]}`, or the bare corrections array. A correction seen
+    /// at least twice in the same context becomes a lesson.
+    #[arg(value_name = "JSON")]
+    pub input: Option<String>,
+    /// Corrections array as JSON, as an alternative to the positional
+    /// object. Explicit `--corrections` wins over the positional argument.
+    #[arg(long, value_name = "JSON")]
+    pub corrections: Option<String>,
+}
+
+/// Arguments for `mn change-simulation '<json>'`: before/after declaration
+/// snapshots as JSON, passed to `crate::change_simulation::run` at dispatch.
+#[derive(Debug, Args)]
+pub struct ChangeSimulationArgs {
+    /// Simulation as one JSON object: `{"before": ["fn alpha() {}"],
+    /// "after": ["fn alpha(i32) {}"]}` — declaration strings on each side.
+    #[arg(value_name = "JSON")]
+    pub input: Option<String>,
+    /// Before snapshot as a JSON array of declaration strings. Explicit
+    /// `--before` wins over the positional argument.
+    #[arg(long, value_name = "JSON")]
+    pub before: Option<String>,
+    /// After snapshot as a JSON array of declaration strings. Explicit
+    /// `--after` wins over the positional argument.
+    #[arg(long, value_name = "JSON")]
+    pub after: Option<String>,
+}
+
+/// Arguments for `mn team-mcp-registry`: one MCP server call checked against
+/// the team's approved catalog. The catalog arrives as JSON; the principal's
+/// own install approval is evidence on the receipt, never call permission.
+#[derive(Debug, Args)]
+pub struct TeamMcpRegistryArgs {
+    /// The MCP server whose call is being admitted or refused.
+    #[arg(long, value_name = "NAME")]
+    pub server: String,
+    /// The team's approved catalog as JSON: an array of server names, or an
+    /// object with an `approved` array. Membership is the only gate on calling.
+    #[arg(long, value_name = "JSON")]
+    pub approved: String,
+    /// The principal installed / individually approved this server. Recorded
+    /// as evidence; it never admits a server absent from the team catalog.
+    #[arg(long = "principal-approved")]
+    pub principal_approved: bool,
+}
+
+/// Arguments for `mn usage-analytics '<json>'`: one offer JSON object for
+/// the usage-analytics core. Counts are `offered`, `shown` and `skipped`,
+/// flat at the top level or nested under `offer`.
+#[derive(Debug, Args)]
+pub struct UsageAnalyticsArgs {
+    /// JSON object with integer `offered`, `shown` and `skipped` counts,
+    /// nested under `offer` or flat at the top level.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn drift-alarms '<json>'`: one JSON object for the
+/// drift-alarms core.
+#[derive(Debug, Args)]
+pub struct DriftAlarmsArgs {
+    /// JSON object with an optional `rules` array of rule names to raise and
+    /// an optional `actions` array of `{"op": "ack"|"suppress", "rule": "..."}`
+    /// applied in order.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn mcp-firewall '<json>'`: one JSON object for the
+/// MCP firewall core.
+#[derive(Debug, Args)]
+pub struct McpFirewallArgs {
+    /// JSON object with `tool` and `class` strings, a `policy` array of
+    /// `[key, allowed]` rules, and an optional `pivot` boolean recording
+    /// that the session already consumed a private source.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn ownership-inference --paths '<json>'`: the paths to
+/// resolve owners for, as JSON. Passed to
+/// `crate::ownership_inference::run` at dispatch.
+#[derive(Debug, Args)]
+pub struct OwnershipInferenceArgs {
+    /// Paths as JSON: an object with a `paths` array of strings, or the
+    /// bare array. A path may carry an explicit `|owner=<name>` attestation;
+    /// a path without one abstains and is never assigned an owner.
+    #[arg(long, value_name = "JSON")]
+    pub paths: String,
+}
+
+/// Arguments for `mn parcel-shipping '<json>'`: one JSON object that either
+/// builds a parcel manifest (`paths`) or verifies one parcel (`verify`).
+/// Passed to `crate::parcel_shipping::run` at dispatch.
+#[derive(Debug, Args)]
+pub struct ParcelShippingArgs {
+    /// JSON object: `{"paths": [["shard", "content"], ...]}` to build, or
+    /// `{"verify": {"id": "...", "shard": "...", "hash": "...",
+    /// "content": "..."}}` to verify.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn env`. Converted to
+/// `crate::env_file_verb::EnvArgs` at dispatch.
+#[derive(Debug, Args, Default)]
+pub struct EnvArgs {
+    /// Render only key names, without provenance rows or precedence prose.
+    #[arg(long = "names-only")]
+    pub names_only: bool,
+
+    /// Look for a `.env` file only in this directory.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+}
+
+/// Arguments for `mn retrieval-experiments`. Converted to
+/// `crate::retrieval_experiments_verb::RetrievalArgs` at dispatch.
+#[derive(Debug, Args)]
+pub struct RetrievalExperimentsArgs {
+    /// Arm to replay, or `all` for every declared arm.
+    #[arg(long, value_name = "ARM", default_value = "all")]
+    pub arm: String,
+
+    /// Fixture to replay: `committed`, `no-held-out` or `empty`.
+    #[arg(long, value_name = "FIXTURE")]
+    pub fixture: Option<String>,
+}
+
+/// Arguments for `mn org-hierarchy`: scope declarations as JSON, one key.
+#[derive(Debug, Args)]
+pub struct OrgHierarchyArgs {
+    /// Scope declarations as a JSON array of strings, widest first, each
+    /// `<scope>:<key>=<allow|deny>` (for example
+    /// `["org:share=allow","team:share=deny"]`).
+    #[arg(long, value_name = "JSON")]
+    pub scopes: String,
+    /// The setting key to resolve across the scopes.
+    #[arg(long, value_name = "KEY")]
+    pub key: String,
+}
+
+/// Arguments for `mn server-budget`: one server charge against one budget.
+#[derive(Debug, Args)]
+pub struct ServerBudgetArgs {
+    /// The MCP server being charged.
+    #[arg(long, value_name = "NAME")]
+    pub server: String,
+    /// Tokens this charge asks to spend.
+    #[arg(long, value_name = "N")]
+    pub cost: u64,
+    /// Budget as a JSON object with `ceiling`, plus optional `spent` and
+    /// optional `server` (defaults to `--server`).
+    #[arg(long, value_name = "JSON")]
+    pub budget: String,
+}
+
+/// Arguments for `mn team-rules '<json>'`: rule contributions as JSON.
+#[derive(Debug, Args)]
+pub struct TeamRulesArgs {
+    /// Contributions as JSON: an array of `{name, effect}` objects or
+    /// `[name, effect]` pairs, or an object with a `rules` array.
+    #[arg(value_name = "JSON")]
+    pub rules: String,
+}
+
+/// Arguments for `mn delegation-provenance '<json>'`: delegation links as JSON.
+#[derive(Debug, Args)]
+pub struct DelegationProvenanceArgs {
+    /// Links as JSON: an object with a `links` array, or a bare links array.
+    /// Each link carries `parent` (string or null), `child` and `grant_ms`.
+    #[arg(value_name = "JSON")]
+    pub links: String,
+}
+
+/// Arguments for `mn team-context-search`: a question plus the rows to search.
+///
+/// Each `--row` is `SOURCE=CONTENT`: the source names the repository (or a
+/// cited file inside one) and the content is the claim that repo contributes.
+/// A source beginning with `!` is denied to the viewer — accounted for on its
+/// receipt, never searched and never shown.
+#[derive(Debug, Args)]
+pub struct TeamContextSearchArgs {
+    /// The org-wide question, as one or more words.
+    #[arg(value_name = "QUERY", num_args = 1..)]
+    pub query: Vec<String>,
+
+    /// One index row as `SOURCE=CONTENT`; repeat for each repository in scope.
+    #[arg(long = "row", value_name = "SOURCE=CONTENT")]
+    pub rows: Vec<String>,
+}
+
+/// Arguments for `mn glossary`: report terms, or record a verdict on one.
+///
+/// `sync` (the default) reads the local vault and reports every term with its
+/// provenance, precision and queue age. `accept` and `decline` persist a
+/// verdict for one term; both need `--term` and `--by`.
+#[derive(Debug, Args)]
+pub struct GlossaryArgs {
+    /// Action: `sync`, `accept` or `decline`.
+    #[arg(
+        value_name = "ACTION",
+        default_value = "sync",
+        value_parser = ["sync", "accept", "decline"]
+    )]
+    pub action: String,
+
+    /// Normalized term, as `glossary sync` reports it. Required to accept or decline.
+    #[arg(long, value_name = "TERM")]
+    pub term: Option<String>,
+
+    /// Team scope id; the organization scope when omitted.
+    #[arg(long, value_name = "ID")]
+    pub scope: Option<String>,
+
+    /// Who attests (`accept`) or decides (`decline`); recorded as the verdict's provenance.
+    #[arg(long, value_name = "NAME")]
+    pub by: Option<String>,
+}
+
+/// Arguments for `mn world-models`: an observed history as JSON, plus the
+/// fixed base rate the rolling-origin predictor is scored against.
+#[derive(Debug, Args)]
+pub struct WorldModelsArgs {
+    /// Observed history as JSON: `[[origin, outcome], ...]`, or objects with
+    /// unsigned-integer `origin` and `outcome` fields.
+    #[arg(long, value_name = "JSON")]
+    pub observed: String,
+    /// Fixed base rate to beat.
+    #[arg(long, value_name = "N")]
+    pub baseline: u64,
+}
+
+/// Arguments for `mn branch-tournaments`: branch scorecards as JSON.
+#[derive(Debug, Args)]
+pub struct BranchTournamentsArgs {
+    /// Branch scorecards as JSON: `[[name, quality, tokens], ...]`, or
+    /// objects with `name`, `quality` and `tokens` fields.
+    #[arg(long, value_name = "JSON")]
+    pub branches: String,
+}
+
+/// Arguments for `mn proof-tours '<json>'`: one JSON object of recorded tours.
+#[derive(Debug, Args)]
+pub struct ProofToursArgs {
+    /// JSON object: `{"tours": [{"steps": [...], "aide": false}]}` or one flat
+    /// tour `{"steps": [...], "aide": false}`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn evidence-room '<json>'`: one JSON object of claims.
+#[derive(Debug, Args)]
+pub struct EvidenceRoomArgs {
+    /// JSON object: `{"now_ms": ..., "claims": [{"id": ..., "artefact": ...,
+    /// "expires_at_ms": ...}]}`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn exit-ramp <path>`: import a code-index export.
+#[derive(Debug, Args)]
+pub struct ExitRampArgs {
+    /// Code-index export file to read and receipt.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+}
+
+/// Arguments for `mn consent-receipts '<json>'`: one JSON object for the
+/// consent-receipts core.
+#[derive(Debug, Args)]
+pub struct ConsentReceiptsArgs {
+    /// JSON object with `action` (`check`, `revoke` or `list`), `subject`,
+    /// `now_ms`, and a `consents` array of `{subject, scope, revoked_at_ms}`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn dreaming '<json>'`: one JSON object for the dreaming core.
+#[derive(Debug, Args)]
+pub struct DreamingArgs {
+    /// JSON object with `action` (propose, approve or recall), a `drafts`
+    /// array, plus `content` for propose or `id` for approve.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn antibiotics '<json>'`: one JSON object for the antibiotics core.
+#[derive(Debug, Args)]
+pub struct AntibioticsArgs {
+    /// JSON object with `action` (detect, quarantine or rollback), a `corpus`
+    /// array of `[key, text]` pairs, or `clean` plus `stash` for rollback.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn breaking-oracle '<json>'`: one JSON object for the oracle core.
+#[derive(Debug, Args)]
+pub struct BreakingOracleArgs {
+    /// JSON object with `before` and `after` declaration strings, one
+    /// capability per line, optionally `name:kind` for a declared shape.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn capability-auctions '<json>'`: one JSON object for the auction core.
+#[derive(Debug, Args)]
+pub struct CapabilityAuctionsArgs {
+    /// JSON object with a `bids` array of `[name, amount]` pairs or
+    /// `{name, amount}` objects.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn tool-genome '<json>'`: one JSON object for the genome core.
+#[derive(Debug, Args)]
+pub struct ToolGenomeArgs {
+    /// JSON object with `name` and `schema` strings, plus optional `observed`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn zero-charge '<json>'`: one JSON object with an
+/// `outcome` string (`admitted`, `refused` or `discovery`) for F99.
+#[derive(Debug, Args)]
+pub struct ZeroChargeArgs {
+    /// JSON object with an `outcome` string: `admitted` is charged 200
+    /// micros; `refused` and `discovery` are free.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn no-token-tax '<json>'`: one JSON object naming an
+/// `offer` (or flat counts) for F100.
+#[derive(Debug, Args)]
+pub struct NoTokenTaxArgs {
+    /// JSON object with integer `offered`, `served`, `blocked` and
+    /// `skipped` counts, nested under `offer` or flat at the top level.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn tool-negotiation '<json>'`: one JSON object for the lease core.
+#[derive(Debug, Args)]
+pub struct ToolNegotiationArgs {
+    /// JSON object with integer `tier` and `needed` fields.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn tool-repair '<json>'`: one JSON object for the repair core.
+#[derive(Debug, Args)]
+pub struct ToolRepairArgs {
+    /// JSON object with `broken` and `candidate` definitions to draft a
+    /// proposal, a bare proposal, or a `{proposal, canary, approve}` envelope.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn guest-sharing '<json>'`: one JSON object for the
+/// guest-sharing core.
+#[derive(Debug, Args)]
+pub struct GuestSharingArgs {
+    /// JSON object with a `grant` object (`scope`, `expires_at_ms`) or the
+    /// same fields flat, plus `now_ms`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn incognito-report '<json>'`: one JSON object for the
+/// incognito-report core.
+#[derive(Debug, Args)]
+pub struct IncognitoReportArgs {
+    /// JSON object with a `surfaces` array of `[surface, residue]` pairs or
+    /// `{surface, residue}` objects (a bare array of either is also accepted).
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn review-inbox`: one inferred memory decided by action.
+#[derive(Debug, Args)]
+pub struct ReviewInboxArgs {
+    /// Action: `approve`, `decline` or `undo`.
+    #[arg(long, value_name = "ACTION")]
+    pub action: String,
+    /// Id of the inferred memory in the inbox.
+    #[arg(long, value_name = "ID")]
+    pub id: String,
+    /// Inbox as a JSON array of `{id, disposition}` rows or
+    /// `[id, disposition]` pairs.
+    #[arg(long, value_name = "JSON")]
+    pub inbox: String,
+}
+
+/// Arguments for `mn deprecation-radar '<json>'`: one JSON object for the radar core.
+#[derive(Debug, Args)]
+pub struct DeprecationRadarArgs {
+    /// JSON object with a `tools` array of `[name, days]` pairs or
+    /// `{name, days}` objects, plus optional `threshold_days`, `migrate`
+    /// and `target` fields.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn incident-commander '<json>'`: one JSON object for the
+/// write-approval wall.
+#[derive(Debug, Args)]
+pub struct IncidentCommanderArgs {
+    /// JSON object with `write` and `hash` strings and a `human_approved`
+    /// boolean: the exact write, the digest it is bound to, and whether a
+    /// named human approved that exact packet.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn review-jury '<json>'`: one JSON object for the jury core.
+#[derive(Debug, Args)]
+pub struct ReviewJuryArgs {
+    /// JSON object with a `jurors` array (rows or `[name, approve, rationale]`
+    /// triples), plus optional integer `score` and `baseline` together.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn audit-export '<json>'`: events in, anchored envelope out.
+///
+/// The JSON is an array of audit events, or an object with an `events` array.
+/// The answer is the export envelope itself: schema, honest event count,
+/// chain hash over the events, the events, and a digest anchoring all four.
+#[derive(Debug, Args)]
+pub struct SignedAuditExportArgs {
+    /// JSON array of audit events (or an object with an `events` array).
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn ambient-consent '<json>'`: one JSON object for the
+/// ambient-consent core — `action` (capture, check, revoke or list), a
+/// `subject`, a `scope` for capture, `now_ms`, and any stored `consents`.
+/// Every other field is ignored, so no raw material can leak into a receipt.
+#[derive(Debug, Args)]
+pub struct AmbientConsentArgs {
+    /// JSON object describing the consent call.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn overnight-shifts '<json>'`: one JSON object for the
+/// overnight-shift core. `action` is `shift` (with an optional `brief` string;
+/// no brief means no action) or `merge` (with a `src` string; always refused,
+/// because there are zero overnight merges).
+#[derive(Debug, Args)]
+pub struct OvernightShiftsArgs {
+    /// JSON object with `action` (`shift` or `merge`) plus `brief` or `src`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn rehearsals '<json>'`: one JSON object for the rehearsal
+/// core. Give it an `incident` bundle string (directives: `incident:`, `expect:`
+/// and `signal:` lines) to predict and replay, or a whole `mn-rehearsals/1`
+/// receipt to replay as-is.
+#[derive(Debug, Args)]
+pub struct RehearsalsArgs {
+    /// JSON object with an `incident` bundle string, or a prediction receipt.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn temporal-distill '<json>'`: one JSON object holding an
+/// assertion — flat (`valid_ms`, `known_ms`, `text`) or nested under `assert`,
+/// with an optional `raw` answer to check for equivalence.
+#[derive(Debug, Args)]
+pub struct TemporalDistillArgs {
+    /// JSON object with `valid_ms`, `known_ms` and `text`, plus optional `raw`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn tool-chaos '<json>'`: one JSON value naming the fault
+/// kinds to inject — a `kind` string, a `faults` array of strings, or a bare
+/// array of kind strings.
+#[derive(Debug, Args)]
+pub struct ToolChaosArgs {
+    /// JSON object with a `kind` string or a `faults` array of fault kinds.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn context-verify <session> [--turn N]`: the session tape
+/// and the settled turn to re-derive. Converted to
+/// `crate::context_verify_verb::VerifyArgs` at dispatch.
+#[derive(Debug, Args)]
+pub struct ContextVerifyArgs {
+    /// Path to the `.jsonl` session file holding the settled turn.
+    #[arg(value_name = "PATH")]
+    pub session: PathBuf,
+    /// Zero-based receipt index; omitted selects the most recent settled turn.
+    #[arg(long, value_name = "N")]
+    pub turn: Option<usize>,
+}
+
+/// Arguments for `mn market-maker '<json>'`: one JSON value for the market maker core.
+#[derive(Debug, Args)]
+pub struct MarketMakerArgs {
+    /// JSON with a `packs` array of `[name, weight]` pairs or `{name, weight}`
+    /// objects; a bare packs array is also accepted. An empty set is a kill.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn fleet-kernel '<json>'`: one JSON object for the fleet kernel core.
+#[derive(Debug, Args)]
+pub struct FleetKernelArgs {
+    /// JSON object with a non-blank `spec` string and a boolean `verified`.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn deletion-certificate '<json>'`: one JSON object for the
+/// deletion-certificate core.
+#[derive(Debug, Args)]
+pub struct DeletionCertificateArgs {
+    /// JSON object with `op` (`issue` or `verify`, default `issue`), a
+    /// `subject` and `surfaces` array for issue, or `certificate` for verify,
+    /// plus the shared `secret` both paths require.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn verified-expiry '<json>'`: one JSON object for the
+/// verified-expiry core.
+#[derive(Debug, Args)]
+pub struct VerifiedExpiryArgs {
+    /// JSON object with a `fact` (`id`, `evidence_hash`, `expires_at`) and the
+    /// required `current_evidence_hash` string.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn calibration`: labelled observations as JSON, plus an
+/// optional JSON array of verified outcomes for the no-promotion check.
+#[derive(Debug, Args)]
+pub struct CalibrationArgs {
+    /// Labelled observations as a JSON array.
+    #[arg(long, value_name = "JSON")]
+    pub labels: String,
+    /// Verified outcomes as a JSON array; omitted means none.
+    #[arg(long, value_name = "JSON")]
+    pub outcomes: Option<String>,
+}
+
+/// Arguments for `mn expert-routing`: a question and its subject, the
+/// candidates who consented to disclosure, and those who declined.
+#[derive(Debug, Args)]
+pub struct ExpertRoutingArgs {
+    /// The question being routed.
+    #[arg(long, value_name = "QUESTION")]
+    pub question: String,
+    /// The subject the question is about; scopes every pair, never a person-wide score.
+    #[arg(long, value_name = "SUBJECT")]
+    pub subject: String,
+    /// Consented candidate names; comma-separated or repeated.
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub candidates: Vec<String>,
+    /// Candidate names who declined disclosure; comma-separated or repeated.
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub declined: Vec<String>,
+}
+
+/// Arguments for `mn registry-listings`: the listings batch as JSON.
+#[derive(Debug, Args, Default)]
+pub struct RegistryListingsArgs {
+    /// Listings batch as JSON: an object with a `listings` array, or the
+    /// array itself. Each row is `{name, version, verified}`. Omit for an
+    /// empty batch.
+    #[arg(long, value_name = "JSON")]
+    pub listings: Option<String>,
+}
+
+/// Arguments for `mn forget-proof`: the forgotten subject, plus every
+/// named surface to probe for it.
+#[derive(Debug, Args)]
+pub struct ForgetProofArgs {
+    /// The forgotten subject to look for on every surface.
+    #[arg(long, value_name = "SUBJECT")]
+    pub forgotten: String,
+    /// A named surface as `name:content`; repeat for each surface to probe.
+    #[arg(long = "surface", value_name = "NAME:CONTENT")]
+    pub surfaces: Vec<String>,
+}
+
+/// Arguments for `mn freshness '<json>'`: one freshness JSON object,
+/// `{"owner": ..., "ttl_ms": ..., "observed_at": ..., "now_ms": ...}`.
+/// `now_ms` is optional and defaults to the current time.
+#[derive(Debug, Args)]
+pub struct FreshnessArgs {
+    /// Freshness JSON object with `owner`, `ttl_ms` and `observed_at`,
+    /// plus an optional `now_ms` to evaluate against.
+    #[arg(value_name = "JSON")]
+    pub freshness: String,
+}
+
+/// Arguments for `mn onboarding-proved '<json>'`: a steps JSON array of
+/// `{"name": ..., "verified": ...}` objects, or an object with a `steps` array.
+#[derive(Debug, Args)]
+pub struct OnboardingProvedArgs {
+    /// Steps JSON array; each step names its proof and whether it was verified.
+    #[arg(value_name = "JSON")]
+    pub steps: String,
+}
+
+/// Arguments for `mn provenance-chain '<json>'`: a sealed receipt chain as
+/// steps JSON. Each step is `{id, from, to, hash}`; `from` is the
+/// predecessor's hash (empty only at genesis) and `to` is the successor's id
+/// (empty only at the terminal).
+#[derive(Debug, Args)]
+pub struct ProvenanceChainArgs {
+    /// Steps JSON: a bare array of step objects, or an object with a `steps`
+    /// array plus an optional `secret` (seals steps given without a `hash`)
+    /// and `verify_id` (the one step to re-verify offline).
+    #[arg(value_name = "JSON")]
+    pub steps: String,
+}
+
+/// Arguments for `mn self-healing-graph '<json>'`: a code-graph edge set as
+/// edges JSON. Each edge is a `[source, target, tier]` row; healing removes
+/// fabricated placeholder and model-suggested rows and keeps every real edge
+/// exactly as given.
+#[derive(Debug, Args)]
+pub struct SelfHealingGraphArgs {
+    /// Edges JSON: a bare array of `[source, target, tier]` rows, or an
+    /// object with an `edges` array.
+    #[arg(value_name = "JSON")]
+    pub edges: String,
+}
+
+/// Arguments for `mn prefetch`: observed turn signals as JSON, plus the
+/// outcome counters the next prompt settled against the emitted candidates.
+#[derive(Debug, Args)]
+pub struct PrefetchArgs {
+    /// Observed turn signals as a JSON array of
+    /// `{piece_ref, kind, used, at_ms}` objects; kind is one of
+    /// `symbol_slice`, `blast_row`, `test_ref`, `decision`, `fact`,
+    /// `doc_ref`, `rule_block`. Omitted means no history.
+    #[arg(long, value_name = "JSON")]
+    pub signals: Option<String>,
+    /// Offered pieces the next prompt actually used.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub used: u64,
+    /// Offered pieces that were given room but never used.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub wasted: u64,
+    /// Needed pieces that were not predicted at all.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub missed: u64,
+    /// A candidate needs a per-reference rate strictly above this.
+    #[arg(long, value_name = "RATE", default_value_t = 0.5)]
+    pub threshold: f64,
+    /// Minimum per-reference support before a candidate is emitted.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub min_support: usize,
+    /// Graph generation the candidates are compiled against.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub graph_generation: u64,
+    /// Git HEAD the candidates are compiled against.
+    #[arg(long, value_name = "HEAD", default_value = "")]
+    pub git_head: String,
+    /// Vault as-of time (Unix seconds) the candidates are compiled against.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0)]
+    pub vault_as_of: i64,
+}
+
+/// Arguments for `mn watchdog`: identity and precision bar on the command
+/// line, the signals (and any existing proposal pool) in a JSON file.
+#[derive(Debug, Args)]
+pub struct WatchdogArgs {
+    /// Identity of the watchdog contract being evaluated.
+    #[arg(long, value_name = "ID", default_value = "watchdog")]
+    pub id: String,
+    /// Precision bar for admitting a new proposal: low, medium or high.
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        default_value = "medium",
+        value_parser = ["low", "medium", "high"]
+    )]
+    pub precision_floor: String,
+    /// JSON file to read: a signals array, or an object with `signals`,
+    /// optional `existing` proposals and optional `now_ms`. Omitted means
+    /// an empty sweep.
+    #[arg(long, value_name = "PATH")]
+    pub input: Option<PathBuf>,
+}
 
 /// Arguments for `mn import …`: an external memory export importer.
 ///

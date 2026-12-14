@@ -17,6 +17,274 @@ use crate::{
     docs, doctor, extension, feedback, keys, kg, mcp, open, org, projects, receipt, sandbox, serve,
     session_cmd, setup, team, teams, telemetry, trust, update_cmd, vault, watch, worktree,
 };
+/// Convert a `serde_json` value into the rehearsal core's own `Value`.
+///
+/// The core stays dependency-free, so the wire conversion lives here at the
+/// dispatch edge. Numbers must be unsigned integers: a prediction receipt
+/// only ever carries counts, and anything else is not a receipt this core made.
+fn rehearsals_value_from_serde(value: &serde_json::Value) -> Result<crate::rehearsals::Value> {
+    Ok(match value {
+        serde_json::Value::Null => crate::rehearsals::Value::Null,
+        serde_json::Value::Bool(flag) => crate::rehearsals::Value::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            crate::rehearsals::Value::Num(number.as_u64().ok_or_else(|| {
+                anyhow::anyhow!("rehearsals receipt numbers must be unsigned integers")
+            })?)
+        }
+        serde_json::Value::String(text) => crate::rehearsals::Value::Str(text.clone()),
+        serde_json::Value::Array(items) => crate::rehearsals::Value::Arr(
+            items
+                .iter()
+                .map(rehearsals_value_from_serde)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        serde_json::Value::Object(fields) => crate::rehearsals::Value::Obj(
+            fields
+                .iter()
+                .map(|(name, item)| Ok((name.clone(), rehearsals_value_from_serde(item)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    })
+}
+
+/// Run one rehearsal from its JSON argument: predict from an `incident`
+/// bundle and replay that receipt, or replay a supplied receipt as-is.
+fn rehearsals_run(value: &serde_json::Value) -> Result<serde_json::Value> {
+    let result = match value.get("incident").and_then(serde_json::Value::as_str) {
+        Some(incident) => crate::rehearsals::run(&crate::rehearsals::predict(incident))?,
+        None => crate::rehearsals::run(&rehearsals_value_from_serde(value)?)?,
+    };
+    serde_json::from_str(&result.to_json_string())
+        .map_err(|error| anyhow::anyhow!("rehearsals result was not valid JSON: {error}"))
+}
+
+/// Convert a `serde_json` value into the self-healing core's own `Value`.
+///
+/// The core stays dependency-free, so the wire conversion lives here at the
+/// dispatch edge. Numbers must be unsigned integers: a heal receipt only ever
+/// carries counts, and anything else is not a receipt this core made.
+fn self_healing_value_from_serde(
+    value: &serde_json::Value,
+) -> Result<crate::self_healing_graph::Value> {
+    Ok(match value {
+        serde_json::Value::Null => crate::self_healing_graph::Value::Null,
+        serde_json::Value::Bool(flag) => crate::self_healing_graph::Value::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            crate::self_healing_graph::Value::Num(number.as_u64().ok_or_else(|| {
+                anyhow::anyhow!("self-healing receipt numbers must be unsigned integers")
+            })?)
+        }
+        serde_json::Value::String(text) => crate::self_healing_graph::Value::Str(text.clone()),
+        serde_json::Value::Array(items) => crate::self_healing_graph::Value::Arr(
+            items
+                .iter()
+                .map(self_healing_value_from_serde)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        serde_json::Value::Object(fields) => crate::self_healing_graph::Value::Obj(
+            fields
+                .iter()
+                .map(|(name, item)| Ok((name.clone(), self_healing_value_from_serde(item)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    })
+}
+
+/// Run the self-healing graph over one edges JSON value: a bare array of
+/// `[source, target, tier]` rows, or an object with an `edges` array.
+fn self_healing_run(value: &serde_json::Value) -> Result<serde_json::Value> {
+    let value = if value.is_array() {
+        json!({ "edges": value })
+    } else {
+        value.clone()
+    };
+    let result = crate::self_healing_graph::run(&self_healing_value_from_serde(&value)?)
+        .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+    serde_json::from_str(&result.to_json_string())
+        .map_err(|error| anyhow::anyhow!("self-healing result was not valid JSON: {error}"))
+}
+
+/// Run the provenance-chain walk over one steps JSON value.
+///
+/// Accepts a bare steps array or an object with a `steps` array. Each step is
+/// `{id, from, to, hash}`; a step without a `hash` is sealed from the object's
+/// `secret` when one is given. The receipt carries the walked hashes and,
+/// when `secret` plus `verify_id` are given, the offline per-step verdict.
+/// A walk that does not reach the terminal is an error, never a receipt.
+fn provenance_chain_run(value: &serde_json::Value) -> Result<serde_json::Value> {
+    let secret = value.get("secret").and_then(serde_json::Value::as_str);
+    let rows = value
+        .as_array()
+        .or_else(|| value.get("steps").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "provenance-chain needs a steps array of {{id, from, to, hash}} objects"
+            )
+        })?;
+    let mut steps = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let id = row
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("provenance step {index} needs a non-empty id"))?;
+        let text = |name: &str| -> Result<String> {
+            match row.get(name) {
+                None | Some(serde_json::Value::Null) => Ok(String::new()),
+                Some(serde_json::Value::String(text)) => Ok(text.clone()),
+                Some(_) => Err(anyhow::anyhow!(
+                    "provenance step {index} \"{name}\" must be a string"
+                )),
+            }
+        };
+        let from = text("from")?;
+        let to = text("to")?;
+        let hash = text("hash")?;
+        let step = if hash.is_empty() {
+            match secret {
+                Some(secret) => crate::provenance_chain::seal(id, &from, &to, secret),
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "provenance step {index} needs a hash (or a secret to seal it)"
+                    ));
+                }
+            }
+        } else {
+            crate::provenance_chain::Step {
+                id: id.to_string(),
+                from,
+                to,
+                hash,
+            }
+        };
+        steps.push(step);
+    }
+    let hashes = crate::provenance_chain::chain(&steps)
+        .map_err(|error| anyhow::anyhow!("provenance chain does not walk: {error}"))?;
+    let verified = match (
+        secret,
+        value.get("verify_id").and_then(serde_json::Value::as_str),
+    ) {
+        (Some(secret), Some(id)) => Some(crate::provenance_chain::verify_at(&steps, id, secret)),
+        _ => None,
+    };
+    Ok(json!({
+        "kind": "provenance_chain",
+        "step_count": steps.len(),
+        "hashes": hashes,
+        "walkable": true,
+        "verified": verified,
+    }))
+}
+
+/// Convert a `serde_json` value into the MCP firewall core's own `Value`.
+///
+/// The core stays dependency-free, so the wire conversion lives here at the
+/// dispatch edge. Its shape has no null, so a null anywhere in the argument
+/// is an error rather than a silent admission; numbers must be unsigned.
+fn mcp_firewall_value_from_serde(value: &serde_json::Value) -> Result<crate::mcp_firewall::Value> {
+    use crate::mcp_firewall::Value as FirewallValue;
+    Ok(match value {
+        serde_json::Value::Bool(flag) => FirewallValue::Bool(*flag),
+        serde_json::Value::Number(number) => FirewallValue::Num(
+            number
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("mcp-firewall numbers must be unsigned integers"))?,
+        ),
+        serde_json::Value::String(text) => FirewallValue::Str(text.clone()),
+        serde_json::Value::Array(items) => FirewallValue::Arr(
+            items
+                .iter()
+                .map(mcp_firewall_value_from_serde)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        serde_json::Value::Object(fields) => FirewallValue::Obj(
+            fields
+                .iter()
+                .map(|(name, item)| Ok((name.clone(), mcp_firewall_value_from_serde(item)?)))
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
+        ),
+        serde_json::Value::Null => {
+            anyhow::bail!("mcp-firewall arguments must not contain null")
+        }
+    })
+}
+
+/// Convert an MCP firewall receipt back into a `serde_json` value.
+fn mcp_firewall_value_to_serde(value: &crate::mcp_firewall::Value) -> serde_json::Value {
+    use crate::mcp_firewall::Value as FirewallValue;
+    match value {
+        FirewallValue::Bool(flag) => serde_json::Value::Bool(*flag),
+        FirewallValue::Num(number) => serde_json::json!(number),
+        FirewallValue::Str(text) => serde_json::Value::String(text.clone()),
+        FirewallValue::Arr(items) => {
+            serde_json::Value::Array(items.iter().map(mcp_firewall_value_to_serde).collect())
+        }
+        FirewallValue::Obj(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                .map(|(name, item)| (name.clone(), mcp_firewall_value_to_serde(item)))
+                .collect(),
+        ),
+    }
+}
+
+/// Run one MCP firewall decision from its JSON argument.
+///
+/// The receipt comes from the core's `run`, and the boolean production path
+/// `admit` is checked against it: `admit` knows nothing of the caller's
+/// `pivot` flag, so the expected verdict is `admit` minus the receipt's own
+/// `pivot_blocked`. A disagreement is an error, never a silent admission.
+fn mcp_firewall_run(value: &serde_json::Value) -> Result<serde_json::Value> {
+    let local = mcp_firewall_value_from_serde(value)?;
+    let receipt = crate::mcp_firewall::run(&local)
+        .map_err(|error| anyhow::anyhow!("mcp-firewall: {error}"))?;
+    let data = mcp_firewall_value_to_serde(&receipt);
+
+    let tool = value
+        .get("tool")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("mcp-firewall needs a string 'tool'"))?;
+    let class = value
+        .get("class")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("mcp-firewall needs a string 'class'"))?;
+    let mut owned_policy: Vec<(String, bool)> = Vec::new();
+    if let Some(rules) = value.get("policy").and_then(serde_json::Value::as_array) {
+        for rule in rules {
+            let pair = rule
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("each mcp-firewall policy rule must be a pair"))?;
+            let key = pair
+                .first()
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("each policy rule key must be a string"))?;
+            let allowed = pair
+                .get(1)
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| anyhow::anyhow!("each policy rule value must be a boolean"))?;
+            owned_policy.push((key.to_owned(), allowed));
+        }
+    }
+    let refs: Vec<(&str, bool)> = owned_policy
+        .iter()
+        .map(|(key, allowed)| (key.as_str(), *allowed))
+        .collect();
+    let pivot_blocked = data
+        .get("pivot_blocked")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let expected = crate::mcp_firewall::admit(tool, class, &refs) && !pivot_blocked;
+    let admitted = data
+        .get("admitted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if expected != admitted {
+        anyhow::bail!("mcp-firewall verdict disagreement: admit={expected} receipt={admitted}");
+    }
+    Ok(data)
+}
+
 pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
     match verb {
         Verb::Session(args) => match &args.action {
@@ -1444,7 +1712,13 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         }
         Verb::Why(args) => crate::tui::commands::why::run(ctx, &args.symbol, args.at.as_deref()),
         Verb::Impact(args) => crate::tui::commands::impact::run(ctx, args),
-        Verb::Evidence(args) => crate::tui::commands::evidence::run(ctx, &args.subject),
+        Verb::Evidence(args) => {
+            let data = crate::evidence_links_verb::run(&args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("evidence", text, data))
+        }
         Verb::Plan(args) => {
             crate::tui::commands::plan::run(ctx, args.name.as_deref(), args.step.as_deref())
         }
@@ -1453,10 +1727,2134 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Trust(args) => trust::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Cd(args) => crate::cd::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Pwd(_) => Ok(crate::cd::pwd(ctx)),
+        Verb::OrgHierarchy(args) => {
+            let scopes: Vec<String> = serde_json::from_str(&args.scopes)
+                .context("--scopes must be a JSON array of strings")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+            let data = crate::org_hierarchy::explain(&refs, &args.key);
+            let text = format!(
+                "org-hierarchy {}: {} ({}, {})",
+                data["key"].as_str().unwrap_or(&args.key),
+                data["decision"].as_str().unwrap_or("not stated"),
+                data["scope"].as_str().unwrap_or("no scope"),
+                data["reason"].as_str().unwrap_or("no-declaration"),
+            );
+            Ok(Outcome::new("org-hierarchy", text, data))
+        }
+        Verb::ServerBudget(args) => {
+            let budget: serde_json::Value = serde_json::from_str(&args.budget)
+                .context("--budget must be a JSON object")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let ceiling = match budget.get("ceiling").and_then(serde_json::Value::as_u64) {
+                Some(ceiling) => ceiling,
+                None => {
+                    return Err(ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                        "--budget.ceiling must be an unsigned integer"
+                    )));
+                }
+            };
+            let spent = match budget.get("spent") {
+                None => 0,
+                Some(value) => match value.as_u64() {
+                    Some(spent) => spent,
+                    None => {
+                        return Err(ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                            "--budget.spent must be an unsigned integer"
+                        )));
+                    }
+                },
+            };
+            let budget_server = budget
+                .get("server")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&args.server)
+                .to_string();
+            let mut budget = crate::server_budgets::ServerBudget {
+                server: budget_server,
+                ceiling,
+                spent,
+            };
+            let decision = crate::server_budgets::admit(&args.server, args.cost, &mut budget);
+            let receipt = decision.receipt();
+            let data = json!({
+                "server": receipt.server,
+                "cost": receipt.cost,
+                "ceiling": receipt.ceiling,
+                "spent_before": receipt.spent_before,
+                "spent_after": receipt.spent_after,
+                "allowed": receipt.allowed,
+                "reason": receipt.reason.as_str(),
+                "remaining": budget.remaining(),
+                "exhausted": budget.exhausted(),
+            });
+            let text = format!(
+                "server-budget {} cost={} ceiling={} spent {}->{} {}",
+                receipt.server,
+                receipt.cost,
+                receipt.ceiling,
+                receipt.spent_before,
+                receipt.spent_after,
+                receipt.reason.as_str(),
+            );
+            let mut outcome = Outcome::new("server-budget", text, data);
+            if !decision.allowed() {
+                outcome.exit_code = ExitCode::Unexpected as u8;
+            }
+            Ok(outcome)
+        }
         Verb::Demo => demo::run(ctx),
         Verb::Brief => crate::tui::commands::brief::run(ctx),
         Verb::Import(args) => crate::external_import::run(ctx, args),
+        Verb::Incognito(args) => crate::incognito::run(args)
+            .map(|data| {
+                let text = data
+                    .get("text")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Outcome::new("incognito", text, data)
+            })
+            .map_err(|e| ErrorOutcome::from_anyhow(&e)),
+        Verb::ContextAccessAudit => {
+            let data = crate::context_access_audit::audit_reads(&[]);
+            let text = format!(
+                "context access audit: {} total ({} allowed, {} denied)",
+                data.get("total")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0),
+                data.get("allowed")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0),
+                data.get("denied")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0),
+            );
+            Ok(Outcome::new("context-access-audit", text, data))
+        }
+        Verb::TeamPack(args) => {
+            let data =
+                crate::team_pack_verb::run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("team-pack", text, data))
+        }
+        Verb::Counterfactual(args) => {
+            let data =
+                crate::counterfactual_verb::run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("counterfactual", text, data))
+        }
+        Verb::TeamContextSearch(args) => {
+            let index: Vec<(String, String)> = args
+                .rows
+                .iter()
+                .map(|row| {
+                    row.split_once('=')
+                        .map(|(source, content)| (source.to_string(), content.to_string()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("each --row must be SOURCE=CONTENT, got {row:?}")
+                        })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::team_context_search::run(&crate::team_context_search::TeamSearchArgs {
+                    query: args.query.join(" "),
+                    index,
+                })
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("team-context-search", text, data))
+        }
+        Verb::Glossary(args) => {
+            let scope_key = match &args.scope {
+                Some(id) => crate::glossary::GlossaryScope::team(id.clone()).key(),
+                None => crate::glossary::GlossaryScope::organization().key(),
+            };
+            let required = |value: &Option<String>, flag: &str| -> anyhow::Result<String> {
+                value
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("glossary {} needs {flag}", args.action))
+            };
+            let action = match args.action.as_str() {
+                "accept" => crate::glossary_verb::GlossaryAction::Accept {
+                    term: required(&args.term, "--term <term>")
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+                    scope: scope_key,
+                    verifier: required(&args.by, "--by <verifier>")
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+                },
+                "decline" => crate::glossary_verb::GlossaryAction::Decline {
+                    term: required(&args.term, "--term <term>")
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+                    scope: scope_key,
+                    by: required(&args.by, "--by <name>")
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+                },
+                _ => crate::glossary_verb::GlossaryAction::Sync,
+            };
+            let engine = ctx
+                .open_vault()
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = crate::glossary_verb::run_with(
+                &engine,
+                &crate::glossary_verb::GlossaryArgs {
+                    vault: Some(ctx.vault_path.clone()),
+                    scope: args.scope.clone(),
+                    action,
+                    ..crate::glossary_verb::GlossaryArgs::default()
+                },
+            )
+            .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("glossary", text, data))
+        }
+        Verb::BitemporalProof(args) => {
+            let data = crate::bitemporal_proof_verb::run(args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("bitemporal-proof", text, data))
+        }
+        Verb::PackPassport(args) => {
+            let data =
+                crate::pack_passport_verb::run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("pack-passport", text, data))
+        }
+        Verb::Dreaming(args) => {
+            let data = crate::dreaming::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("dreaming", text, data))
+        }
+        Verb::Antibiotics(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid antibiotics arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::antibiotics::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("antibiotics", text, data))
+        }
+        Verb::BreakingOracle(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid breaking-oracle arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let (Some(before), Some(after)) = (
+                value.get("before").and_then(serde_json::Value::as_str),
+                value.get("after").and_then(serde_json::Value::as_str),
+            ) else {
+                return Err(ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                    "args.before and args.after must be strings"
+                )));
+            };
+            let own_args = crate::breaking_oracle::Value::Obj(vec![
+                (
+                    "before".to_owned(),
+                    crate::breaking_oracle::Value::Str(before.to_owned()),
+                ),
+                (
+                    "after".to_owned(),
+                    crate::breaking_oracle::Value::Str(after.to_owned()),
+                ),
+            ]);
+            let receipt = crate::breaking_oracle::run(&own_args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let data: serde_json::Value = serde_json::from_str(&receipt.to_json_string())
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let mut outcome = Outcome::new("breaking-oracle", text, data.clone());
+            // The receipt carries the gate: pass 0, break 2, unknown 5.
+            outcome.exit_code = data
+                .get("exit_code")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(5) as u8;
+            Ok(outcome)
+        }
+        Verb::CapabilityAuctions(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid capability-auctions arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = crate::capability_auctions::run(&value)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("capability-auctions", text, data))
+        }
+        Verb::IncidentCommander(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid incident-commander arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = crate::incident_commander::run(&value)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("incident-commander", text, data))
+        }
+        Verb::ReviewJury(args) => {
+            let receipt = crate::review_jury::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::new(ExitCode::Unexpected, e))?;
+            let data: serde_json::Value = serde_json::from_str(&receipt.to_json())
+                .context("encode review-jury receipt")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("review-jury", text, data))
+        }
+        Verb::OvernightShifts(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid overnight shifts arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::overnight_shifts::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("overnight-shifts", text, data))
+        }
+        Verb::Rehearsals(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid rehearsals arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = rehearsals_run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("rehearsals", text, data))
+        }
+        Verb::TemporalDistill(args) => {
+            let receipt = crate::temporal_distill::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let data: serde_json::Value = serde_json::from_str(&receipt.to_json())
+                .context("encode temporal-distill receipt")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("temporal-distill", text, data))
+        }
+        Verb::ToolChaos(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid tool-chaos arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = crate::tool_chaos::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("tool-chaos", text, data))
+        }
+        Verb::ExitRamp(args) => exit_ramp_run(args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
+        Verb::ConsentReceipts(args) => {
+            consent_receipts_run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+        }
+        Verb::AuditExport(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid audit-export arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let events = match &value {
+                serde_json::Value::Array(events) => events.clone(),
+                _ => value
+                    .get("events")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "audit-export needs a JSON array of events, or an object with an `events` array"
+                        )
+                    })
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+            };
+            let data = crate::audit_export::build(&events);
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("audit-export", text, data))
+        }
+        Verb::AmbientConsent(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid ambient-consent arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::ambient_consent::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("ambient-consent", text, data))
+        }
+        Verb::MarketMaker(args) => {
+            let data = crate::market_maker::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("market-maker", text, data))
+        }
+        Verb::FleetKernel(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid fleet-kernel arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::fleet_kernel::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("fleet-kernel", text, data))
+        }
+        Verb::ProofTours(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid proof-tours arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::proof_tours::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("proof-tours", text, data))
+        }
+        Verb::EvidenceRoom(args) => {
+            let data = crate::evidence_room::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("evidence-room", text, data))
+        }
+        Verb::WorldModels(args) => {
+            crate::world_models_verb::run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+        }
+        Verb::BranchTournaments(args) => {
+            crate::branch_tournaments_verb::run(args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+        }
+        Verb::Calibration(args) => {
+            let labels: serde_json::Value = serde_json::from_str(&args.labels).map_err(|e| {
+                ErrorOutcome::from_anyhow(&anyhow::anyhow!("--labels must be JSON: {e}"))
+            })?;
+            let outcomes: Option<serde_json::Value> = match &args.outcomes {
+                None => None,
+                Some(json) => Some(serde_json::from_str(json).map_err(|e| {
+                    ErrorOutcome::from_anyhow(&anyhow::anyhow!("--outcomes must be JSON: {e}"))
+                })?),
+            };
+            let data = crate::calibration_verb::run(&crate::calibration_verb::CalibrationArgs {
+                labels,
+                outcomes,
+            })
+            .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("calibration", text, data))
+        }
+        Verb::ExpertRouting(args) => {
+            let mut candidates: Vec<crate::expert_routing_verb::ExpertCandidate> = args
+                .candidates
+                .iter()
+                .map(|name| crate::expert_routing_verb::ExpertCandidate {
+                    name: name.clone(),
+                    evidence_refs: Vec::new(),
+                    consent: crate::expert_routing_verb::Consent::Accept,
+                })
+                .collect();
+            candidates.extend(args.declined.iter().map(|name| {
+                crate::expert_routing_verb::ExpertCandidate {
+                    name: name.clone(),
+                    evidence_refs: Vec::new(),
+                    consent: crate::expert_routing_verb::Consent::Decline,
+                }
+            }));
+            let data =
+                crate::expert_routing_verb::run(&crate::expert_routing_verb::ExpertRoutingArgs {
+                    question: args.question.clone(),
+                    subject: args.subject.clone(),
+                    candidates,
+                })
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("expert-routing", text, data))
+        }
+        Verb::ContextCompile(args) => {
+            let data = crate::context_compile_verb::run(args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = data
+                .get("plan_text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(Outcome::new("context-compile", text, data))
+        }
+        Verb::HarnessCompatMatrix(args) => {
+            let data = crate::harness_compat_matrix_verb::run(args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("harness-compat-matrix", text, data))
+        }
+        Verb::SyncConflicts(args) => {
+            let offline = sync_conflict_log(args.offline.as_deref(), "--offline")?;
+            let incoming = sync_conflict_log(args.incoming.as_deref(), "--incoming")?;
+            let data =
+                crate::sync_conflicts_verb::run(&crate::sync_conflicts_verb::SyncConflictArgs {
+                    offline,
+                    incoming,
+                    keys: args.keys.clone(),
+                    decision: None,
+                })
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = data
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string_pretty(&data).unwrap_or_default());
+            Ok(Outcome::new("sync-conflicts", text, data))
+        }
+        Verb::ContextVerify(args) => {
+            let verify_args = crate::context_verify_verb::VerifyArgs {
+                session: args.session.clone(),
+                turn: args.turn,
+            };
+            let data = crate::context_verify_verb::run(&verify_args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let rederived =
+                data.get("verdict").and_then(serde_json::Value::as_str) == Some("rederived");
+            let mut outcome = Outcome::new(
+                "context-verify",
+                crate::context_verify_verb::render(&data),
+                data,
+            );
+            if !rederived {
+                outcome.exit_code = ExitCode::Unexpected as u8;
+            }
+            Ok(outcome)
+        }
+        Verb::Env(args) => {
+            let data = crate::env_file_verb::run(&crate::env_file_verb::EnvArgs {
+                names_only: args.names_only,
+                dir: args.dir.clone(),
+                env: None,
+            })
+            .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = data
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Ok(Outcome::new("env.explain", text, data))
+        }
+        Verb::RetrievalExperiments(args) => {
+            let mut run_args = crate::retrieval_experiments_verb::RetrievalArgs::default();
+            run_args.arm = args.arm.clone();
+            if let Some(fixture) = &args.fixture {
+                run_args.fixture = fixture.clone();
+            }
+            let data = crate::retrieval_experiments_verb::run(&run_args)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("retrieval-experiments", text, data))
+        }
+        Verb::Prefetch(args) => run_prefetch(args),
+        Verb::ToolGenome(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid tool-genome arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::tool_genome::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("tool-genome", text, data))
+        }
+        Verb::ToolNegotiation(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid tool-negotiation arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::tool_negotiation::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("tool-negotiation", text, data))
+        }
+        Verb::Freshness(args) => run_freshness(args),
+        Verb::OnboardingProved(args) => run_onboarding_proved(args),
+        Verb::TeamRules(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.rules)
+                .context("invalid team-rules arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = crate::team_rules::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("team-rules", text, data))
+        }
+        Verb::DelegationProvenance(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.links)
+                .context("invalid delegation-provenance arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let value = if value.is_array() {
+                json!({ "links": value })
+            } else {
+                value
+            };
+            let data = crate::delegation_provenance::run(&value)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("delegation-provenance", text, data))
+        }
+        Verb::ProvenanceChain(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.steps)
+                .context("invalid provenance-chain arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = provenance_chain_run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("provenance-chain", text, data))
+        }
+        Verb::SelfHealingGraph(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.edges)
+                .context("invalid self-healing-graph arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = self_healing_run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("self-healing-graph", text, data))
+        }
+        Verb::Watchdog(args) => run_watchdog(args),
+        Verb::RegistryListings(args) => {
+            let input = match &args.listings {
+                None => json!({ "listings": [] }),
+                Some(raw) => {
+                    let parsed: serde_json::Value = serde_json::from_str(raw)
+                        .context("--listings must be JSON")
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                    match parsed {
+                        serde_json::Value::Array(_) => json!({ "listings": parsed }),
+                        other @ serde_json::Value::Object(_) => other,
+                        other => {
+                            return Err(ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                                "--listings must be a JSON object with a `listings` array \
+                                 or a bare array, got {other}"
+                            )));
+                        }
+                    }
+                }
+            };
+            let data =
+                crate::registry_listings::run(&input).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("registry-listings", text, data))
+        }
+        Verb::ForgetProof(args) => {
+            let receipt = crate::forget_proof::run(&crate::forget_proof::Args {
+                surfaces: args.surfaces.clone(),
+                forgotten: args.forgotten.clone(),
+            })
+            .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let data: serde_json::Value = serde_json::from_str(&receipt.to_json_string())
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let verified = data
+                .get("verified")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            let mut outcome = Outcome::new("forget-proof", text, data);
+            if !verified {
+                outcome.exit_code = ExitCode::Unexpected as u8;
+            }
+            Ok(outcome)
+        }
+        Verb::DeletionCertificate(args) => {
+            let data = crate::deletion_certificate::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("deletion-certificate", text, data))
+        }
+        Verb::VerifiedExpiry(args) => {
+            let data = crate::verified_expiry::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("verified-expiry", text, data))
+        }
+        Verb::ToolRepair(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid tool-repair arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let draft = match (
+                value.get("broken").and_then(serde_json::Value::as_str),
+                value.get("candidate").and_then(serde_json::Value::as_str),
+            ) {
+                (Some(broken), Some(candidate))
+                    if value.get("proposal_hash").is_none() && value.get("proposal").is_none() =>
+                {
+                    crate::tool_repair::propose(broken, candidate)
+                }
+                _ => value,
+            };
+            let data =
+                crate::tool_repair::run(&draft).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("tool-repair", text, data))
+        }
+        Verb::DeprecationRadar(args) => run_deprecation_radar(args),
+        Verb::ZeroCharge(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid zero-charge arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let value = match value {
+                serde_json::Value::String(outcome) => json!({ "outcome": outcome }),
+                other => other,
+            };
+            let data =
+                crate::zero_charge::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("zero-charge", text, data))
+        }
+        Verb::GuestSharing(args) => {
+            let data = crate::guest_sharing::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("guest-sharing", text, data))
+        }
+        Verb::IncognitoReport(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid incognito-report arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::incognito_report::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("incognito-report", text, data))
+        }
+        Verb::ReviewInbox(args) => {
+            let inbox: serde_json::Value = serde_json::from_str(&args.inbox)
+                .context("invalid review-inbox inbox")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let input = json!({
+                "action": args.action,
+                "id": args.id,
+                "inbox": inbox,
+            });
+            let data =
+                crate::review_inbox::run(&input).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = crate::review_inbox::render_review_inbox_receipt(&data);
+            Ok(Outcome::new("review-inbox", text, data))
+        }
+        Verb::NoTokenTax(args) => {
+            let data = crate::no_token_tax::run_json(&args.input)
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("no-token-tax", text, data))
+        }
+        Verb::AutoWiki(args) => run_auto_wiki(args),
+        Verb::CrossHostNamespace(args) => run_cross_host_namespace(ctx, args),
+        Verb::ConsolidationScheduler(args) => run_consolidation_scheduler(args),
+        Verb::DeadResurrection(args) => run_dead_resurrection(args),
+        Verb::ToolRoaming(args) => run_tool_roaming(args),
+        Verb::HostRecipe(args) => run_host_recipe(args),
+        Verb::LocalMcpScan(args) => run_local_mcp_scan(args),
+        Verb::BenchmarkArena(args) => run_benchmark_arena(args),
+        Verb::TeamMcpRegistry(args) => run_team_mcp_registry(args),
+        Verb::UsageAnalytics(args) => run_usage_analytics(args),
+        Verb::DriftAlarms(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid drift-alarms arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data =
+                crate::drift_alarms::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("drift-alarms", text, data))
+        }
+        Verb::McpFirewall(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid mcp-firewall arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = mcp_firewall_run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("mcp-firewall", text, data))
+        }
+        Verb::Apprenticeship(args) => run_apprenticeship(args),
+        Verb::ChangeSimulation(args) => run_change_simulation(args),
+        Verb::OwnershipInference(args) => run_ownership_inference(args),
+        Verb::ParcelShipping(args) => run_parcel_shipping(args),
     }
+}
+
+/// `mn apprenticeship '<json>'` — extract lessons from repeated corrections.
+/// A correction repeated in the same context becomes a lesson; a one-off
+/// stays a one-off. Explicit `--corrections` wins over the positional object.
+fn run_apprenticeship(args: &crate::cli::ApprenticeshipArgs) -> Result<Outcome, ErrorOutcome> {
+    let value = apprenticeship_args_value(args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let data = crate::apprenticeship::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("apprenticeship", text, data))
+}
+
+fn apprenticeship_args_value(args: &crate::cli::ApprenticeshipArgs) -> Result<serde_json::Value> {
+    if let Some(corrections) = &args.corrections {
+        let parsed: serde_json::Value =
+            serde_json::from_str(corrections).context("invalid --corrections JSON")?;
+        return Ok(match parsed {
+            serde_json::Value::Array(_) => json!({ "corrections": parsed }),
+            other => other,
+        });
+    }
+    let input = args.input.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("apprenticeship needs a JSON object with a `corrections` array")
+    })?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(input).context("invalid apprenticeship arguments")?;
+    Ok(match parsed {
+        serde_json::Value::Array(_) => json!({ "corrections": parsed }),
+        other => other,
+    })
+}
+
+/// `mn change-simulation '<json>'` — compare before/after declaration
+/// snapshots and report added, removed and changed rows with witnesses.
+/// Explicit `--before` / `--after` win over the positional object.
+fn run_change_simulation(args: &crate::cli::ChangeSimulationArgs) -> Result<Outcome, ErrorOutcome> {
+    let (before, after) =
+        change_simulation_snapshots(args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let own_list = |lines: &[String]| {
+        crate::change_simulation::Value::Arr(
+            lines
+                .iter()
+                .map(|line| crate::change_simulation::Value::Str(line.clone()))
+                .collect(),
+        )
+    };
+    let own_args = crate::change_simulation::Value::Obj(std::collections::BTreeMap::from([
+        ("before".to_string(), own_list(&before)),
+        ("after".to_string(), own_list(&after)),
+    ]));
+    let receipt = crate::change_simulation::run(&own_args)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let data: serde_json::Value = serde_json::from_str(&receipt.to_json())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("change-simulation", text, data))
+}
+
+fn change_simulation_snapshots(
+    args: &crate::cli::ChangeSimulationArgs,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut before: Option<serde_json::Value> = None;
+    let mut after: Option<serde_json::Value> = None;
+    if let Some(input) = &args.input {
+        let parsed: serde_json::Value =
+            serde_json::from_str(input).context("invalid change-simulation arguments")?;
+        match &parsed {
+            serde_json::Value::Object(fields) => {
+                before = fields.get("before").cloned();
+                after = fields.get("after").cloned();
+            }
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "change-simulation input must be a JSON object with `before` and `after` arrays"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = &args.before {
+        before = Some(change_simulation_snapshot(raw, "--before")?);
+    }
+    if let Some(raw) = &args.after {
+        after = Some(change_simulation_snapshot(raw, "--after")?);
+    }
+    let before = change_simulation_strings(
+        before.ok_or_else(|| anyhow::anyhow!("change-simulation needs a `before` snapshot"))?,
+        "before",
+    )?;
+    let after = change_simulation_strings(
+        after.ok_or_else(|| anyhow::anyhow!("change-simulation needs an `after` snapshot"))?,
+        "after",
+    )?;
+    Ok((before, after))
+}
+
+fn change_simulation_snapshot(raw: &str, flag: &str) -> Result<serde_json::Value> {
+    match serde_json::from_str(raw) {
+        Ok(value @ serde_json::Value::Array(_)) => Ok(value),
+        Ok(serde_json::Value::String(text)) => Ok(json!([text])),
+        Ok(_) => Err(anyhow::anyhow!(
+            "{flag} must be a JSON array of declaration strings"
+        )),
+        Err(error) => Err(error).with_context(|| format!("invalid {flag} JSON")),
+    }
+}
+
+fn change_simulation_strings(value: serde_json::Value, key: &str) -> Result<Vec<String>> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("'{key}' must be an array of declaration strings"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("'{key}' must contain only declaration strings"))
+        })
+        .collect()
+}
+
+/// `mn ownership-inference --paths '<json>'`: resolve the explicit owner
+/// attestation on each supplied path. A path without an attestation abstains
+/// and is listed as such; no owner is ever guessed from the path's shape.
+fn run_ownership_inference(
+    args: &crate::cli::OwnershipInferenceArgs,
+) -> Result<Outcome, ErrorOutcome> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&args.paths).context("invalid --paths JSON")?;
+    let parsed = if parsed.is_array() {
+        json!({ "paths": parsed })
+    } else {
+        parsed
+    };
+    let local = crate::ownership_inference::from_json(&parsed.to_string()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "ownership-inference arguments must be a JSON object with a paths array of strings"
+        )
+    })?;
+    let receipt = crate::ownership_inference::run(&local)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let data: serde_json::Value = serde_json::from_str(&receipt.to_json())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("ownership-inference", text, data))
+}
+
+/// `mn parcel-shipping '<json>'`: build a content-hashed parcel manifest
+/// from `paths` rows, or verify one supplied parcel against its content.
+/// A failed verification is stated in the receipt (`matches: false`).
+fn run_parcel_shipping(args: &crate::cli::ParcelShippingArgs) -> Result<Outcome, ErrorOutcome> {
+    let value: serde_json::Value = serde_json::from_str(&args.input)
+        .context("invalid parcel-shipping arguments")
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let data = crate::parcel_shipping::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("parcel-shipping", text, data))
+}
+
+/// `mn team-mcp-registry --server NAME --approved '<json>' [--principal-approved]`
+/// — check one call against the team's approved catalog. The catalog is the
+/// only gate: the principal's install approval is receipt evidence and never
+/// admits a server the team has not approved.
+fn run_team_mcp_registry(args: &crate::cli::TeamMcpRegistryArgs) -> Result<Outcome, ErrorOutcome> {
+    let approved =
+        parse_team_mcp_approved(&args.approved).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let registry = crate::team_mcp_registry::Registry::new(approved.iter().map(String::as_str));
+    let decision =
+        crate::team_mcp_registry::admit(&registry, &args.server, args.principal_approved);
+    let receipt = &decision.receipt;
+    let data = json!({
+        "schema": receipt.schema,
+        "server": receipt.server,
+        "verdict": receipt.verdict.as_str(),
+        "reason": receipt.reason_str(),
+        "principal_approved": receipt.principal_approved,
+        "team_approved": receipt.team_approved,
+        "approved": registry.approved().collect::<Vec<_>>(),
+    });
+    let text = format!(
+        "team-mcp-registry {} {} principal_approved={} team_approved={}",
+        receipt.server,
+        receipt.verdict.as_str(),
+        receipt.principal_approved,
+        receipt.team_approved,
+    );
+    let mut outcome = Outcome::new("team-mcp-registry", text, data);
+    if !decision.is_admitted() {
+        outcome.exit_code = ExitCode::Unexpected as u8;
+    }
+    Ok(outcome)
+}
+
+/// The `--approved` shapes: an array of server-name strings, or an object
+/// wrapping that array under `approved`.
+fn parse_team_mcp_approved(raw: &str) -> Result<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(raw).context("invalid --approved JSON")?;
+    team_mcp_approved_from_value(&value)
+}
+
+fn team_mcp_approved_from_value(value: &serde_json::Value) -> Result<Vec<String>> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow::anyhow!("--approved entries must be server names"))
+            })
+            .collect(),
+        serde_json::Value::Object(fields) => match fields.get("approved") {
+            Some(inner) => team_mcp_approved_from_value(inner),
+            None => Err(anyhow::anyhow!(
+                "--approved must be a JSON array of server names or an object with an `approved` array"
+            )),
+        },
+        other => Err(anyhow::anyhow!(
+            "--approved must be a JSON array of server names, got {other}"
+        )),
+    }
+}
+
+/// `mn usage-analytics '<json>'` — reconcile one offer's counts, then rank
+/// its sources. A partition that does not add up is refused, never charted.
+fn run_usage_analytics(args: &crate::cli::UsageAnalyticsArgs) -> Result<Outcome, ErrorOutcome> {
+    let value: serde_json::Value =
+        serde_json::from_str(&args.input).context("invalid usage-analytics JSON")?;
+    let offer = parse_usage_analytics_offer(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    crate::usage_analytics::reconcile(&offer).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let data = crate::usage_analytics::report(&offer);
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("usage-analytics", text, data))
+}
+
+/// The offer shapes: flat `{"offered", "shown", "skipped"}` counts, or the
+/// same counts nested under `offer`.
+fn parse_usage_analytics_offer(value: &serde_json::Value) -> Result<crate::usage_analytics::Offer> {
+    let fields = match value.get("offer") {
+        Some(inner) => inner
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("`offer` must be a JSON object of counts"))?,
+        None => value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("usage-analytics input must be a JSON object"))?,
+    };
+    let count = |name: &str| -> Result<usize> {
+        fields
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .ok_or_else(|| anyhow::anyhow!("offer.{name} must be an unsigned integer"))
+    };
+    Ok(crate::usage_analytics::Offer {
+        offered: count("offered")?,
+        shown: count("shown")?,
+        skipped: count("skipped")?,
+    })
+}
+
+/// `mn benchmark-arena` — load the submitted JSON bundles (files via
+/// `--bundle`, or one inline bundle via `--input`) and return the arena
+/// admission receipt. No benchmark, model or network is involved.
+fn run_benchmark_arena(args: &crate::cli::BenchmarkArenaArgs) -> Result<Outcome, ErrorOutcome> {
+    let mut entries = Vec::new();
+    if let Some(input) = &args.input {
+        entries =
+            parse_benchmark_arena_entries(input).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    }
+    let core_args = crate::benchmark_arena::ArenaArgs {
+        bundle: args.bundle.clone(),
+        entries,
+    };
+    let data =
+        crate::benchmark_arena::run(&core_args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("benchmark-arena", text, data))
+}
+
+/// The `--input` shapes: an array of `{"runner", "report", "sha256"}` entry
+/// objects, or an object wrapping them under `entries` — the same shapes a
+/// `--bundle` file may carry. Missing or non-string fields are refused,
+/// never defaulted.
+fn parse_benchmark_arena_entries(raw: &str) -> Result<Vec<crate::benchmark_arena::Entry>> {
+    let value: serde_json::Value = serde_json::from_str(raw).context("invalid --input JSON")?;
+    let rows: &[serde_json::Value] = match &value {
+        serde_json::Value::Array(rows) => rows,
+        serde_json::Value::Object(object) => match object.get("entries") {
+            Some(serde_json::Value::Array(rows)) => rows,
+            _ => anyhow::bail!(
+                "arena bundle must be an array of entries or an object with an `entries` array"
+            ),
+        },
+        _ => anyhow::bail!(
+            "arena bundle must be an array of entries or an object with an `entries` array"
+        ),
+    };
+    rows.iter()
+        .map(|row| {
+            let field = |key: &str| {
+                row.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow::anyhow!("arena entry is missing `{key}`"))
+            };
+            Ok(crate::benchmark_arena::Entry {
+                runner: field("runner")?,
+                report: field("report")?,
+                sha256: field("sha256")?,
+            })
+        })
+        .collect()
+}
+
+/// `mn prefetch` — parse the JSON turn signals, settle the counters against
+/// the emitted candidates, and return the shadow-mode receipt. The plan is
+/// computed for observation only; nothing is served or injected.
+/// `mn auto-wiki --sources '<json>'` — parse the supplied vault and graph
+/// sources, regenerate the cited wiki, and return pages, receipts and the
+/// Markdown export. Uncited or unresolved claims never reach a page.
+fn run_auto_wiki(args: &crate::cli::AutoWikiArgs) -> Result<Outcome, ErrorOutcome> {
+    let sources =
+        parse_auto_wiki_sources(&args.sources).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let value = crate::auto_wiki::run(&crate::auto_wiki::Args::new(sources))
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let data: serde_json::Value = serde_json::from_str(&value.to_json_string())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let text = data
+        .get("export")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string_pretty(&data).unwrap_or_default());
+    Ok(Outcome::new("auto-wiki", text, data))
+}
+
+/// The `--sources` shapes: an array of `{"id", "text"}` objects or
+/// `[id, text]` pairs, an `{"id": "text"}` map, or an object wrapping any
+/// of those under `sources`.
+fn parse_auto_wiki_sources(raw: &str) -> Result<Vec<(String, String)>> {
+    let value: serde_json::Value = serde_json::from_str(raw).context("invalid --sources JSON")?;
+    auto_wiki_sources_from_value(&value)
+}
+
+fn auto_wiki_sources_from_value(value: &serde_json::Value) -> Result<Vec<(String, String)>> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Object(fields) => {
+                    let id = fields
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("each --sources object needs a string `id`")
+                        })?;
+                    let text = fields
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("each --sources object needs a string `text`")
+                        })?;
+                    Ok((id.to_owned(), text.to_owned()))
+                }
+                serde_json::Value::Array(pair) if pair.len() == 2 => {
+                    let id = pair[0].as_str().ok_or_else(|| {
+                        anyhow::anyhow!("each --sources pair needs a string id first")
+                    })?;
+                    let text = pair[1].as_str().ok_or_else(|| {
+                        anyhow::anyhow!("each --sources pair needs a string text second")
+                    })?;
+                    Ok((id.to_owned(), text.to_owned()))
+                }
+                other => Err(anyhow::anyhow!(
+                    "--sources entries must be {{\"id\": \"...\", \"text\": \"...\"}} objects \
+                     or [id, text] pairs, got {other}"
+                )),
+            })
+            .collect(),
+        serde_json::Value::Object(fields) => match fields.get("sources") {
+            Some(inner) => auto_wiki_sources_from_value(inner),
+            None => fields
+                .iter()
+                .map(|(id, text)| {
+                    text.as_str()
+                        .map(|text| (id.clone(), text.to_owned()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--sources map values must be strings, got {text} for id {id}"
+                            )
+                        })
+                })
+                .collect(),
+        },
+        other => Err(anyhow::anyhow!(
+            "--sources must be a JSON array of sources or an object mapping \
+             source ids to text, got {other}"
+        )),
+    }
+}
+
+/// `mn cross-host-namespace` — parse the committed bindings and the directory
+/// to resolve from, then return the resolver receipt. An unbound directory
+/// is an honest fail-closed receipt, not an error and not a fallback vault.
+fn run_cross_host_namespace(
+    ctx: &AppContext,
+    args: &crate::cli::CrossHostNamespaceArgs,
+) -> Result<Outcome, ErrorOutcome> {
+    let mut bindings_value: Option<serde_json::Value> = None;
+    let mut cwd = args.cwd.clone();
+    if let Some(input) = &args.input {
+        let parsed: serde_json::Value =
+            serde_json::from_str(input).context("invalid --input JSON")?;
+        if let Some(bindings) = parsed.get("bindings") {
+            bindings_value = Some(bindings.clone());
+        }
+        if cwd.is_none() {
+            cwd = parsed
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+        }
+    }
+    if let Some(bindings) = &args.bindings {
+        bindings_value = Some(serde_json::from_str(bindings).context("invalid --bindings JSON")?);
+    }
+    let bindings = match &bindings_value {
+        Some(value) => {
+            parse_cross_host_bindings(value).map_err(|e| ErrorOutcome::from_anyhow(&e))?
+        }
+        None => Vec::new(),
+    };
+    let cwd = cwd.unwrap_or_else(|| ctx.root.to_string_lossy().into_owned());
+    let value =
+        crate::cross_host_namespace::run(&crate::cross_host_namespace::Args { bindings, cwd })
+            .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let data: serde_json::Value = serde_json::from_str(&value.to_json_string())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("cross-host-namespace", text, data))
+}
+
+/// `mn host-recipe '<json>'` — parse one recipe (or the same object under a
+/// `recipe` key) and return the render receipt. Only env names reach the
+/// rendered config, as `$NAME` references; rendering is never `verified`.
+fn run_host_recipe(args: &crate::cli::HostRecipeArgs) -> Result<Outcome, ErrorOutcome> {
+    let value: serde_json::Value = serde_json::from_str(&args.input)
+        .context("invalid host-recipe arguments")
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let recipe_value = value.get("recipe").unwrap_or(&value);
+    let recipe = parse_host_recipe(recipe_value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let data = crate::host_recipes::run(&crate::host_recipes::RunArgs::from(recipe))
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("host-recipe", text, data))
+}
+
+/// The recipe shape: `{"host": "...", "argv": [...], "env": ...}` with a
+/// string `host`, a string array `argv`, and `env` as a name-to-value map,
+/// `[name, value]` pairs, or `{name, value}` objects.
+fn parse_host_recipe(value: &serde_json::Value) -> Result<crate::host_recipes::Recipe> {
+    let fields = value.as_object().ok_or_else(|| {
+        anyhow::anyhow!("host-recipe needs a JSON object with `host`, `argv` and optional `env`")
+    })?;
+    let host = fields
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("host-recipe needs a string `host`"))?
+        .to_owned();
+    let argv = match fields.get("argv") {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("host-recipe `argv` entries must be strings"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => {
+            return Err(anyhow::anyhow!(
+                "host-recipe needs an `argv` array of strings"
+            ));
+        }
+    };
+    let env = parse_host_recipe_env(fields.get("env"))?;
+    Ok(crate::host_recipes::Recipe::new(host, argv, env))
+}
+
+fn parse_host_recipe_env(value: Option<&serde_json::Value>) -> Result<Vec<(String, String)>> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Object(fields)) => fields
+            .iter()
+            .map(|(name, item)| {
+                item.as_str()
+                    .map(|literal| (name.clone(), literal.to_owned()))
+                    .ok_or_else(|| anyhow::anyhow!("host-recipe `env` values must be strings"))
+            })
+            .collect(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Array(pair) if pair.len() == 2 => {
+                    let name = pair[0].as_str().ok_or_else(|| {
+                        anyhow::anyhow!("host-recipe `env` pairs need a string name first")
+                    })?;
+                    let literal = pair[1].as_str().ok_or_else(|| {
+                        anyhow::anyhow!("host-recipe `env` pairs need a string value second")
+                    })?;
+                    Ok((name.to_owned(), literal.to_owned()))
+                }
+                serde_json::Value::Object(fields) => {
+                    let name = fields
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("host-recipe `env` objects need a string `name`")
+                        })?;
+                    let literal = fields
+                        .get("value")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("host-recipe `env` objects need a string `value`")
+                        })?;
+                    Ok((name.to_owned(), literal.to_owned()))
+                }
+                other => Err(anyhow::anyhow!(
+                    "host-recipe `env` entries must be [name, value] pairs or \
+                     {{name, value}} objects, got {other}"
+                )),
+            })
+            .collect(),
+        Some(other) => Err(anyhow::anyhow!(
+            "host-recipe `env` must be an object or an array, got {other}"
+        )),
+    }
+}
+
+/// `mn local-mcp-scan '<json>'` — grade caller-supplied tool names, schema
+/// sizes and any canary observation. Pure and offline: no discovery, no
+/// process, no clock, and an unobserved canary stays `unknown`.
+fn run_local_mcp_scan(args: &crate::cli::LocalMcpScanArgs) -> Result<Outcome, ErrorOutcome> {
+    let value: serde_json::Value = serde_json::from_str(&args.input)
+        .context("invalid local-mcp-scan arguments")
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let scan = value.get("scan").unwrap_or(&value);
+    let data = crate::local_mcp_scan::run(scan).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("local-mcp-scan", text, data))
+}
+
+/// The `--bindings` shapes: an array of `{"repo", "vault", "hash"}` objects
+/// (`namespace` is accepted for `vault`, `hash` defaults to empty), an
+/// object wrapping the array under `bindings`, or one binding object.
+fn parse_cross_host_bindings(
+    value: &serde_json::Value,
+) -> Result<Vec<crate::cross_host_namespace::Binding>> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Object(fields) => cross_host_binding(fields),
+                other => Err(anyhow::anyhow!(
+                    "--bindings entries must be {{\"repo\": \"...\", \"vault\": \"...\", \
+                     \"hash\": \"...\"}} objects, got {other}"
+                )),
+            })
+            .collect(),
+        serde_json::Value::Object(fields) => match fields.get("bindings") {
+            Some(inner) => parse_cross_host_bindings(inner),
+            None => Ok(vec![cross_host_binding(fields)?]),
+        },
+        other => Err(anyhow::anyhow!(
+            "--bindings must be a JSON array of bindings or one binding object, got {other}"
+        )),
+    }
+}
+
+fn cross_host_binding(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<crate::cross_host_namespace::Binding> {
+    let repo = fields
+        .get("repo")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("each --bindings object needs a string `repo`"))?;
+    let vault = fields
+        .get("vault")
+        .or_else(|| fields.get("namespace"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            anyhow::anyhow!("each --bindings object needs a string `vault` (or `namespace`)")
+        })?;
+    let hash = fields
+        .get("hash")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Ok(crate::cross_host_namespace::Binding::new(
+        repo.to_owned(),
+        vault.to_owned(),
+        hash.to_owned(),
+    ))
+}
+
+/// `mn tool-roaming --hosts '<json>'` — parse the per-host counts, reconcile
+/// them into one ledger, and gate on it: a host whose offered count does not
+/// split into served + blocked + skipped fails closed, naming the host.
+fn run_tool_roaming(args: &crate::cli::ToolRoamingArgs) -> Result<Outcome, ErrorOutcome> {
+    let raw = args
+        .hosts
+        .as_deref()
+        .or(args.input.as_deref())
+        .ok_or_else(|| {
+            ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                "tool-roaming needs --hosts '<json>' (or --input with a hosts array)"
+            ))
+        })?;
+    let value: serde_json::Value = serde_json::from_str(raw).context("invalid --hosts JSON")?;
+    let per_host = parse_tool_roaming_hosts(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    if per_host.is_empty() {
+        return Err(ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+            "tool-roaming needs at least one host report in --hosts"
+        )));
+    }
+    let receipt = crate::tool_roaming::reconcile(&per_host);
+    let gated = crate::tool_roaming::run(&receipt)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let data: serde_json::Value = serde_json::from_str(&gated.to_json_string())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("tool-roaming", text, data))
+}
+
+/// The `--hosts` shapes: an array of `{"host", "offered", "served",
+/// "blocked", "skipped"}` objects, an object wrapping any of these under
+/// `hosts`, one such object on its own, or a map of host name to a counts
+/// object or `[offered, served, blocked, skipped]` array. Counts cross the
+/// edge as decimal text, so a missing or non-numeric count reaches the core
+/// as a mismatch rather than a guess here.
+fn parse_tool_roaming_hosts(value: &serde_json::Value) -> Result<Vec<(String, Vec<String>)>> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_json::Value::Object(fields) => tool_roaming_host(fields),
+                other => Err(anyhow::anyhow!(
+                    "--hosts entries must be {{\"host\": \"...\", \"offered\": N, \
+                     \"served\": N, \"blocked\": N, \"skipped\": N}} objects, got {other}"
+                )),
+            })
+            .collect(),
+        serde_json::Value::Object(fields) => match fields.get("hosts") {
+            Some(inner) => parse_tool_roaming_hosts(inner),
+            None if fields.contains_key("host") => Ok(vec![tool_roaming_host(fields)?]),
+            None => fields
+                .iter()
+                .map(|(host, counts)| Ok((host.clone(), tool_roaming_counts(counts)?)))
+                .collect(),
+        },
+        other => Err(anyhow::anyhow!(
+            "--hosts must be a JSON array of host reports or an object mapping \
+             host names to counts, got {other}"
+        )),
+    }
+}
+
+fn tool_roaming_host(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(String, Vec<String>)> {
+    let host = fields
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("each --hosts object needs a string `host`"))?;
+    Ok((host.to_owned(), tool_roaming_counts_from_fields(fields)))
+}
+
+fn tool_roaming_counts(value: &serde_json::Value) -> Result<Vec<String>> {
+    match value {
+        serde_json::Value::Object(fields) => Ok(tool_roaming_counts_from_fields(fields)),
+        serde_json::Value::Array(items) => Ok(["offered", "served", "blocked", "skipped"]
+            .iter()
+            .enumerate()
+            .map(|(index, _)| tool_roaming_count_text(items.get(index)))
+            .collect()),
+        other => Err(anyhow::anyhow!(
+            "each --hosts count must be an object or [offered, served, blocked, \
+             skipped] array, got {other}"
+        )),
+    }
+}
+
+fn tool_roaming_counts_from_fields(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    ["offered", "served", "blocked", "skipped"]
+        .iter()
+        .map(|key| tool_roaming_count_text(fields.get(*key)))
+        .collect()
+}
+
+fn tool_roaming_count_text(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::Number(number)) => number.to_string(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// `mn consolidation-scheduler` — merge the optional `--input` object with
+/// explicit `--items`/`--policy` (the explicit flags win), convert to the
+/// scheduler's own value shape, and return its propose-only receipt. An
+/// unknown policy is an error from the core, never a guessed order.
+fn run_consolidation_scheduler(
+    args: &crate::cli::ConsolidationSchedulerArgs,
+) -> Result<Outcome, ErrorOutcome> {
+    let mut value = match &args.input {
+        Some(raw) => serde_json::from_str(raw)
+            .context("invalid consolidation-scheduler arguments")
+            .map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+        None => json!({}),
+    };
+    if !value.is_object() {
+        return Err(ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+            "consolidation-scheduler input must be a JSON object with `items` and `policy`, \
+             got {value}"
+        )));
+    }
+    if let Some(items) = &args.items {
+        value["items"] = serde_json::from_str(items)
+            .context("invalid --items JSON")
+            .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    }
+    if let Some(policy) = &args.policy {
+        value["policy"] = json!(policy);
+    }
+    let local = consolidation_value_from_json(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let receipt = crate::consolidation_scheduler::run(&local)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let text = crate::consolidation_scheduler::render_receipt(&receipt);
+    let data: serde_json::Value = serde_json::from_str(&receipt.to_json_string())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("consolidation-scheduler", text, data))
+}
+
+/// Convert a parsed JSON value into the consolidation scheduler's own value
+/// shape. Numbers must be unsigned integers, matching the core: a fractional
+/// or negative score is an error here rather than a silent truncation.
+fn consolidation_value_from_json(
+    value: &serde_json::Value,
+) -> Result<crate::consolidation_scheduler::Value> {
+    use crate::consolidation_scheduler::Value as SchedulerValue;
+    Ok(match value {
+        serde_json::Value::Null => SchedulerValue::Null,
+        serde_json::Value::Bool(flag) => SchedulerValue::Bool(*flag),
+        serde_json::Value::Number(number) => {
+            SchedulerValue::Num(number.as_u64().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "consolidation-scheduler numbers must be unsigned integers, got {number}"
+                )
+            })?)
+        }
+        serde_json::Value::String(text) => SchedulerValue::Str(text.clone()),
+        serde_json::Value::Array(items) => SchedulerValue::Arr(
+            items
+                .iter()
+                .map(consolidation_value_from_json)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        serde_json::Value::Object(fields) => SchedulerValue::Obj(
+            fields
+                .iter()
+                .map(|(key, field)| Ok((key.clone(), consolidation_value_from_json(field)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    })
+}
+
+/// `mn dead-resurrection '<json>'` — stage dead symbols or accept a staged
+/// proposal as its owner, and return the core's receipt. Staging alone never
+/// revives a symbol; only an owner accept does.
+fn run_dead_resurrection(args: &crate::cli::DeadResurrectionArgs) -> Result<Outcome, ErrorOutcome> {
+    let value: serde_json::Value = serde_json::from_str(&args.input)
+        .context("invalid dead-resurrection arguments")
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let data = crate::dead_resurrection::run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("dead-resurrection", text, data))
+}
+
+/// `mn deprecation-radar '<json>'` -- convert the parsed JSON into the radar's
+/// own value shape, run the read-only scan, and return its receipt.
+fn run_deprecation_radar(args: &crate::cli::DeprecationRadarArgs) -> Result<Outcome, ErrorOutcome> {
+    let value: serde_json::Value = serde_json::from_str(&args.input)
+        .context("invalid deprecation-radar arguments")
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let value = if value.is_array() {
+        json!({ "tools": value })
+    } else {
+        value
+    };
+    let local = radar_value_from_json(&value)?;
+    let receipt = crate::deprecation_radar::run(&local)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let data: serde_json::Value = serde_json::from_str(&receipt.to_json())
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("deprecation-radar", text, data))
+}
+
+/// Convert a parsed JSON value into the deprecation radar's dependency-free
+/// value shape. Numbers must be unsigned integers: a fractional or negative
+/// day count is an error here rather than a silent truncation downstream.
+fn radar_value_from_json(
+    value: &serde_json::Value,
+) -> Result<crate::deprecation_radar::Value, ErrorOutcome> {
+    use crate::deprecation_radar::Value as RadarValue;
+    Ok(match value {
+        serde_json::Value::Null => RadarValue::Null,
+        serde_json::Value::Bool(flag) => RadarValue::Bool(*flag),
+        serde_json::Value::Number(number) => RadarValue::Num(number.as_u64().ok_or_else(|| {
+            ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                "deprecation-radar numbers must be unsigned integers, got {number}"
+            ))
+        })?),
+        serde_json::Value::String(text) => RadarValue::Str(text.clone()),
+        serde_json::Value::Array(items) => RadarValue::Arr(
+            items
+                .iter()
+                .map(radar_value_from_json)
+                .collect::<std::result::Result<Vec<_>, ErrorOutcome>>()?,
+        ),
+        serde_json::Value::Object(fields) => RadarValue::Obj(
+            fields
+                .iter()
+                .map(|(key, field)| Ok((key.clone(), radar_value_from_json(field)?)))
+                .collect::<std::result::Result<Vec<_>, ErrorOutcome>>()?,
+        ),
+    })
+}
+
+fn run_prefetch(args: &crate::cli::PrefetchArgs) -> Result<Outcome, ErrorOutcome> {
+    let history =
+        parse_turn_signals(args.signals.as_deref()).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let prefetch_args = crate::prefetch_verb::PrefetchArgs {
+        history,
+        used: args.used,
+        wasted: args.wasted,
+        missed: args.missed,
+        threshold: args.threshold,
+        min_support: args.min_support,
+        graph_generation: args.graph_generation,
+        git_head: args.git_head.clone(),
+        vault_as_of: args.vault_as_of,
+    };
+    let data = crate::prefetch_verb::run(&prefetch_args)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::anyhow!("{e}")))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("prefetch", text, data))
+}
+
+/// `mn watchdog` — read the JSON signals file, run one propose-only sweep,
+/// and return the receipt. No proposal is accepted, dismissed or executed.
+fn run_watchdog(args: &crate::cli::WatchdogArgs) -> Result<Outcome, ErrorOutcome> {
+    let precision_floor = crate::watchdog::ConfidenceRank::from_spec_str(&args.precision_floor)
+        .ok_or_else(|| {
+            ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+                "--precision-floor must be low, medium or high, got {:?}",
+                args.precision_floor
+            ))
+        })?;
+    let (signals, existing, now_ms) =
+        load_watchdog_input(args.input.as_deref()).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let watchdog_args = crate::watchdog_verb::WatchdogArgs {
+        watchdog_id: args.id.clone(),
+        signals,
+        existing,
+        precision_floor,
+        now_ms,
+        ..crate::watchdog_verb::WatchdogArgs::default()
+    };
+    let data =
+        crate::watchdog_verb::run(&watchdog_args).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+    Ok(Outcome::new("watchdog", text, data))
+}
+
+/// `mn freshness` — evaluate one freshness JSON record at `now_ms` (or the
+/// current time) and, when stale, return the reversible demote receipt.
+/// Nothing is swept or written.
+fn run_freshness(args: &crate::cli::FreshnessArgs) -> Result<Outcome, ErrorOutcome> {
+    freshness_outcome(args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+}
+
+fn freshness_outcome(args: &crate::cli::FreshnessArgs) -> anyhow::Result<Outcome> {
+    let value: serde_json::Value =
+        serde_json::from_str(&args.freshness).context("invalid freshness JSON")?;
+    let owner = value
+        .get("owner")
+        .and_then(serde_json::Value::as_str)
+        .filter(|owner| !owner.trim().is_empty())
+        .context("freshness JSON needs a non-empty \"owner\" string")?;
+    let ttl_ms = value
+        .get("ttl_ms")
+        .and_then(serde_json::Value::as_u64)
+        .context("freshness JSON needs a non-negative \"ttl_ms\" number")?;
+    let observed_at = value
+        .get("observed_at")
+        .and_then(serde_json::Value::as_u64)
+        .context("freshness JSON needs a non-negative \"observed_at\" number")?;
+    let now_ms = match value.get("now_ms") {
+        None => crate::session::now_ms().max(0) as u64,
+        Some(now) => now
+            .as_u64()
+            .context("freshness JSON \"now_ms\" must be a non-negative number")?,
+    };
+    let record = crate::freshness::Freshness::new(owner, ttl_ms, observed_at);
+    let state = crate::freshness::evaluate(&record, now_ms);
+    let receipt = crate::freshness::demote(&record);
+    let data = json!({
+        "owner": record.owner,
+        "ttl_ms": record.ttl_ms,
+        "observed_at": record.observed_at,
+        "now_ms": now_ms,
+        "state": state.as_str(),
+        "fresh": state == crate::freshness::State::Fresh,
+        "receipt": if state == crate::freshness::State::Stale {
+            json!({
+                "owner": receipt.owner,
+                "ttl_ms": receipt.ttl_ms,
+                "observed_at": receipt.observed_at,
+                "state": receipt.state.as_str(),
+            })
+        } else {
+            serde_json::Value::Null
+        },
+    });
+    let text = serde_json::to_string_pretty(&data).context("serialize freshness report")?;
+    Ok(Outcome::new("freshness", text, data))
+}
+
+/// `mn onboarding-proved` — report one steps JSON argument as proved state.
+/// A step counts only when its proof was verified; written alone never
+/// completes the flow. Nothing is written.
+fn run_onboarding_proved(
+    args: &crate::cli::OnboardingProvedArgs,
+) -> std::result::Result<Outcome, ErrorOutcome> {
+    onboarding_proved_outcome(args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+}
+
+fn onboarding_proved_outcome(args: &crate::cli::OnboardingProvedArgs) -> anyhow::Result<Outcome> {
+    let value: serde_json::Value =
+        serde_json::from_str(&args.steps).context("invalid onboarding steps JSON")?;
+    let rows = value
+        .as_array()
+        .or_else(|| value.get("steps").and_then(serde_json::Value::as_array))
+        .context("steps JSON must be an array or an object with a \"steps\" array")?;
+    let mut steps = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let name = row
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| format!("onboarding step {index} needs a \"name\" string"))?;
+        let verified = match row.get("verified") {
+            None => false,
+            Some(flag) => flag.as_bool().with_context(|| {
+                format!("onboarding step {index} \"verified\" must be a boolean")
+            })?,
+        };
+        steps.push(crate::onboarding_proved::Step::new(name, verified));
+    }
+    let report = crate::onboarding_proved::run(&crate::onboarding_proved::Args { steps })
+        .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+    let data: serde_json::Value =
+        serde_json::from_str(&report.to_json_string()).context("serialize onboarding report")?;
+    let text = serde_json::to_string_pretty(&data).context("serialize onboarding report")?;
+    Ok(Outcome::new("onboarding-proved", text, data))
+}
+
+fn parse_turn_signals(raw: Option<&str>) -> Result<Vec<crate::prefetch::TurnSignal>> {
+    let Some(raw) = raw.filter(|text| !text.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(raw).context("invalid prefetch signals JSON")?;
+    let rows = value
+        .as_array()
+        .context("prefetch signals must be a JSON array")?;
+    let mut signals = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let piece_ref = row
+            .get("piece_ref")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| format!("prefetch signal {index} has no piece_ref"))?;
+        let kind_label = row
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| format!("prefetch signal {index} has no kind"))?;
+        let kind = match kind_label {
+            "symbol_slice" => crate::prefetch::PieceKind::SymbolSlice,
+            "blast_row" => crate::prefetch::PieceKind::BlastRow,
+            "test_ref" => crate::prefetch::PieceKind::TestRef,
+            "decision" => crate::prefetch::PieceKind::Decision,
+            "fact" => crate::prefetch::PieceKind::Fact,
+            "doc_ref" => crate::prefetch::PieceKind::DocRef,
+            "rule_block" => crate::prefetch::PieceKind::RuleBlock,
+            other => anyhow::bail!("prefetch signal {index} has unknown kind {other:?}"),
+        };
+        let used = row
+            .get("used")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let at_ms = row
+            .get("at_ms")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        signals.push(
+            crate::prefetch::TurnSignal::new(piece_ref.to_string(), kind, used, at_ms)
+                .map_err(|e| anyhow::anyhow!("prefetch signal {index}: {e}"))?,
+        );
+    }
+    Ok(signals)
+}
+
+fn load_watchdog_input(
+    path: Option<&std::path::Path>,
+) -> Result<(
+    Vec<crate::watchdog::Signal>,
+    Vec<crate::watchdog::WatchProposal>,
+    i64,
+)> {
+    let Some(path) = path else {
+        return Ok((Vec::new(), Vec::new(), 0));
+    };
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read watchdog input {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse watchdog input {}", path.display()))?;
+    let (signal_rows, existing_rows, now_ms) = match &value {
+        serde_json::Value::Array(rows) => (rows.clone(), Vec::new(), 0),
+        serde_json::Value::Object(_) => {
+            let signals = value
+                .get("signals")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let existing = value
+                .get("existing")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let now_ms = value
+                .get("now_ms")
+                .or_else(|| value.get("evaluated_at_ms"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            (signals, existing, now_ms)
+        }
+        _ => anyhow::bail!("watchdog input must be a JSON array or object"),
+    };
+    let mut signals = Vec::with_capacity(signal_rows.len());
+    for (index, row) in signal_rows.iter().enumerate() {
+        signals.push(
+            parse_watchdog_signal(row)
+                .with_context(|| format!("watchdog signal {index} is malformed"))?,
+        );
+    }
+    let mut existing = Vec::with_capacity(existing_rows.len());
+    for (index, row) in existing_rows.iter().enumerate() {
+        existing.push(
+            parse_watchdog_proposal(row)
+                .with_context(|| format!("watchdog existing proposal {index} is malformed"))?,
+        );
+    }
+    Ok((signals, existing, now_ms))
+}
+
+fn parse_watchdog_evidence(row: &serde_json::Value) -> Result<crate::watchdog::EvidenceRef> {
+    Ok(crate::watchdog::EvidenceRef::new(
+        row.get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        row.get("reference")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        row.get("hash")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        row.get("observed_at_ms")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+    ))
+}
+
+fn parse_watchdog_signal(row: &serde_json::Value) -> Result<crate::watchdog::Signal> {
+    let kind_label = row
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .context("signal has no kind")?;
+    let kind = crate::watchdog::ProposalKind::from_spec_str(kind_label)
+        .with_context(|| format!("unknown watchdog signal kind {kind_label:?}"))?;
+    let subject = row
+        .get("subject")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            row.get("subject_refs")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|refs| refs.first())
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .context("signal has no subject")?;
+    let evidence_rows = row
+        .get("evidence_refs")
+        .or_else(|| row.get("evidence"))
+        .and_then(serde_json::Value::as_array)
+        .context("signal has no evidence_refs array")?;
+    let mut evidence = Vec::with_capacity(evidence_rows.len());
+    for item in evidence_rows {
+        evidence.push(parse_watchdog_evidence(item)?);
+    }
+    let observed_at_ms = row
+        .get("observed_at_ms")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    Ok(crate::watchdog::Signal::new(
+        kind,
+        subject,
+        evidence,
+        observed_at_ms,
+    ))
+}
+
+fn parse_watchdog_proposal(row: &serde_json::Value) -> Result<crate::watchdog::WatchProposal> {
+    let kind_label = row
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .context("proposal has no kind")?;
+    let kind = crate::watchdog::ProposalKind::from_spec_str(kind_label)
+        .with_context(|| format!("unknown watchdog proposal kind {kind_label:?}"))?;
+    let mut subject_refs: Vec<String> = row
+        .get("subject_refs")
+        .and_then(serde_json::Value::as_array)
+        .map(|refs| {
+            refs.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if subject_refs.is_empty()
+        && let Some(subject) = row.get("subject").and_then(serde_json::Value::as_str)
+    {
+        subject_refs.push(subject.to_string());
+    }
+    let evidence_rows = row
+        .get("evidence")
+        .or_else(|| row.get("evidence_refs"))
+        .and_then(serde_json::Value::as_array)
+        .context("proposal has no evidence array")?;
+    let mut evidence = Vec::with_capacity(evidence_rows.len());
+    for item in evidence_rows {
+        evidence.push(parse_watchdog_evidence(item)?);
+    }
+    let confidence = row
+        .get("confidence")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::watchdog::ConfidenceRank::from_spec_str)
+        .unwrap_or(crate::watchdog::ConfidenceRank::High);
+    let seen_at_ms = row
+        .get("first_seen_at_ms")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let mut proposal = crate::watchdog::WatchProposal::new(crate::watchdog::ProposalSpec {
+        id: row
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("proposal has no id")?
+            .to_string(),
+        watchdog_id: row
+            .get("watchdog_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        kind,
+        subject_refs,
+        evidence,
+        confidence,
+        suggested_action: row
+            .get("suggested_action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        seen_at_ms,
+    })?;
+    if let Some(state) = row.get("state").and_then(serde_json::Value::as_str) {
+        proposal.state = match state {
+            "proposed" => crate::watchdog::ProposalState::Proposed,
+            "accepted" => crate::watchdog::ProposalState::Accepted,
+            "dismissed" => crate::watchdog::ProposalState::Dismissed,
+            "expired" => crate::watchdog::ProposalState::Expired,
+            other => anyhow::bail!("unknown watchdog proposal state {other:?}"),
+        };
+    }
+    if let Some(first) = row
+        .get("first_seen_at_ms")
+        .and_then(serde_json::Value::as_i64)
+    {
+        proposal.first_seen_at_ms = first;
+    }
+    if let Some(last) = row
+        .get("last_seen_at_ms")
+        .and_then(serde_json::Value::as_i64)
+    {
+        proposal.last_seen_at_ms = last;
+    }
+    if let Some(sightings) = row.get("sightings").and_then(serde_json::Value::as_u64) {
+        proposal.sightings = sightings;
+    }
+    Ok(proposal)
+}
+
+/// `mn exit-ramp <path>` — receipt a code-index export. Secret values are
+/// never copied into the outcome; only field names travel in `secret_fields`.
+fn exit_ramp_run(args: &crate::cli::ExitRampArgs) -> Result<Outcome> {
+    let report = crate::exit_ramp_import::import_file(&args.path)?;
+    let items: Vec<serde_json::Value> = report
+        .items
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "timestamp": item.timestamp,
+                "kind": item.kind,
+                "disposition": item.disposition.as_str(),
+                "reason": item.reason.as_ref().map(|reason| reason.as_str()),
+                "secret_fields": item.secret_fields,
+            })
+        })
+        .collect();
+    let text = format!(
+        "code-index exit ramp: offered {} imported {} quarantined {} skipped {} reconciles {}",
+        report.offered,
+        report.counts.imported,
+        report.counts.quarantined,
+        report.counts.skipped,
+        report.reconciles
+    );
+    Ok(Outcome::new(
+        "exit-ramp",
+        text,
+        json!({
+            "source": report.source.display().to_string(),
+            "offered": report.offered,
+            "counts": {
+                "imported": report.counts.imported,
+                "quarantined": report.counts.quarantined,
+                "skipped": report.counts.skipped,
+            },
+            "reconciles": report.reconciles,
+            "items": items,
+        }),
+    ))
+}
+
+/// `mn consent-receipts '<json>'` — check, revoke or list consent receipts.
+/// The JSON object names `action`, `subject`, `now_ms` and a `consents`
+/// array; a revoked receipt vetoes retrieval at every later clock reading.
+fn consent_receipts_run(args: &crate::cli::ConsentReceiptsArgs) -> Result<Outcome> {
+    let input: serde_json::Value =
+        serde_json::from_str(&args.input).context("invalid consent-receipts arguments")?;
+    if !input.is_object() {
+        anyhow::bail!("consent-receipts argument must be a JSON object");
+    }
+    let action_label = match input.get("action") {
+        None | Some(serde_json::Value::Null) => "check",
+        Some(serde_json::Value::String(label)) => label.as_str(),
+        Some(_) => anyhow::bail!("`action` must be a string"),
+    };
+    let action = crate::consent_receipts::ConsentAction::parse(action_label)
+        .ok_or_else(|| anyhow::anyhow!("unknown consent-receipts action `{action_label}`"))?;
+    let subject = consent_json_str(&input, "subject")?.unwrap_or_default();
+    let now_ms = consent_json_u64(&input, "now_ms")?
+        .or(consent_json_u64(&input, "now")?)
+        .unwrap_or(0);
+    let entries = match input.get("consents").or_else(|| input.get("receipts")) {
+        None | Some(serde_json::Value::Null) => &[],
+        Some(serde_json::Value::Array(entries)) => entries.as_slice(),
+        Some(_) => anyhow::bail!("`consents` must be an array"),
+    };
+    let mut consents = Vec::new();
+    for entry in entries {
+        if !entry.is_object() {
+            anyhow::bail!("each consent must be a JSON object");
+        }
+        let entry_subject = consent_json_str(entry, "subject")?.unwrap_or_default();
+        let entry_scope = consent_json_str(entry, "scope")?.unwrap_or_default();
+        let revoked_at_ms = match consent_json_u64(entry, "revoked_at_ms")? {
+            Some(value) => Some(value),
+            None if entry.get("revoked") == Some(&serde_json::Value::Bool(true)) => Some(now_ms),
+            None => None,
+        };
+        consents.push(crate::consent_receipts::Consent {
+            subject: entry_subject,
+            scope: entry_scope,
+            revoked_at_ms,
+        });
+    }
+    let consent_args = crate::consent_receipts::ConsentArgs {
+        consents,
+        action,
+        subject,
+        now_ms,
+    };
+    let data = crate::consent_receipts::run(&consent_args)?;
+    let text = serde_json::to_string_pretty(&data)?;
+    Ok(Outcome::new("consent-receipts", text, data))
+}
+
+/// An optional string field of a consent JSON object; absent and null both
+/// mean "not supplied".
+fn consent_json_str(input: &serde_json::Value, key: &str) -> Result<Option<String>> {
+    match input.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => anyhow::bail!("`{key}` must be a string"),
+    }
+}
+
+/// An optional unsigned-integer field of a consent JSON object.
+fn consent_json_u64(input: &serde_json::Value, key: &str) -> Result<Option<u64>> {
+    match input.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("`{key}` must be an unsigned integer")),
+    }
+}
+
+/// Load one sync-conflict log for `sync-conflicts`: an omitted path is an
+/// empty log, a present path must hold a `ConflictLog` as JSON.
+fn sync_conflict_log(
+    path: Option<&std::path::Path>,
+    flag: &'static str,
+) -> Result<crate::sync_conflicts::ConflictLog, ErrorOutcome> {
+    let Some(path) = path else {
+        return Ok(crate::sync_conflicts::ConflictLog::new());
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+            "cannot read {flag} {}: {e}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_str(&text).map_err(|e| {
+        ErrorOutcome::from_anyhow(&anyhow::anyhow!(
+            "{flag} {} is not a sync conflict log: {e}",
+            path.display()
+        ))
+    })
 }
 
 /* ------------------------- D28: local-only team surface -------------------- */
