@@ -21,10 +21,9 @@
 //! [`issue`] reads the wall clock once for `at_ms`; that instant is then part of
 //! the signed bytes.
 //!
-//! Integration left to the parent task (this file does not edit those files):
-//!   * `src/lib.rs`: `pub mod deletion_certificate;`
-//!   * dispatch: `deletion_certificate::run(args)` with `args: &serde_json::Value`,
-//!     then wrap the returned value in the usual JSON envelope.
+//! Wired as the hidden `mn deletion-certificate '<json>'` verb: `src/cli.rs`
+//! carries the JSON argument, `src/commands.rs` dispatches to [`run_json`],
+//! and the command registry carries the matching hidden row.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

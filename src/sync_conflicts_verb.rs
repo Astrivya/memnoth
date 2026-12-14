@@ -13,15 +13,15 @@
 //! person or policy; the core records that decision as a `Resolve` event
 //! alongside — never in place of — the corrections it covers.
 //!
-//! Integration left to the parent task (this file does not edit those files):
-//!   * `src/lib.rs`: `pub mod sync_conflicts_verb;`
-//!   * `src/cli.rs`: add a hidden `SyncConflicts(SyncConflictArgs)` verb
-//!   * dispatch: `let value = sync_conflicts_verb::run(&args)?;` then wrap it in
-//!     the usual JSON envelope (`Outcome::new("sync-conflicts", value)`).
+//! Wiring: the hidden `sync-conflicts` verb carries [`SyncConflictsArgs`]
+//! (paths to JSON logs); dispatch loads each log as a [`ConflictLog`] and
+//! calls [`run`], so this module itself still performs no I/O.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use clap::Args;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -36,6 +36,22 @@ pub const SCHEMA: &str = "mn-sync-conflicts/1";
 /// Stated in every receipt. It is a fact about the merge performed, not a mode
 /// a caller can switch to a destructive behaviour.
 pub const STRATEGY: &str = "merge-by-event-id";
+
+/// Command-line arguments for `mn sync-conflicts`: JSON files holding a
+/// [`ConflictLog`] each. An omitted file is an empty log. No review decision
+/// is taken from the command line; a divergence is reported, never resolved.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SyncConflictsArgs {
+    /// JSON file with the offline log written on this machine.
+    #[arg(long = "offline", value_name = "PATH")]
+    pub offline: Option<PathBuf>,
+    /// JSON file with the incoming log pulled from teammates.
+    #[arg(long = "incoming", value_name = "PATH")]
+    pub incoming: Option<PathBuf>,
+    /// Report only this belief key; repeat for more than one.
+    #[arg(long = "key", value_name = "KEY")]
+    pub keys: Vec<String>,
+}
 
 /// Inputs to one offline merge. Both logs come from the caller (the sync layer
 /// reads them from the offline pack); this module performs no I/O and reads no
