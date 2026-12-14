@@ -172,3 +172,155 @@ fn emitter_accepts_both_modes() {
     emit_error_envelope(true, &error);
     emit_error_envelope(false, &error);
 }
+
+// HA-03 receipts: the parse-error envelope core in `src/error_envelope.rs`.
+// Included by source path, as in `tests/consolidation_scheduler.rs`, so the
+// core compiles with a plain `rustc --test` as well as under `cargo test`;
+// the module is std-only and needs no lib wiring for these tests to run.
+#[allow(dead_code)]
+#[path = "../src/error_envelope.rs"]
+mod error_envelope_core;
+
+use error_envelope_core::{Envelope, Value as CoreValue, classify_parse_error, envelope, run};
+
+fn core_get<'a>(value: &'a CoreValue, key: &str) -> Option<&'a CoreValue> {
+    match value {
+        CoreValue::Obj(fields) => fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value),
+        _ => None,
+    }
+}
+
+fn core_field<'a>(value: &'a CoreValue, key: &str) -> &'a CoreValue {
+    core_get(value, key).unwrap_or_else(|| panic!("missing field '{key}' in {value:?}"))
+}
+
+fn core_str(value: &CoreValue) -> &str {
+    match value {
+        CoreValue::Str(text) => text,
+        _ => panic!("expected a string, got {value:?}"),
+    }
+}
+
+fn core_int(value: &CoreValue) -> i64 {
+    match value {
+        CoreValue::Int(number) => *number,
+        _ => panic!("expected an integer, got {value:?}"),
+    }
+}
+
+fn core_bool(value: &CoreValue) -> bool {
+    match value {
+        CoreValue::Bool(flag) => *flag,
+        _ => panic!("expected a boolean, got {value:?}"),
+    }
+}
+
+fn core_obj(fields: Vec<(&str, CoreValue)>) -> CoreValue {
+    CoreValue::Obj(
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    )
+}
+
+#[test]
+fn parse_error_is_enveloped_with_exit_2() {
+    let text = "error: the following required arguments were not provided:\n  <NAME>";
+
+    // The missing-argument class classifies to the usage exit, wording kept.
+    let classified = classify_parse_error(text);
+    assert_eq!(
+        classified,
+        Envelope {
+            code: 2,
+            message: text.to_owned(),
+            exit_code: 2,
+        }
+    );
+
+    // Through the IPC entry point the same failure is an envelope, not prose.
+    let receipt = run(&core_obj(vec![("text", CoreValue::Str(text.to_owned()))]))
+        .expect("parse-error receipt");
+    assert_eq!(
+        core_str(core_field(&receipt, "schema")),
+        "mn-error-envelope/1"
+    );
+    assert!(!core_bool(core_field(&receipt, "ok")));
+    let error = core_field(&receipt, "error");
+    assert_eq!(core_int(core_field(error, "code")), 2);
+    assert_eq!(core_int(core_field(error, "exit_code")), 2);
+    assert!(
+        core_str(core_field(error, "message")).contains("required arguments were not provided"),
+        "the parser's wording survives enveloping: {receipt:?}"
+    );
+    assert!(receipt.to_json_string().contains("\"exit_code\":2"));
+
+    // The direct constructor builds the same shape from explicit fields.
+    let direct = envelope(2, "bad flag", 2);
+    let direct_error = core_field(&direct, "error");
+    assert_eq!(core_int(core_field(direct_error, "code")), 2);
+    assert_eq!(core_str(core_field(direct_error, "message")), "bad flag");
+    assert_eq!(core_int(core_field(direct_error, "exit_code")), 2);
+}
+
+#[test]
+fn unknown_verb_is_named_with_fix() {
+    let text = "error: unrecognized subcommand 'valut'\n\nUsage: mn [COMMAND]";
+
+    // The classified message names the verb the caller actually typed and
+    // carries a fix, at the same usage exit as a missing argument.
+    let classified = classify_parse_error(text);
+    assert_eq!(classified.code, 2);
+    assert_eq!(classified.exit_code, 2);
+    assert!(
+        classified.message.contains("unknown verb 'valut'"),
+        "{}",
+        classified.message
+    );
+    assert!(
+        classified.message.contains("fix:"),
+        "the envelope is actionable: {}",
+        classified.message
+    );
+    assert!(classified.message.contains("mn --help"));
+
+    let receipt = run(&core_obj(vec![("text", CoreValue::Str(text.to_owned()))]))
+        .expect("unknown-verb receipt");
+    let message = core_str(core_field(core_field(&receipt, "error"), "message"));
+    assert!(message.contains("valut"), "{message}");
+    assert!(message.contains("fix:"), "{message}");
+    assert_eq!(
+        core_int(core_field(core_field(&receipt, "error"), "exit_code")),
+        2
+    );
+}
+
+#[test]
+fn success_has_no_envelope_error() {
+    let receipt = run(&core_obj(vec![
+        ("ok", CoreValue::Bool(true)),
+        ("data", core_obj(vec![("answer", CoreValue::Int(42))])),
+    ]))
+    .expect("success receipt");
+
+    assert_eq!(
+        core_str(core_field(&receipt, "schema")),
+        "mn-error-envelope/1"
+    );
+    assert!(core_bool(core_field(&receipt, "ok")));
+    assert_eq!(core_int(core_field(&receipt, "exit_code")), 0);
+    assert_eq!(
+        core_int(core_field(core_field(&receipt, "data"), "answer")),
+        42
+    );
+    // Success is told apart by shape: no `error` field exists to branch on.
+    assert!(
+        core_get(&receipt, "error").is_none(),
+        "success must carry no envelope error: {receipt:?}"
+    );
+    assert!(!receipt.to_json_string().contains("\"error\""));
+}
