@@ -1,4 +1,4 @@
-//! Standalone poisoned-memory antibiotics (F08).
+//! Wave-6 F08 — Standalone poisoned-memory antibiotics.
 //!
 //! A memory corpus is a slice of `(key, text)` entries. Poison is injected
 //! text — an instruction override, a forged system marker, or a credential

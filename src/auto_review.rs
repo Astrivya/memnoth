@@ -1,4 +1,4 @@
-//! Classifier auto-review mode core (HA-43).
+//! Wave-6 HA-43 — Classifier auto-review mode core.
 //!
 //! Given a change set, [`classify`] decides the risk and whether a change may
 //! be auto-reviewed. The rule is deliberately narrow: a set is `low` only

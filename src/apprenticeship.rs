@@ -1,4 +1,4 @@
-//! Agent apprenticeship (F38): learn lessons from repeated corrections.
+//! Wave-6 F38 — Agent apprenticeship: learn lessons from repeated corrections.
 //!
 //! A correction given once is feedback. The same correction given again — the
 //! same situation corrected the same way — is a lesson: the apprentice visibly
