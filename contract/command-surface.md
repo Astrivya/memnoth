@@ -2143,6 +2143,26 @@ memnoth deadman-switch '{"switch":{"deadline_ms":1,"heirs":["h1"]},"now_ms":2,"r
 
 ---
 
+## DECISION-LINEAGE
+
+### `memnoth decision-lineage`
+
+Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt (F43 credited via lineage-timeline)
+
+**Examples:**
+
+```bash
+memnoth decision-lineage '{"decisions":[{"id":"d1","title":"choice","at_ms":1,"outcome":"done"}]}'
+```
+
+**Required arguments:**
+
+- `--input` (json) — JSON object with a decisions array of {id, title, at_ms, outcome, reopened} rows and an optional reopen_id to reopen one decision
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
 ## DECISION-POINT
 
 ### `memnoth decision-point`

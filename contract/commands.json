@@ -1,5 +1,5 @@
 {
-  "command_count": 501,
+  "command_count": 502,
   "commands": [
     {
       "cli_path": [
@@ -27189,6 +27189,60 @@
       "streaming": false,
       "tags": [
         "lineage-timeline"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "decision-lineage"
+      ],
+      "handler": "decision-lineage",
+      "id": "decision-lineage",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "lineage-timeline"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "decision-lineage"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt (F43 credited via lineage-timeline)",
+        "examples": [
+          "decision-lineage '{\"decisions\":[{\"id\":\"d1\",\"title\":\"choice\",\"at_ms\":1,\"outcome\":\"done\"}]}'"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "decision-lineage",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "JSON object with a decisions array of {id, title, at_ms, outcome, reopened} rows and an optional reopen_id to reopen one decision",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "input",
+            "param_type": {
+              "type": "json"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "decision-lineage"
       ],
       "timeout_secs": null
     },
