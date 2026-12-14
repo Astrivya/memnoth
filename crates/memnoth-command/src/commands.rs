@@ -11316,6 +11316,24 @@ pub fn build_p0_registry() -> RegistryBuilder {
         },
         {
             let mut spec = cloud_spec(
+                "decision-lineage",
+                &["decision-lineage"],
+                "Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt (F43 credited via lineage-timeline)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a decisions array of {id, title, at_ms, outcome, reopened} rows and an optional reopen_id to reopen one decision",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "decision-lineage '{\"decisions\":[{\"id\":\"d1\",\"title\":\"choice\",\"at_ms\":1,\"outcome\":\"done\"}]}'",
+                &["lineage-timeline"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
                 "onboarding-ladder",
                 &["onboarding-ladder"],
                 "Onboarding mission ladder over one missions JSON argument (F44): a day-1 PR receipt is minted only when every supplied mission is done and force is refused",

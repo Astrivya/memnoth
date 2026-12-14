@@ -1068,6 +1068,11 @@ pub enum Verb {
     /// outcomes close decisions and a named reopen reopens them.
     #[command(hide = true)]
     LineageTimeline(LineageTimelineArgs),
+    /// Decision lineage titled superset over one decisions JSON argument:
+    /// titled decisions whose outcomes close them and a named reopen
+    /// reopens them, counted in a receipt (F43 credited via lineage-timeline).
+    #[command(hide = true)]
+    DecisionLineage(DecisionLineageArgs),
     /// Onboarding mission ladder over one missions JSON argument (F44): a
     /// day-1 PR receipt is minted only when every mission is done.
     #[command(hide = true)]
@@ -8319,6 +8324,17 @@ pub struct RoutingConsentArgs {
 #[derive(Debug, Args)]
 pub struct LineageTimelineArgs {
     /// JSON object with a `decisions` array of `{id, at_ms, outcome,
+    /// reopened}` rows, and an optional `reopen_id` to reopen one decision.
+    #[arg(value_name = "JSON")]
+    pub input: String,
+}
+
+/// Arguments for `mn decision-lineage '<json>'`: one titled-superset call.
+/// Passed to `crate::decision_lineage::run` at dispatch. Wave-6 F43 is
+/// credited to lineage-timeline; this is a distinct titled superset verb.
+#[derive(Debug, Args)]
+pub struct DecisionLineageArgs {
+    /// JSON object with a `decisions` array of `{id, title, at_ms, outcome,
     /// reopened}` rows, and an optional `reopen_id` to reopen one decision.
     #[arg(value_name = "JSON")]
     pub input: String,

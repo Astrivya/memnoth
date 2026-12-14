@@ -1452,6 +1452,42 @@ fn lineage_timeline_run(value: &serde_json::Value) -> Result<serde_json::Value> 
         .map_err(|error| anyhow::anyhow!("lineage-timeline result was not valid JSON: {error}"))
 }
 
+/// Convert a `serde_json` value into the decision-lineage core's own `Value`.
+/// Numbers must be unsigned integers; anything else is refused at the edge.
+fn decision_lineage_value_from_serde(
+    value: &serde_json::Value,
+) -> Result<crate::decision_lineage::Value> {
+    use crate::decision_lineage::Value as V;
+    Ok(match value {
+        serde_json::Value::Null => V::Null,
+        serde_json::Value::Bool(flag) => V::Bool(*flag),
+        serde_json::Value::Number(number) => V::Num(number.as_u64().ok_or_else(|| {
+            anyhow::anyhow!("decision-lineage numbers must be unsigned integers")
+        })?),
+        serde_json::Value::String(text) => V::Str(text.clone()),
+        serde_json::Value::Array(items) => V::Arr(
+            items
+                .iter()
+                .map(decision_lineage_value_from_serde)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        serde_json::Value::Object(fields) => V::Obj(
+            fields
+                .iter()
+                .map(|(name, item)| Ok((name.clone(), decision_lineage_value_from_serde(item)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    })
+}
+
+/// Run one decision-lineage request and return its receipt as JSON.
+fn decision_lineage_run(value: &serde_json::Value) -> Result<serde_json::Value> {
+    let result = crate::decision_lineage::run(&decision_lineage_value_from_serde(value)?)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    serde_json::from_str(&result.to_json_string())
+        .map_err(|error| anyhow::anyhow!("decision-lineage result was not valid JSON: {error}"))
+}
+
 /// Convert a `serde_json` value into the onboarding-ladder core's own `Value`.
 /// Numbers must be unsigned integers; anything else is refused at the edge.
 fn onboarding_ladder_value_from_serde(
@@ -5856,6 +5892,15 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             let text = serde_json::to_string_pretty(&data)
                 .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
             Ok(Outcome::new("lineage-timeline", text, data))
+        }
+        Verb::DecisionLineage(args) => {
+            let value: serde_json::Value = serde_json::from_str(&args.input)
+                .context("invalid decision-lineage arguments")
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let data = decision_lineage_run(&value).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            let text = serde_json::to_string_pretty(&data)
+                .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+            Ok(Outcome::new("decision-lineage", text, data))
         }
         Verb::OnboardingLadder(args) => {
             let value: serde_json::Value = serde_json::from_str(&args.input)
