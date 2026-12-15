@@ -8097,7 +8097,7 @@ fn memnoth_status(engine: &MemoryEngine, vault: Option<&Path>, profile: Profile)
     stale_names.truncate(10);
 
     let vault_counts = match engine.stats() {
-        Ok(stats) => serde_json::to_value(&stats).unwrap_or_else(|_| json!({})),
+        Ok(stats) => serde_json::to_value(stats).unwrap_or_else(|_| json!({})),
         Err(error) => {
             section_errors.insert("vault_counts".to_string(), json!(error.to_string()));
             json!({
@@ -8405,7 +8405,7 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                             format!("fs_read {{\"path\": {path:?}}}")
                         }
                     }
-                    None => format!("fs_list {{\"path\": \".\"}} at the served workspace root"),
+                    None => "fs_list {\"path\": \".\"} at the served workspace root".to_string(),
                 };
                 let mut section = search_section("files", hits, has_more, next_step);
                 if scan_capped {

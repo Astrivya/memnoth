@@ -646,21 +646,22 @@ fn fuzzy_entity_name(engine: &MemoryEngine, asked: &str) -> FuzzyName {
     };
     let names: Vec<String> = rows.flatten().collect();
     let lowered = asked.to_ascii_lowercase();
-    let stages: [(&str, fn(&str, &str) -> bool); 3] = [
-        ("case-insensitive exact", |name: &str, needle: &str| {
-            name == needle
-        }),
-        ("prefix", |name: &str, needle: &str| {
-            name.starts_with(needle)
-        }),
-        ("substring", |name: &str, needle: &str| {
-            name.contains(needle)
-        }),
+    fn stage_matches(stage: usize, name: &str, needle: &str) -> bool {
+        match stage {
+            0 => name == needle,
+            1 => name.starts_with(needle),
+            _ => name.contains(needle),
+        }
+    }
+    let stages: [(&str, usize); 3] = [
+        ("case-insensitive exact", 0),
+        ("prefix", 1),
+        ("substring", 2),
     ];
-    for (how, matches) in stages {
+    for (how, stage) in stages {
         let mut candidates: Vec<String> = names
             .iter()
-            .filter(|name| matches(&name.to_ascii_lowercase(), &lowered))
+            .filter(|name| stage_matches(stage, &name.to_ascii_lowercase(), &lowered))
             .cloned()
             .collect();
         candidates.sort();
