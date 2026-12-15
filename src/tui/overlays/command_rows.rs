@@ -1,6 +1,6 @@
 //! One command projection, read by every surface.
 //!
-//! The palette, the `/` dropdown, `/commands`, the help overlay and the footer
+//! The `/` dropdown, the help overlay and the footer
 //! all draw these rows. A row is either a registry row — command line,
 //! description, availability and risk all read from
 //! [`memnoth_command::CommandRegistry::build_command_rows`] — or one explicit
@@ -8,7 +8,7 @@
 //! no CLI counterpart. There is no third list, and `local_commands()` is gone.
 //!
 //! A registry row the session's own parser cannot resolve is dropped rather
-//! than shown: a palette entry that cannot run is a promise the screen cannot
+//! than shown: a dropdown entry that cannot run is a promise the screen cannot
 //! keep, and `Parsed::Unknown` is the only test of "can run" that cannot drift
 //! from the parser.
 
@@ -27,23 +27,8 @@ pub(crate) struct CommandRow {
     pub availability: &'static str,
     /// `read-only`, `writes`, `network`, `destructive`.
     pub risk: &'static str,
-    /// The screen this command opens (`confirm`, `picker`, ...), empty when the
-    /// command answers in the transcript.
-    pub screen: String,
-    /// What has to be true before it can run: an account, a terminal, an
-    /// argument. Derived, so a row cannot claim to be runnable while needing a
-    /// parameter nobody mentioned.
-    pub requires: Vec<String>,
     /// `name (required)` / `name (optional)` for every parameter.
     pub params: Vec<String>,
-    /// Keys that act on this row once selected.
-    pub keys: Vec<String>,
-    /// Whether a parameter carries a credential; such a row must never echo it.
-    pub secret: bool,
-    /// Whether the command works with no screen attached.
-    pub headless: bool,
-    /// What to check when it fails, in the registry's words.
-    pub failure_hint: String,
 }
 
 impl CommandRow {
@@ -64,95 +49,15 @@ impl CommandRow {
             description: description.to_string(),
             availability,
             risk,
-            screen: if availability == "opens a surface" {
-                "overlay".to_string()
-            } else {
-                String::new()
-            },
-            requires: match availability {
-                "terminal only" => vec!["a terminal".to_string()],
-                "needs auth" => vec!["a signed-in account".to_string()],
-                _ => Vec::new(),
-            },
             params: Vec::new(),
-            keys: vec!["Enter runs it".to_string(), "Tab completes it".to_string()],
-            secret: false,
-            headless: true,
-            failure_hint: String::new(),
         }
     }
-
-    /// The detail page for this row: every field the plan asks to show, in one
-    /// place, so the overlay and the tests read the same list.
-    pub fn detail_lines(&self) -> Vec<String> {
-        let mut lines = vec![
-            format!("{} — {}", self.command, self.description),
-            format!(
-                "screen: {}",
-                if self.screen.is_empty() {
-                    "none (answers in the transcript)"
-                } else {
-                    self.screen.as_str()
-                }
-            ),
-            format!("availability: {} · risk: {}", self.availability, self.risk),
-        ];
-        if !self.requires.is_empty() {
-            lines.push(format!("requires: {}", self.requires.join(", ")));
-        }
-        if !self.params.is_empty() {
-            lines.push(format!("params: {}", self.params.join(", ")));
-        }
-        if !self.keys.is_empty() {
-            lines.push(format!("keys: {}", self.keys.join(", ")));
-        }
-        lines.push(format!(
-            "secret: {} · headless: {}",
-            if self.secret { "yes" } else { "no" },
-            if self.headless { "yes" } else { "no" }
-        ));
-        if !self.failure_hint.is_empty() {
-            lines.push(format!("if it fails: {}", self.failure_hint));
-        }
-        lines
-    }
-}
-
-/// One line for the `/commands` header: how much of the registry is on screen,
-/// and why the rest is not. A reconciliation nobody can read where the commands
-/// are listed is a number in a test, not a fact in the product.
-pub(crate) fn atlas_summary() -> String {
-    let (total, offered, skipped) = reconciliation();
-    if skipped == 0 {
-        return format!("{offered} of {total} registry rows");
-    }
-    // Grouped by reason with the ids kept: "3 hidden" is a number, "3 hidden
-    // (kg_dead, kg_unreachable, kg_why)" is something a person can go and fix.
-    let mut reasons: Vec<(&str, Vec<&str>)> = Vec::new();
-    for row in skipped_rows() {
-        match reasons.iter_mut().find(|(reason, _)| *reason == row.reason) {
-            Some((_, ids)) => ids.push(row.id.as_str()),
-            None => reasons.push((row.reason, vec![row.id.as_str()])),
-        }
-    }
-    let detail = reasons
-        .into_iter()
-        .map(|(reason, ids)| {
-            if ids.len() <= 3 {
-                format!("{} {reason} ({})", ids.len(), ids.join(", "))
-            } else {
-                format!("{} {reason}", ids.len())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    format!("{offered} of {total} registry rows · hidden: {detail}")
 }
 
 /// What a command line still needs, read from the projection rather than from a
-/// re-parse of the usage string. The dropdown hint, the footer beside it and the
-/// `/commands` detail page all answer from this one lookup, so a parameter that
-/// is renamed in the registry cannot survive in two of the three surfaces.
+/// re-parse of the usage string. The dropdown hint and the footer beside it
+/// answer from this one lookup, so a parameter that is renamed in the registry
+/// cannot survive in two of the surfaces.
 pub(crate) fn argument_hint(line: &str) -> Option<String> {
     let line = line.trim().to_lowercase();
     if !line.contains(' ') {
@@ -172,33 +77,6 @@ pub(crate) fn argument_hint(line: &str) -> Option<String> {
     row.params
         .iter()
         .find_map(|param| param.strip_suffix(" (required)").map(str::to_string))
-}
-
-/// The detail page for a command line, for a surface that holds only the
-/// command string.
-pub(crate) fn detail(command: &str) -> Vec<String> {
-    rows()
-        .into_iter()
-        .find(|row| row.command.eq_ignore_ascii_case(command.trim()))
-        .map(|row| row.detail_lines())
-        .unwrap_or_else(|| vec![format!("{command} — not in this session's command list")])
-}
-
-/// What a registry row needs before it can run.
-fn requires(row: &serde_json::Value) -> Vec<String> {
-    let mut needs = Vec::new();
-    match row["availability"].as_str().unwrap_or("here") {
-        "auth" => needs.push("a signed-in account".to_string()),
-        "terminal" => needs.push("a terminal".to_string()),
-        _ => {}
-    }
-    if row["params"]
-        .as_array()
-        .is_some_and(|params| params.iter().any(|param| param["required"] == true))
-    {
-        needs.push("an argument".to_string());
-    }
-    needs
 }
 
 /// `name (required)` / `name (optional)`, in the registry's order.
@@ -251,54 +129,22 @@ pub(crate) fn palette_items() -> Vec<PaletteItem> {
         .into_iter()
         .map(|row| PaletteItem {
             command: row.command.clone(),
-            // The chip travels with the description: the palette and the
-            // `/` dropdown have no third column, and a command that is
-            // terminal-only should say so where it is offered, not only
-            // on the help page.
+            // The chip travels with the description: the dropdown has no
+            // third column, and a command that is terminal-only should say
+            // so where it is offered, not only on the help page.
             description: format!("{} · {}", row.description, row.chip()),
         })
         .collect()
 }
 
-/// A registry row the session does not offer, and the reason.
-///
-/// The atlas is only reconciled if the rows that are *missing* are accounted
-/// for: "96 registry rows" and "some of them are on screen" is the state this
-/// replaces. Every reason here is a fact about that row, not a category.
-#[derive(Debug, Clone)]
-pub(crate) struct Skipped {
-    pub id: String,
-    pub reason: &'static str,
-}
-
-/// One pass over the registry, kept so the offered and skipped halves come from
-/// the same walk and cannot disagree.
+/// One pass over the registry, kept so every surface reads the same walk.
 struct Projection {
     rows: Vec<CommandRow>,
-    skipped: Vec<Skipped>,
-    /// Registry rows the walk saw, before any filter.
-    registry_total: usize,
 }
 
 fn cached() -> &'static Projection {
     static PROJECTION: std::sync::OnceLock<Projection> = std::sync::OnceLock::new();
     PROJECTION.get_or_init(build_projection)
-}
-
-/// The atlas reconciliation: registry rows seen, offered, and skipped with a
-/// reason. `offered + skipped == total` is the property the gate asserts.
-pub(crate) fn reconciliation() -> (usize, usize, usize) {
-    let projection = cached();
-    (
-        projection.registry_total,
-        projection.registry_total - projection.skipped.len(),
-        projection.skipped.len(),
-    )
-}
-
-/// Every registry row that was not offered, with the reason it was not.
-pub(crate) fn skipped_rows() -> &'static [Skipped] {
-    &cached().skipped
 }
 
 /// Registry ids the palette deliberately does not offer: the P0 evidence
@@ -317,18 +163,11 @@ fn build_projection() -> Projection {
     let projection = registry.build_command_rows();
 
     let mut rows: Vec<CommandRow> = Vec::new();
-    let mut skipped: Vec<Skipped> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut registry_total = 0usize;
 
     for row in projection["commands"].as_array().into_iter().flatten() {
-        registry_total += 1;
         let id = row["id"].as_str().unwrap_or("").to_string();
         let Some(description) = row["description"].as_str().map(str::to_string) else {
-            skipped.push(Skipped {
-                id,
-                reason: "the registry row declares no description",
-            });
             continue;
         };
         let cli = row["cli_command"].as_str().unwrap_or("");
@@ -338,23 +177,15 @@ fn build_projection() -> Projection {
             .unwrap_or_else(|| usage_line(cli, &row["params"]));
         let line = line.trim().trim_start_matches('/').to_string();
         if line.is_empty() {
-            skipped.push(Skipped {
-                id,
-                reason: "the registry row declares no command line",
-            });
             continue;
         }
         let command = format!("/{line}");
         // The P0 evidence checkers grade caller-supplied evidence; they are
         // typeable in the session (the parser runs them when given their
-        // argument) but they are not session features, so the palette does
+        // argument) but they are not session features, so the dropdown does
         // not offer them. Decisions, not drift: a checker added here stays
         // terminal-only until it is removed from this list on purpose.
         if curated.is_none() && P0_EVIDENCE_CHECKERS.contains(&id.as_str()) {
-            skipped.push(Skipped {
-                id,
-                reason: "a P0 evidence checker, not a session feature",
-            });
             continue;
         }
         // Every other row that resolves (an inline verb, a clap-built verb,
@@ -362,28 +193,16 @@ fn build_projection() -> Projection {
         // offered: `runnable()` below is the one test of "can run", and a
         // terminal pointer is an honest answer rather than a dead entry.
         // `/sessions` (the picker) is the one surface for conversations. The
-        // bare `/session` alias duplicates it in the palette and splits one
+        // bare `/session` alias duplicates it in the dropdown and splits one
         // action across two rows; keep the parser compatible for scripts but
         // do not offer both.
         if command.eq_ignore_ascii_case("/session") {
-            skipped.push(Skipped {
-                id,
-                reason: "superseded by /sessions in the palette",
-            });
             continue;
         }
         if !runnable(&command) {
-            skipped.push(Skipped {
-                id,
-                reason: "the session parser cannot run this line",
-            });
             continue;
         }
         if !seen.insert(command_key(&command)) {
-            skipped.push(Skipped {
-                id,
-                reason: "an earlier row already claims this command",
-            });
             continue;
         }
         rows.push(CommandRow {
@@ -391,17 +210,7 @@ fn build_projection() -> Projection {
             description,
             availability: availability_chip(row["availability"].as_str().unwrap_or("here")),
             risk: risk_chip(row["risk"].as_str().unwrap_or("read")),
-            screen: row["screen"].as_str().unwrap_or("").to_string(),
-            requires: requires(row),
             params: params_of(&row["params"]),
-            keys: row["keys"]
-                .as_str()
-                .map(str::to_string)
-                .into_iter()
-                .collect(),
-            secret: row["secret"].as_bool().unwrap_or(false),
-            headless: row["headless"].as_bool().unwrap_or(true),
-            failure_hint: row["failure_hint"].as_str().unwrap_or("").to_string(),
         });
     }
 
@@ -416,11 +225,7 @@ fn build_projection() -> Projection {
 
     // Registry order, not alphabetical: the help page shows the first screen
     // only, and `/vault` reaching that screen matters more than `!cmd` first.
-    Projection {
-        rows,
-        skipped,
-        registry_total,
-    }
+    Projection { rows }
 }
 
 /// Whether the session's own parser knows this line.
@@ -747,95 +552,20 @@ mod tests {
 }
 
 #[cfg(test)]
-mod detail_tests {
+mod projection_tests {
     use super::*;
 
+    /// The dropdown items are this projection, not a second list: same rows,
+    /// same order.
     #[test]
-    fn every_row_explains_all_nine_fields() {
-        // W13-27: the detail is derived for every row, so a row cannot be
-        // missing a field the plan promises to show.
-        let rows = rows();
-        assert!(!rows.is_empty(), "the session has commands");
-        for row in &rows {
-            let lines = row.detail_lines();
-            let text = lines.join("\n");
-            for field in ["screen:", "availability:", "risk:"] {
-                assert!(
-                    text.contains(field),
-                    "{} has no {field}\n{text}",
-                    row.command
-                );
-            }
-            assert!(
-                text.contains("secret:") && text.contains("headless:"),
-                "{} has no secret/headless line\n{text}",
-                row.command
-            );
-            assert_eq!(
-                row.detail_lines().len(),
-                lines.len(),
-                "{} is deterministic",
-                row.command
-            );
-        }
-    }
-
-    #[test]
-    fn a_row_that_needs_something_says_so() {
-        let needs_argument = rows()
-            .into_iter()
-            .find(|row| row.params.iter().any(|param| param.ends_with("(required)")));
-        let Some(row) = needs_argument else {
-            return; // a registry with no required params would be the surprise
-        };
-        assert!(
-            row.requires.iter().any(|need| need == "an argument"),
-            "{} has a required parameter but does not say it needs one: {:?}",
-            row.command,
-            row.requires
-        );
-        assert!(
-            row.detail_lines()
-                .iter()
-                .any(|line| line.starts_with("params:")),
-            "{} hides its parameters",
-            row.command
-        );
-    }
-
-    #[test]
-    fn a_command_outside_the_list_is_named_rather_than_guessed() {
-        let lines = detail("/definitely-not-a-command");
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("not in this session's command list"));
-    }
-    /// The atlas is reconciled when every registry row is either on screen or
-    /// carries the reason it is not. A row that simply vanishes is the failure
-    /// this replaces: "96 registry rows" and "some of them are on screen" can
-    /// both be true while forty commands are unreachable.
-    #[test]
-    fn every_registry_row_is_offered_or_explained() {
-        let (total, offered, skipped) = reconciliation();
-        assert!(total > 0, "the registry walk found no rows at all");
-        assert_eq!(
-            offered + skipped,
-            total,
-            "{offered} offered + {skipped} skipped != {total}: a registry row vanished"
-        );
-        for row in skipped_rows() {
-            assert!(
-                !row.reason.is_empty(),
-                "`{}` was skipped without a reason",
-                row.id
-            );
-        }
-        // The palette is this projection, not a second list: same rows, same order.
+    fn the_dropdown_items_are_the_projection_rows() {
         let palette = palette_items();
         let rows = rows();
+        assert!(!rows.is_empty(), "the registry walk found no rows at all");
         assert_eq!(
             palette.len(),
             rows.len(),
-            "the palette and the projection disagree about how many commands exist"
+            "the dropdown items and the projection disagree about how many commands exist"
         );
         for (item, row) in palette.iter().zip(rows.iter()) {
             assert_eq!(item.command, row.command);
@@ -869,7 +599,7 @@ mod detail_tests {
         );
     }
 
-    /// The chip offered in the palette is the same chip help shows.
+    /// The chip offered in the dropdown is the same chip help shows.
 
     #[test]
 
