@@ -4735,6 +4735,59 @@ impl App {
                     None,
                 ));
             }
+            // A finished tool row carrying a card payload draws as a
+            // case-file card instead of joining the run folds below: the
+            // card is the row. Consecutive read cards group into one
+            // exhibits block; every other card stands on its own entry,
+            // and the spine prefix the drawer adds is what ties
+            // neighbouring cards into one memory spine.
+            if self.tool_cards
+                && entry.card.is_some()
+                && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed)
+            {
+                let tokens = crate::tui::theme::tokens();
+                let plain = self.screen_reader == ScreenReaderMode::Plain
+                    || tokens.accent == ratatui::style::Color::Reset;
+                if matches!(entry.card, Some(ToolCard::Read { .. })) {
+                    let mut items = Vec::new();
+                    let mut end = index;
+                    while end < self.entries.len() {
+                        match &self.entries[end].card {
+                            Some(ToolCard::Read { items: more })
+                                if matches!(
+                                    self.entries[end].role,
+                                    EntryRole::ToolDone | EntryRole::ToolFailed
+                                ) =>
+                            {
+                                items.extend(more.iter().cloned());
+                                end += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let lines = crate::tui::tool_card::render_read_exhibits(
+                        &items, width, &tokens, plain,
+                    );
+                    for (position, line) in lines.into_iter().enumerate() {
+                        out.push((entry.role, line, position == 0, None, Some(index)));
+                    }
+                    tool_group_end = end;
+                    continue;
+                }
+                let card = entry.card.clone().expect("checked above");
+                let history = card.path().map_or_else(Vec::new, |path| {
+                    crate::tui::tool_card::history_before(&self.entries, index, path)
+                });
+                let expanded = self.expanded_tools.contains(&index);
+                let fold = self.fold_pos.get(&index).copied().unwrap_or(1.0);
+                let lines = crate::tui::tool_card::render_card(
+                    &card, width, expanded, fold, &history, &tokens, plain,
+                );
+                for (position, line) in lines.into_iter().enumerate() {
+                    out.push((entry.role, line, position == 0, None, Some(index)));
+                }
+                continue;
+            }
             // Correlated calls retain their own status and evidence row. Once
             // a run of them is finished, the whole run folds into one summary
             // (`5 steps · 3 reads`); opening it restores the individual rows,
@@ -4755,7 +4808,13 @@ impl App {
                     .map_or(self.entries.len(), |offset| index + offset);
                 let run = &self.entries[index..end];
                 let finished = run.iter().all(|item| item.role != EntryRole::Tool);
-                if run.len() > 1 && finished {
+                // A run holding a card is not folded: its carded rows draw
+                // above, and folding would bury exactly the rows the cards
+                // exist to show. Non-carded rows in such a run keep their
+                // individual text rows.
+                let holds_card =
+                    self.tool_cards && run.iter().any(|item| item.card.is_some());
+                if run.len() > 1 && finished && !holds_card {
                     tool_group_end = end;
                     if !run[0].group_expanded {
                         out.push((
@@ -4813,23 +4872,36 @@ impl App {
                     })
                     .map_or(self.entries.len(), |offset| index + offset);
                 let run = &self.entries[index..end];
-                tool_group_end = end;
-                let running = run.iter().any(|item| item.role == EntryRole::Tool);
-                let summary = tool_run_summary(run, width, running);
-                out.push((
-                    if running {
-                        EntryRole::Tool
-                    } else {
-                        EntryRole::ToolDone
-                    },
-                    ratatui::text::Line::from(summary),
-                    true,
-                    None,
-                    Some(index),
-                ));
-                // A whole burst of calls is one transcript event. The trace
-                // overlay remains the place for individual calls and details.
-                continue;
+                // A burst holding a finished card stands row by row (the
+                // cards draw above), for the same reason as the correlated
+                // fold: burying a card in a summary buries the evidence.
+                let holds_card = self.tool_cards
+                    && run.iter().any(|item| {
+                        item.card.is_some()
+                            && matches!(
+                                item.role,
+                                EntryRole::ToolDone | EntryRole::ToolFailed
+                            )
+                    });
+                if !holds_card {
+                    tool_group_end = end;
+                    let running = run.iter().any(|item| item.role == EntryRole::Tool);
+                    let summary = tool_run_summary(run, width, running);
+                    out.push((
+                        if running {
+                            EntryRole::Tool
+                        } else {
+                            EntryRole::ToolDone
+                        },
+                        ratatui::text::Line::from(summary),
+                        true,
+                        None,
+                        Some(index),
+                    ));
+                    // A whole burst of calls is one transcript event. The trace
+                    // overlay remains the place for individual calls and details.
+                    continue;
+                }
             }
             if entry.role == EntryRole::Thinking {
                 // One compact header row for a collapsed block, whatever the
@@ -11285,6 +11357,56 @@ mod tests {
         assert_eq!(app.fold_pos.get(&0), Some(&0.75));
         assert!(app.adjust_latest_edit_fold(-5.0));
         assert_eq!(app.fold_pos.get(&0), Some(&0.0), "the fold clamps");
+    }
+
+    #[test]
+    fn finished_cards_render_in_place_of_the_run_fold_and_group_reads() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("r1", "read_file");
+        app.append_tool_input("r1", r#"{"path":"a.rs","start":1,"end":9}"#);
+        app.finish_tool_call("r1", "raw", None);
+        app.start_tool_call("r2", "read_file");
+        app.append_tool_input("r2", r#"{"path":"b.rs"}"#);
+        app.finish_tool_call("r2", "raw", None);
+        app.start_tool_call("e1", "edit_file");
+        app.append_tool_input("e1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
+        app.finish_tool_call("e1", "edited a.rs", None);
+
+        let body: Vec<String> = app
+            .visual_lines(80)
+            .iter()
+            .map(|(_, line, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = body.join("\n");
+        assert!(joined.contains("Exhibit A — a.rs:1-9"), "{joined}");
+        assert!(joined.contains("Exhibit B — b.rs"), "{joined}");
+        assert!(joined.contains("edit a.rs · claim #1"), "{joined}");
+        assert!(
+            !joined.contains("steps"),
+            "the run fold did not bury the cards: {joined}"
+        );
+
+        // With cards off, the same run folds back to its summary row.
+        app.set_tool_cards(false);
+        let folded: Vec<String> = app
+            .visual_lines(80)
+            .iter()
+            .map(|(_, line, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            folded.join("\n").contains("steps"),
+            "cards off restores today's rendering"
+        );
     }
 
     #[test]

@@ -203,6 +203,18 @@ fn footer_hint(app: &App) -> String {
         "enter send · ctrl-x remove attachment · alt+m models".to_string()
     } else if !app.input.is_empty() {
         "enter send · shift-enter newline · alt+m models".to_string()
+    } else if app.tool_cards
+        && let Some(card_index) = app.last_tool_card_index()
+        && let Some(card) = app.entries[card_index].card.as_ref()
+    {
+        // The newest card's own keys, named only while a card stands to
+        // answer them: `o` opens or folds it, and an edit claim also
+        // scrubs its Time-Fold with ←/→. Five keys is still the budget.
+        if matches!(card, crate::tui::app::ToolCard::Edit { .. }) {
+            "type message · o expand · ←→ fold · / commands · ? help".to_string()
+        } else {
+            "type message · o expand · / commands · ↓ activity · ? help".to_string()
+        }
     } else {
         // The idle row names the two discovery keys as well as the work keys:
         // `/` lists every command and `?` opens help, and neither is
@@ -2027,7 +2039,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                     _ => style,
                 };
-                let (glyph, mut glyph_style) = match (*role, *header) {
+                let (glyph, glyph_style) = match (*role, *header) {
                     // The marker lives in the glyph column only: the header text
                     // used to carry its own `▸`, so the row said "collapsed"
                     // twice.
@@ -2104,6 +2116,50 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         Style::default().fg(t.error).add_modifier(Modifier::BOLD),
                     ),
                     _ => (glyph.to_string(), style.add_modifier(Modifier::BOLD)),
+                };
+                // A case-file card row carries its kind glyph (claim,
+                // exhibit, run) on the first line, and the spine connector
+                // on continuations when a neighbouring entry is also a
+                // tool row — adjacency shown, not a rail on every row.
+                // The card body already arrived styled from the renderer;
+                // the glyph's one ember accent is spent here and nowhere
+                // else in the card.
+                let (glyph, mut glyph_style) = match entry.and_then(|entry| {
+                    (app.tool_cards
+                        && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed))
+                    .then_some(entry.card.as_ref())
+                    .flatten()
+                }) {
+                    Some(card) if *header => {
+                        let style = if plain_mode(app) {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                        };
+                        (format!("{} ", card.glyph()), style)
+                    }
+                    Some(_) => {
+                        let adjacent_tool = entry_index.is_some_and(|index| {
+                            let toolish = |i: usize| {
+                                app.entries.get(i).is_some_and(|candidate| {
+                                    matches!(
+                                        candidate.role,
+                                        EntryRole::Tool
+                                            | EntryRole::ToolDone
+                                            | EntryRole::ToolFailed
+                                            | EntryRole::ToolInterrupted
+                                    )
+                                })
+                            };
+                            (index > 0 && toolish(index - 1))
+                                || (index + 1 < app.entries.len() && toolish(index + 1))
+                        });
+                        (
+                            if adjacent_tool { "│ " } else { "  " }.to_string(),
+                            Style::default().fg(t.muted),
+                        )
+                    }
+                    None => (glyph, glyph_style),
                 };
                 if selected {
                     glyph_style = mouse_selection_style(glyph_style, t);
