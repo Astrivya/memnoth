@@ -1321,6 +1321,78 @@ type VisualLine = (
 /// Wrapped rows cached across frames: `(fingerprint, width, rows)`.
 type VisualCache = std::cell::RefCell<Option<(u64, usize, std::rc::Rc<Vec<VisualLine>>)>>;
 
+/// The structured payload behind a finished tool row, when the provider's
+/// call carried enough to draw a case-file card: what was claimed, where,
+/// and what it replaced. Built from the call's own arguments at input
+/// time and completed at finish; never reconstructed from the row's label
+/// afterwards, and `None` on every entry that is not a finished tool call
+/// of a carded kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolCard {
+    /// `edit_file` with a non-empty `old`: a claim superseding text that
+    /// was there. `at_ms` is the entry's own stamp (when the call row
+    /// opened), so the provenance row and the layer headers read one
+    /// clock. The schema carries no reason field, so neither does the
+    /// card: marginalia would be invented, not reported.
+    Edit {
+        path: String,
+        old: String,
+        new: String,
+        at_ms: i64,
+    },
+    /// A creation: `edit_file` with an empty `old` is the schema's create
+    /// form (there is no separate write tool), so the card claims nothing
+    /// superseded.
+    Write { path: String, new: String },
+    /// `read_file`: an exhibit. One entry per call; consecutive reads are
+    /// grouped into one exhibits block at render time. The range is the
+    /// 1-based inclusive range the call asked for, when it asked for both
+    /// ends.
+    Read {
+        items: Vec<(String, Option<(u32, u32)>)>,
+    },
+    /// A shell call (`run_command`, or a `!` line): the command, the last
+    /// lines it printed, and how it ended.
+    Shell {
+        cmd: String,
+        tail: String,
+        ok: bool,
+        secs: Option<f64>,
+    },
+}
+
+impl ToolCard {
+    /// The spine glyph for the card kind: a claim is a diamond, an exhibit
+    /// a round marker, a run a pointer. Outcome rides in words beside it.
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            ToolCard::Edit { .. } | ToolCard::Write { .. } => "◆",
+            ToolCard::Read { .. } => "●",
+            ToolCard::Shell { .. } => "▸",
+        }
+    }
+
+    /// The file the card is about, when it is about exactly one file.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            ToolCard::Edit { path, .. } | ToolCard::Write { path, .. } => Some(path),
+            ToolCard::Read { items } => items.first().map(|(path, _)| path.as_str()),
+            ToolCard::Shell { .. } => None,
+        }
+    }
+
+    /// Whether a fresh card starts opened: claims and creations are the
+    /// change itself, so they show; a run shows its tail only when it
+    /// failed; exhibits stay shut until asked.
+    pub fn default_expanded(&self, failed: bool) -> bool {
+        match self {
+            ToolCard::Edit { .. } | ToolCard::Write { .. } => true,
+            ToolCard::Read { .. } => false,
+            ToolCard::Shell { .. } => failed,
+        }
+    }
+}
+
 /// One entry in the transcript. Wrapped lines still belong to one entry.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -1359,6 +1431,11 @@ pub struct Entry {
     /// The provider's tool name, kept after `text` becomes a human label so a
     /// later input delta can re-render the row instead of appending JSON to it.
     pub tool_name: Option<String>,
+    /// The case-file card payload, begun when the call's arguments arrive
+    /// and completed when its outcome lands. Rendered only on a finished
+    /// tool row (`ToolDone`/`ToolFailed`) with `[ui] tool_cards` on;
+    /// `None` keeps today's plain-text row.
+    pub card: Option<ToolCard>,
     /// Concrete follow-up prompts for a finished answer, rendered directly
     /// under it. Empty for every other role and for streaming/live answers.
     /// Never persisted: they belong to this screen, not to the session file.
@@ -1680,6 +1757,19 @@ pub struct App {
     pub screen_reader: ScreenReaderMode,
     /// How much reasoning the transcript shows: the `[ui] thinking` key.
     pub thinking_view: ThinkingView,
+    /// Whether finished tool rows draw as case-file cards: the
+    /// `[ui] tool_cards` key, default on. Off, a tool row renders as the
+    /// plain text it always was.
+    pub tool_cards: bool,
+    /// Entry indices whose tool card is currently opened. Membership is
+    /// the card's expanded state; a card is inserted at finish when its
+    /// kind starts opened (claims and creations do, failed runs do,
+    /// exhibits and passing runs do not).
+    pub expanded_tools: std::collections::HashSet<usize>,
+    /// Per-entry Time-Fold scrub position for edit cards: 0.0 is the
+    /// superseded belief made solid, 1.0 (the default) is the current
+    /// claim at full emphasis.
+    pub fold_pos: std::collections::HashMap<usize, f32>,
     /// Motion policy for live rows. Resolved from the terminal and the stored
     /// accessibility preferences, then read by every draw; no spinner is
     /// advanced by a timer of its own.
@@ -2089,6 +2179,82 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
     }
 }
 
+/// Build the card payload from a call's validated arguments, at the
+/// moment the input delta lands. Only fields the schema actually carries
+/// become card fields: `edit_file` is `{path, old?, new}` (empty `old` is
+/// its create form, and there is no separate write tool), `read_file` is
+/// `{path, start?, end?}`, `run_command` is `{command, timeout_ms?}`.
+/// Aliases are the ones `tool_label` already answers to. A shell card
+/// starts with no tail or outcome: those are finish-time facts, and
+/// `finish_tool_call` completes them.
+fn tool_card_from_input(
+    name: &str,
+    input: &serde_json::Value,
+    at_ms: i64,
+) -> Option<ToolCard> {
+    let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
+    match name {
+        "read_file" | "fs_read" | "read" => {
+            let path = text("path");
+            if path.is_empty() {
+                return None;
+            }
+            // Only a range the call actually asked for is a range: a lone
+            // `start` reads to the clamped prefix, so its end is not known
+            // here and claiming `start..start` would invent it.
+            let range = match (input["start"].as_u64(), input["end"].as_u64()) {
+                (Some(start), Some(end)) => Some((
+                    u32::try_from(start).unwrap_or(u32::MAX),
+                    u32::try_from(end).unwrap_or(u32::MAX),
+                )),
+                _ => None,
+            };
+            Some(ToolCard::Read {
+                items: vec![(path, range)],
+            })
+        }
+        "edit_file" | "fs_write" | "write" => {
+            let path = text("path");
+            if path.is_empty() {
+                return None;
+            }
+            let new = input["new"].as_str().unwrap_or_default().to_string();
+            let old = input["old"].as_str().unwrap_or_default();
+            if old.is_empty() {
+                Some(ToolCard::Write { path, new })
+            } else {
+                Some(ToolCard::Edit {
+                    path,
+                    old: old.to_string(),
+                    new,
+                    at_ms,
+                })
+            }
+        }
+        "run_command" | "bash" | "shell" | "command" => {
+            let cmd = text("command");
+            if cmd.is_empty() {
+                return None;
+            }
+            Some(ToolCard::Shell {
+                cmd,
+                tail: String::new(),
+                ok: false,
+                secs: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The last eight lines of a shell result: enough to recognise the run by,
+/// not the whole log the row used to summarise as a character count.
+fn shell_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(8);
+    lines[skip..].join("\n")
+}
+
 /// A fallback label still has to read as a row rather than as a function
 /// name: the first letter is the only thing a provider's own vocabulary
 /// cannot supply.
@@ -2381,6 +2547,16 @@ impl App {
         self.config.save(&self.config_path).is_ok()
     }
 
+    /// Set the case-file card rendering and persist it, like the other
+    /// `[ui]` preferences (`set_thinking` is the pattern). The return
+    /// value says whether it outlived the session.
+    pub fn set_tool_cards(&mut self, enabled: bool) -> bool {
+        self.tool_cards = enabled;
+        self.touch_visual();
+        self.config.ui.get_or_insert_default().tool_cards = Some(enabled);
+        self.config.save(&self.config_path).is_ok()
+    }
+
     /// Set the mode and persist it, so a restart does not silently drop the
     /// person back into Build while they believe they are in Review.
     pub fn set_mode(&mut self, mode: crate::mode::Mode) -> bool {
@@ -2533,6 +2709,9 @@ impl App {
             theme: Theme::Default,
             screen_reader: ScreenReaderMode::Off,
             thinking_view: ThinkingView::Auto,
+            tool_cards: true,
+            expanded_tools: std::collections::HashSet::new(),
+            fold_pos: std::collections::HashMap::new(),
             motion: crate::motion::MotionPolicy::default(),
             transcript_pane: TranscriptPane::new(),
             tasks_pane: TasksPane::new(),
@@ -2614,6 +2793,7 @@ impl App {
                 tool_call_id: None,
                 tool_detail: None,
                 tool_name: None,
+                card: None,
                 follow_ups: Vec::new(),
             });
         }
@@ -2785,6 +2965,7 @@ impl App {
             tool_call_id: None,
             tool_detail: None,
             tool_name: None,
+            card: None,
             follow_ups: Vec::new(),
         });
         self.home_visible = false;
@@ -2819,6 +3000,7 @@ impl App {
                     tool_call_id: None,
                     tool_detail: None,
                     tool_name: None,
+                    card: None,
                     follow_ups: Vec::new(),
                 });
                 let index = self.entries.len() - 1;
@@ -2862,6 +3044,7 @@ impl App {
                     tool_call_id: None,
                     tool_detail: None,
                     tool_name: None,
+                    card: None,
                     follow_ups: Vec::new(),
                 };
                 // If reasoning arrives after its answer delta, put it before
@@ -3002,6 +3185,18 @@ impl App {
     /// what a click on a historical header uses; `toggle_thinking` is only the
     /// keyboard shortcut for the newest one.
     pub fn toggle_detail(&mut self, index: usize) -> bool {
+        // A tool card opens itself, not the run it travelled with: a click
+        // on a card row folds the card, while a click on a folded run's
+        // summary still unfolds the run below.
+        if self.tool_cards
+            && self
+                .entries
+                .get(index)
+                .is_some_and(|entry| entry.card.is_some())
+        {
+            self.toggle_tool_card(index);
+            return true;
+        }
         if self.finished_group_len(index) > 1 {
             if let Some(entry) = self.entries.get_mut(index) {
                 entry.group_expanded = !entry.group_expanded;
@@ -3018,6 +3213,48 @@ impl App {
             return false;
         };
         entry.expanded = !entry.expanded;
+        self.touch_visual();
+        true
+    }
+
+    /// Flip one tool card's opened state. Membership in `expanded_tools`
+    /// is the state; there is no second flag on the entry to disagree.
+    pub fn toggle_tool_card(&mut self, index: usize) {
+        if !self.expanded_tools.remove(&index) {
+            self.expanded_tools.insert(index);
+        }
+        self.touch_visual();
+    }
+
+    /// The newest entry carrying a tool card, finished or not.
+    pub fn last_tool_card_index(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|entry| entry.card.is_some())
+    }
+
+    /// Open or fold the newest tool card. This is the `o` key on an empty
+    /// prompt (`ctrl-o` attaches a file by path, so it cannot be this).
+    /// Returns whether a card answered.
+    pub fn toggle_latest_tool_card(&mut self) -> bool {
+        let Some(index) = self.last_tool_card_index() else {
+            return false;
+        };
+        self.toggle_tool_card(index);
+        true
+    }
+
+    /// Scrub the newest edit card's Time-Fold by `delta` (←/→ on an empty
+    /// prompt), clamped to 0.0..=1.0. Returns whether an edit card
+    /// answered; with none standing, the arrows keep their cursor meaning.
+    pub fn adjust_latest_edit_fold(&mut self, delta: f32) -> bool {
+        let Some(index) = self.entries.iter().rposition(|entry| {
+            matches!(entry.card, Some(ToolCard::Edit { .. }))
+        }) else {
+            return false;
+        };
+        let fold = self.fold_pos.get(&index).copied().unwrap_or(1.0);
+        self.fold_pos.insert(index, (fold + delta).clamp(0.0, 1.0));
         self.touch_visual();
         true
     }
@@ -3288,6 +3525,10 @@ impl App {
                 entry.role = EntryRole::ToolInterrupted;
                 entry.text.push_str(" · interrupted (result not observed)");
                 entry.live = false;
+                // No outcome landed, so no card: a claim whose result was
+                // never observed is not evidence, and the renderer only
+                // draws cards on finished rows in any case.
+                entry.card = None;
             }
         }
         self.touch_visual();
@@ -3328,28 +3569,58 @@ impl App {
             return;
         };
         entry.text = tool_label(&name, &input);
+        // The validated arguments are on screen exactly once — here — so
+        // the card payload is taken now, while `path`/`old`/`new` still
+        // exist as fields rather than as a clipped label.
+        let at_ms = entry.at_ms;
+        entry.card = tool_card_from_input(&name, &input, at_ms);
         self.touch_visual();
     }
 
     /// Settle only the row identified by the provider's call ID. An orphan,
     /// duplicate, or late result cannot manufacture a successful row.
     pub fn finish_tool_call(&mut self, call_id: &str, output: &str, error: Option<&str>) {
-        let Some(entry) = self.entries.iter_mut().find(|entry| {
+        let Some(index) = self.entries.iter().position(|entry| {
             entry.tool_call_id.as_deref() == Some(call_id) && entry.role == EntryRole::Tool
         }) else {
             return;
         };
-        let name = entry.text.clone();
-        if let Some(error) = error {
-            entry.role = EntryRole::ToolFailed;
-            entry.text = format!("{name} · {}", tool_result_summary(error, true));
-            entry.tool_detail = Some(bounded_tool_detail(error));
-        } else {
-            entry.role = EntryRole::ToolDone;
-            entry.text = format!("{name} · {}", tool_result_summary(output, false));
-            entry.tool_detail = Some(bounded_tool_detail(output));
+        let failed = error.is_some();
+        let at_ms = {
+            let entry = &mut self.entries[index];
+            let named = entry.text.clone();
+            let at_ms = entry.at_ms;
+            if let Some(error) = error {
+                entry.role = EntryRole::ToolFailed;
+                entry.text = format!("{named} · {}", tool_result_summary(error, true));
+                entry.tool_detail = Some(bounded_tool_detail(error));
+            } else {
+                entry.role = EntryRole::ToolDone;
+                entry.text = format!("{named} · {}", tool_result_summary(output, false));
+                entry.tool_detail = Some(bounded_tool_detail(output));
+            }
+            entry.live = false;
+            at_ms
+        };
+        // Complete the card the input delta began. Edit/Write/Read carry
+        // their payload whole from the arguments; a shell card learns its
+        // tail, outcome and pace only now, from the result that landed.
+        if let Some(entry) = self.entries.get_mut(index)
+            && let Some(ToolCard::Shell { tail, ok, secs, .. }) = &mut entry.card
+        {
+            *tail = shell_tail(if failed {
+                error.unwrap_or_default()
+            } else {
+                output
+            });
+            *ok = !failed;
+            *secs = Some((crate::session::now_ms() - at_ms).max(0) as f64 / 1000.0);
         }
-        entry.live = false;
+        if let Some(card) = self.entries[index].card.clone()
+            && card.default_expanded(failed)
+        {
+            self.expanded_tools.insert(index);
+        }
         self.touch_visual();
     }
 
@@ -3361,6 +3632,7 @@ impl App {
                 entry.role = EntryRole::ToolInterrupted;
                 entry.text.push_str(" · interrupted (result not observed)");
                 entry.live = false;
+                entry.card = None;
             }
         }
         self.touch_visual();
@@ -4236,6 +4508,20 @@ impl App {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         self.visual_revision.hash(&mut hash);
         (self.thinking_view as u8).hash(&mut hash);
+        self.tool_cards.hash(&mut hash);
+        // Set/map iteration order is not stable, so fold contents in as a
+        // xor of per-item hashes: order-free, and a changed card state
+        // still changes the key.
+        let mut folded = 0u64;
+        for index in &self.expanded_tools {
+            folded ^= (*index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        folded.hash(&mut hash);
+        let mut folded = 0u64;
+        for (index, fold) in &self.fold_pos {
+            folded ^= (*index as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ u64::from(fold.to_bits());
+        }
+        folded.hash(&mut hash);
         self.follow_ups.len().hash(&mut hash);
         self.follow_up_focus.hash(&mut hash);
         let mut has_live = false;
@@ -4262,6 +4548,49 @@ impl App {
                         .wrapping_add(item.prompt.len())
                 })
                 .hash(&mut hash);
+            // A card's content is part of what the row says; lengths are
+            // enough here because a changed payload also arrives with a
+            // role or detail change the hashes above already see.
+            match &entry.card {
+                Some(ToolCard::Edit {
+                    path,
+                    old,
+                    new,
+                    at_ms,
+                }) => {
+                    1u8.hash(&mut hash);
+                    path.len().hash(&mut hash);
+                    old.len().hash(&mut hash);
+                    new.len().hash(&mut hash);
+                    at_ms.hash(&mut hash);
+                }
+                Some(ToolCard::Write { path, new }) => {
+                    2u8.hash(&mut hash);
+                    path.len().hash(&mut hash);
+                    new.len().hash(&mut hash);
+                }
+                Some(ToolCard::Read { items }) => {
+                    3u8.hash(&mut hash);
+                    items.len().hash(&mut hash);
+                    for (path, range) in items {
+                        path.len().hash(&mut hash);
+                        range.hash(&mut hash);
+                    }
+                }
+                Some(ToolCard::Shell {
+                    cmd,
+                    tail,
+                    ok,
+                    secs,
+                }) => {
+                    4u8.hash(&mut hash);
+                    cmd.len().hash(&mut hash);
+                    tail.len().hash(&mut hash);
+                    ok.hash(&mut hash);
+                    secs.map_or(0, |secs| secs.to_bits()).hash(&mut hash);
+                }
+                None => 0u8.hash(&mut hash),
+            }
         }
         // A live reasoning header reads the clock. Refresh it on a coarse
         // bucket instead of freezing the timer or re-wrapping every frame.
@@ -10846,6 +11175,116 @@ mod tests {
                 .is_some_and(|row| row.1.width() > 0),
             "the rebuilt rows still render the transcript"
         );
+    }
+
+    #[test]
+    fn tool_cards_setting_persists_like_the_other_ui_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new("s", false);
+        app.config_path = dir.path().join("config.toml");
+        assert!(app.tool_cards, "cards are on until the config says otherwise");
+        assert!(app.set_tool_cards(false), "an ordinary config saves");
+        assert!(!app.tool_cards);
+        let saved = crate::Config::load(&app.config_path).expect("tool_cards must be saved");
+        assert_eq!(
+            saved.ui.and_then(|ui| ui.tool_cards),
+            Some(false),
+            "the next launch reads [ui] tool_cards"
+        );
+    }
+
+    #[test]
+    fn a_finished_edit_call_carries_its_card_from_the_arguments() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("c1", "edit_file");
+        app.append_tool_input(
+            "c1",
+            r#"{"path":"src/a.rs","old":"let x = 1;","new":"let x = 2;"}"#,
+        );
+        app.finish_tool_call("c1", "edited src/a.rs (1 lines → 1)", None);
+        let entry = &app.entries[0];
+        assert_eq!(entry.role, EntryRole::ToolDone);
+        assert_eq!(
+            entry.card,
+            Some(ToolCard::Edit {
+                path: "src/a.rs".to_string(),
+                old: "let x = 1;".to_string(),
+                new: "let x = 2;".to_string(),
+                at_ms: entry.at_ms,
+            })
+        );
+        assert!(
+            app.expanded_tools.contains(&0),
+            "a claim starts opened"
+        );
+    }
+
+    #[test]
+    fn an_edit_with_empty_old_is_a_creation_card_not_a_claim() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("c1", "edit_file");
+        app.append_tool_input("c1", r#"{"path":"src/new.rs","old":"","new":"fn main() {}"}"#);
+        app.finish_tool_call("c1", "created src/new.rs (1 lines)", None);
+        assert!(matches!(
+            app.entries[0].card,
+            Some(ToolCard::Write { .. })
+        ));
+    }
+
+    #[test]
+    fn a_shell_card_learns_its_tail_outcome_and_pace_at_finish() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("c1", "run_command");
+        app.append_tool_input("c1", r#"{"command":"cargo test"}"#);
+        let output: String = (0..12)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>();
+        app.finish_tool_call("c1", &output, None);
+        match &app.entries[0].card {
+            Some(ToolCard::Shell {
+                cmd,
+                tail,
+                ok,
+                secs,
+            }) => {
+                assert_eq!(cmd, "cargo test");
+                assert_eq!(tail.lines().count(), 8);
+                assert!(tail.contains("line 11") && !tail.contains("line 0\n"));
+                assert!(*ok);
+                assert!(secs.is_some_and(|secs| secs >= 0.0));
+            }
+            other => panic!("expected a shell card, got {other:?}"),
+        }
+        assert!(
+            !app.expanded_tools.contains(&0),
+            "a passing run starts folded"
+        );
+
+        app.start_tool_call("c2", "run_command");
+        app.append_tool_input("c2", r#"{"command":"cargo test"}"#);
+        app.finish_tool_call("c2", "", Some("exit 101"));
+        assert!(
+            app.expanded_tools.contains(&1),
+            "a failed run starts opened so its tail is on screen"
+        );
+    }
+
+    #[test]
+    fn the_newest_card_toggle_and_edit_fold_scrub_only_answer_once() {
+        let mut app = App::new("s", false);
+        assert!(!app.toggle_latest_tool_card());
+        assert!(!app.adjust_latest_edit_fold(-0.1));
+
+        app.start_tool_call("c1", "edit_file");
+        app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
+        app.finish_tool_call("c1", "edited a.rs", None);
+        assert!(app.expanded_tools.contains(&0));
+        assert!(app.toggle_latest_tool_card());
+        assert!(!app.expanded_tools.contains(&0));
+        assert!(app.adjust_latest_edit_fold(-0.25));
+        assert_eq!(app.fold_pos.get(&0), Some(&0.75));
+        assert!(app.adjust_latest_edit_fold(-5.0));
+        assert_eq!(app.fold_pos.get(&0), Some(&0.0), "the fold clamps");
     }
 
     #[test]

@@ -355,6 +355,11 @@ pub struct UiConfig {
     /// free of a key that only states the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Whether finished tool rows draw as case-file cards. `None` is on
+    /// (the card is the default rendering), so an untouched config file
+    /// states nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_cards: Option<bool>,
     /// `ask`, `plan`, `build`, `debug` or `review`: what the next turn is for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,

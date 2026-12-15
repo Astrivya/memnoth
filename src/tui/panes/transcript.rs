@@ -808,6 +808,7 @@ mod tests {
             tool_call_id: None,
             tool_detail: None,
             tool_name: None,
+            card: None,
             follow_ups: Vec::new(),
         }
     }
