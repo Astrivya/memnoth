@@ -24,17 +24,17 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth exposes 51 tools on the full profile (49 advertised by default;
+//! memnoth exposes 52 tools on the full profile (49 advertised by default;
 //! the two `MEMNOTH_WEB_RESEARCH=1` egress tools and seven secondary KG tools
 //! are hidden from `tools/list`), plus 6 agent-mode tools, across 6 profiles:
 //!
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
-//! | `micro` | 4 | Minimal context (coding agents) |
-//! | `memory` | 22 | Memory-focused workflows, incl. the temporal quartet |
-//! | `code` | 22 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
+//! | `micro` | 5 | Minimal context (coding agents) |
+//! | `memory` | 23 | Memory-focused workflows, incl. the temporal quartet |
+//! | `code` | 23 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
 //! | `coord` | 14 | Multi-agent coordination |
-//! | `full` | 51 | Complete feature set; 49 advertised by default |
+//! | `full` | 52 | Complete feature set; 49 advertised by default |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -523,7 +523,7 @@ impl Profile {
 /// applies: `memorix` ships micro 9 / lite 20 / team 28 / full 40+, `codegraph`
 /// advertises one tool by default, `codebase-memory-mcp` ships 15. `Memory` is
 /// what a memory-focused host loads *instead of* a bigger profile, so it is
-/// held at 22 — two over memorix lite's solo-memory tier. The shape rule behind
+/// held at 23 — three over memorix lite's solo-memory tier. The shape rule behind
 /// that ceiling outlived the number: code navigation stays in `code` rather than
 /// being absorbed, so `Memory` grows only when the memory category itself does.
 const _: () = ();
@@ -2317,14 +2317,24 @@ struct McpSurface {
     /// receipt verifier to find `.memnoth/receipts/<commit>.json`; it never
     /// widens what a tool may read beyond the workspace it was launched for.
     workspace: Option<PathBuf>,
+    /// The profile this dispatch runs under, for answers that report their
+    /// own exposure (`memnoth_status` names the active profile and how many
+    /// tools it advertises).
+    profile: Profile,
 }
 
 impl McpSurface {
-    fn new(engine: &MemoryEngine, coord: &Coord, workspace: Option<&Path>) -> Self {
+    fn new(
+        engine: &MemoryEngine,
+        coord: &Coord,
+        workspace: Option<&Path>,
+        profile: Profile,
+    ) -> Self {
         Self {
             engine: engine as *const MemoryEngine,
             coord: coord as *const Coord,
             workspace: workspace.map(Path::to_path_buf),
+            profile,
         }
     }
 
@@ -2338,6 +2348,10 @@ impl McpSurface {
 
     fn workspace(&self) -> Option<&Path> {
         self.workspace.as_deref()
+    }
+
+    fn profile(&self) -> Profile {
+        self.profile
     }
 }
 /// Raw pointers are `Send` but not `Sync`; the surface is only ever
@@ -2420,6 +2434,14 @@ tool_def!(
     "Vault counters",
     Approval::ReadOnly,
     CostClass::Cheap,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_MEMNOTH_STATUS,
+    "memnoth_status",
+    "Composite status: workspace, vault, codebases, provenance",
+    Approval::ReadOnly,
+    CostClass::Moderate,
     CacheClass::Session,
 );
 
@@ -3271,6 +3293,17 @@ fn mcp_registry() -> Registry {
     });
 
     registry.add(McpTool {
+        def: &TOOL_MEMNOTH_STATUS,
+        call: |_args, surface| {
+            Ok(memnoth_status(
+                surface.engine(),
+                surface.workspace(),
+                surface.profile(),
+            ))
+        },
+    });
+
+    registry.add(McpTool {
         def: &TOOL_MEM_INGEST,
         call: |args, surface| run_mem_ingest(args, surface.engine()),
     });
@@ -3823,7 +3856,7 @@ fn run_via_registry(
     vault: Option<&Path>,
     profile: Profile,
 ) -> Result<Value> {
-    let surface = McpSurface::new(engine, coord, vault);
+    let surface = McpSurface::new(engine, coord, vault, profile);
     let workspace = vault.unwrap_or(Path::new(""));
     let context = ToolContext::new(workspace).with_extra(surface);
     let cap_profile = mcp_profile_to_capability(profile);
@@ -7510,6 +7543,239 @@ pub(crate) fn workspace_root_for_vault(vault: Option<&Path>) -> Option<PathBuf> 
         }
     }
     Some(root)
+}
+
+/// Strip Windows verbatim prefixes from a path string: `\\?\UNC\server` becomes
+/// `\\server`, `\\?\C:\x` becomes `C:\x`. The one spelling every path field in a
+/// tool answer is normalised through, so a host never has to.
+pub(crate) fn normalize_path_str(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The workspace this server serves, as a path: a workspace-local vault's
+/// parent wins, then the trusted graph root frozen at startup, then
+/// `MEMNOTH_MCP_WORKSPACE`, then the process cwd. Canonicalized when the
+/// directory exists so `\\?\` verbatim spellings never leak into an answer.
+pub(crate) fn served_workspace_root(vault: Option<&Path>) -> Option<PathBuf> {
+    let root = workspace_root_for_vault(vault)
+        .or_else(crate::kg_tools::trusted_workspace_root)
+        .or_else(|| {
+            std::env::var("MEMNOTH_MCP_WORKSPACE")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::current_dir().ok())?;
+    Some(root.canonicalize().unwrap_or(root))
+}
+
+/// The served workspace in display form (see [`normalize_path_str`]), or an
+/// empty string when no root can be derived — callers omit the field then.
+pub(crate) fn served_workspace_display(vault: Option<&Path>) -> String {
+    served_workspace_root(vault)
+        .map(|root| crate::kg_tools::display_path(&root))
+        .unwrap_or_default()
+}
+
+/// The client name from the `initialize`/`server/discover` handshake, when one
+/// named itself. Wired for the activity journal; provenance reuses it so a
+/// fact records the same identity the ledger does.
+pub(crate) fn handshake_client_name() -> Option<String> {
+    activity::client()
+        .map(|(name, _)| name.trim().to_string())
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("unknown"))
+}
+
+/// One indexed codebase's status row for `memnoth_status`: counts from the CLI
+/// graph's own status core (`CliGraph::status_with_checks`), stale total and
+/// up to ten stale names combined from its changed/deleted/added examples.
+fn codebase_status_entry(root: &Path) -> Option<Value> {
+    let graph = crate::cli_graph::CliGraph::open(root)?;
+    let status = graph.status_with_checks(64);
+    let stale = &status["stale"];
+    let stale_files: u64 = ["changed", "deleted", "added"]
+        .iter()
+        .map(|key| stale[key].as_u64().unwrap_or(0))
+        .sum();
+    let mut stale_names: Vec<Value> = Vec::new();
+    for key in ["changed_examples", "deleted_examples", "added_examples"] {
+        if let Some(names) = stale[key].as_array() {
+            stale_names.extend(names.iter().cloned());
+        }
+    }
+    stale_names.truncate(10);
+    Some(json!({
+        "name": root.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+        "path": crate::kg_tools::display_path(root),
+        "workspace": crate::kg_tools::display_path(root),
+        "files": status["files"].clone(),
+        "files_indexed": status["files"].clone(),
+        "symbols": status["symbols"].clone(),
+        "references": status["references"].clone(),
+        "indexed_at_ms": status["indexed_at_ms"].clone(),
+        "stale_files": stale_files,
+        "stale_names": stale_names,
+        "stale_truncated": stale["truncated"].clone(),
+    }))
+}
+
+/// Every indexed codebase under the served root: the root's own CLI graph when
+/// it has one, otherwise the immediate child repos that do — the same
+/// depth-one, capped scan `kg_status` aggregates (its counts-only rows are
+/// enriched here with each child's staleness). An unindexed root yields an
+/// empty list, never an error.
+fn served_codebases(root: Option<&Path>) -> Vec<Value> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    if let Some(entry) = codebase_status_entry(root) {
+        return vec![entry];
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            !name.starts_with('.') && !["target", "node_modules", "sandbox"].contains(&name)
+        })
+        .collect();
+    dirs.sort();
+    dirs.truncate(32);
+    dirs.iter()
+        .filter_map(|child| codebase_status_entry(child))
+        .collect()
+}
+
+/// Unattributed-fact census over the vault's `observations.provenance` fields,
+/// read through the engine's own `provenance_of` so "attributed" means the
+/// same thing here as in `vault_history`: a fact is unattributed when neither
+/// an author nor a source was recorded for it.
+fn unattributed_census(engine: &MemoryEngine) -> Result<(usize, usize)> {
+    let conn = engine.connection();
+    let mut stmt = conn.prepare("SELECT provenance, recorded_at FROM observations")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+        ))
+    })?;
+    let (mut total, mut unattributed) = (0usize, 0usize);
+    for row in rows {
+        let (provenance, recorded_at) = row?;
+        let parsed = memnoth_engine::vault_history::provenance_of(
+            provenance.as_deref(),
+            recorded_at,
+        );
+        total += 1;
+        if parsed["author"].is_null() && parsed["source"].is_null() {
+            unattributed += 1;
+        }
+    }
+    Ok((total, unattributed))
+}
+
+/// The `memnoth_status` composite. Every section degrades on its own: a
+/// missing graph, vault or census becomes explicit zeros/absent markers in
+/// `section_errors`, never an error for the whole call.
+fn memnoth_status(engine: &MemoryEngine, vault: Option<&Path>, profile: Profile) -> Value {
+    let mut section_errors: serde_json::Map<String, Value> = serde_json::Map::new();
+    let root = served_workspace_root(vault);
+    let codebases = served_codebases(root.as_deref());
+    let stale_total: u64 = codebases
+        .iter()
+        .map(|entry| entry["stale_files"].as_u64().unwrap_or(0))
+        .sum();
+    let mut stale_names: Vec<Value> = Vec::new();
+    for entry in &codebases {
+        if let Some(names) = entry["stale_names"].as_array() {
+            stale_names.extend(names.iter().cloned());
+        }
+    }
+    stale_names.truncate(10);
+
+    let vault_counts = match engine.stats() {
+        Ok(stats) => serde_json::to_value(&stats).unwrap_or_else(|_| json!({})),
+        Err(error) => {
+            section_errors.insert("vault_counts".to_string(), json!(error.to_string()));
+            json!({
+                "entities_current": 0, "entities_total": 0,
+                "relations_current": 0, "relations_total": 0,
+                "observations_total": 0,
+            })
+        }
+    };
+
+    let (total_facts, unattributed_facts) = match unattributed_census(engine) {
+        Ok(pair) => pair,
+        Err(error) => {
+            section_errors.insert("unattributed".to_string(), json!(error.to_string()));
+            (0, 0)
+        }
+    };
+    let unattributed_percent = if total_facts > 0 {
+        (unattributed_facts as f64 * 1000.0 / total_facts as f64).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let duplicates_count = match mem_duplicates(engine, 200, 2, false) {
+        Ok(groups) => groups["counts"]["entity_groups"]
+            .as_u64()
+            .unwrap_or(0)
+            + groups["counts"]["fact_groups"].as_u64().unwrap_or(0),
+        Err(error) => {
+            section_errors.insert("duplicates".to_string(), json!(error.to_string()));
+            0
+        }
+    };
+
+    let contradictions_count = match memnoth_engine::vault_contradictions_all(engine) {
+        Ok(report) => report["count"].as_u64().unwrap_or(0),
+        Err(error) => {
+            section_errors.insert("contradictions".to_string(), json!(error.to_string()));
+            0
+        }
+    };
+
+    let mut out = json!({
+        "workspace": root
+            .as_ref()
+            .map(|path| crate::kg_tools::display_path(path)),
+        "vault_path": vault.map(|path| normalize_path_str(&path.display().to_string())),
+        "vault_present": vault.is_some(),
+        "profile": profile_name(profile),
+        "advertised_tool_count": visible_tools(profile).len(),
+        "codebases": codebases,
+        "codebase_count": codebases.len(),
+        "stale_files": stale_total,
+        "stale_names": stale_names,
+        "vault_counts": vault_counts,
+        "total_facts": total_facts,
+        "unattributed_facts": unattributed_facts,
+        "unattributed_percent": unattributed_percent,
+        "unattributed": {
+            "facts": unattributed_facts,
+            "total_facts": total_facts,
+            "percent": unattributed_percent,
+        },
+        "duplicates_count": duplicates_count,
+        "contradictions_count": contradictions_count,
+    });
+    if !section_errors.is_empty() {
+        out["section_errors"] = Value::Object(section_errors);
+    }
+    out
 }
 
 fn db_parent_display(_args: &Value) -> String {

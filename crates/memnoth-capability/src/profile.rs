@@ -114,6 +114,13 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ),
     ("mem_related", &[Profile::Memory, Profile::Full]),
     ("mem_stats", &[Profile::Memory, Profile::Full]),
+    // One-call composite status (workspace, vault, codebases, provenance):
+    // the discovery/trust verb every narrow profile needs before spending
+    // calls on the sources it summarises.
+    (
+        "memnoth_status",
+        &[Profile::Micro, Profile::Memory, Profile::Code, Profile::Full],
+    ),
     ("mem_ingest", &[Profile::Memory, Profile::Full]),
     // Vault hygiene: the finder half of dedup, which every memory rival ships
     // (cognee/mempalace/hindsight all carry dedup+consolidation) and we did not.
@@ -397,11 +404,11 @@ mod tests {
         assert_eq!(
             counts,
             vec![
-                ("micro", 4),
-                ("memory", 22),
-                ("code", 30),
+                ("micro", 5),
+                ("memory", 23),
+                ("code", 31),
                 ("coord", 14),
-                ("full", 59)
+                ("full", 60)
             ],
             "a profile changed size: update the published tables with it"
         );
@@ -416,11 +423,11 @@ mod tests {
         assert_eq!(
             counts,
             vec![
-                ("micro", 4),
-                ("memory", 22),
-                ("code", 30),
+                ("micro", 5),
+                ("memory", 23),
+                ("code", 31),
                 ("coord", 14),
-                ("full", 59),
+                ("full", 60),
             ],
             "surface_report must match TOOL_PROFILES membership",
         );

@@ -144,6 +144,12 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             READ_ONLY,
         ),
         tool(
+            "memnoth_status",
+            "One-call composite status, read-only: the served workspace (canonical, verbatim-prefix stripped), vault path, active profile and advertised tool count, indexed codebases (counts, indexed age, stale file count and up to 10 stale names each), vault counters, unattributed-fact count and percent, duplicate-group count and contradiction count. Call this first to orient — which workspace am I talking to, is the graph fresh, can I trust the vault — instead of spending several calls per source. A missing graph or vault section degrades to explicit zeros/absent markers; one failing section never errors the whole call.",
+            &[],
+            READ_ONLY,
+        ),
+        tool(
             "mem_duplicates",
             "Vault hygiene: groups of *current* entities that are the same name in different dresses (case, separators, word order) and facts recorded more than once. Each group carries every member's id, kind, fact count and access count, so the keeper is chosen from evidence instead of guessing. Deterministic and model-free; explicitly not fuzzy (\"AuthService\" and \"AuthSvc\" are not grouped) — a wrong merge is worse than a missed one.",
             &[
