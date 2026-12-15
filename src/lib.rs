@@ -147,7 +147,7 @@ pub mod watchdog;
 pub mod web_research;
 pub mod worktree;
 use anyhow::Context;
-use clap::{CommandFactory, FromArgMatches};
+use clap::FromArgMatches;
 use cli::{Cli, Verb};
 use memnoth_command::build_p0_registry;
 use memnoth_harness_api::{ApiEvent, ApiRequest, ClientFrame, ServerFrame};
@@ -178,7 +178,7 @@ pub fn run() -> ExitCode {
     // a tokio runtime, a socket probe, registry validation or an AppContext.
     // Building the clap tree once and reusing it for the parity check also
     // removes a second full tree build on every launch.
-    let cmd = Cli::command();
+    let cmd = cli::root_command();
     let matches = cmd.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Registry validation: every `Verb` variant clap parses must exist as a
@@ -481,8 +481,8 @@ pub mod lsp_diag;
 #[cfg(test)]
 mod startup_tests {
     use super::*;
-    use clap::Parser;
     use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
 
     /// The clap tree is deep enough that building and dropping it can exceed
     /// libtest's default thread stack. Run these tests on a 32 MiB stack so a

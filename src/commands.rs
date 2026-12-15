@@ -3984,9 +3984,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         }
         Verb::Bench(args) => bench::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Help(args) => {
-            use clap::CommandFactory;
-
-            let mut root = crate::cli::Cli::command();
+            let mut root = crate::cli::root_command();
             let text = if args.all {
                 let registry = memnoth_command::build_p0_registry().build();
                 let mut rows: Vec<(String, bool, String)> = registry

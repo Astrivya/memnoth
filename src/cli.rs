@@ -22,7 +22,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 /// The product in one binary: session, vault, code graph, MCP server.
 #[derive(Debug, Parser)]
@@ -39,7 +39,8 @@ use clap::{Args, Parser, Subcommand};
                   representation rather than two that can drift.",
     after_help = "Run `memnoth doctor` when something is not wired: it reports the \
                   vault, the graph, the MCP server binary it can find and the clients \
-                  whose config it can read."
+                  whose config it can read. `mn help --all` lists every verb this build \
+                  accepts, including the ones still hidden."
 )]
 pub struct Cli {
     /// Workspace to read. Defaults to the current directory.
@@ -72,6 +73,90 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub verb: Option<Verb>,
+}
+
+/// `display_order` at or above which a visible verb is listed under the
+/// `Features:` heading instead of `Commands:` in top-level help.
+///
+/// The twelve core verbs keep clap's default declaration order. Every
+/// wiring-wave tranche verb (`OrgHierarchy` onward in [`Verb`]) carries this
+/// order instead of `hide = true`, except the P0 receipt kernels
+/// (P0-01..P0-16), which stay hidden: they are evidence checkers over
+/// caller-supplied JSON, not features a user browses for.
+pub const FEATURES_DISPLAY_ORDER: usize = 1000;
+
+/// The top-level command, with help rendered in two sections: the core
+/// `Commands:` and, below them, every visible tranche verb under
+/// `Features:`.
+///
+/// Clap 4.6 cannot group subcommands itself: `subcommand_help_heading` sets
+/// one heading for a command's *own* subcommands (it is a property of the
+/// parent), and `write_subcommands` renders every visible subcommand into a
+/// single block sorted by `(display_order, name)`. There is no per-variant
+/// grouping to switch on. So the heading partition is applied by generating
+/// the help template from the command tree this binary parses: visible
+/// subcommands below [`FEATURES_DISPLAY_ORDER`] form `Commands:`, those at
+/// or above it form `Features:`, and hidden verbs appear in neither. Because
+/// the template is built from the tree, a verb added to [`Verb`] reaches the
+/// correct section with no second list to keep in step. Parsing is
+/// unchanged; this only shapes the top-level help text. `mn <verb> --help`
+/// keeps clap's own rendering for that verb.
+pub fn root_command() -> clap::Command {
+    let command = Cli::command();
+    let mut core: Vec<(usize, String, String)> = Vec::new();
+    let mut features: Vec<(usize, String, String)> = Vec::new();
+    for sub in command.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        // About text is embedded in a help template, where `{` starts a tag;
+        // flatten it to one line and neutralise any brace so a future doc
+        // comment cannot break the template or inject a tag.
+        let about = sub
+            .get_about()
+            .or_else(|| sub.get_long_about())
+            .map(|text| {
+                let text = text.to_string().replace('{', "(");
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .unwrap_or_default();
+        let entry = (sub.get_display_order(), sub.get_name().to_owned(), about);
+        if entry.0 >= FEATURES_DISPLAY_ORDER {
+            features.push(entry);
+        } else {
+            core.push(entry);
+        }
+    }
+    core.sort();
+    features.sort();
+
+    let width = core
+        .iter()
+        .chain(&features)
+        .map(|(_, name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    let section = |rows: &[(usize, String, String)]| -> String {
+        let mut rendered = String::new();
+        for (_, name, about) in rows {
+            if about.is_empty() {
+                rendered.push_str(&format!("  {name}\n"));
+            } else {
+                rendered.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+        }
+        rendered.trim_end().to_owned()
+    };
+
+    let template = format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n\
+         Commands:\n{core}\n\nFeatures ({count}):\n{features}\n\nOptions:\n\
+         {{options}}{{after-help}}\n",
+        core = section(&core),
+        features = section(&features),
+        count = features.len(),
+    );
+    command.help_template(template)
 }
 
 /// A top-level verb. Without one, the CLI opens the session.
@@ -292,479 +377,479 @@ pub enum Verb {
     #[command(hide = true)]
     Pwd(PwdArgs),
     /// Resolve one setting across org, team and project scopes (F146).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OrgHierarchy(OrgHierarchyArgs),
     /// Admit or refuse one MCP server budget charge (F111).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ServerBudget(ServerBudgetArgs),
     /// Run a named session whose passing leaves no trace.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Incognito(crate::incognito::IncognitoArgs),
     /// Show the context access audit ledger, recording the read itself.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ContextAccessAudit,
     /// Build, preview or apply a team context pack.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TeamPack(crate::team_pack_verb::TeamPackArgs),
     /// Replay a named counterfactual branch over a named trunk state.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Counterfactual(crate::counterfactual_verb::CounterfactualArgs),
     /// Search team context across supplied rows, with a receipt per row.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TeamContextSearch(TeamContextSearchArgs),
     /// Glossary: sync terms from the local vault; accept or decline a proposal.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Glossary(GlossaryArgs),
     /// Seal or verify a bi-temporal proof pack from one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     BitemporalProof(crate::bitemporal_proof_verb::BitemporalProofArgs),
     /// Run the pack passport exit drill over one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PackPassport(crate::pack_passport_verb::PackPassportArgs),
     /// Human-gated dreaming over one JSON argument: propose, approve, recall.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Dreaming(DreamingArgs),
     /// Poisoned-memory antibiotics over one JSON argument: detect, quarantine, rollback.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Antibiotics(AntibioticsArgs),
     /// Breaking-change oracle over one JSON argument: before and after declarations.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     BreakingOracle(BreakingOracleArgs),
     /// Capability auction over one JSON argument: bids in, winner receipt out.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CapabilityAuctions(CapabilityAuctionsArgs),
     /// Overnight agent shifts over one JSON argument: a brief gates the morning decision.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OvernightShifts(OvernightShiftsArgs),
     /// Simulated incident rehearsals over one JSON argument: predict, then replay.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Rehearsals(RehearsalsArgs),
     /// Distill one bi-temporal assertion into its canonical believed(V,K) statement.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TemporalDistill(TemporalDistillArgs),
     /// Inject named tool faults over one JSON argument and name any invariant breach.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolChaos(ToolChaosArgs),
     /// MCP market maker viability over one JSON argument: packs in, receipt out.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     MarketMaker(MarketMakerArgs),
     /// Fleet kernel verify-before-integrate over one JSON argument: spec, verified.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     FleetKernel(FleetKernelArgs),
     /// Empirical calibration bins from labelled outcomes (report only).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Calibration(CalibrationArgs),
     /// Consent-aware routing of a question to candidate experts.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ExpertRouting(ExpertRoutingArgs),
     /// Import a code-index export as a reconciled receipt (exit ramp).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ExitRamp(ExitRampArgs),
     /// Check, revoke or list consent receipts for retrieval, from one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ConsentReceipts(ConsentReceiptsArgs),
     /// Shadow-mode predictive prefetch receipt from observed turn signals.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Prefetch(PrefetchArgs),
     /// Propose-only watchdog evaluation of watch signals from a JSON file.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Watchdog(WatchdogArgs),
     /// Compile a task-context manifest into shown and trimmed pieces.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ContextCompile(crate::context_compile_verb::CompileArgs),
     /// Re-derive a settled turn's context receipt from its session file.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ContextVerify(ContextVerifyArgs),
     /// Rolling-origin world-model backtest over an observed history.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     WorldModels(WorldModelsArgs),
     /// Rank speculative branches by quality per token.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     BranchTournaments(BranchTournamentsArgs),
     /// Local-first audit export over one JSON argument: events in, anchored envelope out.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AuditExport(SignedAuditExportArgs),
     /// Ambient consent receipt over one JSON argument: capture, check, revoke or list.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AmbientConsent(AmbientConsentArgs),
     /// Community proof tours over one JSON argument: unaided reruns only count.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProofTours(ProofToursArgs),
     /// Buyer evidence room over one claims JSON argument: stale claims demote.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     EvidenceRoom(EvidenceRoomArgs),
     /// Tool genome fingerprint over one JSON argument: name plus schema.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolGenome(ToolGenomeArgs),
     /// Report host compatibility against the bundled protocol manifest.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HarnessCompatMatrix(crate::harness_compat_matrix_verb::CompatArgs),
     /// Merge offline and incoming sync logs into a conflict receipt.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SyncConflicts(crate::sync_conflicts_verb::SyncConflictsArgs),
     /// Agent-tool negotiation over one JSON argument: tier plus needed.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolNegotiation(ToolNegotiationArgs),
     /// Incident write-approval wall over one JSON argument: write, hash, approval.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     IncidentCommander(IncidentCommanderArgs),
     /// Code-review jury over one JSON argument: jurors, plus optional score/baseline.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ReviewJury(ReviewJuryArgs),
     /// Count live registry listings per shelf from a listings JSON batch.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RegistryListings(RegistryListingsArgs),
     /// Forget verification: probe named surfaces for a forgotten subject.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ForgetProof(ForgetProofArgs),
     /// Context freshness verdict over one JSON argument: fresh or stale, with a reversible demote receipt.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Freshness(FreshnessArgs),
     /// Classifier auto-review verdict over a changes JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AutoReview(AutoReviewArgs),
     /// Leaf parity between clap leaves and registry rows over one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LeafParity(LeafParityArgs),
     /// Completion parity between generated and expected shells over one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CompletionParity(CompletionParityArgs),
     /// Onboarding as proved state over one JSON steps argument: written is not verified.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OnboardingProved(OnboardingProvedArgs),
     /// Fold team rule contributions into one gate verdict from JSON.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TeamRules(TeamRulesArgs),
     /// Walk a delegation provenance chain from links JSON.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DelegationProvenance(DelegationProvenanceArgs),
     /// Autonomous tool repair over one JSON argument: broken plus candidate in, receipt out.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolRepair(ToolRepairArgs),
     /// Deprecation radar over one tools JSON argument: nearing sunsets named, nothing written.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DeprecationRadar(DeprecationRadarArgs),
     /// Scoped guest or contractor sharing over one JSON argument: admit or deny with real expiry.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GuestSharing(GuestSharingArgs),
     /// Incognito zero-trace report over one JSON argument: probe surfaces in, receipt out.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     IncognitoReport(IncognitoReportArgs),
     /// Review inbox over action, id and inbox JSON: approve, decline or undo an inferred memory.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ReviewInbox(ReviewInboxArgs),
     /// Verifiable deletion certificates over one JSON argument: issue or verify.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DeletionCertificate(DeletionCertificateArgs),
     /// Verified-fact expiry over one JSON argument: a fact and its current evidence.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     VerifiedExpiry(VerifiedExpiryArgs),
     /// Zero-charge metering over one JSON argument: admitted charges,
     /// refused and discovery are free.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ZeroCharge(ZeroChargeArgs),
     /// No-token-tax receipt over one JSON argument: the offer partitions
     /// into served, blocked and skipped, and the tax is zero.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     NoTokenTax(NoTokenTaxArgs),
     /// Explain environment keys: names and provenance only, never values.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Env(EnvArgs),
     /// Replay the offline retrieval experiments and print the receipt.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RetrievalExperiments(RetrievalExperimentsArgs),
     /// Regenerate a cited team wiki from supplied vault and graph sources.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AutoWiki(AutoWikiArgs),
     /// Resolve a committed repo binding to the one namespace vault it names.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CrossHostNamespace(CrossHostNamespaceArgs),
     /// Reconcile per-host tool counts into one ledger: offered must equal served + blocked + skipped.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolRoaming(ToolRoamingArgs),
     /// Order consolidation proposals by policy; propose only, nothing committed (F03).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ConsolidationScheduler(ConsolidationSchedulerArgs),
     /// Stage or owner-accept dead symbols for resurrection; staging alone never revives (F20).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DeadResurrection(DeadResurrectionArgs),
     /// Render one embedded-host recipe from one JSON argument (F74).
-    #[command(hide = true, alias = "host-recipes")]
+    #[command(display_order = 1000, alias = "host-recipes")]
     HostRecipe(HostRecipeArgs),
     /// Emit the canonical host-client config type matrix from one JSON argument (MC-31).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HostTemplates(HostTemplatesArgs),
     /// Classify host candidates into confidence tiers from one JSON argument (MC-32).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HostDiscovery(HostDiscoveryArgs),
     /// Apply idempotent headless registration intent from one JSON argument (MC-39).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HeadlessRegistration(HeadlessRegistrationArgs),
     /// Quote a Windows command line and check its round trip from one JSON argument (MC-40).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     WindowsQuoting(WindowsQuotingArgs),
     /// Score a local MCP fleet from one JSON argument (F135).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LocalMcpScan(LocalMcpScanArgs),
     /// Admit benchmark-arena bundle entries: hash and denominator gate only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     BenchmarkArena(BenchmarkArenaArgs),
     /// Admit or refuse one MCP server call against the team catalog (F137).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TeamMcpRegistry(TeamMcpRegistryArgs),
     /// Rank context sources from one offer JSON argument (F134).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     UsageAnalytics(UsageAnalyticsArgs),
     /// Architecture drift alarms over one JSON argument: raise, ack, suppress (F14).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DriftAlarms(DriftAlarmsArgs),
     /// Host env contract over one JSON argument: merge updates, refuse literal secrets (MC-33).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     EnvContract(EnvContractArgs),
     /// Host workspace root resolution over one JSON argument (MC-34).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     WorkspaceResolver(WorkspaceResolverArgs),
     /// Host tool filtering by intersection only over one JSON argument (MC-37).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolFiltering(ToolFilteringArgs),
     /// Version-skew re-verification over one JSON argument (MC-38).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     VersionSkew(VersionSkewArgs),
     /// MCP firewall admission over one JSON argument: tool, class and policy (F25).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     McpFirewall(McpFirewallArgs),
     /// Learn lessons from repeated corrections over one JSON argument (F38).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Apprenticeship(ApprenticeshipArgs),
     /// Simulate a change over before/after declaration snapshots (F12).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ChangeSimulation(ChangeSimulationArgs),
     /// Ownership inference from explicit attestations only (F18).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OwnershipInference(OwnershipInferenceArgs),
     /// Parcel shipping: build or verify one content-hashed shard manifest (F19).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ParcelShipping(ParcelShippingArgs),
     /// Walk a sealed provenance receipt chain from steps JSON: genesis to terminal.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProvenanceChain(ProvenanceChainArgs),
     /// Heal a code-graph edge set from edges JSON: placeholders removed, nothing invented.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SelfHealingGraph(SelfHealingGraphArgs),
     /// Policy allowlist export over one tools JSON argument (MC-47): only
     /// non-destructive tools are exported as safe, destructive ones named excluded.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AllowlistExport(AllowlistExportArgs),
     /// Custody badges over one entries JSON argument (MC-44): names only, never values.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CustodyBadges(CustodyBadgesArgs),
     /// Hosted capability receipt over one scopes/meter/charged JSON argument
     /// (MC-50): any token-secret field is ignored and never echoed.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CapabilityReceipt(CapabilityReceiptArgs),
     /// Sampling, roots and elicitation gate over one JSON argument: admit only when granted and eliciting.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SamplingGate(SamplingGateArgs),
     /// Routing-header decode over one JSON argument: headers plus expected method, missing or mismatched refused by name.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RoutingHeaders(RoutingHeadersArgs),
     /// Origin validation over one JSON argument: origin plus allowed list, exact match only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OriginValidation(OriginValidationArgs),
     /// Signed catalogue feed probe over one feed JSON argument: signed, reachable and entries decide live or refused.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CatalogueProbe(CatalogueProbeArgs),
     /// Catalogue entry translation over one JSON argument: npm needs an exact pin, http passes through, other transports refused by name.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CatalogueEntry(CatalogueEntryArgs),
     /// Cliff identity probe over one probes/deadline JSON argument: identity holds only on a re-resolution before the cliff deadline.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CliffIdentityProbe(CliffIdentityProbeArgs),
     /// Audience and `kid` admission over one token JSON argument: exact audience, known key, unrevoked sequence.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AudienceKid(AudienceKidArgs),
     /// Sync-schema pin hash over one JSON argument: name, schema, annotations and an optional pinned hash.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PinHash(PinHashArgs),
     /// Host schema tax over one tools JSON argument: loaded bytes are the tax, deferred bytes cost 0.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SchemaTax(SchemaTaxArgs),
     /// MCP picker first frame over one JSON argument: checkbox state is shown before any probe and only checked hosts are written.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     McpsFrame(McpsFrameArgs),
     /// Protocol version negotiation over one JSON argument: a mutual version is picked newest-first, fail-closed when none matches.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProtocolNegotiation(ProtocolNegotiationArgs),
     /// Prompts/resources profile gating over one JSON argument: instruction-bearing surfaces are exposed only on an exact profile match.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PromptGating(PromptGatingArgs),
     /// Tools-schema lint over one JSON argument: named failures across profiles, never a green claim behind an empty input.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SchemaLint(SchemaLintArgs),
     /// Per-surface trim receipts and preserved conflicts over one JSON argument (F125).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TeamCompleteness(TeamCompletenessArgs),
     /// Pilot-task cost savings receipt over one tasks JSON argument (F126).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CostAutopilot(CostAutopilotArgs),
     /// Out-of-band approval bound to one packet hash and expiry, over one JSON argument (F127).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PushApprovals(PushApprovalsArgs),
     /// Dual-harness receipt over harnesses JSON: both listed, secrets as env refs only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DualHarness(DualHarnessArgs),
     /// Enabled/timeout emission over one JSON object: kind, enabled, timeout and direct honoured as given.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     EnabledEmission(EnabledEmissionArgs),
     /// Post-write V2 fields over one fields JSON object: timeout, protocol, cwd, disabled, env refs.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     V2Fields(V2FieldsArgs),
     /// Timeout policy over one JSON object: startup and call timeouts, read-only disables mutating tools.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TimeoutPolicy(TimeoutPolicyArgs),
     /// Governed-defaults equality over one JSON argument: advertised set must equal callable set.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GovernedDefaults(GovernedDefaultsArgs),
     /// MCP server health tier over one probe JSON argument plus `now_ms`.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HealthTiers(HealthTiersArgs),
     /// Tool-browser completeness over one tools JSON argument: only advertised, complete tools are callable.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolBrowser(ToolBrowserArgs),
     /// Mission board over items JSON: running, queued and needs-you lanes (HA-49).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     MissionBoard(MissionBoardArgs),
     /// Pinned context packs over pin, items and trimmed JSON (HA-48).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PinnedPacks(PinnedPacksArgs),
     /// Agent performance-league admission over entrants JSON (F34).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PerformanceLeagues(PerformanceLeaguesArgs),
     /// GTM programmes readiness over programmes plus `now_ms` JSON (F168).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GtmProgrammes(GtmProgrammesArgs),
     /// Open-core boundary scan over lines plus forbidden JSON (F169).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OssBoundary(OssBoundaryArgs),
     /// Procurement-kit readiness over one answers JSON argument (F170).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProcurementKit(ProcurementKitArgs),
     /// Shared dreaming fleet proposals over one JSON argument: identical content folds, nothing auto-approved (F06).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SharedDreaming(SharedDreamingArgs),
     /// Vault inheritance over one JSON argument: a transfer takes effect only after its grace period, never when vetoed (F10).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     VaultInheritance(VaultInheritanceArgs),
     /// Graph time machine over one JSON argument: the as-of snapshot at or before `at_ms` (F17).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GraphTimeMachine(GraphTimeMachineArgs),
     /// HTTP fallback typing over one JSON argument (MC-01): kind, transport and scope.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HttpFallback(HttpFallbackArgs),
     /// Stdio-only refusal over one JSON argument (MC-06): transport and trust flag.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     StdioOnly(StdioOnlyArgs),
     /// Project-scope template over one JSON argument (MC-05): scope, server and argv.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProjectTemplate(ProjectTemplateArgs),
     /// Comparison pages over rows JSON: dated rows render as fact, undated rows are named gaps.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ComparisonPages(ComparisonPagesArgs),
     /// Bi-temporal rectangle over op/rect JSON: contains a point, or intersect two rectangles.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TemporalRectangle(TemporalRectangleArgs),
     /// Shadow checkpoint over op/files JSON: snapshot files, or restore a checkpoint byte for byte.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ShadowGit(ShadowGitArgs),
     /// Metrics programme payback over one cohort JSON argument (F165): own data only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     MetricsProgramme(MetricsProgrammeArgs),
     /// Pilot programme receipt over one pilots JSON argument (F166): qualified denominator only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PilotProgramme(PilotProgrammeArgs),
     /// Services delivery report over one engagements JSON argument (F167): hours and conversion.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ServicesDelivery(ServicesDeliveryArgs),
     /// Permission-aware retrieval over one JSON argument (F140): docs and allowed owners.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PermissionRetrieval(PermissionRetrievalArgs),
     /// Zero-knowledge lane claim matrix over one lanes JSON argument (F61): plaintext and claimed-private flags.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ZkLaneMatrix(ZkLaneMatrixArgs),
     /// Emit direct-JSON config for one stdio server from server, argv and env refs JSON.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OmpConfig(OmpConfigArgs),
     /// Merge one server into existing settings JSON text: server and argv, other entries preserved.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ClineWriter(ClineWriterArgs),
     /// Render and merge one YAML extensions entry from entry and existing JSON.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GooseWriter(GooseWriterArgs),
     /// Render one standalone YAML server block from server JSON, with its own working directory.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ContinueBlock(ContinueBlockArgs),
     /// External-agent handshake over agent, protocol and policy_ok JSON (F113).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AcpHandshake(AcpHandshakeArgs),
     /// LSP tools over method, term and rows JSON (HA-52).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LspTools(LspToolsArgs),
     /// Parse-error envelope over text or error JSON (HA-03).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ErrorEnvelope(ErrorEnvelopeArgs),
     /// Token-budget receipt over estimator, text and ceiling JSON (HA-27).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TokenBudget(TokenBudgetArgs),
     /// Calls-left receipt over balance, per-call and displayed JSON (HA-30).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CallsLeft(CallsLeftArgs),
     /// Egress redaction over text JSON (HA-39): shaped secrets replaced, never echoed.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     EgressRedactor(EgressRedactorArgs),
     /// Decide telemetry collection over one JSON argument (HA-42): consent, kill-switch, redacted paths.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TelemetryPrivacy(TelemetryPrivacyArgs),
     /// Measure text display width over one JSON argument (HA-59): text and max_width.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TextGeometry(TextGeometryArgs),
     /// Resolve the effective theme over one JSON argument (HA-11): env, config and no_color.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ThemeResolver(ThemeResolverArgs),
     /// Serialise one embed config from transport, version and pinned JSON (MC-46).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     EmbedGenerator(EmbedGeneratorArgs),
     /// Measure the governance add-on attach rate over pilot teams JSON (F60).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GovernanceAddon(GovernanceAddonArgs),
     /// Sponsored verified packs gate over cohorts JSON (F56).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SponsoredPacks(SponsoredPacksArgs),
     /// SLO error budget and rate-limit receipt from counts JSON (F121).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Observability(ObservabilityArgs),
     /// Surface contradictory claims by negation, never merged (F131).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Contradictions(ContradictionsArgs),
     /// Connector importer dry run from connector and items JSON (F122).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Integrations(IntegrationsArgs),
     /// Nested instruction chain over one docs JSON argument (HA-44): root first, nearer keys win.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     NestedInstructions(NestedInstructionsArgs),
     /// Trust operations readiness over one controls JSON argument (F128): missing evidence is a gap.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TrustOps(TrustOpsArgs),
     /// Pre-merge review-bot suggestions over one findings JSON argument (F129): no receipt, no suggestion.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ReviewBots(ReviewBotsArgs),
     /// Repomap packing over one syms/budget/map_enabled JSON argument (HA-51).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RepomapPacking(RepomapPackingArgs),
     /// Session lifecycle over one op/id/lines JSON argument (HA-15).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SessionLifecycle(SessionLifecycleArgs),
     /// Steering interrupts over one ops JSON argument (HA-18): enqueue/stage/boundary.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     Steering(SteeringArgs),
     /// Stage, verify and swap a restore over one store/live/staged/checksum JSON argument (P0-14).
     #[command(hide = true)]
@@ -812,564 +897,564 @@ pub enum Verb {
     #[command(name = "erasure-receipt", hide = true)]
     ErasureReceipt(ErasureReceiptArgs),
     /// Wave-6 F171 host-fixture gate over one JSON argument: grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host and opens no socket. A bounded admissibility checker, NOT the full multi-host pilot proof.
-    #[command(name = "host-fixture-gate", hide = true)]
+    #[command(name = "host-fixture-gate", display_order = 1000)]
     HostFixtureGate(HostFixtureGateArgs),
     /// Docker import plan over image, digest and tools JSON (MC-48): pinned digest only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DockerImportPlan(DockerImportPlanArgs),
     /// Streaming-resilience retry decision over attempt and retries_used JSON (HA-28): pre-first-delta retry only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     StreamingRetry(StreamingRetryArgs),
     /// Remembered-grants skip decision over grants, pattern, tier and now JSON (HA-38): an exact fresh grant at a grantable tier wins unless a deny signal vetoes it.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RememberedGrants(RememberedGrantsArgs),
     /// Proposals wall over path and facts JSON (HA-32): only a proposed write is admitted; a direct assert is refused.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProposalsWall(ProposalsWallArgs),
     /// Frame scheduling over mark/frame JSON ops (HA-09): dirty-only draws, coalesced.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     FrameScheduling(FrameSchedulingArgs),
     /// Plain-mode sweep over lines and plain JSON (HA-10): decorative glyphs stripped.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PlainMode(PlainModeArgs),
     /// Tool discovery over tools and query JSON (F110): matching schemas loaded, the rest deferred.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolDiscovery(ToolDiscoveryArgs),
     /// Pricing policy pack notice over one change JSON argument (F163): notice period and grandfathering.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PriceNotice(PriceNoticeArgs),
     /// Tax-inclusive display breakup over one lines JSON argument (F164): lines must sum to the displayed total.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TaxBreakup(TaxBreakupArgs),
     /// Release-update policy over one policy and available JSON argument (HA-60): install, report or none.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     UpdatePolicy(UpdatePolicyArgs),
     /// Legal and brand review cadence over one JSON argument: assets plus `now_ms` (F159).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LegalBrandOps(LegalBrandOpsArgs),
     /// Ops-rota readiness over one JSON argument: runbooks plus `now_ms` (F160).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OpsRota(OpsRotaArgs),
     /// Documentation drift over one JSON argument: claims checked against code text (F162).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DocsDrift(DocsDriftArgs),
     /// Import round-trip check over before/after snapshot JSON (HA-45): lost and added ids named.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ImportRoundtrip(ImportRoundtripArgs),
     /// Transcript find over lines, needle and seen JSON (HA-13): matches, next hit, new-below.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TranscriptFind(TranscriptFindArgs),
     /// Keyboard stack peel over layers and key presses JSON (HA-14): one press peels one layer.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     KeyStack(KeyStackArgs),
     /// Honest team-routing check over tenant key plus teams JSON (P0-09): org-keyed keys never claim G8.
     #[command(hide = true)]
     TeamRoutingCheck(TeamRoutingCheckArgs),
     /// Help discovery over rows, q and all JSON (HA-02): hidden rows only when asked.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HelpDiscovery(HelpDiscoveryArgs),
     /// Line input editing over text and op/ops JSON (HA-08): word motions, kill, yank, undo.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     InputEditing(InputEditingArgs),
     /// Registry presence verify over listings JSON (MC-49): search plus live detail only.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PresenceVerify(PresenceVerifyArgs),
     /// Plan-mode gate over op/mode/approved JSON (HA-21): plan stays read-only until approved.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PlanMode(PlanModeArgs),
     /// Replay pieces over lines JSON (HA-24): ids re-derived in order, torn tail counted.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ReplayPieces(ReplayPiecesArgs),
     /// Decide one tool call over tier/mode/autonomy JSON: allow, ask or deny with its rule id.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PolicyDecide(PolicyDecideArgs),
     /// Classify one tool over tool/elevated JSON (HA-41): destructive tools are unreachable without elevation.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ToolClass(ToolClassArgs),
     /// Seal or verify a signed tail checkpoint over op/events/secret JSON (HA-40).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TailCheckpoint(TailCheckpointArgs),
     /// Resolve one delegation door over door/write JSON (HA-19): one delegator, slice-only writes.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DelegationDoors(DelegationDoorsArgs),
     /// Judge the focus contract over width/footers JSON (HA-07): no invisible focus, honest footers.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     FocusContract(FocusContractArgs),
     /// Await typed stable waits under one cumulative budget over waits/budget JSON (HA-56).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PtyBudget(PtyBudgetArgs),
     /// Run the redacting logs pipeline over lines JSON (HA-57): shaped secrets replaced, paths relativized.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LogsPipeline(LogsPipelineArgs),
     /// Claim one fleet worker only when its worktree was really created, over worker/path/create_ok JSON (HA-20).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     WorktreeSpawn(WorktreeSpawnArgs),
     /// Classify one tool, or audit screen rows, over tool/rows JSON (HA-22): unknown tools fail closed to write.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PermissionClass(PermissionClassArgs),
     /// Decide one event against hooks over event/payload/hooks JSON (HA-23): a malformed verdict denies fail-closed.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     HookMatcher(HookMatcherArgs),
     /// Provider plans for one provider over provider/plans JSON (HA-25): exact match only, unknown provider yields none.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ProviderPlans(ProviderPlansArgs),
     /// Model stamp gate over stamped/current JSON (HA-26): any drift refuses and demands a restamp.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ModelStamp(ModelStampArgs),
     /// Decision point over tier/autonomy JSON (HA-17): deny, allow or ask from consent tier and autonomy.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DecisionPoint(DecisionPointArgs),
     /// Resolve one error code in the remedy table over code/table JSON (HA-55): unknown codes refused by name.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RemedyTable(RemedyTableArgs),
     /// Audit recorded spawns for confinement over spawns JSON (HA-37): unconfined spawns and secret-shaped env named, values never echoed.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SandboxCorpus(SandboxCorpusArgs),
     /// Check startup trace segments against named budgets over segments/budgets JSON (HA-54): over-budget and unbudgeted segments named.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     StartupTrace(StartupTraceArgs),
     /// Context loader precedence over files JSON (HA-31): root files before nested ones, provenance named per piece.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ContextLoader(ContextLoaderArgs),
     /// Settled evidence over settled/known JSON (HA-34): captured ids verbatim, unresolvable ids flagged by class and position.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SettledEvidence(SettledEvidenceArgs),
     /// Graph-query precision floor over rows/floor/cap JSON (HA-33): only rows at or above the floor, caps labelled.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     GraphQuery(GraphQueryArgs),
     /// Revision-token concurrent-write gate over one JSON argument (MC-43):
     /// a write applies only while the presented token still matches the
     /// document's checksum; a stale token is refused with both checksums named.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RevisionGuard(RevisionGuardArgs),
     /// Session-lease fenced claim over current/req JSON (MC-52): a newer
     /// generation fences the holder out, an equal one needs a fork, and a
     /// redelivered idempotency key is already-applied.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     SessionLease(SessionLeaseArgs),
     /// Migration provenance over records JSON (MC-42): records with an id and
     /// origin are carried forward verbatim; a missing field is named as dropped.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     MigrationProvenance(MigrationProvenanceArgs),
     /// Confidential-compute measured-cost ship/kill gate over one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ConfidentialGate(ConfidentialGateArgs),
     /// Reconcile per-host namespace receipts over one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CrossHostReceipts(CrossHostReceiptsArgs),
     /// Redacted MCP diagnostics bundle over one JSON argument.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     McpDiagnostics(McpDiagnosticsArgs),
     /// Config profile layering over env/project/user JSON (HA-04): env wins,
     /// a project value counts only when trusted, and an untrusted project is
     /// named as skipped rather than silently ignored.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ConfigLayers(ConfigLayersArgs),
     /// Versioned config migration over old/new JSON (MC-57): user edits are
     /// preserved, only named overrides apply, and each transaction retains a
     /// snapshot of the prior intent.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ConfigMigration(ConfigMigrationArgs),
     /// MCP connect-flow receipt over steps JSON (MC-15): a host is green only
     /// when previewed, written and probed; rollback is owed only after a write.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     ConnectFlow(ConnectFlowArgs),
     /// Live-host smoke gate over env JSON (MC-55): a live run is permitted
     /// only when the named gate variable is set; a skipped receipt never
     /// reads as a pass.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LiveHostSmoke(LiveHostSmokeArgs),
     /// Org-brain cited answers over question/sources JSON (F41): only a
     /// matching source with a citation id may become a claim.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OrgBrainAnswers(OrgBrainAnswersArgs),
     /// Orphan reaper over procs/live_hosts JSON (MC-56): names the pids to
     /// tree-kill — alive processes whose owner host is not live.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OrphanReaper(OrphanReaperArgs),
     /// MCP permissions drill-down over tools JSON (MC-17): effective allow/
     /// ask/deny per tool, flagging a mutating tool reachable via a floor allow.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PermissionsDrill(PermissionsDrillArgs),
     /// Sync failure-recovery idempotency gate over one attempt JSON (MC-59):
     /// a duplicate call id is never re-executed, a connect timeout is retried,
     /// and an idle timeout is surfaced rather than recorded as applied.
-    #[command(name = "failure-recovery", hide = true)]
+    #[command(name = "failure-recovery", display_order = 1000)]
     FailureRecovery(FailureRecoveryArgs),
     /// Per-host e2e harness over fixtures JSON (MC-54): a host passes only
     /// when registered, tools and vault all answer; the receipt is honest
     /// about being hermetic and names every failing host and aspect.
-    #[command(name = "host-e2e-harness", hide = true)]
+    #[command(name = "host-e2e-harness", display_order = 1000)]
     HostE2EHarness(HostE2EHarnessArgs),
     /// Sync host upgrade matrix over cells JSON (MC-60): broken cells are
     /// named as host@version/feature; an empty matrix is reported empty,
     /// never clean.
-    #[command(name = "host-upgrade-matrix", hide = true)]
+    #[command(name = "host-upgrade-matrix", display_order = 1000)]
     HostUpgradeMatrix(HostUpgradeMatrixArgs),
     /// Agent labor-marketplace escrow settlement over one listing JSON (F32):
     /// a delivered, undisputed listing pays out; disputed or undelivered
     /// escrow is held, and a zero-funded listing is refused by name.
-    #[command(name = "labor-marketplace", hide = true)]
+    #[command(name = "labor-marketplace", display_order = 1000)]
     LaborMarketplace(LaborMarketplaceArgs),
     /// MCP profile intent precedence over layers JSON (MC-19): deny wins,
     /// then the most-specific present layer decides; silence fails closed.
-    #[command(name = "profile-intent", hide = true)]
+    #[command(name = "profile-intent", display_order = 1000)]
     ProfileIntent(ProfileIntentArgs),
     /// Host sandbox permission translation over one kind/tier JSON (MC-35):
     /// tier 0-3 map to deny/allow/ask/prompt-each-time; unknown fails closed.
-    #[command(name = "sandbox-perms", hide = true)]
+    #[command(name = "sandbox-perms", display_order = 1000)]
     SandboxPerms(SandboxPermsArgs),
     /// Skill discovery preview/loader parity over one manifest JSON (HA-53):
     /// only valid and trusted files load, preview and loader cannot drift.
-    #[command(name = "skill-discovery", hide = true)]
+    #[command(name = "skill-discovery", display_order = 1000)]
     SkillDiscovery(SkillDiscoveryArgs),
     /// Sync support-bundle receipt over steps/tail/env JSON (MC-58): the
     /// tail is capped, secret shapes redacted, env listed by name only.
-    #[command(name = "support-bundle", hide = true)]
+    #[command(name = "support-bundle", display_order = 1000)]
     SupportBundle(SupportBundleArgs),
     /// Data-trust charter gate over charters JSON (F55): a trust stays live only
     /// with two distinct signed organisations and a funded pool; a kill names
     /// each failed gate.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CharterGate(CharterGateArgs),
     /// Written toll-refusal policy over requests JSON (F57): a written refusal
     /// forces every request onto the local lane, with a decision per request.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TollRefusal(TollRefusalArgs),
     /// Evidence-pack pilot-closing gate over pilots JSON (F58): the gate is
     /// live only when two pilots closed using the pack; a kill names its gap.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PackClosings(PackClosingsArgs),
     /// Published-pilot gate over pilots JSON (F59): the gate is live only when
     /// three pilots published a receipt; a kill names its gap.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     PilotReceipts(PilotReceiptsArgs),
     /// Air-gapped team vault audit over one JSON argument: outbound attempts
     /// are named, an empty pilot fails closed (F70).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     AirgappedVault(AirgappedVaultArgs),
     /// Docs-as-MCP surface over one JSON argument: public pages served,
     /// private pages absent (F75).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DocsMcp(DocsMcpArgs),
     /// Template gallery over one JSON argument: instantiate placeholders or
     /// list forked templates (F77).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     TemplateGallery(TemplateGalleryArgs),
     /// Integration directory presence over one JSON argument: origin-tagged
     /// activations counted (F78).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     IntegrationDirectory(IntegrationDirectoryArgs),
     /// Routing consent loop over one proposals JSON argument (F42): accept,
     /// decline and pending decisions are recorded; no leaderboard is emitted.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     RoutingConsent(RoutingConsentArgs),
     /// Decision lineage timeline over one decisions JSON argument (F43):
     /// outcomes close decisions and a named reopen reopens them.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     LineageTimeline(LineageTimelineArgs),
     /// Decision lineage titled superset over one decisions JSON argument:
     /// titled decisions whose outcomes close them and a named reopen
     /// reopens them, counted in a receipt (F43 credited via lineage-timeline).
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     DecisionLineage(DecisionLineageArgs),
     /// Onboarding mission ladder over one missions JSON argument (F44): a
     /// day-1 PR receipt is minted only when every mission is done.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     OnboardingLadder(OnboardingLadderArgs),
     /// Offboarding time capsule over one items/canary JSON argument (F45):
     /// seal, canary leak count and a revival of a sealed item.
-    #[command(hide = true)]
+    #[command(display_order = 1000)]
     CapsuleSeal(CapsuleSealArgs),
     /// Honest tool annotations and hints trust over one JSON argument (MC-26):
     /// four hints carried through, named claims corrected, and a destructive
     /// tool excluded from the safe-tools and auto-approve admission paths.
-    #[command(name = "annotations-hints-trust", hide = true)]
+    #[command(name = "annotations-hints-trust", display_order = 1000)]
     AnnotationsHintsTrust(AnnotationsHintsTrustArgs),
     /// Notifications resumability over one JSON argument (MC-27): bounded
     /// cursor replay after `after_seq`, with `list_changed` state echoed.
-    #[command(name = "resumability", hide = true)]
+    #[command(name = "resumability", display_order = 1000)]
     Resumability(ResumabilityArgs),
     /// JSON-RPC pre-dispatch validation over one JSON argument (MC-29): a
     /// structured refusal instead of dispatching an id-less or unknown call.
-    #[command(name = "jsonrpc-validate", hide = true)]
+    #[command(name = "jsonrpc-validate", display_order = 1000)]
     JsonrpcValidate(JsonrpcValidateArgs),
     /// Bounded cursor-pagination follower over one JSON argument (MC-30):
     /// repeated and non-string cursors stop the walk and are named.
-    #[command(name = "pagination-follower", hide = true)]
+    #[command(name = "pagination-follower", display_order = 1000)]
     PaginationFollower(PaginationFollowerArgs),
     /// Memory forensics replay over one ops/expected JSON argument (Wave-6 F05):
     /// exact re-derivation of the clean fixture and closed redaction.
-    #[command(name = "memory-forensics", hide = true)]
+    #[command(name = "memory-forensics", display_order = 1000)]
     MemoryForensics(MemoryForensicsArgs),
     /// Epistemic calibration over one samples JSON argument (Wave-6 F07):
     /// Brier-scores asserted vs calibrated confidence on held-out outcomes.
-    #[command(name = "epistemic-calibration", hide = true)]
+    #[command(name = "epistemic-calibration", display_order = 1000)]
     EpistemicCalibration(EpistemicCalibrationArgs),
     /// Meeting-to-memory over one records JSON argument (Wave-6 F47):
     /// speaker-misattribution ceiling and reviewer-acceptance floor.
-    #[command(name = "meeting-to-memory", hide = true)]
+    #[command(name = "meeting-to-memory", display_order = 1000)]
     MeetingToMemory(MeetingToMemoryArgs),
     /// Customer context-bundle isolation over one JSON argument (Wave-6 F48):
     /// zero cross-customer leakage, checked conservatively against a roster.
-    #[command(name = "customer-isolation", hide = true)]
+    #[command(name = "customer-isolation", display_order = 1000)]
     CustomerIsolation(CustomerIsolationArgs),
     /// Partner-federated memory over one events/certs JSON argument (Wave-6 F49):
     /// bilateral sign/revoke with a disclosure certificate for every sign.
-    #[command(name = "partner-federation-core", hide = true)]
+    #[command(name = "partner-federation-core", display_order = 1000)]
     PartnerFederationCore(PartnerFederationCoreArgs),
     /// Governed defaults + approval tiers T0–T3 over one JSON argument (Wave-6 F109):
     /// one defaults table yields one verdict across every comparison surface.
-    #[command(name = "approval-tiers-core", hide = true)]
+    #[command(name = "approval-tiers-core", display_order = 1000)]
     ApprovalTiersCore(ApprovalTiersCoreArgs),
     /// OAuth per-grant custody over one JSON argument (Wave-6 F112):
     /// enrol, refresh, step_up and inspect; digests only, never secrets.
-    #[command(name = "oauth-grant-core", hide = true)]
+    #[command(name = "oauth-grant-core", display_order = 1000)]
     OauthGrantCore(OauthGrantCoreArgs),
     /// Hardened hooks contract over one JSON argument (Wave-6 F114):
     /// scrubbed env, positive timeout and hash trust; nothing is executed.
-    #[command(name = "hook-scrub-core", hide = true)]
+    #[command(name = "hook-scrub-core", display_order = 1000)]
     HookScrubCore(HookScrubCoreArgs),
     /// Model profile caps over one JSON argument (Wave-6 F116):
     /// exact model match, offers bounded by declared caps, honest price labels.
-    #[command(name = "profile-caps-core", hide = true)]
+    #[command(name = "profile-caps-core", display_order = 1000)]
     ProfileCapsCore(ProfileCapsCoreArgs),
     /// Team graph-sync round trip over one JSON argument (Wave-6 F153):
     /// canonical encode/decode must reproduce the supplied operations exactly.
-    #[command(name = "graph-sync-roundtrip", hide = true)]
+    #[command(name = "graph-sync-roundtrip", display_order = 1000)]
     GraphSyncRoundtrip(GraphSyncRoundtripArgs),
     /// Transcript visibility narrowing over one JSON argument (Wave-6 F154):
     /// a named viewer sees only transcripts that explicitly grant it, in an audit row.
-    #[command(name = "transcript-visibility", hide = true)]
+    #[command(name = "transcript-visibility", display_order = 1000)]
     TranscriptVisibility(TranscriptVisibilityArgs),
     /// Per-call figure grounding over one JSON argument (Wave-6 F155):
     /// only counter-sourced figures with a non-zero denominator are grounded.
-    #[command(name = "cost-grounding", hide = true)]
+    #[command(name = "cost-grounding", display_order = 1000)]
     CostGrounding(CostGroundingArgs),
     /// Claim-revision alignment over one JSON argument (Wave-6 F156):
     /// document claims must be backed by lane receipts at the same revision.
-    #[command(name = "claim-revision", hide = true)]
+    #[command(name = "claim-revision", display_order = 1000)]
     ClaimRevision(ClaimRevisionArgs),
     /// Credits ledger liability fold over one JSON argument (Wave-6 F118):
     /// replay is inert, a void restores only its named spend, liability is non-negative.
-    #[command(name = "metering-liability", hide = true)]
+    #[command(name = "metering-liability", display_order = 1000)]
     MeteringLiability(MeteringLiabilityArgs),
     /// Palette honesty over one JSON argument (Wave-6 F123): every offered
     /// command must have a runnable counterpart; an unrunable offer is named.
-    #[command(name = "palette-honesty", hide = true)]
+    #[command(name = "palette-honesty", display_order = 1000)]
     PaletteHonesty(PaletteHonestyArgs),
     /// Evidence-change expiry over one JSON argument (Wave-6 F132): the first
     /// differing observation expires a fact; no observations are undecided.
-    #[command(name = "evidence-change-expiry", hide = true)]
+    #[command(name = "evidence-change-expiry", display_order = 1000)]
     EvidenceChangeExpiry(EvidenceChangeExpiryArgs),
     /// Task context load manifest over one JSON argument (Wave-6 F138): each
     /// recorded load states loaded_from, as_of and its trim reasons.
-    #[command(name = "task-context-manifest", hide = true)]
+    #[command(name = "task-context-manifest", display_order = 1000)]
     TaskContextManifest(TaskContextManifestArgs),
     /// Selective-disclosure proof bundle over one claims JSON argument (Wave-6 F63):
     /// a denied claim is refused by name and never enters a bundle.
-    #[command(name = "disclosure-proof", hide = true)]
+    #[command(name = "disclosure-proof", display_order = 1000)]
     DisclosureProof(DisclosureProofArgs),
     /// Poisoned-memory quarantine gate over one local/hosted scores JSON argument
     /// (Wave-6 F65): propagation ships only on a strictly positive gain.
-    #[command(name = "poison-quarantine", hide = true)]
+    #[command(name = "poison-quarantine", display_order = 1000)]
     PoisonQuarantine(PoisonQuarantineArgs),
     /// Regulatory evidence pack over one items JSON argument (Wave-6 F68):
     /// one manifest with a total, per-kind counts and an integrity digest.
-    #[command(name = "evidence-pack", hide = true)]
+    #[command(name = "evidence-pack", display_order = 1000)]
     EvidencePack(EvidencePackArgs),
     /// Dead-man switch check or heartbeat over one switch JSON argument (Wave-6 F69):
     /// the timer alone never releases a key.
-    #[command(name = "deadman-switch", hide = true)]
+    #[command(name = "deadman-switch", display_order = 1000)]
     DeadmanSwitch(DeadmanSwitchArgs),
     /// Proof-carrying summaries over one claims JSON argument (Wave-6 F86):
     /// every line carries a span/ledger proof and tampered descendants are refused.
-    #[command(name = "summary-proof", hide = true)]
+    #[command(name = "summary-proof", display_order = 1000)]
     SummaryProof(SummaryProofArgs),
     /// Synthetic teammate personas over one cards JSON argument (Wave-6 F87):
     /// a card ships only when explicitly synthetic; anything else halts the run.
-    #[command(name = "teammate-persona", hide = true)]
+    #[command(name = "teammate-persona", display_order = 1000)]
     TeammatePersona(TeammatePersonaArgs),
     /// Autonomous red-team board over one probes JSON argument (Wave-6 F88):
     /// a single sandbox escape is a stop-ship refusal, never averaged in.
-    #[command(name = "sandbox-red-team", hide = true)]
+    #[command(name = "sandbox-red-team", display_order = 1000)]
     SandboxRedTeam(SandboxRedTeamArgs),
     /// Memory compiler over one slots/budget JSON argument (Wave-6 F89):
     /// retarget diff plus a verified diet fallback when a required slot misses.
-    #[command(name = "memory-compile", hide = true)]
+    #[command(name = "memory-compile", display_order = 1000)]
     MemoryCompile(MemoryCompileArgs),
     /// Propose-only watchdog proposals feed over one JSON argument (Wave-6 F90):
     /// signals and decisions fold into a precision/futility receipt; never acts.
-    #[command(name = "watchdog-proposals", hide = true)]
+    #[command(name = "watchdog-proposals", display_order = 1000)]
     WatchdogProposals(WatchdogProposalsArgs),
     /// Cross-editor twin parity over one JSON argument (Wave-6 F94): receipts
     /// must be byte-identical across at least two distinct editors.
-    #[command(name = "twin-receipt-parity", hide = true)]
+    #[command(name = "twin-receipt-parity", display_order = 1000)]
     TwinReceiptParity(TwinReceiptParityArgs),
     /// Exit-ramp dry run over one JSON argument (Wave-6 F96): a resolved index
     /// counts an import plan, with no runtime import performed.
-    #[command(name = "index-exit-receipt", hide = true)]
+    #[command(name = "index-exit-receipt", display_order = 1000)]
     IndexExitReceipt(IndexExitReceiptArgs),
     /// Local wiki citation gate over one JSON argument (Wave-6 F97): a page
     /// enters only when every citation resolves to a committed file.
-    #[command(name = "wiki-citation-gate", hide = true)]
+    #[command(name = "wiki-citation-gate", display_order = 1000)]
     WikiCitationGate(WikiCitationGateArgs),
     /// Local custody drift board over one grants JSON argument (Wave-6 F98):
     /// a grant is suspended when its pinned digest differs from the observed
     /// one; no secret value is ever reported.
-    #[command(name = "custody-grants", hide = true)]
+    #[command(name = "custody-grants", display_order = 1000)]
     CustodyGrants(CustodyGrantsArgs),
     /// Scope transitions and subscriptions over one JSON argument (Wave-6
     /// F104): promotions, demotions and unchanged facts are receipted and a
     /// subscription fires only on change.
-    #[command(name = "scope-subscriptions", hide = true)]
+    #[command(name = "scope-subscriptions", display_order = 1000)]
     ScopeSubscriptions(ScopeSubscriptionsArgs),
     /// Single query admission surface over one aliases JSON argument (Wave-6
     /// F105): aliases are admitted only at the declared precision; label drift
     /// and ambiguous names are refused.
-    #[command(name = "query-verb-unifier", hide = true)]
+    #[command(name = "query-verb-unifier", display_order = 1000)]
     QueryVerbUnifier(QueryVerbUnifierArgs),
     /// Precise-import tier separation over one occurrences JSON argument
     /// (Wave-6 F107): compiler and lexical tiers stay apart and a mismatched
     /// source is refused, never relabelled.
-    #[command(name = "scip-separation", hide = true)]
+    #[command(name = "scip-separation", display_order = 1000)]
     ScipSeparation(ScipSeparationArgs),
     /// Coverage envelopes over one shards JSON argument (Wave-6 F108):
     /// per-language and per-shard ratios travel with their denominators and an
     /// overstating shard is refused.
-    #[command(name = "coverage-envelope", hide = true)]
+    #[command(name = "coverage-envelope", display_order = 1000)]
     CoverageEnvelope(CoverageEnvelopeArgs),
     /// Shared skills/playbooks library over one JSON argument (Wave-6 F142):
     /// export a pinned, provenance-carrying manifest or import one that
     /// refuses a tampered body rather than partially importing.
-    #[command(name = "skills-library", hide = true)]
+    #[command(name = "skills-library", display_order = 1000)]
     SkillsLibrary(SkillsLibraryArgs),
     /// Team context API over one JSON argument (Wave-6 F144): an external
     /// scope is admitted only when listed; the eval suite names every
     /// mismatch with its denominator.
-    #[command(name = "team-context-api", hide = true)]
+    #[command(name = "team-context-api", display_order = 1000)]
     TeamContextApi(TeamContextApiArgs),
     /// Shared sessions over one JSON argument (Wave-6 F148): a provenance
     /// packet enters shared memory only when a distinct approver reviews it.
-    #[command(name = "shared-sessions", hide = true)]
+    #[command(name = "shared-sessions", display_order = 1000)]
     SharedSessions(SharedSessionsArgs),
     /// Community/supply governance over one JSON argument (Wave-6 F158):
     /// policies are counted against their total and audits past cadence
     /// are named overdue.
-    #[command(name = "community-governance", hide = true)]
+    #[command(name = "community-governance", display_order = 1000)]
     CommunityGovernance(CommunityGovernanceArgs),
     /// Neural-symbolic promotion gate over one claims JSON argument (Wave-6 F82):
     /// a claim is promoted only on a named verifier's PROVEN verdict, never on its score.
-    #[command(name = "neural-symbolic-promotion", hide = true)]
+    #[command(name = "neural-symbolic-promotion", display_order = 1000)]
     NeuralSymbolicPromotion(NeuralSymbolicPromotionArgs),
     /// Codebase digital-twin missed-event gate over one JSON argument (Wave-6 F83):
     /// a swept hash snapshot decides whether the twin may claim verified.
-    #[command(name = "twin-reconcile-gate", hide = true)]
+    #[command(name = "twin-reconcile-gate", display_order = 1000)]
     TwinReconcileGate(TwinReconcileGateArgs),
     /// Skill-evolution promote/rollback gate over one JSON argument (Wave-6 F84):
     /// a named human promotes; automation may only demote; rollbacks stay in history.
-    #[command(name = "skill-evolution-gate", hide = true)]
+    #[command(name = "skill-evolution-gate", display_order = 1000)]
     SkillEvolutionGate(SkillEvolutionGateArgs),
     /// SCIP precision tiers over one JSON argument (F107): only a
     /// compiler-grade import is labelled precise; lexical stays lexical.
-    #[command(name = "scip-tiers", hide = true)]
+    #[command(name = "scip-tiers", display_order = 1000)]
     ScipTiers(ScipTiersArgs),
     /// Skill-evolution precision core over one JSON argument (F84): per-skill
     /// precision carries its denominator and low-precision skills are named.
-    #[command(name = "skill-evolution", hide = true)]
+    #[command(name = "skill-evolution", display_order = 1000)]
     SkillEvolution(SkillEvolutionArgs),
     /// Synthetic personas over one JSON argument (F87): a labelled persona is
     /// rendered cleanly and a real person id is refused.
-    #[command(name = "synthetic-personas", hide = true)]
+    #[command(name = "synthetic-personas", display_order = 1000)]
     SyntheticPersonas(SyntheticPersonasArgs),
     /// Console correctness over one JSON argument (F154): transcript
     /// visibility and switch-org decisions are recorded in an audit read.
-    #[command(name = "console-correctness", hide = true)]
+    #[command(name = "console-correctness", display_order = 1000)]
     ConsoleCorrectness(ConsoleCorrectnessArgs),
     /// Neural-symbolic promotion core over one JSON argument (F82): only a
     /// verified edge is promoted; an unverified score alone is blocked.
-    #[command(name = "neural-symbolic", hide = true)]
+    #[command(name = "neural-symbolic", display_order = 1000)]
     NeuralSymbolic(NeuralSymbolicArgs),
     /// Offboarding capsule over one JSON argument (F45): a sealed capsule
     /// revives only for its named owner.
-    #[command(name = "offboarding-capsule", hide = true)]
+    #[command(name = "offboarding-capsule", display_order = 1000)]
     OffboardingCapsule(OffboardingCapsuleArgs),
     /// Quarantine service over one JSON argument (F65): local scores gate
     /// hosted scores before they propagate.
-    #[command(name = "quarantine-service", hide = true)]
+    #[command(name = "quarantine-service", display_order = 1000)]
     QuarantineService(QuarantineServiceArgs),
     /// Reference architecture drift over one JSON argument (F156): doc claims
     /// are checked against shipped lanes and every gap is named.
-    #[command(name = "reference-architecture", hide = true)]
+    #[command(name = "reference-architecture", display_order = 1000)]
     ReferenceArchitecture(ReferenceArchitectureArgs),
     /// Causal tier-and-backtest gate over one JSON argument (Wave-6 F85):
     /// tiers come from evidence flags, never a fused confidence value.
-    #[command(name = "causal-tier-gate", hide = true)]
+    #[command(name = "causal-tier-gate", display_order = 1000)]
     CausalTierGate(CausalTierGateArgs),
     /// Install-onboarding gate over one artifacts JSON argument (HA-05): an
     /// unsigned artifact refuses the whole set by name; an empty set stays empty.
-    #[command(name = "install-gate", hide = true)]
+    #[command(name = "install-gate", display_order = 1000)]
     InstallGate(InstallGateArgs),
     /// Help build-once dedupe over one rows JSON argument (HA-12): one row per
     /// id, repeats folded, conflicting text refused by name.
-    #[command(name = "help-dedupe", hide = true)]
+    #[command(name = "help-dedupe", display_order = 1000)]
     HelpDedupe(HelpDedupeArgs),
     /// Key-source precedence over one sources JSON argument (HA-29): the first
     /// present source with a value wins; presence without a value is refused.
-    #[command(name = "key-source", hide = true)]
+    #[command(name = "key-source", display_order = 1000)]
     KeySource(KeySourceArgs),
     /// Offline semantic-diff kernel over one snapshots JSON argument (Wave-6 F16):
     /// a bounded, I/O-free recomputation over two caller-supplied snapshots;
     /// not the full diff subsystem or a pilot gate.
-    #[command(name = "semantic-diff", hide = true)]
+    #[command(name = "semantic-diff", display_order = 1000)]
     SemanticDiff(SemanticDiffArgs),
     /// Shareable receipt-artefact kernel over one JSON argument (Wave-6 F71):
     /// bounded mint/verify of a labelled packet with a recomputable digest;
     /// not the full receipt subsystem or a pilot gate.
-    #[command(name = "receipt-artifacts", hide = true)]
+    #[command(name = "receipt-artifacts", display_order = 1000)]
     ReceiptArtifacts(ReceiptArtifactsArgs),
     /// Sync-v2 decision kernel over one replay JSON argument (Wave-6 F117):
     /// bounded, I/O-free replay of reservations and commits; not the full sync
     /// transport or a pilot gate.
-    #[command(name = "sync-v2", hide = true)]
+    #[command(name = "sync-v2", display_order = 1000)]
     SyncV2(SyncV2Args),
     /// Blast-radius v2 kernel over one edges JSON argument (Wave-6 F152):
     /// bounded reverse reachability over caller-supplied evidenced edges;
     /// not the full index-backed subsystem or a pilot gate.
-    #[command(name = "blast-radius-v2", hide = true)]
+    #[command(name = "blast-radius-v2", display_order = 1000)]
     BlastRadiusV2(BlastRadiusV2Args),
     /// Release-verification kernel over one attestations JSON argument (Wave-6
     /// F161): bounded, I/O-free fail-closed decisions; not the full release
     /// gate or a pilot gate.
-    #[command(name = "release-signature", hide = true)]
+    #[command(name = "release-signature", display_order = 1000)]
     ReleaseSignature(ReleaseSignatureArgs),
     /// Team memory dividends over one contributors JSON argument (F50): a
     /// dividend is earned only when a deposit later changed behaviour.
-    #[command(name = "memory-dividends", hide = true)]
+    #[command(name = "memory-dividends", display_order = 1000)]
     MemoryDividends(MemoryDividendsArgs),
     /// Outcome-based settlement gate over one JSON argument (F51): live only
     /// on a voluntary settlement at or below the caller's dispute-rate bar.
-    #[command(name = "outcome-settlements", hide = true)]
+    #[command(name = "outcome-settlements", display_order = 1000)]
     OutcomeSettlements(OutcomeSettlementsArgs),
     /// Memory API pilot verdict over one pilots JSON argument (F52): volume
     /// and duration must both hold for the same pilot.
-    #[command(name = "memory-api-pilots", hide = true)]
+    #[command(name = "memory-api-pilots", display_order = 1000)]
     MemoryApiPilots(MemoryApiPilotsArgs),
     /// White-label bundle gate over one JSON argument (F53): positive spread
     /// and a bounded support load, with no amount embedded in the code.
-    #[command(name = "white-label", hide = true)]
+    #[command(name = "white-label", display_order = 1000)]
     WhiteLabel(WhiteLabelArgs),
     /// Cliff concierge over one waves/now_ms JSON argument (F73): a wave is
     /// on time only when it completed before its own cliff deadline.
-    #[command(name = "cliff-concierge", hide = true)]
+    #[command(name = "cliff-concierge", display_order = 1000)]
     CliffConcierge(CliffConciergeArgs),
     /// Backup/DR drill over one backup/deleted JSON argument (F120): tombstones
     /// and later deletions are replayed, never resurrected by a restore.
-    #[command(name = "backup-drills", hide = true)]
+    #[command(name = "backup-drills", display_order = 1000)]
     BackupDrills(BackupDrillsArgs),
     /// Eval-ops bundle gate over one frozen/judge-grid JSON argument (F157):
     /// a rerun lands only on the exact bundle that was published.
-    #[command(name = "eval-ops", hide = true)]
+    #[command(name = "eval-ops", display_order = 1000)]
     EvalOps(EvalOpsArgs),
 }
 
