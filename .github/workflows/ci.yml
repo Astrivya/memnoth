@@ -297,6 +297,9 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # aws-lc-sys's asm builder needs NASM on Windows, which the runner
+      # lacks; the C builder (AWS_LC_SYS_NO_ASM=1) is algorithmically identical.
+      AWS_LC_SYS_NO_ASM: "1"
     steps:
       - uses: actions/checkout@v4
 
