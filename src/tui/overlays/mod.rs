@@ -52,6 +52,8 @@ pub enum OverlayKind {
     Questions,
     /// `/vault`: beliefs you can see, with their windows and origin.
     Vault,
+    /// Bare `/memory`: the vault's current beliefs, newest first, live.
+    Memory,
     Help,
     Feedback,
     /// `/issue` and `/bug`: the feedback card, pointed at the public tracker.
@@ -385,6 +387,7 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         // rather than rendering an empty card.
         OverlayKind::Questions => Box::new(QuestionOverlay::empty()),
         OverlayKind::Vault => Box::new(VaultOverlay::new()),
+        OverlayKind::Memory => Box::new(memory::MemoryOverlay::new()),
         OverlayKind::Goal => Box::new(crate::tui::agents::goal::GoalOverlay::new()),
         OverlayKind::Plan => Box::new(crate::tui::agents::plan::PlanOverlay::new()),
         OverlayKind::Evidence => Box::new(EvidenceOverlay::new()),
@@ -438,6 +441,7 @@ mod evidence;
 mod help;
 mod inbox;
 mod mcps;
+mod memory;
 mod mission;
 mod models;
 pub(crate) mod onboarding;
@@ -470,6 +474,7 @@ pub use dreaming::DreamingOverlay;
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
 pub use inbox::{InboxOverlay, ReviewOverlay, ReviewTab};
+pub use memory::MemoryOverlay;
 pub use mission::MissionOverlay;
 pub use models::ModelsOverlay;
 pub use onboarding::OnboardingOverlay;
@@ -515,6 +520,7 @@ mod reachability {
         OverlayKind::Inbox,
         OverlayKind::Mission,
         OverlayKind::Audit,
+        OverlayKind::Memory,
         OverlayKind::Goal,
         OverlayKind::Plan,
         OverlayKind::Evidence,

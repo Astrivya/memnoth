@@ -97,6 +97,12 @@ fn footer_hint(app: &App) -> String {
     {
         return "↑↓ row · pgup/pgdn jump · r re-verify · esc close".to_string();
     }
+    if app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Memory)
+    {
+        return "↑↓ row · pgup/pgdn jump · enter evidence · f forget · esc close".to_string();
+    }
     // The memory surface (Ctrl+4) is still a title until a chain is composed.
     // Naming the command is honest; drawing a fake chain would not be.
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
