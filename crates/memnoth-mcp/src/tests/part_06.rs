@@ -92,8 +92,7 @@ fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
             "source must be the mcp default when the caller sent none: {added}"
         );
         assert!(
-            added.get("unattributed").is_none()
-                || added["unattributed"] == json!(false),
+            added.get("unattributed").is_none() || added["unattributed"] == json!(false),
             "a fact with filled provenance must not be unattributed: {added}"
         );
     }
@@ -147,16 +146,14 @@ fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
     assert!(
         warnings
             .iter()
-            .any(|warning| warning
-                .as_str()
-                .is_some_and(|text| text.contains("memory describes 'Hostel Management System Plan'")
-                    && text.contains("no matching code or files"))),
+            .any(|warning| warning.as_str().is_some_and(|text| text
+                .contains("memory describes 'Hostel Management System Plan'")
+                && text.contains("no matching code or files"))),
         "the mismatch warning must name the disagreement: {found}"
     );
 
     let status = call(12, "memnoth_status", json!({}));
-    let expected_workspace =
-        crate::kg_tools::display_path(&ws.canonicalize().unwrap());
+    let expected_workspace = crate::kg_tools::display_path(&ws.canonicalize().unwrap());
     assert_eq!(
         status["workspace"].as_str(),
         Some(expected_workspace.as_str()),
@@ -182,7 +179,8 @@ fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
         }),
     );
     assert_eq!(
-        explored["resolved"], json!(false),
+        explored["resolved"],
+        json!(false),
         "the concept is not code — unresolved must stay false: {explored}"
     );
     let fallbacks = explored["fallbacks"]
@@ -190,8 +188,7 @@ fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
         .unwrap_or_else(|| panic!("unresolved kg_explore must carry fallbacks: {explored}"));
     assert!(
         fallbacks.iter().any(|candidate| {
-            candidate["source"] == json!("memory")
-                && candidate["name"].as_str() == Some(entity)
+            candidate["source"] == json!("memory") && candidate["name"].as_str() == Some(entity)
         }),
         "a memory fallback candidate for the entity must ride along: {explored}"
     );
