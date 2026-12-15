@@ -448,7 +448,61 @@ fn callees_from_cli_graph(
 /// place every answer passes makes that a boolean, and lets all eleven primary
 /// tools declare the same envelope in their `outputSchema`.
 pub(crate) fn call(name: &str, args: &Value) -> Result<Value> {
-    dispatch(name, args).map(with_support)
+    dispatch(name, args).map(|value| with_support(with_workspace_echo(name, args, value)))
+}
+
+/// Strip Windows verbatim prefixes from every `path`/`workspace`/`file`
+/// string field in a graph answer, recursively: a canonicalized root must
+/// never surface as `\\?\C:\...` or `\\?\UNC\...` in tool output.
+fn normalize_path_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if matches!(key.as_str(), "path" | "workspace" | "file")
+                    && let Some(text) = child.as_str()
+                {
+                    *child = json!(normalize_path_str(text));
+                }
+                normalize_path_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_path_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_path_str(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Echo the normalized workspace on the three answers agents orient by
+/// (`kg_explore` / `kg_search` / `kg_status`). `kg_status` already carried
+/// one — raw, with verbatim prefixes intact; the other two carried none, so
+/// a miss never said which tree it missed in.
+fn with_workspace_echo(name: &str, args: &Value, mut value: Value) -> Value {
+    if !matches!(name, "kg_explore" | "kg_search" | "kg_status") {
+        return value;
+    }
+    if let Ok(workspace) = workspace_arg(args)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "workspace".to_string(),
+            json!(display_path(Path::new(&workspace))),
+        );
+    }
+    normalize_path_fields(&mut value);
+    value
 }
 
 /// The evidence behind every answer in this module.
@@ -850,7 +904,25 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
                 return graph.explore(&query);
             }
-            let store = legacy_store(root)?;
+            // Unindexed workspace: the typed unresolved answer, not an error
+            // envelope — the dispatcher wrapper attaches fallback candidates
+            // and a next step to exactly this shape.
+            let store = match legacy_store(root) {
+                Ok(store) => store,
+                Err(_) => {
+                    return Ok(unindexed(
+                        "kg_explore",
+                        json!({
+                            "symbol": query,
+                            "resolved": false,
+                            "definitions": [],
+                            "references": [],
+                            "callers": [],
+                            "precision": "lexical",
+                        }),
+                    ));
+                }
+            };
             let resp = explore(&store, root, &query)?;
             let mut value = serde_json::to_value(&resp)?;
             // One spelling of `symbol` across both graphs: the name that was

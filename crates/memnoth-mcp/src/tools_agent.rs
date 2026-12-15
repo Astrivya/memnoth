@@ -458,7 +458,7 @@ fn resolve(path: &str) -> Result<std::path::PathBuf> {
     }
 }
 
-pub(crate) fn fs_list(args: &Value) -> Result<Value> {
+pub(crate) fn fs_list(args: &Value, served_workspace: &str) -> Result<Value> {
     let path = arg_str(args, "path")?;
     let depth = arg_usize(args, "depth", 0).min(4);
     let root = resolve(&path)?;
@@ -489,7 +489,11 @@ pub(crate) fn fs_list(args: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({ "entries": entries, "count": entries.len() }))
+    let mut out = json!({ "entries": entries, "count": entries.len() });
+    if !served_workspace.is_empty() {
+        out["workspace"] = json!(served_workspace);
+    }
+    Ok(out)
 }
 
 pub(crate) fn fs_read(args: &Value) -> Result<Value> {

@@ -3288,7 +3288,12 @@ fn mcp_registry() -> Registry {
             let query_tokens = content_tokens(&query);
             let results = attach_evidence(surface.engine(), &query_tokens, results, text_chars, now)?;
             let (results, packing) = pack_search_results(results);
-            Ok(json!({"results": results, "ranking": ranking, "packing": packing}))
+            let mut out = json!({"results": results, "ranking": ranking, "packing": packing});
+            let workspace = served_workspace_display(surface.workspace());
+            if !workspace.is_empty() {
+                out["workspace"] = json!(workspace);
+            }
+            Ok(out)
         },
     });
 
@@ -3562,7 +3567,9 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_FS_LIST,
-        call: |args, _surface| tools_agent::fs_list(args),
+        call: |args, surface| {
+            tools_agent::fs_list(args, &served_workspace_display(surface.workspace()))
+        },
     });
 
     registry.add(McpTool {
@@ -3767,7 +3774,13 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_KG_EXPLORE,
-        call: |args, _surface| crate::kg_tools::call("kg_explore", args),
+        call: |args, surface| {
+            let mut value = crate::kg_tools::call("kg_explore", args)?;
+            if value["resolved"] == json!(false) {
+                add_kg_explore_fallbacks(surface.engine(), args, &mut value);
+            }
+            Ok(value)
+        },
     });
 
     registry.add(McpTool {
@@ -8166,6 +8179,62 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
     }))
 }
 
+/// Attach cross-source fallbacks to an unresolved `kg_explore` answer: the
+/// `kg_search` FTS top 5 and the `mem_search` core top 3, each labelled
+/// `source: "code" | "memory"`, plus a `next_step`. `resolved: false` stays
+/// — the fallbacks are candidates to run next, not a resolution.
+fn add_kg_explore_fallbacks(engine: &MemoryEngine, args: &Value, value: &mut Value) {
+    let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+    let now = memnoth_engine::now_ms();
+    let mut fallbacks: Vec<Value> = Vec::new();
+
+    let search_args = json!({
+        "workspace": args.get("workspace").cloned().unwrap_or(Value::Null),
+        "query": query,
+        "limit": 5,
+    });
+    if let Ok(found) = crate::kg_tools::call("kg_search", &search_args)
+        && let Some(hits) = found["hits"].as_array()
+    {
+        for hit in hits.iter().take(5) {
+            let mut candidate = hit.clone();
+            if let Some(object) = candidate.as_object_mut() {
+                object.insert("source".to_string(), json!("code"));
+            }
+            fallbacks.push(candidate);
+        }
+    }
+
+    let memory = engine.hybrid_search(query, 3, now).unwrap_or_default();
+    let mut memory_top: Option<String> = None;
+    for (entity, score) in &memory {
+        if memory_top.is_none() {
+            memory_top = Some(entity.name.clone());
+        }
+        fallbacks.push(json!({
+            "source": "memory",
+            "id": entity.id,
+            "name": entity.name,
+            "kind": entity.kind.as_str(),
+            "score": score,
+        }));
+    }
+
+    let next_step = match &memory_top {
+        Some(name) => format!(
+            "no declaration resolved for {query:?}; memory candidate {name:?} — \
+             vault_history {{\"name\": {name:?}}} (or mem_search {{\"query\": {query:?}}}); \
+             code candidates are labelled source:\"code\" above — kg_explore one by name"
+        ),
+        None => format!(
+            "no declaration resolved for {query:?}; try kg_search {{\"query\": {query:?}}} \
+             or mem_search {{\"query\": {query:?}}}"
+        ),
+    };
+    value["fallbacks"] = json!(fallbacks);
+    value["next_step"] = json!(next_step);
+}
+
 fn db_parent_display(_args: &Value) -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
@@ -9252,6 +9321,7 @@ fn kg_search_schema() -> Value {
             "instead": {"type": "string"},
             "reason": {"type": "string"},
             "tool": {"type": "string"},
+            "workspace": {"type": "string"},
         }),
         &["supported", "query", "hits", "precision"],
     )
@@ -9300,6 +9370,9 @@ fn kg_explore_schema() -> Value {
             "precision": {"type": "string"},
             "stale_files": {"type": "integer"},
             "staleness_notice": {"type": "string"},
+            "workspace": {"type": "string"},
+            "fallbacks": {"type": "array"},
+            "next_step": {"type": "string"},
         }),
         &["supported"],
     )
