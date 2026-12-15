@@ -87,13 +87,13 @@ fn bench_static(c: &mut Criterion) {
 // verifier. We pre-fetch the JWKS once (via warm) so subsequent
 // verifies are pure cache hits.
 fn bench_rs256(c: &mut Criterion) {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use tokio::runtime::Runtime;
     let rt = Runtime::new().expect("runtime");
 
-    let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).expect("rsa keygen");
-    let n_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.n().to_bytes_be());
-    let e_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.e().to_bytes_be());
+    let key = PrivateKey::new(&mut rand::rng(), 2048).expect("rsa keygen");
+    let n_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.n_bytes());
+    let e_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.e_bytes());
     let kid = "bench-kid-1";
 
     // Hand-craft a JWKS doc JSON. We use a custom, ephemeral JWKS
