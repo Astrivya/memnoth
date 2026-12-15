@@ -39,6 +39,33 @@ fn bare_help_renders_the_usage_and_a_verb() {
         text.contains("vault"),
         "summary must name a real verb:\n{text}"
     );
+    assert!(
+        text.contains("Features ("),
+        "summary must also list the feature tranche:\n{text}"
+    );
+}
+
+#[test]
+fn dash_help_lists_the_features_section() {
+    let out = run(&["--help"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("Commands:"),
+        "must lead with Commands:\n{text}"
+    );
+    assert!(
+        text.contains("Features (301):"),
+        "must list the tranche under Features:\n{text}"
+    );
+    assert!(
+        text.contains("org-hierarchy"),
+        "a tranche verb must be discoverable without knowing help --all:\n{text}"
+    );
 }
 
 #[test]
@@ -82,17 +109,38 @@ fn all_lists_every_verb_including_hidden_ones() {
 }
 
 #[test]
-fn exactly_twelve_verbs_are_public() {
+fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features() {
+    // Rendering the top-level help builds the whole clap tree; on the default
+    // test-thread stack that overflows (the same reason registry_parity runs
+    // on a large-stack thread).
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner)
+        .expect("failed to spawn large-stack test thread")
+        .join()
+        .expect("test thread panicked");
+}
+
+fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() {
     let command = memnoth::cli::Cli::command();
-    let mut visible: Vec<String> = command
-        .get_subcommands()
-        .filter(|verb| !verb.is_hide_set())
-        .map(|verb| verb.get_name().to_string())
-        .collect();
-    visible.sort();
-    // D7 / W2-02: the public surface is exactly twelve verbs. `budget` and
-    // `trust` are real commands (they keep working and appear in `help --all`),
-    // but they are advanced, not part of the twelve.
+    let mut core: Vec<String> = Vec::new();
+    let mut features: Vec<String> = Vec::new();
+    for verb in command.get_subcommands() {
+        if verb.is_hide_set() {
+            continue;
+        }
+        if verb.get_display_order() >= memnoth::cli::FEATURES_DISPLAY_ORDER {
+            features.push(verb.get_name().to_string());
+        } else {
+            core.push(verb.get_name().to_string());
+        }
+    }
+    core.sort();
+    features.sort();
+    // D7 / W2-02: the core surface is exactly twelve verbs, unchanged. They
+    // head the help under `Commands:`; `budget` and `trust` are real commands
+    // (they keep working and appear in `help --all`), but they are advanced,
+    // not part of the twelve, and they stay hidden.
     let expected = [
         "ask",
         "auth",
@@ -108,9 +156,77 @@ fn exactly_twelve_verbs_are_public() {
         "version",
     ];
     assert_eq!(
-        visible, expected,
-        "the public surface is twelve verbs; everything else is hidden"
+        core, expected,
+        "the core surface is twelve verbs; they head the help"
     );
+    // The wiring-wave tranche (F/HA/MC kernels from `org-hierarchy` onward)
+    // is visible under `Features:` so a user can discover it by browsing
+    // instead of knowing a name in advance. 301 verbs carry the features
+    // display order today; the P0 receipt kernels below are not among them.
+    assert_eq!(
+        features.len(),
+        301,
+        "tranche feature count changed; update this pin deliberately"
+    );
+    assert!(
+        features.contains(&"org-hierarchy".to_string()),
+        "the first tranche verb must be listed as a feature"
+    );
+
+    // P0 receipt kernels are evidence checkers over caller-supplied JSON,
+    // not browsable features: they stay hidden from --help (and still parse,
+    // and still appear in `help --all`).
+    for kernel in [
+        "claim-gate",
+        "identity-denial",
+        "billing-authority",
+        "mcp-audience",
+        "device-approval-receipt",
+        "credential-confinement-receipt",
+        "scim-org-scope-receipt",
+        "session-pk-receipt",
+        "team-routing-check",
+        "paid-window-receipt",
+        "audit-dual-write-receipt",
+        "money-leak-receipt",
+        "shelf-diff",
+        "staged-restore",
+        "corruption-fixture",
+        "erasure-receipt",
+    ] {
+        let verb = command
+            .find_subcommand(kernel)
+            .unwrap_or_else(|| panic!("{kernel} must still parse"));
+        assert!(
+            verb.is_hide_set(),
+            "{kernel} is a P0 receipt kernel and must stay hidden"
+        );
+        assert!(
+            !features.contains(&kernel.to_string()),
+            "{kernel} must not be listed as a feature"
+        );
+    }
+
+    // The rendered top-level help carries both sections, core first, and
+    // names every feature verb.
+    let rendered = memnoth::cli::root_command().render_help().to_string();
+    let commands_at = rendered
+        .find("Commands:")
+        .expect("help must have a Commands section");
+    let features_at = rendered
+        .find("Features (301):")
+        .expect("help must have a Features section");
+    assert!(
+        commands_at < features_at,
+        "Commands must precede Features:\n{rendered}"
+    );
+    for name in &features {
+        assert!(
+            rendered.contains(name),
+            "rendered help must name feature verb {name}"
+        );
+    }
+
     let skills = command.find_subcommand("skills").expect("skills is public");
     assert!(
         skills.get_all_aliases().any(|alias| alias == "skill"),
