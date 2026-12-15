@@ -1452,6 +1452,20 @@ fn notice_text(current: &str, latest: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Parsing the full clap tree can exceed libtest's default thread stack
+    /// (the same pattern as `startup_tests::with_large_stack` in lib.rs).
+    /// Run clap-parsing tests on a 32 MiB stack so they pass under plain
+    /// `cargo test` with no `RUST_MIN_STACK` env var set.
+    fn with_large_stack<F: FnOnce() + Send + 'static>(body: F) {
+        std::thread::Builder::new()
+            .name("update-cmd-large-stack".to_string())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .expect("spawn large-stack update_cmd test")
+            .join()
+            .expect("update_cmd test panicked");
+    }
+
     #[test]
     fn a_deferred_uninstall_retries_every_locked_image_then_removes_the_dir() {
         let cli = Path::new(r"C:\apps\memnoth\memnoth.exe");
@@ -1486,26 +1500,28 @@ mod tests {
 
     #[test]
     fn the_shell_notice_stays_off_pipes_and_version_verbs() {
-        use clap::Parser;
+        with_large_stack(|| {
+            use clap::Parser;
 
-        let doctor = crate::cli::Cli::try_parse_from(["memnoth", "doctor"])
-            .unwrap()
-            .verb
-            .unwrap();
-        let version = crate::cli::Cli::try_parse_from(["memnoth", "version"])
-            .unwrap()
-            .verb
-            .unwrap();
-        let update = crate::cli::Cli::try_parse_from(["memnoth", "update"])
-            .unwrap()
-            .verb
-            .unwrap();
+            let doctor = crate::cli::Cli::try_parse_from(["memnoth", "doctor"])
+                .unwrap()
+                .verb
+                .unwrap();
+            let version = crate::cli::Cli::try_parse_from(["memnoth", "version"])
+                .unwrap()
+                .verb
+                .unwrap();
+            let update = crate::cli::Cli::try_parse_from(["memnoth", "update"])
+                .unwrap()
+                .verb
+                .unwrap();
 
-        assert!(wants_shell_notice(&doctor, true, false));
-        assert!(!wants_shell_notice(&doctor, false, false));
-        assert!(!wants_shell_notice(&doctor, true, true));
-        assert!(!wants_shell_notice(&version, true, false));
-        assert!(!wants_shell_notice(&update, true, false));
+            assert!(wants_shell_notice(&doctor, true, false));
+            assert!(!wants_shell_notice(&doctor, false, false));
+            assert!(!wants_shell_notice(&doctor, true, true));
+            assert!(!wants_shell_notice(&version, true, false));
+            assert!(!wants_shell_notice(&update, true, false));
+        });
     }
 
     const FIXTURE_V0_2_0: &str = r#"{
@@ -2023,25 +2039,28 @@ mod tests {
 
     #[test]
     fn list_and_history_parse_and_refuse_each_other() {
-        use clap::Parser;
+        with_large_stack(|| {
+            use clap::Parser;
 
-        let parsed = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv).map(|cli| cli.verb);
-        match parsed(&["memnoth", "update", "--list"]).unwrap() {
-            Some(crate::cli::Verb::Update(args)) => assert!(args.list && !args.history),
-            other => panic!("--list must parse as the update verb: {other:?}"),
-        }
-        match parsed(&["memnoth", "update", "--history"]).unwrap() {
-            Some(crate::cli::Verb::Update(args)) => assert!(args.history && !args.list),
-            other => panic!("--history must parse as the update verb: {other:?}"),
-        }
-        assert!(
-            crate::cli::Cli::try_parse_from(["memnoth", "update", "--list", "--check"]).is_err(),
-            "--list installs nothing and cannot also be a check-that-applies"
-        );
-        assert!(
-            crate::cli::Cli::try_parse_from(["memnoth", "update", "--history", "--rollback"])
-                .is_err(),
-            "--history is read-only and cannot also roll back"
-        );
+            let parsed = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv).map(|cli| cli.verb);
+            match parsed(&["memnoth", "update", "--list"]).unwrap() {
+                Some(crate::cli::Verb::Update(args)) => assert!(args.list && !args.history),
+                other => panic!("--list must parse as the update verb: {other:?}"),
+            }
+            match parsed(&["memnoth", "update", "--history"]).unwrap() {
+                Some(crate::cli::Verb::Update(args)) => assert!(args.history && !args.list),
+                other => panic!("--history must parse as the update verb: {other:?}"),
+            }
+            assert!(
+                crate::cli::Cli::try_parse_from(["memnoth", "update", "--list", "--check"])
+                    .is_err(),
+                "--list installs nothing and cannot also be a check-that-applies"
+            );
+            assert!(
+                crate::cli::Cli::try_parse_from(["memnoth", "update", "--history", "--rollback"])
+                    .is_err(),
+                "--history is read-only and cannot also roll back"
+            );
+        });
     }
 }
