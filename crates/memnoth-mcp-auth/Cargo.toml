@@ -9,7 +9,7 @@ description = "Authentication verifier for memnoth-mcp HTTP transport (static be
 
 [dependencies]
 # JWT verification (HS256 + RS256)
-jsonwebtoken = "9"
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 # Async-native JWKS cache (LRU + TTL + singleflight via per-entry OnceCell)
 moka = { version = "0.12", features = ["future"] }
 # In-memory user-token table (lock-free shard-per-bucket)
@@ -47,8 +47,8 @@ prometheus = ["dep:prometheus"]
 unsafe_code = "forbid"
 
 [dev-dependencies]
-# Real-JWT generation in tests (HS256: ring; RS256: rsa)
-jsonwebtoken = "9"
+# Real-JWT generation in tests (HS256 and RS256 via jsonwebtoken)
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 rsa = "0.10"
 rand = "0.10"
 # Tiny test HTTP server for the fake JWKS endpoint (used by RS256 + singleflight tests)
