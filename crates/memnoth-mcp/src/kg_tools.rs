@@ -1920,7 +1920,7 @@ mod tests {
             (
                 "full catalogue",
                 all.clone(),
-                "43 tools [coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_create,coord_task_list,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,web_fetch,web_search]: 27 read-only, 6 destructive".to_string(),
+                "45 tools [coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_create,coord_task_list,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,memnoth_status,search_all,web_fetch,web_search]: 29 read-only, 6 destructive".to_string(),
             ),
         ];
         for (label, definitions, expected) in cases {
