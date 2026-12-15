@@ -1515,9 +1515,28 @@ mod tests {
         let mut menu = opened("/help");
         // A stale index must not pick a different row or refuse the pick: every
         // other view of the highlight is clamped, and Enter must agree with it.
+        // Which row fuzzy matching puts last is the projection's business, not
+        // this test's: the promise is that Enter picks that clamped row.
         menu.selected = usize::MAX;
+        let item = (**menu
+            .matches()
+            .last()
+            .expect("the clamped row is still there"))
+        .clone();
         let (line, submit) = menu.accept().expect("the clamped row is still there");
-        assert_eq!(line, "/help");
-        assert!(submit);
+        let root = command_root(&item.command);
+        assert!(
+            line == insertable(&item.command)
+                || line == format!("{} ", insertable(&item.command))
+                || line == format!("/{root} "),
+            "accept returned {line:?} for the clamped row {:?}",
+            item.command
+        );
+        assert_eq!(
+            submit,
+            line == insertable(&item.command) && !needs_arguments(&item),
+            "Enter disagrees with the clamped highlight for {:?}",
+            item.command
+        );
     }
 }

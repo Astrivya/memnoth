@@ -6021,7 +6021,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "harness-compat-matrix --required-only",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("harness-compat-matrix".into());
             spec
         },
         {
@@ -6051,7 +6051,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sync-conflicts --offline offline.json --incoming incoming.json",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sync-conflicts".into());
             spec
         },
         {
@@ -6109,7 +6109,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "team-context-search exponential backoff --row repo-api=retry policy uses exponential backoff",
                 &["glossary"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("team-context-search <query>".into());
             spec
         },
         {
@@ -6138,7 +6138,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "glossary sync",
                 &["team-context-search"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("glossary".into());
             spec
         },
         cloud_spec(
@@ -6232,7 +6232,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "import supermemory probe --from-file export.json",
                 &["import.external.dry_run", "import.external.apply"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("import supermemory probe".into());
             spec
         },
         {
@@ -6261,7 +6261,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "import supermemory dry-run --from-file export.json",
                 &["import.external.probe", "import.external.apply"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("import supermemory dry-run".into());
             spec
         },
         {
@@ -6294,7 +6294,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "vault.proposals",
                 ],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("import supermemory apply".into());
             spec
         },
         {
@@ -6314,7 +6314,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "world-models --observed '[[1,10],[2,20]]' --baseline 10",
                 &["branch-tournaments"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("world-models <JSON> <baseline>".into());
             spec
         },
         {
@@ -6331,7 +6331,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "branch-tournaments --branches '[[\"a\",10,5]]'",
                 &["world-models"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("branch-tournaments <JSON>".into());
             spec
         },
         {
@@ -6348,7 +6348,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "dreaming '{\"action\":\"recall\",\"drafts\":[]}'",
                 &["antibiotics"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("dreaming <JSON>".into());
             spec
         },
         {
@@ -6365,7 +6365,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "antibiotics '{\"action\":\"detect\",\"corpus\":[]}'",
                 &["dreaming"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("antibiotics <JSON>".into());
             spec
         },
         {
@@ -6382,7 +6382,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 r#"breaking-oracle '{"before":"vault search","after":"vault search\nkg status"}'"#,
                 &["capability-auctions"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("breaking-oracle <JSON>".into());
             spec
         },
         {
@@ -6399,7 +6399,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 r#"capability-auctions '{"bids":[["alpha",10],["beta",50]]}'"#,
                 &["breaking-oracle"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("capability-auctions <JSON>".into());
             spec
         },
         {
@@ -6416,7 +6416,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 r#"tool-genome '{"name":"notes","schema":"{...}"}'"#,
                 &["tool-negotiation"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-genome <JSON>".into());
             spec
         },
         {
@@ -6433,7 +6433,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 r#"tool-negotiation '{"tier":2,"needed":1}'"#,
                 &["tool-genome"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-negotiation <JSON>".into());
             spec
         },
         {
@@ -6451,7 +6451,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "incident-commander '{\"write\":\"revert a1b2c3d4\",\"hash\":\"...\",\"human_approved\":true}'",
                 &["review-jury"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("incident-commander <JSON>".into());
             spec
         },
         {
@@ -6470,7 +6470,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "review-jury '{\"jurors\":[[\"a\",true,\"ok\"],[\"b\",false,\"risky\"]]}'",
                 &["incident-commander"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("review-jury <JSON>".into());
             spec
         },
         {
@@ -6488,7 +6488,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "exit-ramp export.json",
                 &["receipt"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("exit-ramp <path>".into());
             spec
         },
         {
@@ -6505,7 +6505,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "consent-receipts '{\"action\":\"list\",\"consents\":[]}'",
                 &["receipt"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("consent-receipts <JSON>".into());
             spec
         },
         {
@@ -6528,7 +6528,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "calibration --labels '[{...}]'",
                 &["expert-routing"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("calibration <JSON>".into());
             spec
         },
         {
@@ -6570,7 +6570,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "expert-routing --question 'How should we retry?' --subject retry-backoff --candidates a.okafor --declined m.rivera",
                 &["calibration"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("expert-routing <question> <subject>".into());
             spec
         },
         {
@@ -6591,7 +6591,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "registry-listings --listings '{\"listings\":[{\"name\":\"skills/review\",\"version\":\"1.0.0\",\"verified\":true}]}'",
                 &["forget-proof"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("registry-listings".into());
             spec
         },
         {
@@ -6622,7 +6622,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "forget-proof --forgotten alice --surface vault:closed-row --surface kg:edge",
                 &["registry-listings"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("forget-proof <forgotten>".into());
             spec
         },
         {
@@ -6640,7 +6640,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "deletion-certificate '{\"op\":\"issue\",\"subject\":\"subject-42\",\"surfaces\":[\"vault\"],\"secret\":\"...\"}'",
                 &["verified-expiry"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("deletion-certificate <JSON>".into());
             spec
         },
         {
@@ -6657,7 +6657,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "verified-expiry '{\"fact\":{\"id\":\"fact-7\",\"evidence_hash\":\"sha256:aaa111\",\"expires_at\":1800000000000},\"current_evidence_hash\":\"sha256:bbb222\"}'",
                 &["deletion-certificate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("verified-expiry <JSON>".into());
             spec
         },
         {
@@ -6674,7 +6674,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "zero-charge '{\"outcome\":\"refused\"}'",
                 &["no-token-tax"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("zero-charge <JSON>".into());
             spec
         },
         {
@@ -6691,7 +6691,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "no-token-tax '{\"offered\":8,\"served\":3,\"blocked\":2,\"skipped\":3}'",
                 &["zero-charge"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("no-token-tax <JSON>".into());
             spec
         },
         {
@@ -6712,7 +6712,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "org-hierarchy --scopes '[\"org:share=allow\",\"team:share=deny\"]' --key share",
                 &["server-budget"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("org-hierarchy <JSON> <key>".into());
             spec
         },
         {
@@ -6733,7 +6733,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "server-budget --server filesystem --cost 40 --budget '{\"ceiling\":100,\"spent\":0}'",
                 &["org-hierarchy"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("server-budget <server> <cost> <JSON>".into());
             spec
         },
         {
@@ -6751,7 +6751,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "freshness '{\"owner\":\"session-42\",\"ttl_ms\":1000,\"observed_at\":10000,\"now_ms\":11000}'",
                 &["onboarding-proved"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("freshness <JSON>".into());
             spec
         },
         {
@@ -6773,7 +6773,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "review-inbox --action approve --id inferred/stack --inbox '[{\"id\":\"inferred/stack\",\"disposition\":\"pending\"}]'",
                 &["guest-sharing"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("review-inbox <action> <id> <JSON>".into());
             spec
         },
         {
@@ -6791,7 +6791,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "onboarding-proved '[{\"name\":\"auth\",\"verified\":true}]'",
                 &["freshness", "onboarding"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("onboarding-proved <JSON>".into());
             spec
         },
         {
@@ -6811,7 +6811,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "env --names-only",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("env".into());
             spec
         },
         {
@@ -6832,7 +6832,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "retrieval-experiments --arm all",
                 &["env.explain"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("retrieval-experiments".into());
             spec
         },
         {
@@ -6849,7 +6849,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tool-repair '{\"broken\":\"readFile(path)\",\"candidate\":\"readFile(filePath)\"}'",
                 &["deprecation-radar"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-repair <JSON>".into());
             spec
         },
         {
@@ -6866,7 +6866,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "deprecation-radar '{\"tools\":[[\"legacy-tool\",30]]}'",
                 &["tool-repair"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("deprecation-radar <JSON>".into());
             spec
         },
         {
@@ -6883,7 +6883,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "auto-wiki --sources '[{\"id\":\"vault:team.md\",\"text\":\"Standup is daily [@vault:team.md]\"}]'",
                 &["cross-host-namespace"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("auto-wiki <JSON>".into());
             spec
         },
         {
@@ -6919,7 +6919,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cross-host-namespace --bindings '[{\"repo\":\"/work/acme\",\"vault\":\"acme-vault\",\"hash\":\"h1\"}]' --cwd /work/acme/src",
                 &["auto-wiki"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cross-host-namespace".into());
             spec
         },
         {
@@ -6937,7 +6937,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "host-recipe '{\"host\":\"json-servers\",\"argv\":[\"mn\",\"mcp\",\"serve\"],\"env\":{\"MEMNOTH_MCP_TOKEN\":\"...\"}}'",
                 &["cross-host-namespace", "local-mcp-scan"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("host-recipe <JSON>".into());
             spec
         },
         {
@@ -6955,7 +6955,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "host-templates '{\"action\":\"matrix\"}'",
                 &["host-recipe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("host-templates <JSON>".into());
             spec
         },
         {
@@ -6973,7 +6973,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "host-discovery '{\"candidates\":[{\"path\":\"/opt/host\",\"exists\":true,\"version_ok\":true,\"env_named\":false}]}'",
                 &["host-recipe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("host-discovery <JSON>".into());
             spec
         },
         {
@@ -6991,7 +6991,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "headless-registration '{\"desired\":[{\"host\":\"ci-host\",\"argv\":[\"mn\",\"mcp\",\"serve\"]}]}'",
                 &["host-recipe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("headless-registration <JSON>".into());
             spec
         },
         {
@@ -7009,7 +7009,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "windows-quoting '{\"action\":\"quote\",\"args\":[\"path with space\"]}'",
                 &["host-recipe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("windows-quoting <JSON>".into());
             spec
         },
         {
@@ -7027,7 +7027,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "local-mcp-scan '{\"names\":[\"mem_search\"],\"schema_bytes\":512}'",
                 &["host-recipe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("local-mcp-scan <JSON>".into());
             spec
         },
         {
@@ -7056,7 +7056,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "benchmark-arena --bundle arena.json",
                 &["local-mcp-scan"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("benchmark-arena".into());
             spec
         },
         {
@@ -7080,7 +7080,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "team-mcp-registry --server github --approved '[\"github\",\"linear\"]' --principal-approved",
                 &["usage-analytics"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("team-mcp-registry <server> <JSON>".into());
             spec
         },
         {
@@ -7098,7 +7098,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "usage-analytics '{\"offered\":12,\"shown\":5,\"skipped\":7}'",
                 &["team-mcp-registry"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("usage-analytics <JSON>".into());
             spec
         },
         {
@@ -7120,7 +7120,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "drift-alarms '{\"rules\":[\"schema-split\"],\"actions\":[{\"op\":\"ack\",\"rule\":\"schema-split\"}]}'",
                 &["drift"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("drift-alarms <JSON>".into());
             spec
         },
         {
@@ -7142,7 +7142,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "env-contract '{\"existing\":{\"PATH\":\"/bin\"},\"updates\":{\"TRACE\":\"debug\"}}'",
                 &["env"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("env-contract <JSON>".into());
             spec
         },
         {
@@ -7163,7 +7163,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "workspace-resolver '{\"pin\":\"/repo\",\"cwd\":\"/elsewhere\"}'",
                 &["workspace"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("workspace-resolver <JSON>".into());
             spec
         },
         {
@@ -7184,7 +7184,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tool-filtering '{\"admitted\":[\"a\",\"b\"],\"profile\":[\"a\"],\"deny\":[],\"requested\":[\"b\"]}'",
                 &["tools"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-filtering <JSON>".into());
             spec
         },
         {
@@ -7206,7 +7206,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "version-skew '{\"registrations\":[[\"claude\",\"1.0\",\"abc\"]],\"current\":[[\"claude\",\"1.0\",\"abc\"]]}'",
                 &["version"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("version-skew <JSON>".into());
             spec
         },
         {
@@ -7228,7 +7228,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "mcp-firewall '{\"tool\":\"get_issue\",\"class\":\"read\",\"policy\":[[\"tool:get_issue\",true]]}'",
                 &["mcp.doctor"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("mcp-firewall <JSON>".into());
             spec
         },
         {
@@ -7250,7 +7250,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "provenance-chain '[{\"id\":\"ingest\",\"from\":\"\",\"to\":\"extract\",\"hash\":\"h1:...\"}]'",
                 &["self-healing-graph"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("provenance-chain <JSON>".into());
             spec
         },
         {
@@ -7272,7 +7272,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "self-healing-graph '[[\"a\",\"b\",\"tree-sitter\"],[\"a\",\"c\",\"placeholder\"]]'",
                 &["provenance-chain"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("self-healing-graph <JSON>".into());
             spec
         },
         {
@@ -7296,7 +7296,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "allowlist-export '{\"tools\":[{\"name\":\"read-file\",\"destructive\":false,\"hint\":\"readOnlyHint=true\"},{\"name\":\"wipe-cache\",\"destructive\":true,\"hint\":\"readOnlyHint=true\"}]}'",
                 &["custody-badges"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("allowlist-export <JSON>".into());
             spec
         },
         {
@@ -7319,7 +7319,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "custody-badges '{\"entries\":[{\"name\":\"service-api-key\",\"env_key\":\"SERVICE_API_KEY\",\"keyed\":true}]}'",
                 &["capability-receipt"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("custody-badges <JSON>".into());
             spec
         },
         {
@@ -7344,7 +7344,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "capability-receipt '{\"token_scopes\":[\"hosted:call\"],\"per_call_micros\":41,\"unit\":\"micros_per_call\",\"charged_micros\":41}'",
                 &["allowlist-export"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("capability-receipt <JSON>".into());
             spec
         },
         {
@@ -7370,7 +7370,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "revision-guard '{\"checksum\":\"cbf29ce484222325\",\"expected_checksum\":\"cbf29ce484222325\",\"new_content\":\"v2\"}'",
                 &["session-lease"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("revision-guard <JSON>".into());
             spec
         },
         {
@@ -7394,7 +7394,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "session-lease '{\"req\":{\"session\":\"s1\",\"generation\":2,\"idem_key\":\"k1\"}}'",
                 &["revision-guard"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("session-lease <JSON>".into());
             spec
         },
         {
@@ -7417,7 +7417,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "migration-provenance '{\"records\":[{\"id\":\"r1\",\"origin\":\"vault\",\"at_ms\":1}]}'",
                 &["session-lease"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("migration-provenance <JSON>".into());
             spec
         },
         {
@@ -7517,7 +7517,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "observability --total 1000 --failures 5",
                 &["contradictions"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("observability".into());
             spec
         },
         {
@@ -7551,7 +7551,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "contradictions '{\"claims\":[{\"id\":\"c1\",\"text\":\"the service is up\"},{\"id\":\"c2\",\"text\":\"the service is not up\"}]}'",
                 &["integrations"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("contradictions".into());
             spec
         },
         {
@@ -7588,7 +7588,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "integrations '{\"connector\":{\"name\":\"source-a\",\"supported\":true},\"items\":[\"alpha\",\"beta\"]}'",
                 &["observability"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("integrations".into());
             spec
         },
         {
@@ -7608,7 +7608,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "dual-harness '[{\"kind\":\"terminal\",\"listed\":true,\"env\":{\"API_KEY\":\"{env:MN_API_KEY}\"}},{\"kind\":\"editor\",\"listed\":true,\"env\":{}}]'",
                 &["self-healing-graph"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("dual-harness <JSON>".into());
             spec
         },
         {
@@ -7647,7 +7647,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "enabled-emission '{\"kind\":\"local\",\"enabled\":false,\"timeout_ms\":1500,\"direct\":true}'",
                 &["dual-harness"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("enabled-emission".into());
             spec
         },
         {
@@ -7667,7 +7667,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "v2-fields '{\"timeout_ms\":1500,\"protocol\":\"stdio\",\"cwd\":\"/work\",\"env_refs\":[\"API_KEY={env:MN_API_KEY}\"]}'",
                 &["enabled-emission"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("v2-fields <JSON>".into());
             spec
         },
         {
@@ -7710,7 +7710,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "timeout-policy '{\"startup_timeout_ms\":30000,\"call_timeout_ms\":300000,\"read_only\":true,\"mutating\":[\"write-file\"]}'",
                 &["v2-fields"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("timeout-policy".into());
             spec
         },
         {
@@ -7739,7 +7739,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tool-roaming --hosts '[{\"host\":\"terminal\",\"offered\":4,\"served\":2,\"blocked\":1,\"skipped\":1}]'",
                 &["cross-host-namespace"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-roaming".into());
             spec
         },
         {
@@ -7775,7 +7775,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "consolidation-scheduler --items '[[\"team/alpha\",9],[\"personal/a\",2]]' --policy priority",
                 &["dead-resurrection"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("consolidation-scheduler".into());
             spec
         },
         {
@@ -7792,7 +7792,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "dead-resurrection '{\"op\":\"stage\",\"symbols\":[\"alice:dead_fn\"]}'",
                 &["consolidation-scheduler"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("dead-resurrection <JSON>".into());
             spec
         },
         {
@@ -7824,7 +7824,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "apprenticeship '{\"corrections\":[[\"formatting\",\"use four spaces\"],[\"formatting\",\"use four spaces\"]]}'",
                 &["change-simulation"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("apprenticeship".into());
             spec
         },
         {
@@ -7863,7 +7863,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "change-simulation '{\"before\":[\"fn alpha(i32) {}\"],\"after\":[\"fn alpha(i64) {}\",\"fn beta() {}\"]}'",
                 &["apprenticeship"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("change-simulation".into());
             spec
         },
         {
@@ -7883,7 +7883,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "ownership-inference --paths '{\"paths\":[\"src/payments/refund.rs|owner=alice\",\"src/payments/mod.rs\"]}'",
                 &["parcel-shipping"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("ownership-inference <JSON>".into());
             spec
         },
         {
@@ -7906,7 +7906,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "parcel-shipping '{\"paths\":[[\"shard-a\",\"hello world\"]]}'",
                 &["ownership-inference"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("parcel-shipping <JSON>".into());
             spec
         },
         {
@@ -7929,7 +7929,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sampling-gate '{\"kind\":\"sampling/createMessage\",\"granted\":true,\"elicits\":true}'",
                 &["routing-headers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sampling-gate <JSON>".into());
             spec
         },
         {
@@ -7953,7 +7953,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "routing-headers '{\"headers\":{\"Mcp-Method\":\"tools/call\",\"Mcp-Name\":\"mem_search\"},\"expected_method\":\"tools/call\"}'",
                 &["origin-validation"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("routing-headers <JSON>".into());
             spec
         },
         {
@@ -7977,7 +7977,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "origin-validation '{\"origin\":\"http://127.0.0.1:8788\",\"allowed\":[\"http://127.0.0.1:8788\"]}'",
                 &["parcel-shipping"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("origin-validation <JSON>".into());
             spec
         },
         {
@@ -8000,7 +8000,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "http-fallback '{\"kind\":\"example-server\",\"transport\":\"stdio\",\"scope\":\"local\"}'",
                 &["stdio-only"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("http-fallback <JSON>".into());
             spec
         },
         {
@@ -8023,7 +8023,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "stdio-only '{\"transport\":\"stdio\",\"trust_flag\":false}'",
                 &["http-fallback"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("stdio-only <JSON>".into());
             spec
         },
         {
@@ -8047,7 +8047,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "project-template '{\"scope\":\"project\",\"server\":\"memnoth\",\"argv\":[\"memnoth\",\"mcp\",\"serve\"]}'",
                 &["parcel-shipping"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("project-template <JSON>".into());
             spec
         },
         {
@@ -8070,7 +8070,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "metrics-programme '{\"cac_micros\":1000,\"ltv_micros\":3000,\"customers\":2}'",
                 &["pilot-programme"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("metrics-programme <JSON>".into());
             spec
         },
         {
@@ -8095,7 +8095,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pilot-programme '{\"pilots\":[{\"id\":\"alpha\",\"qualified\":true,\"succeeded\":true}]}'",
                 &["metrics-programme", "services-delivery"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pilot-programme <JSON>".into());
             spec
         },
         {
@@ -8119,7 +8119,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "services-delivery '{\"engagements\":[{\"client\":\"acme\",\"hours\":10,\"converted\":true}]}'",
                 &["pilot-programme"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("services-delivery <JSON>".into());
             spec
         },
         {
@@ -8143,7 +8143,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "permission-retrieval '{\"docs\":[{\"id\":\"doc-a\",\"owner\":\"alice\",\"embedding\":[0.1,0.2]}],\"allowed_owners\":[\"alice\"]}'",
                 &["docker-import-plan"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("permission-retrieval <JSON>".into());
             spec
         },
         {
@@ -8167,7 +8167,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "zk-lane-matrix '{\"lanes\":[{\"name\":\"vault\",\"plaintext\":false,\"claimed_private\":true}]}'",
                 &["permission-retrieval"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("zk-lane-matrix <JSON>".into());
             spec
         },
         {
@@ -8190,7 +8190,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "catalogue-probe '{\"signed\":true,\"reachable\":true,\"entries\":3}'",
                 &["pin-hash"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("catalogue-probe <JSON>".into());
             spec
         },
         {
@@ -8214,7 +8214,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "catalogue-entry '{\"name\":\"docs@1.2.3\",\"transport\":\"npm\",\"pinned\":true}'",
                 &["catalogue-probe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("catalogue-entry <JSON>".into());
             spec
         },
         {
@@ -8237,7 +8237,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cliff-identity-probe '{\"deadline_ms\":100,\"probes\":[{\"repo\":\"r\",\"vault\":\"v\",\"at_ms\":10},{\"repo\":\"r\",\"vault\":\"v\",\"at_ms\":20}]}'",
                 &["catalogue-entry"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cliff-identity-probe <JSON>".into());
             spec
         },
         {
@@ -8261,7 +8261,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "audience-kid '{\"aud\":\"mcp://local\",\"kid\":\"k1\",\"revoked_seq\":7,\"expected_aud\":\"mcp://local\",\"known_kids\":[\"k1\"]}'",
                 &["cliff-identity-probe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("audience-kid <JSON>".into());
             spec
         },
         {
@@ -8285,7 +8285,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pin-hash '{\"name\":\"notes\",\"schema\":\"{...}\"}'",
                 &["schema-tax"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pin-hash <JSON>".into());
             spec
         },
         {
@@ -8309,7 +8309,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "schema-tax '{\"tools\":[{\"host\":\"local\",\"schema_bytes\":120,\"loaded\":true}]}'",
                 &["catalogue-probe"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("schema-tax <JSON>".into());
             spec
         },
         {
@@ -8332,7 +8332,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "mcps-frame '{\"rows\":[{\"host\":\"local\",\"checked\":true}]}'",
                 &["schema-tax"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("mcps-frame <JSON>".into());
             spec
         },
         {
@@ -8357,7 +8357,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "protocol-negotiation '{\"clientVersions\":[\"2026-07-28\"]}'",
                 &["mcp"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("protocol-negotiation <JSON>".into());
             spec
         },
         {
@@ -8380,7 +8380,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "prompt-gating '{\"profile\":\"full\",\"surfaces\":[{\"kind\":\"prompt\",\"profile\":\"full\",\"body\":\"hi\"}]}'",
                 &["mcp"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("prompt-gating <JSON>".into());
             spec
         },
         {
@@ -8404,7 +8404,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "schema-lint '{\"profiles\":[{\"name\":\"full\",\"tools\":[]}]}'",
                 &["schema-tax"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("schema-lint <JSON>".into());
             spec
         },
         {
@@ -8426,7 +8426,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "governed-defaults '{\"advertised\":[\"alpha\",\"beta\"],\"callable\":[\"alpha\",\"beta\"]}'",
                 &["health-tiers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("governed-defaults <JSON>".into());
             spec
         },
         {
@@ -8446,7 +8446,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "health-tiers '{\"registered\":true,\"server_up\":true,\"launched\":true,\"call_ok\":true,\"tools\":3,\"at_ms\":1000,\"now_ms\":1500}'",
                 &["tool-browser"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("health-tiers <JSON>".into());
             spec
         },
         {
@@ -8466,7 +8466,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tool-browser '{\"tools\":[{\"name\":\"search\",\"title\":\"Search\",\"has_output_schema\":true,\"hints\":[\"a\",\"b\",\"c\",\"d\"],\"advertised\":true,\"spawned\":false}]}'",
                 &["governed-defaults"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-browser <JSON>".into());
             spec
         },
         {
@@ -8486,7 +8486,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "mission-board '{\"items\":[{\"id\":\"w1\",\"state\":\"running\",\"needs_human\":true},{\"id\":\"w2\",\"state\":\"queued\",\"needs_human\":false}]}'",
                 &["pinned-packs"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("mission-board <JSON>".into());
             spec
         },
         {
@@ -8506,7 +8506,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pinned-packs '{\"pin\":\"pack-1\",\"items\":[\"alpha\"],\"trimmed\":[\"stale\"]}'",
                 &["performance-leagues"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pinned-packs <JSON>".into());
             spec
         },
         {
@@ -8526,7 +8526,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "performance-leagues '{\"entrants\":3,\"report_hash\":\"abc\"}'",
                 &["mission-board"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("performance-leagues <JSON>".into());
             spec
         },
         {
@@ -8553,7 +8553,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "gtm-programmes '{\"programmes\":[{\"id\":\"launch\",\"artefact\":\"proof-a\",\"cadence_days\":7,\"last_run_ms\":1000}],\"now_ms\":2000}'",
                 &["oss-boundary"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("gtm-programmes <JSON>".into());
             spec
         },
         {
@@ -8580,7 +8580,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "oss-boundary '{\"lines\":[\"clean line\",\"bad token here\"],\"forbidden\":[\"bad token\"]}'",
                 &["procurement-kit"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("oss-boundary <JSON>".into());
             spec
         },
         {
@@ -8603,7 +8603,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "procurement-kit '{\"answers\":[{\"question\":\"encryption?\",\"evidence\":\"audit-2026\",\"dated\":true}]}'",
                 &["gtm-programmes"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("procurement-kit <JSON>".into());
             spec
         },
         {
@@ -8623,7 +8623,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "nested-instructions '{\"docs\":[{\"path\":\"AGENTS.md\",\"body\":\"mode=base\"},{\"path\":\"src/AGENTS.md\",\"body\":\"mode=near\"}]}'",
                 &["trust-ops"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("nested-instructions <JSON>".into());
             spec
         },
         {
@@ -8643,7 +8643,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "trust-ops '{\"controls\":[{\"id\":\"soc2-readiness\",\"evidence\":\"evidence/soc2-report\",\"reviewed_at_ms\":1000}]}'",
                 &["review-bots"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("trust-ops <JSON>".into());
             spec
         },
         {
@@ -8663,7 +8663,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "review-bots '{\"findings\":[{\"file\":\"src/pay.rs\",\"claim\":\"retry is unbounded\",\"trim_receipt\":\"trim-1\"}]}'",
                 &["nested-instructions"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("review-bots <JSON>".into());
             spec
         },
         {
@@ -8681,7 +8681,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "shared-dreaming '{\"proposals\":[{\"id\":\"p1\",\"content\":\"daily standup notes\",\"origin\":\"host-a\"},{\"id\":\"p2\",\"content\":\"daily standup notes\",\"origin\":\"host-b\"}]}'",
                 &["vault-inheritance"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("shared-dreaming <JSON>".into());
             spec
         },
         {
@@ -8699,7 +8699,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "vault-inheritance '{\"transfer\":{\"from\":\"owner\",\"to\":\"heir\",\"at_ms\":1000,\"vetoed\":false},\"now_ms\":2592001000}'",
                 &["graph-time-machine"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("vault-inheritance <JSON>".into());
             spec
         },
         {
@@ -8719,7 +8719,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "graph-time-machine '{\"at_ms\":1500,\"snapshots\":[{\"at_ms\":1000,\"state\":{\"node:a\":\"present\"}},{\"at_ms\":2000,\"state\":{\"node:a\":\"renamed\"}}]}'",
                 &["tool-browser"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("graph-time-machine <JSON>".into());
             spec
         },
         {
@@ -8742,7 +8742,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "team-completeness '{\"surfaces\":[{\"surface\":\"cli\",\"shown\":3,\"trimmed\":1}]}'",
                 &["cost-autopilot"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("team-completeness <JSON>".into());
             spec
         },
         {
@@ -8765,7 +8765,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cost-autopilot '{\"tasks\":[{\"task\":\"pilot\",\"baseline_micros\":1000,\"autopilot_micros\":400}]}'",
                 &["team-completeness", "push-approvals"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cost-autopilot <JSON>".into());
             spec
         },
         {
@@ -8788,7 +8788,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "push-approvals '{\"packet\":{\"text\":\"hello\",\"expires_at_ms\":2000},\"approved_hash\":\"<sha256>\",\"now_ms\":1000}'",
                 &["cost-autopilot"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("push-approvals <JSON>".into());
             spec
         },
         {
@@ -8821,7 +8821,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "auto-review '{\"changes\":[{\"path\":\"docs/guide.md\",\"lines\":12,\"touches_auth\":false}]}'",
                 &["leaf-parity"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("auto-review".into());
             spec
         },
         {
@@ -8860,7 +8860,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "leaf-parity '{\"leaves\":[\"kg status\"],\"rows\":[\"kg status\"]}'",
                 &["auto-review", "completion-parity"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("leaf-parity".into());
             spec
         },
         {
@@ -8899,7 +8899,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "completion-parity '{\"generated\":[\"bash\"],\"expected\":[\"bash\"]}'",
                 &["leaf-parity"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("completion-parity".into());
             spec
         },
         {
@@ -8942,7 +8942,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "omp-config '{\"server\":\"memnoth\",\"argv\":[\"memnoth-mcp\",\"serve\"],\"env_refs\":[\"MEMNOTH_TOKEN={env:MEMNOTH_TOKEN}\"]}'",
                 &["cline-writer"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("omp-config".into());
             spec
         },
         {
@@ -8985,7 +8985,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cline-writer '{\"existing\":\"{}\",\"server\":\"memnoth\",\"argv\":[\"memnoth\",\"mcp\",\"serve\"]}'",
                 &["omp-config", "goose-writer"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cline-writer".into());
             spec
         },
         {
@@ -9049,7 +9049,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "goose-writer '{\"entry\":{\"name\":\"memnoth\",\"transport\":\"stdio\",\"argv\":[\"memnoth\",\"mcp\",\"serve\"],\"env_refs\":[\"MN_API_KEY\"]}}'",
                 &["cline-writer", "continue-block"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("goose-writer".into());
             spec
         },
         {
@@ -9106,7 +9106,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "continue-block '{\"server\":{\"name\":\"memnoth\",\"command\":\"memnoth-mcp serve\",\"cwd\":\"/work/project\",\"env_refs\":[\"MEMNOTH_API_KEY\"]}}'",
                 &["goose-writer"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("continue-block".into());
             spec
         },
         {
@@ -9129,7 +9129,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "embed-generator '{\"transport\":\"stdio\",\"version\":\"0.2.0\",\"pinned\":true}'",
                 &["governance-addon"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("embed-generator <JSON>".into());
             spec
         },
         {
@@ -9152,7 +9152,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "governance-addon '{\"teams\":[[\"alpha\",true],[\"beta\",false]]}'",
                 &["embed-generator"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("governance-addon <JSON>".into());
             spec
         },
         {
@@ -9175,7 +9175,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sponsored-packs '{\"cohorts\":[{\"pack\":\"alpha-pack\",\"prepaid\":true,\"settled\":true}]}'",
                 &["governance-addon"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sponsored-packs <JSON>".into());
             spec
         },
         {
@@ -9222,7 +9222,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "help-discovery '{\"rows\":[{\"verb\":\"doctor\",\"group\":\"inspect\",\"hidden\":false,\"keywords\":[\"check\"]}],\"q\":\"check\"}'",
                 &["input-editing"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("help-discovery <JSON>".into());
             spec
         },
         {
@@ -9245,7 +9245,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "input-editing '{\"text\":\"hello world\",\"op\":\"word_left\"}'",
                 &["team-routing-check"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("input-editing <JSON>".into());
             spec
         },
         {
@@ -9268,7 +9268,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "presence-verify '{\"listings\":[{\"name\":\"ai.astrivya/memnoth\",\"detail_live\":true}]}'",
                 &["plan-mode"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("presence-verify <JSON>".into());
             spec
         },
         {
@@ -9291,7 +9291,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "plan-mode '{\"op\":\"transition\",\"mode\":\"plan\",\"approved\":true}'",
                 &["replay-pieces"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("plan-mode <JSON>".into());
             spec
         },
         {
@@ -9314,7 +9314,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "replay-pieces '{\"lines\":[\"p-001|user|hello\",\"p-002|assistant|settled\"]}'",
                 &["docker-import-plan"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("replay-pieces <JSON>".into());
             spec
         },
         {
@@ -9339,7 +9339,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "docker-import-plan '{\"image\":\"tools-image\",\"digest\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"tools\":[\"read_file\",\"write_file\"]}'",
                 &["embed-generator"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("docker-import-plan <JSON>".into());
             spec
         },
         {
@@ -9364,7 +9364,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "streaming-retry '{\"attempt\":\"pre_delta_error\",\"retries_used\":1}'",
                 &["remembered-grants"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("streaming-retry <JSON>".into());
             spec
         },
         {
@@ -9390,7 +9390,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "remembered-grants '{\"pattern\":\"run_command\",\"tier\":2,\"now_ms\":1500,\"grants\":[{\"pattern\":\"run_command\",\"tier\":2,\"expires_at_ms\":2000,\"revoked\":false}]}'",
                 &["proposals-wall"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("remembered-grants <JSON>".into());
             spec
         },
         {
@@ -9414,7 +9414,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "proposals-wall '{\"path\":\"proposed\",\"facts\":[{\"text\":\"fact-a\",\"expiry\":100},{\"text\":\"fact-a\",\"expiry\":50}]}'",
                 &["frame-scheduling"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("proposals-wall <JSON>".into());
             spec
         },
         {
@@ -9438,7 +9438,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "frame-scheduling '{\"marks\":[\"body\",\"header\",\"body\"]}'",
                 &["plain-mode"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("frame-scheduling <JSON>".into());
             spec
         },
         {
@@ -9462,7 +9462,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "plain-mode '{\"lines\":[\"ready\"],\"plain\":true}'",
                 &["embed-generator"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("plain-mode <JSON>".into());
             spec
         },
         {
@@ -9487,7 +9487,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tool-discovery '{\"tools\":[{\"name\":\"search_files\",\"schema_bytes\":1200},{\"name\":\"run_command\",\"schema_bytes\":800}],\"query\":\"search\"}'",
                 &["plain-mode"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-discovery <JSON>".into());
             spec
         },
         {
@@ -9507,7 +9507,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "price-notice '{\"change\":{\"announced_at_ms\":1700000000000,\"effective_at_ms\":1707776000000,\"grandfathers_existing\":true}}'",
                 &["tax-breakup"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("price-notice <JSON>".into());
             spec
         },
         {
@@ -9527,7 +9527,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tax-breakup '{\"lines\":[{\"base_micros\":1000,\"tax_micros\":180}],\"displayed_total_micros\":1180}'",
                 &["update-policy"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tax-breakup <JSON>".into());
             spec
         },
         {
@@ -9547,7 +9547,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "update-policy '{\"auto_apply\":false,\"pinned\":\"0.2.0\",\"channel\":\"stable\",\"available\":[\"0.2.0\",\"0.3.0\"]}'",
                 &["price-notice"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("update-policy <JSON>".into());
             spec
         },
         {
@@ -9590,7 +9590,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "token-budget '{\"estimator_id\":\"chars-div-4-v1\",\"text\":\"abcd\",\"ceiling\":100}'",
                 &["calls-left"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("token-budget".into());
             spec
         },
         {
@@ -9636,7 +9636,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "calls-left '{\"balance_micros\":1000,\"per_call_micros\":250,\"displayed\":4}'",
                 &["token-budget", "egress-redactor"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("calls-left".into());
             spec
         },
         {
@@ -9657,7 +9657,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "telemetry-privacy '{\"action\":\"check\",\"kill_switch\":false,\"consented\":true}'",
                 &["text-geometry"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("telemetry-privacy <JSON>".into());
             spec
         },
         {
@@ -9677,7 +9677,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "text-geometry '{\"text\":\"hello world\",\"max_width\":8}'",
                 &["theme-resolver"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("text-geometry <JSON>".into());
             spec
         },
         {
@@ -9697,7 +9697,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "theme-resolver '{\"env_theme\":\"nord\",\"config_theme\":\"cream\",\"no_color\":false}'",
                 &["egress-redactor"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("theme-resolver <JSON>".into());
             spec
         },
         {
@@ -9742,7 +9742,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "import-roundtrip --before '[\"rule-a\",\"rule-b\"]' --after '[\"rule-b\",\"rule-a\"]' --kind rules",
                 &["theme-resolver"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("import-roundtrip".into());
             spec
         },
         {
@@ -9795,7 +9795,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "transcript-find --lines '[\"opening line\",\"an alpha hit\"]' --needle alpha --seen 1",
                 &["import-roundtrip"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("transcript-find".into());
             spec
         },
         {
@@ -9841,7 +9841,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "key-stack --layers '[\"session\",\"palette\",\"modal\"]' --key esc",
                 &["transcript-find"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("key-stack".into());
             spec
         },
         {
@@ -9870,7 +9870,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "egress-redactor '{\"text\":\"Authorization: Bearer synthetic-placeholder-value-0001\"}'",
                 &["calls-left"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("egress-redactor".into());
             spec
         },
         {
@@ -9889,7 +9889,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "legal-brand-ops '{\"assets\":[{\"name\":\"guideline\",\"review_due_ms\":1000,\"reviewed_at_ms\":0}],\"now_ms\":2000}'",
                 &["egress-redactor"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("legal-brand-ops <JSON>".into());
             spec
         },
         {
@@ -9908,7 +9908,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "ops-rota '{\"runbooks\":[{\"id\":\"checkout-outage\",\"exercised_at_ms\":1000,\"steps\":12}],\"now_ms\":2000}'",
                 &["legal-brand-ops"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("ops-rota <JSON>".into());
             spec
         },
         {
@@ -9927,7 +9927,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "docs-drift '{\"claims\":[{\"path\":\"guide.md\",\"claim\":\"fn alpha()\",\"code_ref\":\"alpha\"}],\"code\":[[\"alpha\",\"fn alpha()\"]]}'",
                 &["ops-rota"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("docs-drift <JSON>".into());
             spec
         },
         {
@@ -9947,7 +9947,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "staged-restore '{\"store\":{\"vault.db\":\"old-bytes\"},\"live\":\"vault.db\",\"staged\":\"new-bytes\",\"checksum\":\"b9b032d087ce84f7\"}'",
                 &["shelf-diff"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("staged-restore <JSON>".into());
             spec
         },
         {
@@ -9967,7 +9967,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "shelf-diff '{\"shelf\":{\"alpha\":\"a-1\"},\"wire\":[[\"alpha\",\"a-1\"]]}'",
                 &["corruption-fixture"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("shelf-diff <JSON>".into());
             spec
         },
         {
@@ -9987,7 +9987,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "corruption-fixture '{\"edges\":[{\"from\":\"parser\",\"to\":\"ast\",\"kind\":\"contains\"}]}'",
                 &["staged-restore"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("corruption-fixture <JSON>".into());
             spec
         },
         {
@@ -10037,7 +10037,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "acp-handshake '{\"agent\":\"external-agent\",\"protocol\":\"acp/1\",\"policy_ok\":true}'",
                 &["corruption-fixture"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("acp-handshake".into());
             spec
         },
         {
@@ -10087,7 +10087,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "lsp-tools '{\"method\":\"diagnostics\",\"rows\":[\"error: one\",\"ok\"]}'",
                 &["acp-handshake"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("lsp-tools".into());
             spec
         },
         {
@@ -10126,7 +10126,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "error-envelope '{\"text\":\"error: unrecognized subcommand valut\"}'",
                 &["lsp-tools"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("error-envelope".into());
             spec
         },
         {
@@ -10147,7 +10147,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "repomap-packing '{\"syms\":[{\"name\":\"alpha\",\"mentions\":9,\"bytes\":4}],\"budget\":100,\"map_enabled\":true}'",
                 &["session-lifecycle"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("repomap-packing <JSON>".into());
             spec
         },
         {
@@ -10168,7 +10168,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "session-lifecycle '{\"op\":\"load_lenient\",\"lines\":[\"{\\\"turn\\\":1}\"]}'",
                 &["steering"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("session-lifecycle <JSON>".into());
             spec
         },
         {
@@ -10189,7 +10189,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "steering '{\"pending\":[\"use the second file\"],\"boundary\":false}'",
                 &["repomap-packing"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("steering <JSON>".into());
             spec
         },
         {
@@ -10210,7 +10210,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "comparison-pages '[{\"topic\":\"retries\",\"winner\":\"capped\",\"loser\":\"unbounded\",\"evidence\":\"2026-09-01\",\"dated\":true}]'",
                 &["temporal-rectangle"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("comparison-pages".into());
             spec
         },
         {
@@ -10231,7 +10231,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "temporal-rectangle '{\"op\":\"contains\",\"rect\":{\"valid_from\":10,\"valid_to\":20,\"known_from\":0,\"known_to\":5},\"valid\":15,\"known\":3}'",
                 &["shadow-git"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("temporal-rectangle".into());
             spec
         },
         {
@@ -10252,7 +10252,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "shadow-git '{\"op\":\"snapshot\",\"files\":{\"a.txt\":\"hello\"}}'",
                 &["comparison-pages"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("shadow-git".into());
             spec
         },
         {
@@ -10277,7 +10277,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "policy-decide '{\"tier\":\"T2\",\"mode\":\"build\",\"autonomy\":\"ask\"}'",
                 &["shadow-git"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("policy-decide <JSON>".into());
             spec
         },
         {
@@ -10301,7 +10301,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "remedy-table '{\"code\":\"MN_VAULT_LOCKED\",\"table\":[{\"code\":\"MN_VAULT_LOCKED\",\"cause\":\"vault is locked\",\"fix\":\"close the holding process\",\"run\":\"mn vault status\"}]}'",
                 &["policy-decide"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("remedy-table <JSON>".into());
             spec
         },
         {
@@ -10324,7 +10324,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sandbox-corpus '{\"spawns\":[{\"path\":\"tools/helper\",\"confined\":true,\"env\":[\"MODE=release\"]}]}'",
                 &["remedy-table"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sandbox-corpus <JSON>".into());
             spec
         },
         {
@@ -10348,7 +10348,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "startup-trace '{\"segments\":[{\"name\":\"parse\",\"ms\":40}],\"budgets\":[{\"name\":\"parse\",\"budget_ms\":100}]}'",
                 &["sandbox-corpus"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("startup-trace <JSON>".into());
             spec
         },
         {
@@ -10368,7 +10368,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "worktree-spawn '{\"worker\":\"worker-alpha\",\"path\":\".memnoth/worktrees/worker-alpha\",\"create_ok\":true}'",
                 &["policy-decide"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("worktree-spawn <JSON>".into());
             spec
         },
         {
@@ -10388,7 +10388,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "permission-class '{\"tool\":\"read_file\"}'",
                 &["worktree-spawn"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("permission-class <JSON>".into());
             spec
         },
         {
@@ -10408,7 +10408,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "hook-matcher '{\"event\":\"tool-call\",\"payload\":\"run ls\",\"hooks\":[{\"event\":\"tool-call\",\"matcher\":\"*\",\"verdict\":\"allow\"}]}'",
                 &["permission-class"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("hook-matcher <JSON>".into());
             spec
         },
         {
@@ -10429,7 +10429,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tool-class '{\"tool\":\"delete_file\",\"elevated\":false}'",
                 &["policy-decide"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tool-class <JSON>".into());
             spec
         },
         {
@@ -10450,7 +10450,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "tail-checkpoint '{\"op\":\"checkpoint\",\"events\":[\"boot\",\"login:alice\"],\"secret\":\"s3cret\"}'",
                 &["tool-class"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("tail-checkpoint <JSON>".into());
             spec
         },
         {
@@ -10471,7 +10471,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "delegation-doors '{\"door\":\"model\",\"write\":\"commit_slice\"}'",
                 &["tail-checkpoint"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("delegation-doors <JSON>".into());
             spec
         },
         {
@@ -10494,7 +10494,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "focus-contract '{\"width\":88,\"footers\":[{\"key\":\"tab\",\"label\":\"tab pane\",\"works\":true}]}'",
                 &["text-geometry"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("focus-contract <JSON>".into());
             spec
         },
         {
@@ -10518,7 +10518,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pty-budget '{\"budget_ms\":500,\"waits\":[{\"needle\":\"ready\",\"appeared_after_ms\":120}]}'",
                 &["frame-scheduling"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pty-budget <JSON>".into());
             spec
         },
         {
@@ -10542,7 +10542,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "logs-pipeline '{\"lines\":[\"token=abcdefgh12345678 ready\"]}'",
                 &["plain-mode"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("logs-pipeline <JSON>".into());
             spec
         },
         {
@@ -10563,7 +10563,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "provider-plans '{\"provider\":\"provider-a\",\"plans\":[{\"provider\":\"provider-a\",\"endpoint\":\"https://provider-a.example/usage\",\"allowance_calls\":1000}]}'",
                 &["logs-pipeline"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("provider-plans <JSON>".into());
             spec
         },
         {
@@ -10584,7 +10584,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "model-stamp '{\"stamped\":{\"model\":\"model-a\",\"input_micros\":0,\"output_micros\":0},\"current\":{\"model\":\"model-a\",\"input_micros\":0,\"output_micros\":0}}'",
                 &["provider-plans"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("model-stamp <JSON>".into());
             spec
         },
         {
@@ -10604,7 +10604,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "decision-point '{\"tier\":2,\"autonomy\":\"auto\"}'",
                 &["model-stamp"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("decision-point <JSON>".into());
             spec
         },
         {
@@ -10628,7 +10628,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "context-loader '{\"files\":[{\"path\":\"crates/foo/AGENTS.md\",\"content\":\"nested rules\"},{\"path\":\"AGENTS.md\",\"content\":\"root rules\"}]}'",
                 &["settled-evidence"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("context-loader <JSON>".into());
             spec
         },
         {
@@ -10653,7 +10653,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "settled-evidence '{\"tool_ids\":[\"tool-a\"],\"vault_ids\":[\"vault-1\"],\"known\":[\"tool-a\",\"vault-1\"]}'",
                 &["graph-query"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("settled-evidence <JSON>".into());
             spec
         },
         {
@@ -10679,7 +10679,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "graph-query '{\"floor\":\"lexical\",\"rows\":[{\"term\":\"alpha\",\"precision\":\"unknown\",\"witness\":\"w-alpha\"},{\"term\":\"beta\",\"precision\":\"precise\",\"witness\":\"w-beta\"}]}'",
                 &["context-loader"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("graph-query <JSON>".into());
             spec
         },
         {
@@ -10697,7 +10697,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "confidential-gate '{\"cost_micros\":3000,\"baseline_micros\":200,\"n\":30}'",
                 &["cross-host-receipts"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("confidential-gate <JSON>".into());
             spec
         },
         {
@@ -10715,7 +10715,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cross-host-receipts '[{\"host\":\"host-a\",\"vault_key\":\"acme-main\",\"binding_hash\":\"h1\"},{\"host\":\"host-b\",\"vault_key\":\"acme-main\",\"binding_hash\":\"h1\"}]'",
                 &["confidential-gate", "mcp-diagnostics"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cross-host-receipts <JSON>".into());
             spec
         },
         {
@@ -10733,7 +10733,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "charter-gate '{\"charters\":[{\"org\":\"acme\",\"signed\":true,\"funded\":true},{\"org\":\"globex\",\"signed\":true,\"funded\":false}]}'",
                 &["cross-host-receipts", "confidential-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("charter-gate <JSON>".into());
             spec
         },
         {
@@ -10751,7 +10751,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "toll-refusal '{\"requests\":[{\"lane\":\"hosted\"}],\"toll_refused_in_writing\":true}'",
                 &["charter-gate", "pack-closings"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("toll-refusal <JSON>".into());
             spec
         },
         {
@@ -10769,7 +10769,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pack-closings '{\"pilots\":[{\"id\":\"p1\",\"closed_using_pack\":true},{\"id\":\"p2\",\"closed_using_pack\":true}]}'",
                 &["toll-refusal", "pilot-receipts"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pack-closings <JSON>".into());
             spec
         },
         {
@@ -10787,7 +10787,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pilot-receipts '{\"pilots\":[{\"id\":\"c1\",\"kind\":\"course\",\"published_receipt\":true},{\"id\":\"c2\",\"kind\":\"lab\",\"published_receipt\":true},{\"id\":\"c3\",\"kind\":\"course\",\"published_receipt\":true}]}'",
                 &["pack-closings", "charter-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pilot-receipts <JSON>".into());
             spec
         },
         {
@@ -10805,7 +10805,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "mcp-diagnostics '{\"steps\":[{\"step\":\"spawn\",\"ok\":true}],\"tail\":[\"server ready\"],\"env_keys\":[\"PATH\"]}'",
                 &["cross-host-receipts"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("mcp-diagnostics <JSON>".into());
             spec
         },
         {
@@ -10823,7 +10823,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "config-layers '{\"env\":\"prod\",\"project\":\"dev\",\"project_trusted\":false,\"user\":\"work\"}'",
                 &["config-migration"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("config-layers <JSON>".into());
             spec
         },
         {
@@ -10841,7 +10841,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "config-migration '{\"old\":{\"version\":1,\"entries\":{\"theme\":\"dark\"}},\"edits\":{\"theme\":\"light\"}}'",
                 &["config-layers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("config-migration <JSON>".into());
             spec
         },
         {
@@ -10859,7 +10859,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "connect-flow '{\"steps\":[{\"host\":\"host-a\",\"previewed\":true,\"written\":true,\"probed_ok\":true}]}'",
                 &["config-layers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("connect-flow <JSON>".into());
             spec
         },
         {
@@ -10877,7 +10877,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "failure-recovery '{\"call_id\":\"call-1\",\"connect_ms\":10,\"idle_ms\":20,\"connect_limit_ms\":100,\"idle_limit_ms\":100}'",
                 &["host-upgrade-matrix"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("failure-recovery <JSON>".into());
             spec
         },
         {
@@ -10895,7 +10895,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "host-e2e-harness '{\"fixtures\":[{\"host\":\"host-a\",\"registered\":true,\"tools_ok\":true,\"vault_ok\":true}]}'",
                 &["failure-recovery"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("host-e2e-harness <JSON>".into());
             spec
         },
         {
@@ -10913,7 +10913,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "host-upgrade-matrix '{\"cells\":[{\"host\":\"host-a\",\"version\":\"1\",\"feature\":\"kg\",\"works\":true}]}'",
                 &["host-e2e-harness"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("host-upgrade-matrix <JSON>".into());
             spec
         },
         {
@@ -10931,7 +10931,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "labor-marketplace '{\"id\":\"job-1\",\"escrow_micros\":1000,\"delivered\":true,\"disputed\":false}'",
                 &["host-e2e-harness"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("labor-marketplace <JSON>".into());
             spec
         },
         {
@@ -10949,7 +10949,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "live-host-smoke '{\"env\":{\"MN_HOST_SMOKE\":\"1\"}}'",
                 &["org-brain-answers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("live-host-smoke <JSON>".into());
             spec
         },
         {
@@ -10967,7 +10967,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "org-brain-answers '{\"question\":\"reset policy\",\"sources\":[{\"id\":\"s1\",\"text\":\"reset needs approval\"}]}'",
                 &["orphan-reaper"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("org-brain-answers <JSON>".into());
             spec
         },
         {
@@ -10985,7 +10985,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "orphan-reaper '{\"procs\":[{\"pid\":100,\"owner_host\":\"host-a\",\"alive\":true}],\"live_hosts\":[\"host-b\"]}'",
                 &["permissions-drill"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("orphan-reaper <JSON>".into());
             spec
         },
         {
@@ -11003,7 +11003,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "permissions-drill '{\"tools\":[{\"tool\":\"mem_add_fact\",\"decision\":\"allow\",\"floor\":\"deny\"}]}'",
                 &["live-host-smoke"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("permissions-drill <JSON>".into());
             spec
         },
         {
@@ -11021,7 +11021,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "profile-intent '{\"layers\":[{\"scope\":\"default\",\"enabled\":true},{\"scope\":\"host\",\"enabled\":false}]}'",
                 &["sandbox-perms"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("profile-intent <JSON>".into());
             spec
         },
         {
@@ -11041,7 +11041,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sandbox-perms '{\"kind\":\"claude\",\"tier\":2}'",
                 &["profile-intent"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sandbox-perms <JSON>".into());
             spec
         },
         {
@@ -11059,7 +11059,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "skill-discovery '{\"files\":[{\"path\":\"SKILL.md\",\"valid\":true,\"trusted\":true}]}'",
                 &["support-bundle"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("skill-discovery <JSON>".into());
             spec
         },
         {
@@ -11077,7 +11077,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "support-bundle '{\"steps\":[{\"name\":\"spawn\",\"ok\":true}],\"tail\":[\"server ready\"],\"env_keys\":[\"PATH\"]}'",
                 &["skill-discovery"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("support-bundle <JSON>".into());
             spec
         },
         {
@@ -11095,7 +11095,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "airgapped-vault '{\"attempts\":[{\"dest\":\"/tmp/vault.db\",\"kind\":\"file\"}]}'",
                 &["docs-mcp"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("airgapped-vault <JSON>".into());
             spec
         },
         {
@@ -11113,7 +11113,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "docs-mcp '{\"action\":\"list\",\"pages\":[{\"path\":\"pricing.md\",\"public\":true,\"body\":\"Pricing\"}]}'",
                 &["template-gallery"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("docs-mcp <JSON>".into());
             spec
         },
         {
@@ -11131,7 +11131,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "template-gallery '{\"template\":{\"id\":\"welcome\",\"body\":\"Hello {{name}}\"},\"vars\":{\"name\":\"Ada\"}}'",
                 &["integration-directory"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("template-gallery <JSON>".into());
             spec
         },
         {
@@ -11149,7 +11149,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "integration-directory '{\"listings\":[{\"name\":\"GitHub\",\"origin\":\"github\",\"activations\":3}]}'",
                 &["airgapped-vault"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("integration-directory <JSON>".into());
             spec
         },
         {
@@ -11167,7 +11167,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "memory-dividends '{\"contributors\":[{\"contributor\":\"Ada\",\"receipts\":3,\"behaviour_changes\":2}]}'",
                 &["outcome-settlements"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("memory-dividends <JSON>".into());
             spec
         },
         {
@@ -11185,7 +11185,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "outcome-settlements '{\"bar_permille\":100,\"settlements\":[{\"reference\":\"s1\",\"settled\":true,\"disputed\":false}]}'",
                 &["memory-api-pilots"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("outcome-settlements <JSON>".into());
             spec
         },
         {
@@ -11203,7 +11203,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "memory-api-pilots '{\"pilots\":[{\"harness\":\"h1\",\"calls_per_week\":12000,\"days\":90}]}'",
                 &["white-label"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("memory-api-pilots <JSON>".into());
             spec
         },
         {
@@ -11221,7 +11221,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "white-label '{\"revenue_micros\":100,\"cost_micros\":50,\"support_hours\":1,\"baseline_hours\":2}'",
                 &["cliff-concierge"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("white-label <JSON>".into());
             spec
         },
         {
@@ -11239,7 +11239,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cliff-concierge '{\"now_ms\":100,\"waves\":[{\"id\":\"w1\",\"deadline_ms\":200,\"completed_at_ms\":150}]}'",
                 &["backup-drills"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cliff-concierge <JSON>".into());
             spec
         },
         {
@@ -11257,7 +11257,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "backup-drills '{\"backup\":{\"id\":\"b1\",\"subjects\":[\"a\",\"b\"],\"tombstones\":[\"b\"]},\"deleted\":[]}'",
                 &["eval-ops"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("backup-drills <JSON>".into());
             spec
         },
         {
@@ -11275,7 +11275,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "eval-ops '{\"frozen\":[[\"case-1\",\"first frozen prompt\"]],\"judge_grid\":[[\"helpfulness\",0.5]]}'",
                 &["memory-dividends"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("eval-ops <JSON>".into());
             spec
         },
         {
@@ -11293,7 +11293,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "routing-consent '{\"proposals\":[{\"id\":\"p1\",\"candidate\":\"c1\",\"consent\":\"accept\"}]}'",
                 &["lineage-timeline"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("routing-consent <JSON>".into());
             spec
         },
         {
@@ -11311,7 +11311,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "lineage-timeline '{\"decisions\":[{\"id\":\"d1\",\"at_ms\":1,\"outcome\":\"done\"}]}'",
                 &["routing-consent"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("lineage-timeline <JSON>".into());
             spec
         },
         {
@@ -11329,7 +11329,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "decision-lineage '{\"decisions\":[{\"id\":\"d1\",\"title\":\"choice\",\"at_ms\":1,\"outcome\":\"done\"}]}'",
                 &["lineage-timeline"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("decision-lineage <JSON>".into());
             spec
         },
         {
@@ -11347,7 +11347,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "onboarding-ladder '{\"missions\":[{\"id\":\"m1\",\"done\":true}]}'",
                 &["capsule-seal"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("onboarding-ladder <JSON>".into());
             spec
         },
         {
@@ -11365,7 +11365,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "disclosure-proof '{\"claims\":[{\"name\":\"email\",\"value\":\"a@b\",\"disclosure\":\"withhold\"}]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("disclosure-proof <JSON>".into());
             spec
         },
         {
@@ -11383,7 +11383,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "poison-quarantine '{\"local\":[[\"k\",0.5]],\"hosted\":[[\"k\",0.9]]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("poison-quarantine <JSON>".into());
             spec
         },
         {
@@ -11401,7 +11401,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "evidence-pack '{\"items\":[{\"id\":\"e1\",\"kind\":\"proof\",\"at_ms\":1}]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("evidence-pack <JSON>".into());
             spec
         },
         {
@@ -11419,7 +11419,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "deadman-switch '{\"switch\":{\"deadline_ms\":1,\"heirs\":[\"h1\"]},\"now_ms\":2,\"released_by_heir\":true}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("deadman-switch <JSON>".into());
             spec
         },
         {
@@ -11437,7 +11437,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "capsule-seal '{\"items\":[\"a\"],\"canary\":\"tok\",\"scan\":[\"clean\"],\"revive\":\"a\"}'",
                 &["onboarding-ladder"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("capsule-seal <JSON>".into());
             spec
         },
         {
@@ -11455,7 +11455,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "annotations-hints-trust '{\"tools\":[{\"name\":\"vault.search\",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}]}'",
                 &["capsule-seal"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("annotations-hints-trust <JSON>".into());
             spec
         },
         {
@@ -11473,7 +11473,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "resumability '{\"events\":[{\"seq\":1,\"kind\":\"tools\"}],\"after_seq\":0,\"cap\":10}'",
                 &["annotations-hints-trust"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("resumability <JSON>".into());
             spec
         },
         {
@@ -11491,7 +11491,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "jsonrpc-validate '{\"method\":\"tools/call\",\"id\":1,\"tool\":\"vault.search\",\"known_tool\":true}'",
                 &["resumability"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("jsonrpc-validate <JSON>".into());
             spec
         },
         {
@@ -11509,7 +11509,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "pagination-follower '{\"pages\":[{\"cursor\":null,\"items\":[\"a\"],\"next\":null}]}'",
                 &["jsonrpc-validate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("pagination-follower <JSON>".into());
             spec
         },
         {
@@ -11527,7 +11527,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "memory-forensics '{\"ops\":[{\"op\":\"set\",\"key\":\"a\",\"value\":\"b\"}],\"expected\":{\"a\":\"b\"}}'",
                 &["epistemic-calibration"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("memory-forensics <JSON>".into());
             spec
         },
         {
@@ -11545,7 +11545,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "epistemic-calibration '{\"samples\":[{\"asserted\":0.2,\"calibrated\":0.1,\"outcome\":false}]}'",
                 &["meeting-to-memory"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("epistemic-calibration <JSON>".into());
             spec
         },
         {
@@ -11563,7 +11563,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "meeting-to-memory '{\"records\":[{\"attributed\":\"a\",\"actual\":\"a\",\"accepted\":true}]}'",
                 &["customer-isolation"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("meeting-to-memory <JSON>".into());
             spec
         },
         {
@@ -11581,7 +11581,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "customer-isolation '{\"bundle\":{\"customer\":\"acme\",\"records\":[{\"owner\":\"acme\",\"content\":\"note\"}]},\"roster\":[\"acme\"]}'",
                 &["partner-federation-core"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("customer-isolation <JSON>".into());
             spec
         },
         {
@@ -11599,7 +11599,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "partner-federation-core '{\"events\":[{\"partner\":\"acme\",\"action\":\"sign\"}],\"certs\":{\"acme\":\"cert-1\"}}'",
                 &["memory-forensics"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("partner-federation-core <JSON>".into());
             spec
         },
         {
@@ -11617,7 +11617,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "graph-sync-roundtrip '{\"operations\":[{\"id\":\"op-1\",\"kind\":\"upsert\"},{\"id\":\"op-2\",\"kind\":\"delete\"}]}'",
                 &["lineage-timeline"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("graph-sync-roundtrip <JSON>".into());
             spec
         },
         {
@@ -11635,7 +11635,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "transcript-visibility '{\"viewer\":\"alice\",\"transcripts\":[{\"id\":\"t1\",\"allowed_viewers\":[\"alice\"]}]}'",
                 &["customer-isolation"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("transcript-visibility <JSON>".into());
             spec
         },
         {
@@ -11653,7 +11653,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "cost-grounding '{\"figures\":[{\"id\":\"hosted-mcp\",\"source\":\"counter\",\"calls\":10,\"total_units\":100}]}'",
                 &["lineage-timeline"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("cost-grounding <JSON>".into());
             spec
         },
         {
@@ -11671,7 +11671,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "claim-revision '{\"claims\":[{\"lane\":\"mcp\",\"revision\":1,\"shipped\":true}],\"receipts\":[{\"lane\":\"mcp\",\"revision\":1,\"shipped\":true}]}'",
                 &["lineage-timeline"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("claim-revision <JSON>".into());
             spec
         },
         {
@@ -11761,7 +11761,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "device-approval-receipt '{\"approver\":{\"guest\":false,\"key_project\":null,\"key_scope\":\"write\",\"mcp_scope\":false},\"requested_scope\":\"write\",\"approver_scope\":\"write\",\"expires_at\":\"2030-01-01T00:00:00Z\"}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("device-approval-receipt <JSON>".into());
             spec
         },
         {
@@ -11779,7 +11779,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "credential-confinement-receipt '{\"key_project\":null,\"key_scope\":\"write\",\"lanes\":[{\"id\":\"lane-1\",\"project_id\":\"p1\",\"write\":true}]}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("credential-confinement-receipt <JSON>".into());
             spec
         },
         {
@@ -11797,7 +11797,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "scim-org-scope-receipt '{\"presented_digest\":\"d\",\"token_rows\":[{\"org\":\"org-1\",\"digest\":\"d\",\"revoked\":false}],\"deployment_digest\":null,\"deployment_org\":null,\"org_ids\":[\"org-1\"],\"operation\":\"list\",\"target_org\":\"org-1\"}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("scim-org-scope-receipt <JSON>".into());
             spec
         },
         {
@@ -11815,7 +11815,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "session-pk-receipt '{\"rows\":[{\"org\":\"org-1\",\"id\":\"s1\",\"owner\":null}],\"report\":{\"org\":\"org-1\",\"id\":\"s1\",\"owner\":\"u1\"}}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("session-pk-receipt <JSON>".into());
             spec
         },
         {
@@ -11833,7 +11833,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "paid-window-receipt '{\"mandate\":{\"status\":\"active\",\"window_open\":true,\"date_present\":true},\"action\":\"write\"}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("paid-window-receipt <JSON>".into());
             spec
         },
         {
@@ -11851,7 +11851,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "audit-dual-write-receipt '{\"mutations\":[{\"lane\":\"mcp\",\"db_row_written\":true,\"in_tx\":true,\"export_queued\":true,\"actor_is_caller\":true,\"rows_affected\":1,\"sink_enabled\":true,\"drops_counted\":false,\"hand_rolled\":false,\"metadata_has_secret\":false}]}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("audit-dual-write-receipt <JSON>".into());
             spec
         },
         {
@@ -11869,7 +11869,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "money-leak-receipt '{\"events\":[{\"kind\":\"activate\",\"key\":\"period-1\",\"payment_id\":\"pay-1\"}]}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("money-leak-receipt <JSON>".into());
             spec
         },
         {
@@ -11887,7 +11887,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "erasure-receipt '{\"plan\":{\"subject_hash\":\"h\",\"certificate_digest\":\"d\",\"backup_boundary\":\"b\",\"has_raw_identifier\":false,\"has_reason_text\":false,\"tombstone_present\":true,\"lanes\":[{\"lane\":\"db\",\"action\":\"purge_now\",\"records_estimate\":2,\"measured\":true,\"label_claims_purged\":true},{\"lane\":\"backups\",\"action\":\"expire_by_retention\",\"records_estimate\":3,\"measured\":true,\"label_claims_purged\":false}]}}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("erasure-receipt <JSON>".into());
             spec
         },
         {
@@ -11905,7 +11905,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "host-fixture-gate '{\"fixtures\":[{\"host\":\"host-a\",\"evidence_date\":\"2026-12-01\",\"result\":\"fail_closed\"},{\"host\":\"host-b\",\"evidence_date\":\"2026-12-02\",\"result\":\"fail_closed\"},{\"host\":\"host-c\",\"evidence_date\":\"2026-12-03\",\"result\":\"fail_closed\"}]}'",
                 &["claim-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("host-fixture-gate <JSON>".into());
             spec
         },
         {
@@ -11923,7 +11923,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "metering-liability '{\"granted\":10,\"allocations\":[{\"ref_id\":\"call-1\",\"amount\":4,\"state\":\"committed\"}]}'",
                 &["palette-honesty"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("metering-liability <JSON>".into());
             spec
         },
         {
@@ -11941,7 +11941,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "palette-honesty '{\"offered\":[\"alpha\"],\"runnable\":[\"alpha\"]}'",
                 &["metering-liability"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("palette-honesty <JSON>".into());
             spec
         },
         {
@@ -11959,7 +11959,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "evidence-change-expiry '{\"evidence_hash\":\"h0\",\"observed\":[\"h0\",\"h1\"]}'",
                 &["task-context-manifest"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("evidence-change-expiry <JSON>".into());
             spec
         },
         {
@@ -11977,7 +11977,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "task-context-manifest '{\"task\":\"task-1\",\"items\":[{\"loaded_from\":\"vault/note-7\",\"as_of\":\"rev-3\"}]}'",
                 &["evidence-change-expiry"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("task-context-manifest <JSON>".into());
             spec
         },
         {
@@ -11995,7 +11995,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "skills-library '{\"skills\":[{\"id\":\"review-loop\",\"body\":\"read the diff\",\"pinned\":true}]}'",
                 &["team-context-api"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("skills-library <JSON>".into());
             spec
         },
         {
@@ -12013,7 +12013,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "team-context-api '{\"policy\":{\"allowed_scopes\":[\"context:read\"]},\"scope\":\"context:read\"}'",
                 &["shared-sessions"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("team-context-api <JSON>".into());
             spec
         },
         {
@@ -12031,7 +12031,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "shared-sessions '{\"packets\":[{\"author\":\"alice\",\"approver\":\"bob\",\"claim\":\"the window moved\"}]}'",
                 &["community-governance"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("shared-sessions <JSON>".into());
             spec
         },
         {
@@ -12049,7 +12049,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "community-governance '{\"policies\":[{\"id\":\"oss-policy\",\"published\":true,\"cadence_days\":30,\"last_audit_ms\":0}]}'",
                 &["skills-library"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("community-governance <JSON>".into());
             spec
         },
         {
@@ -12067,7 +12067,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "summary-proof '{\"claims\":[{\"text\":\"a\",\"span\":\"s1\",\"ledger_id\":\"L1\"}]}'",
                 &["teammate-persona"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("summary-proof <JSON>".into());
             spec
         },
         {
@@ -12085,7 +12085,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "teammate-persona '{\"cards\":[{\"label\":\"scout\",\"role\":\"recon\",\"synthetic\":true}]}'",
                 &["sandbox-red-team"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("teammate-persona <JSON>".into());
             spec
         },
         {
@@ -12103,7 +12103,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sandbox-red-team '{\"probes\":[{\"id\":\"p1\",\"verdict\":\"contained\"}]}'",
                 &["memory-compile"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sandbox-red-team <JSON>".into());
             spec
         },
         {
@@ -12121,7 +12121,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "memory-compile '{\"slots\":[{\"name\":\"core\",\"weight\":2,\"required\":true}],\"budget\":4,\"verify\":true}'",
                 &["summary-proof"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("memory-compile <JSON>".into());
             spec
         },
         {
@@ -12139,7 +12139,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "watchdog-proposals '{\"signals\":[{\"id\":\"s1\",\"kind\":\"k\",\"confidence\":900}],\"decisions\":[],\"policy\":{\"min_confidence\":500,\"min_precision\":700,\"futility_streak\":3}}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("watchdog-proposals <JSON>".into());
             spec
         },
         {
@@ -12157,7 +12157,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "twin-receipt-parity '{\"receipts\":[[\"editor-a\",\"same\"],[\"editor-b\",\"same\"]]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("twin-receipt-parity <JSON>".into());
             spec
         },
         {
@@ -12175,7 +12175,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "index-exit-receipt '{\"index\":{\"tier\":\"resolved\",\"symbols\":[\"s1\"],\"edges\":[]},\"baseline_symbols\":0}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("index-exit-receipt <JSON>".into());
             spec
         },
         {
@@ -12193,7 +12193,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "wiki-citation-gate '{\"pages\":[{\"path\":\"docs/a.md\",\"citations\":[\"docs/b.md\"]}],\"committed_files\":[\"docs/b.md\"]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("wiki-citation-gate <JSON>".into());
             spec
         },
         {
@@ -12211,7 +12211,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "custody-grants '{\"grants\":[{\"name\":\"g1\",\"secret\":\"slot-a\",\"pinned\":\"d1\",\"observed\":\"d1\"}]}'",
                 &["scope-subscriptions"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("custody-grants <JSON>".into());
             spec
         },
         {
@@ -12229,7 +12229,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "scope-subscriptions '{\"scopes\":[\"private\",\"team\"],\"facts\":[{\"id\":\"f1\",\"from\":\"private\",\"to\":\"team\",\"verified\":true,\"contradicted\":false}],\"subscriptions\":[{\"id\":\"s1\",\"watch\":\"f1\"}]}'",
                 &["query-verb-unifier"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("scope-subscriptions <JSON>".into());
             spec
         },
         {
@@ -12247,7 +12247,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "query-verb-unifier '{\"declared_precision\":\"symbol\",\"aliases\":[{\"name\":\"sym\",\"target\":\"kg.symbol\",\"precision\":\"symbol\"}],\"fixtures\":[{\"alias\":\"sym\",\"expected_target\":\"kg.symbol\"}]}'",
                 &["scip-separation"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("query-verb-unifier <JSON>".into());
             spec
         },
         {
@@ -12265,7 +12265,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "scip-separation '{\"occurrences\":[{\"symbol\":\"kg.status\",\"tier\":\"scip\",\"source\":\"compiler\"}]}'",
                 &["coverage-envelope"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("scip-separation <JSON>".into());
             spec
         },
         {
@@ -12283,7 +12283,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "coverage-envelope '{\"shards\":[{\"name\":\"core\",\"repo\":\"cli\",\"language\":\"rust\",\"files\":10,\"covered_files\":8}]}'",
                 &["custody-grants"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("coverage-envelope <JSON>".into());
             spec
         },
         {
@@ -12301,7 +12301,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "neural-symbolic-promotion '{\"claims\":[{\"claim_id\":\"c1\",\"score\":0.9,\"verdicts\":[{\"verifier\":\"v1\",\"verdict\":\"PROVEN\",\"tier\":\"T2\",\"resolution\":\"settled\"}]}]}'",
                 &["causal-tier-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("neural-symbolic-promotion <JSON>".into());
             spec
         },
         {
@@ -12319,7 +12319,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "twin-reconcile-gate '{\"pinned_root\":\"h1\",\"root_match\":true,\"observed\":{\"a\":\"p1\"},\"swept\":{\"a\":\"p1\"}}'",
                 &["neural-symbolic-promotion"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("twin-reconcile-gate <JSON>".into());
             spec
         },
         {
@@ -12337,7 +12337,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "skill-evolution-gate '{\"proposals\":[{\"id\":\"p1\",\"risk_class\":\"evidence-repair\",\"shadow\":\"trialled\",\"replay_nonempty\":true,\"counterevidence_open\":false,\"proposer\":\"alice\"}],\"rollbacks\":[]}'",
                 &["twin-reconcile-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("skill-evolution-gate <JSON>".into());
             spec
         },
         {
@@ -12355,7 +12355,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "scip-tiers '{\"sources\":[\"scip-index\",\"lexical-fallback\"]}'",
                 &["neural-symbolic"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("scip-tiers <JSON>".into());
             spec
         },
         {
@@ -12373,7 +12373,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "skill-evolution '{\"uses\":[{\"skill\":\"review\",\"correct\":true}],\"history\":[\"v1\",\"v2\"]}'",
                 &["skill-evolution-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("skill-evolution <JSON>".into());
             spec
         },
         {
@@ -12391,7 +12391,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "synthetic-personas '{\"id\":\"reviewer\",\"label\":\"Synthetic reviewer\"}'",
                 &["console-correctness"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("synthetic-personas <JSON>".into());
             spec
         },
         {
@@ -12409,7 +12409,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "console-correctness '{\"route_responds\":true,\"cli_responds\":true,\"role\":\"viewer\",\"target_private_to_role\":false}'",
                 &["synthetic-personas"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("console-correctness <JSON>".into());
             spec
         },
         {
@@ -12429,7 +12429,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "neural-symbolic '{\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"score\":0.9,\"verified\":true}]}'",
                 &["scip-tiers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("neural-symbolic <JSON>".into());
             spec
         },
         {
@@ -12447,7 +12447,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "offboarding-capsule '{\"op\":\"seal\",\"owner\":\"alice\",\"items\":[\"doc\"]}'",
                 &["quarantine-service"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("offboarding-capsule <JSON>".into());
             spec
         },
         {
@@ -12465,7 +12465,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "quarantine-service '{\"local\":[[\"a\",0.1]],\"hosted\":[[\"a\",0.9]]}'",
                 &["offboarding-capsule"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("quarantine-service <JSON>".into());
             spec
         },
         {
@@ -12483,7 +12483,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "reference-architecture '{\"claims\":[[\"docs\",true]],\"lanes\":[[\"docs\",true]]}'",
                 &["neural-symbolic"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("reference-architecture <JSON>".into());
             spec
         },
         {
@@ -12501,7 +12501,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "causal-tier-gate '{\"candidates\":[{\"id\":\"c1\",\"in_window\":true,\"cochange\":true,\"typed_path\":true,\"confounders_run\":true,\"open_confounders\":0,\"intervention_run\":true,\"flipped\":true,\"placebo_nonflip\":true,\"confidence\":0.9}],\"backtest\":[{\"case\":\"b1\",\"top_path\":\"c1\",\"accepted_fix\":\"c1\"}]}'",
                 &["skill-evolution-gate"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("causal-tier-gate <JSON>".into());
             spec
         },
         {
@@ -12519,7 +12519,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "install-gate '{\"artifacts\":[{\"name\":\"binary\",\"signed\":true}]}'",
                 &["update-policy"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("install-gate <JSON>".into());
             spec
         },
         {
@@ -12537,7 +12537,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "help-dedupe '{\"rows\":[{\"id\":\"session\",\"text\":\"open a session\"}]}'",
                 &["help-discovery"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("help-dedupe <JSON>".into());
             spec
         },
         {
@@ -12555,7 +12555,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "key-source '{\"sources\":[{\"name\":\"env\",\"present\":true,\"value\":\"example\"}]}'",
                 &["config-layers"],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("key-source <JSON>".into());
             spec
         },
         {
@@ -12573,7 +12573,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "semantic-diff '{\"base\":{\"symbols\":[]},\"head\":{\"symbols\":[]}}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("semantic-diff <JSON>".into());
             spec
         },
         {
@@ -12591,7 +12591,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "receipt-artifacts '{\"action\":\"mint\",\"label\":\"change-1\",\"body\":{\"commit\":\"abc123\"}}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("receipt-artifacts <JSON>".into());
             spec
         },
         {
@@ -12609,7 +12609,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "sync-v2 '{\"state\":{\"head\":0,\"quota_remaining\":10,\"reservations\":[]},\"events\":[]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("sync-v2 <JSON>".into());
             spec
         },
         {
@@ -12627,7 +12627,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "blast-radius-v2 '{\"target\":\"sym\",\"depth\":1,\"edges\":[]}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("blast-radius-v2 <JSON>".into());
             spec
         },
         {
@@ -12645,7 +12645,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "release-signature '{\"artifacts\":[],\"previous_versions\":[],\"rollback_to\":\"\"}'",
                 &[],
             );
-            spec.slash.hidden = true;
+            spec.slash.palette = Some("release-signature <JSON>".into());
             spec
         },
     ];

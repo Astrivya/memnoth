@@ -279,6 +279,17 @@ pub(crate) fn skipped_rows() -> &'static [Skipped] {
     &cached().skipped
 }
 
+/// Registry ids the palette deliberately does not offer: the P0 evidence
+/// checkers. They stay reachable by typing the verb with its argument, the
+/// same way `help --all` documents a hidden verb without listing it.
+const P0_EVIDENCE_CHECKERS: &[&str] = &[
+    "claim-gate",
+    "identity-denial",
+    "billing-authority",
+    "mcp-audience",
+    "team-routing-check",
+];
+
 fn build_projection() -> Projection {
     let registry = memnoth_command::build_p0_registry().build();
     let projection = registry.build_command_rows();
@@ -312,23 +323,22 @@ fn build_projection() -> Projection {
             continue;
         }
         let command = format!("/{line}");
-        // A hidden verb has a real CLI implementation but no inline session
-        // answer: the parser resolves it to `TerminalVerb`, so it stays off this
-        // curated list unless the registry explicitly gives it a palette line.
-        // Dropping it here keeps the palette honest without making the command
-        // unreachable from the session parser.
-        if curated.is_none()
-            && matches!(
-                crate::tui::app::parse_line_quietly(&command),
-                crate::tui::app::Parsed::TerminalVerb(_)
-            )
-        {
+        // The P0 evidence checkers grade caller-supplied evidence; they are
+        // typeable in the session (the parser runs them when given their
+        // argument) but they are not session features, so the palette does
+        // not offer them. Decisions, not drift: a checker added here stays
+        // terminal-only until it is removed from this list on purpose.
+        if curated.is_none() && P0_EVIDENCE_CHECKERS.contains(&id.as_str()) {
             skipped.push(Skipped {
                 id,
-                reason: "a terminal-only verb with no palette line",
+                reason: "a P0 evidence checker, not a session feature",
             });
             continue;
         }
+        // Every other row that resolves (an inline verb, a clap-built verb,
+        // or a `TerminalVerb` pointer for a line clap cannot yet build) is
+        // offered: `runnable()` below is the one test of "can run", and a
+        // terminal pointer is an honest answer rather than a dead entry.
         // `/sessions` (the picker) is the one surface for conversations. The
         // bare `/session` alias duplicates it in the palette and splits one
         // action across two rows; keep the parser compatible for scripts but
