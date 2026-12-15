@@ -431,8 +431,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         for root in [&disabled, &non_repo] {
             assert!(
-                !root.join(".memnoth/graph.db").exists()
-                    && !root.join(".memnoth/kg.db").exists(),
+                !root.join(".memnoth/graph.db").exists() && !root.join(".memnoth/kg.db").exists(),
                 "nothing may be indexed here: {}",
                 root.display()
             );

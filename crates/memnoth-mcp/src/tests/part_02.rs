@@ -27,7 +27,11 @@ fn read_only_exempt_kg_index_builds_a_graph_with_symbols() {
     ));
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/a.rs"), "fn alpha_probe() {}\n").unwrap();
-    std::fs::write(root.join("src/b.rs"), "fn beta_probe() { alpha_probe(); }\n").unwrap();
+    std::fs::write(
+        root.join("src/b.rs"),
+        "fn beta_probe() { alpha_probe(); }\n",
+    )
+    .unwrap();
     let workspace = root.display().to_string();
     let answer = crate::kg_index::run_kg_index(&json!({
         "workspace": workspace, "embed": false,

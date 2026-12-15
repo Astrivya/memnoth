@@ -232,7 +232,10 @@ fn child_repo_statuses(root: &Path) -> (Vec<Value>, bool) {
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .filter(|path| {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
             !name.starts_with('.') && !MULTI_REPO_SKIP.contains(&name)
         })
         .collect();
@@ -1672,7 +1675,10 @@ mod tests {
             "{answer}"
         );
         let text = answer.to_string();
-        assert!(text.contains("alpha-repo") && text.contains("beta-repo"), "{text}");
+        assert!(
+            text.contains("alpha-repo") && text.contains("beta-repo"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1690,8 +1696,7 @@ mod tests {
         assert!(answer.get("repo_count").is_none(), "{answer}");
         let _ = std::fs::remove_dir_all(&indexed);
 
-        let bare =
-            std::env::temp_dir().join(format!("memnoth-mcp-kg-bare-{}", std::process::id()));
+        let bare = std::env::temp_dir().join(format!("memnoth-mcp-kg-bare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&bare);
         std::fs::create_dir_all(&bare).unwrap();
         let answer = call(
@@ -1701,7 +1706,10 @@ mod tests {
         .unwrap();
         assert_eq!(answer["supported"], false, "{answer}");
         assert_eq!(answer["files_indexed"], 0, "{answer}");
-        assert!(answer.get("repos").is_none(), "no children, no section: {answer}");
+        assert!(
+            answer.get("repos").is_none(),
+            "no children, no section: {answer}"
+        );
         let _ = std::fs::remove_dir_all(&bare);
     }
 
