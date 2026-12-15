@@ -628,11 +628,20 @@ jobs:
 
           - os: windows-latest
             group: windows
-            scope: windows-cli
+            scope: windows-cli-1
+            coverage_of: windows-cli
             filter: 'package(memnoth)'
-            args: -p memnoth
-            run: ""
+            args: -p memnoth --partition slice:1/2
+            run: "--partition slice:1/2"
             cli: true
+
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-2
+            coverage_of: windows-cli
+            filter: 'package(memnoth)'
+            args: -p memnoth --partition slice:2/2
+            run: "--partition slice:2/2"
     steps:
       - uses: actions/checkout@v4
 
