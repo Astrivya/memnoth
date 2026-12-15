@@ -82,6 +82,14 @@ pub enum OverlayKind {
     Trace,
     /// `/checkpoints`: the snapshots `/checkpoint` wrote, one row each.
     Checkpoints,
+    /// `/dreaming [json]`: pending dream drafts from the dreaming core receipt.
+    Dreaming,
+    /// `/inbox [json]`: inferred memories awaiting an approve/decline decision.
+    Inbox,
+    /// `/mission [json]`: running / queued / needs-you lanes (see mission.rs).
+    Mission,
+    /// `/audit` with no subcommand: chain status and the tail of the trail.
+    Audit,
     /// `/goal`: the session's stored completion condition.
     Goal,
     /// `/plan`: the session's stored plan artifact, read-only.
@@ -372,6 +380,10 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Focus => Box::new(crate::tui::agents::focus::AgentFocus::new()),
         OverlayKind::Trace => Box::new(crate::tui::agents::trace::AgentTrace::new()),
         OverlayKind::Checkpoints => Box::new(checkpoints::CheckpointsOverlay::new()),
+        OverlayKind::Dreaming => Box::new(dreaming::DreamingOverlay::new()),
+        OverlayKind::Inbox => Box::new(inbox::InboxOverlay::new()),
+        OverlayKind::Mission => Box::new(mission::MissionOverlay::new()),
+        OverlayKind::Audit => Box::new(audit::AuditOverlay::new()),
         // Usually opened with a request and a reply channel, which is why it
         // has its own constructor; a bare one says there is nothing to ask
         // rather than rendering an empty card.
@@ -392,6 +404,22 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
 /// `create_overlay` cannot carry arguments, and two of these screens arrive with
 /// values already typed (`/keys create --name laptop`). One place still decides
 /// what opening means: `show`, then `on_open` with the app, then adopt.
+/// One matching pair of surrounding quotes, removed.
+///
+/// The JSON surfaces (`/dreaming`, `/inbox`, `/mission`) are typed in the
+/// composer, where the shell habit of quoting the argument survives: the
+/// quotes are punctuation around the JSON, not part of it.
+pub(crate) fn strip_one_quote_layer(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'\'' || first == b'"') && first == last {
+            return &text[1..text.len() - 1];
+        }
+    }
+    text
+}
+
 pub fn present(app: &mut App, mut overlay: Box<dyn Overlay>) {
     overlay.show();
     overlay.on_open(app);
@@ -416,7 +444,11 @@ pub(crate) mod onboarding;
 mod organization;
 // Crate-visible because the inline slash dropdown reads the same command list
 // the modal palette does.
+mod audit;
 mod checkpoints;
+mod dreaming;
+mod inbox;
+mod mission;
 pub(crate) mod palette;
 mod permissions;
 mod questions;
@@ -436,14 +468,18 @@ pub(crate) mod stats;
 mod teams;
 mod theme_picker;
 
+pub use audit::AuditOverlay;
 pub use cloud_form::{InviteOverlay, KeyCreateOverlay};
 pub use commands::CommandsOverlay;
 pub use connect::ConnectOverlay;
 pub use context::ContextOverlay;
 pub use diff::DiffOverlay;
 pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
+pub use dreaming::DreamingOverlay;
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
+pub use inbox::InboxOverlay;
+pub use mission::MissionOverlay;
 pub use models::ModelsOverlay;
 pub use onboarding::OnboardingOverlay;
 pub use palette::PaletteOverlay;
@@ -487,6 +523,10 @@ mod reachability {
         OverlayKind::Focus,
         OverlayKind::Trace,
         OverlayKind::Checkpoints,
+        OverlayKind::Dreaming,
+        OverlayKind::Inbox,
+        OverlayKind::Mission,
+        OverlayKind::Audit,
         OverlayKind::Goal,
         OverlayKind::Plan,
         OverlayKind::Evidence,
