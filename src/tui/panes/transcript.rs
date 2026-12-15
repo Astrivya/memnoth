@@ -1023,6 +1023,9 @@ mod tests {
 
     #[test]
     fn user_turn_has_an_ash_band_and_the_answer_has_a_frame() {
+        // Hold the shared palette lock across sample, draw and assert: a
+        // palette-switching test landing mid-draw paints another surface.
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let mut app = App::new("s", false);
         app.push(EntryRole::User, "a question".to_string());
