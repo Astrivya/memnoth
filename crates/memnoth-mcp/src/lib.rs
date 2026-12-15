@@ -2961,12 +2961,18 @@ pub fn read_only() -> bool {
     )
 }
 
+/// Tools a read-only server may still run, because they write only a derived
+/// cache and never a user belief: `kg_index` builds `.memnoth/graph.db`
+/// (via the CLI) or the legacy `.memnoth/kg.db`, both rebuildable from source
+/// alone. Every vault/memory mutation stays refused.
+const READ_ONLY_EXEMPT_TOOLS: &[&str] = &["kg_index"];
+
 /// The refusal for a mutating tool on a read-only server, if it needs one.
 ///
 /// Split out from the dispatcher so the rule can be tested without mutating a
 /// process-wide environment variable.
 fn read_only_refusal(tool: &str, read_only: bool) -> Option<String> {
-    if read_only && required_scope(tool).is_some() {
+    if read_only && !READ_ONLY_EXEMPT_TOOLS.contains(&tool) && required_scope(tool).is_some() {
         Some(format!(
             "tool `{tool}` changes the vault or workspace, and this MCP server was started \
              read-only. Re-register with `memnoth mcp add --local --allow-writes`, or unset \

@@ -8,6 +8,46 @@ fn read_only_refuses_writes_but_not_reads() {
     assert!(refusal.contains("read-only"), "{refusal}");
     assert!(refusal.contains("--allow-writes"), "{refusal}");
     assert!(read_only_refusal("mem_add_fact", false).is_none());
+    // Index builds write only the derived graph cache, never a belief, so a
+    // read-only server may still build one (see READ_ONLY_EXEMPT_TOOLS).
+    assert!(read_only_refusal("kg_index", true).is_none());
+    assert!(read_only_refusal("mem_ingest", true).is_some());
+}
+
+/// The routine behind the exemption actually builds a graph with symbols on a
+/// never-indexed workspace, so the refusal exemption above is not a hollow
+/// pass: the delegated CLI graph (`.memnoth/graph.db`) when a CLI binary is
+/// beside the test exe, else the bundled legacy store (`.memnoth/kg.db`).
+#[test]
+fn read_only_exempt_kg_index_builds_a_graph_with_symbols() {
+    let root = shared_workspace_root().join(format!(
+        "readonly-index-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "fn alpha_probe() {}\n").unwrap();
+    std::fs::write(root.join("src/b.rs"), "fn beta_probe() { alpha_probe(); }\n").unwrap();
+    let workspace = root.display().to_string();
+    let answer = crate::kg_index::run_kg_index(&json!({
+        "workspace": workspace, "embed": false,
+    }))
+    .expect("kg_index must build on a fresh workspace");
+    assert_eq!(answer["supported"], json!(true), "{answer}");
+
+    let symbols = if root.join(".memnoth/graph.db").is_file() {
+        crate::cli_graph::CliGraph::open(&root)
+            .expect("the CLI graph just written must open")
+            .status()["symbols"]
+            .as_i64()
+            .unwrap_or(0)
+    } else {
+        let store = memnoth_codegraph::open_store(&root.join(".memnoth/kg.db"))
+            .expect("the bundled graph just written must open");
+        store.symbol_count().unwrap_or(0) as i64
+    };
+    assert!(symbols > 0, "the built graph must hold symbols: {answer}");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Every arm added for the optimisation waves must be **nameable and
