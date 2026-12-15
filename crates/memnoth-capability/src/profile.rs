@@ -121,6 +121,13 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
         "memnoth_status",
         &[Profile::Micro, Profile::Memory, Profile::Code, Profile::Full],
     ),
+    // Cross-source search (memory + facts + code + files in one call) with
+    // mismatch warnings: the discovery verb that keeps the sources honest
+    // about each other.
+    (
+        "search_all",
+        &[Profile::Micro, Profile::Memory, Profile::Code, Profile::Full],
+    ),
     ("mem_ingest", &[Profile::Memory, Profile::Full]),
     // Vault hygiene: the finder half of dedup, which every memory rival ships
     // (cognee/mempalace/hindsight all carry dedup+consolidation) and we did not.
@@ -404,11 +411,11 @@ mod tests {
         assert_eq!(
             counts,
             vec![
-                ("micro", 5),
-                ("memory", 23),
-                ("code", 31),
+                ("micro", 6),
+                ("memory", 24),
+                ("code", 32),
                 ("coord", 14),
-                ("full", 60)
+                ("full", 61)
             ],
             "a profile changed size: update the published tables with it"
         );
@@ -423,11 +430,11 @@ mod tests {
         assert_eq!(
             counts,
             vec![
-                ("micro", 5),
-                ("memory", 23),
-                ("code", 31),
+                ("micro", 6),
+                ("memory", 24),
+                ("code", 32),
                 ("coord", 14),
-                ("full", 60),
+                ("full", 61),
             ],
             "surface_report must match TOOL_PROFILES membership",
         );

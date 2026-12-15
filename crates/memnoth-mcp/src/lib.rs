@@ -24,17 +24,17 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth exposes 52 tools on the full profile (49 advertised by default;
+//! memnoth exposes 53 tools on the full profile (49 advertised by default;
 //! the two `MEMNOTH_WEB_RESEARCH=1` egress tools and seven secondary KG tools
 //! are hidden from `tools/list`), plus 6 agent-mode tools, across 6 profiles:
 //!
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
-//! | `micro` | 5 | Minimal context (coding agents) |
-//! | `memory` | 23 | Memory-focused workflows, incl. the temporal quartet |
-//! | `code` | 23 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
+//! | `micro` | 6 | Minimal context (coding agents) |
+//! | `memory` | 24 | Memory-focused workflows, incl. the temporal quartet |
+//! | `code` | 24 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
 //! | `coord` | 14 | Multi-agent coordination |
-//! | `full` | 52 | Complete feature set; 49 advertised by default |
+//! | `full` | 53 | Complete feature set; 49 advertised by default |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -523,7 +523,7 @@ impl Profile {
 /// applies: `memorix` ships micro 9 / lite 20 / team 28 / full 40+, `codegraph`
 /// advertises one tool by default, `codebase-memory-mcp` ships 15. `Memory` is
 /// what a memory-focused host loads *instead of* a bigger profile, so it is
-/// held at 23 — three over memorix lite's solo-memory tier. The shape rule behind
+/// held at 24 — four over memorix lite's solo-memory tier. The shape rule behind
 /// that ceiling outlived the number: code navigation stays in `code` rather than
 /// being absorbed, so `Memory` grows only when the memory category itself does.
 const _: () = ();
@@ -2444,6 +2444,14 @@ tool_def!(
     CostClass::Moderate,
     CacheClass::Session,
 );
+tool_def!(
+    TOOL_SEARCH_ALL,
+    "search_all",
+    "Cross-source search: memory, facts, code and files in one call",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
 
 tool_def!(
     TOOL_MEM_INGEST,
@@ -3301,6 +3309,11 @@ fn mcp_registry() -> Registry {
                 surface.profile(),
             ))
         },
+    });
+
+    registry.add(McpTool {
+        def: &TOOL_SEARCH_ALL,
+        call: |args, surface| search_all(surface.engine(), surface.workspace(), args),
     });
 
     registry.add(McpTool {
@@ -7776,6 +7789,288 @@ fn memnoth_status(engine: &MemoryEngine, vault: Option<&Path>, profile: Profile)
         out["section_errors"] = Value::Object(section_errors);
     }
     out
+}
+
+/// One `search_all` section envelope. `next_step` is a ready-to-run call
+/// suggestion, never prose advice.
+fn search_section(kind: &str, hits: Vec<Value>, has_more: bool, next_step: String) -> Value {
+    json!({
+        "kind": kind,
+        "hits": hits,
+        "truncated": has_more,
+        "has_more": has_more,
+        "next_step": next_step,
+    })
+}
+
+/// Directory names the `search_all` file walk never descends into.
+const SEARCH_ALL_SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", ".memnoth"];
+/// Walk bounds for the `search_all` file section: shallow (depth 3), capped
+/// entries scanned, so a huge tree stays a name match, not a crawl.
+const SEARCH_ALL_MAX_DEPTH: usize = 3;
+const SEARCH_ALL_MAX_SCANNED: usize = 2000;
+
+/// Cross-source search: memory (`hybrid_search`, the `mem_search` core),
+/// facts (`search_observations`, the `mem_find_facts` core), code
+/// (`kg_tools::call("kg_search")`, the FTS core) and file names (bounded
+/// shallow walk of the served workspace). Each section degrades on its own;
+/// `warnings[]` names disagreement between the sources.
+fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Result<Value> {
+    let query = arg_str(args, "query")?;
+    let limit = arg_usize(args, "limit", 5).clamp(1, 20);
+    let wanted: Vec<String> = match args.get("kinds") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|kind| kind.trim().to_ascii_lowercase())
+            .filter(|kind| ["memory", "facts", "code", "files"].contains(&kind.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let wanted = |kind: &str| wanted.is_empty() || wanted.iter().any(|w| w == kind);
+    let now = memnoth_engine::now_ms();
+    let root = served_workspace_root(vault);
+    let mut sections: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut memory_top: Option<String> = None;
+    let mut facts_top_entity: Option<String> = None;
+    let mut code_top: Option<String> = None;
+
+    if wanted("memory") {
+        match engine.hybrid_search(&query, limit + 1, now) {
+            Ok(found) => {
+                let has_more = found.len() > limit;
+                let hits: Vec<Value> = found
+                    .into_iter()
+                    .take(limit)
+                    .map(|(entity, score)| {
+                        note_access(engine, entity.id, now);
+                        json!({"id": entity.id, "name": entity.name, "kind": entity.kind.as_str(), "score": score})
+                    })
+                    .collect();
+                memory_top = hits.first().and_then(|hit| hit["name"].as_str().map(str::to_owned));
+                let next_step = match &memory_top {
+                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    None => format!("mem_search {{\"query\": {query:?}}} with different terms"),
+                };
+                sections.push(search_section("memory", hits, has_more, next_step));
+            }
+            Err(error) => {
+                let mut section = search_section(
+                    "memory",
+                    Vec::new(),
+                    false,
+                    format!("mem_search {{\"query\": {query:?}}}"),
+                );
+                section["error"] = json!(error.to_string());
+                sections.push(section);
+            }
+        }
+    }
+
+    if wanted("facts") {
+        match engine.search_observations(&query, limit + 1, now) {
+            Ok(found) => {
+                let has_more = found.len() > limit;
+                let mut hits: Vec<Value> = Vec::new();
+                for (observation, score) in found.into_iter().take(limit) {
+                    note_access(engine, observation.entity_id, now);
+                    if facts_top_entity.is_none()
+                        && let Ok(Some(entity)) =
+                            engine.entity_at(observation.entity_id, now)
+                    {
+                        facts_top_entity = Some(entity.name);
+                    }
+                    hits.push(json!({
+                        "entity_id": observation.entity_id,
+                        "content": observation.content,
+                        "score": score,
+                    }));
+                }
+                let next_step = match &facts_top_entity {
+                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    None => {
+                        format!("mem_find_facts {{\"query\": {query:?}, \"limit\": {}}}", limit + 5)
+                    }
+                };
+                sections.push(search_section("facts", hits, has_more, next_step));
+            }
+            Err(error) => {
+                let mut section = search_section(
+                    "facts",
+                    Vec::new(),
+                    false,
+                    format!("mem_find_facts {{\"query\": {query:?}}}"),
+                );
+                section["error"] = json!(error.to_string());
+                sections.push(section);
+            }
+        }
+    }
+
+    if wanted("code") {
+        let root_arg = root
+            .as_ref()
+            .map(|path| crate::kg_tools::display_path(path))
+            .unwrap_or_default();
+        match crate::kg_tools::call(
+            "kg_search",
+            &json!({"workspace": root_arg, "query": query, "limit": limit + 1}),
+        ) {
+            Ok(found) => {
+                let mut all = found["hits"].as_array().cloned().unwrap_or_default();
+                let has_more = all.len() > limit;
+                all.truncate(limit);
+                code_top = all
+                    .first()
+                    .and_then(|hit| hit["name"].as_str().map(str::to_owned));
+                let next_step = if found["supported"] == json!(false) {
+                    "kg_index for this workspace, then retry kg_search".to_string()
+                } else {
+                    match &code_top {
+                        Some(name) => format!("kg_explore {{\"query\": {name:?}}}"),
+                        None => {
+                            format!("kg_search {{\"query\": {query:?}}} with different terms")
+                        }
+                    }
+                };
+                sections.push(search_section("code", all, has_more, next_step));
+            }
+            Err(error) => {
+                let mut section = search_section(
+                    "code",
+                    Vec::new(),
+                    false,
+                    "kg_index for this workspace, then retry".to_string(),
+                );
+                section["error"] = json!(error.to_string());
+                sections.push(section);
+            }
+        }
+    }
+
+    if wanted("files") {
+        match &root {
+            None => {
+                let mut section = search_section(
+                    "files",
+                    Vec::new(),
+                    false,
+                    "no served workspace is bound to this server".to_string(),
+                );
+                section["error"] = json!("no served workspace");
+                sections.push(section);
+            }
+            Some(root) => {
+                let needle = query.to_ascii_lowercase();
+                let tokens = content_tokens(&query);
+                let mut hits: Vec<Value> = Vec::new();
+                let mut scanned = 0usize;
+                let mut scan_capped = false;
+                let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+                'walk: while let Some((dir, depth)) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut names: Vec<_> = entries.flatten().collect();
+                    names.sort_by_key(|entry| entry.file_name());
+                    for entry in names {
+                        scanned += 1;
+                        if scanned > SEARCH_ALL_MAX_SCANNED {
+                            scan_capped = true;
+                            break 'walk;
+                        }
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                        if is_dir && SEARCH_ALL_SKIP_DIRS.contains(&name.as_str()) {
+                            continue;
+                        }
+                        let lowered = name.to_ascii_lowercase();
+                        let matched = lowered.contains(&needle)
+                            || tokens
+                                .iter()
+                                .any(|token| token.len() >= 3 && lowered.contains(token.as_str()));
+                        if matched {
+                            let rel = path
+                                .strip_prefix(root)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            hits.push(json!({
+                                "path": normalize_path_str(&rel),
+                                "name": name,
+                                "kind": if is_dir { "dir" } else { "file" },
+                            }));
+                            if hits.len() > limit {
+                                break 'walk;
+                            }
+                        }
+                        if is_dir && depth < SEARCH_ALL_MAX_DEPTH {
+                            stack.push((path, depth + 1));
+                        }
+                    }
+                }
+                let has_more = hits.len() > limit || scan_capped;
+                hits.truncate(limit);
+                let next_step = match hits.first() {
+                    Some(hit) => {
+                        let path = hit["path"].as_str().unwrap_or_default();
+                        if hit["kind"] == json!("dir") {
+                            format!("fs_list {{\"path\": {path:?}}}")
+                        } else {
+                            format!("fs_read {{\"path\": {path:?}}}")
+                        }
+                    }
+                    None => format!("fs_list {{\"path\": \".\"}} at the served workspace root"),
+                };
+                let mut section = search_section("files", hits, has_more, next_step);
+                if scan_capped {
+                    section["scan_capped"] = json!(true);
+                }
+                sections.push(section);
+            }
+        }
+    }
+
+    let section_hits = |kind: &str| {
+        sections
+            .iter()
+            .find(|section| section["kind"] == json!(kind))
+            .and_then(|section| section["hits"].as_array())
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+    let memory_describes = memory_top.clone().or_else(|| facts_top_entity.clone());
+    if wanted("code")
+        && wanted("files")
+        && section_hits("code") == 0
+        && section_hits("files") == 0
+        && let Some(top) = &memory_describes
+    {
+        warnings.push(format!(
+            "memory describes '{top}' but no matching code or files in the served workspace"
+        ));
+    }
+    if wanted("memory")
+        && wanted("facts")
+        && section_hits("memory") == 0
+        && section_hits("facts") == 0
+        && let Some(top) = &code_top
+    {
+        warnings.push(format!(
+            "info: code matches '{top}' but no memory describes it"
+        ));
+    }
+
+    Ok(json!({
+        "workspace": root
+            .as_ref()
+            .map(|path| crate::kg_tools::display_path(path)),
+        "query": query,
+        "sections": sections,
+        "warnings": warnings,
+    }))
 }
 
 fn db_parent_display(_args: &Value) -> String {

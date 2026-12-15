@@ -150,6 +150,27 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             READ_ONLY,
         ),
         tool(
+            "search_all",
+            "Search every source in ONE call: memory entities (mem_search core), atomic facts (mem_find_facts core), code symbols (kg_search FTS core) and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
+            &[
+                req(
+                    "query",
+                    "string",
+                    "Search text matched against memory, facts, code symbols and file names",
+                ),
+                opt_list(
+                    "kinds",
+                    "Limit sections: any of \"memory\", \"facts\", \"code\", \"files\" (default: all four)",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Per-kind hit cap (default 5, clamped to 20)",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
             "mem_duplicates",
             "Vault hygiene: groups of *current* entities that are the same name in different dresses (case, separators, word order) and facts recorded more than once. Each group carries every member's id, kind, fact count and access count, so the keeper is chosen from evidence instead of guessing. Deterministic and model-free; explicitly not fuzzy (\"AuthService\" and \"AuthSvc\" are not grouped) — a wrong merge is worse than a missed one.",
             &[
