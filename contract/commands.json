@@ -13294,7 +13294,7 @@
         "long_description": null,
         "name": "harness-compat-matrix",
         "overlay": "none",
-        "palette": null,
+        "palette": "harness-compat-matrix",
         "params": [
           {
             "default": "",
@@ -13364,7 +13364,7 @@
         "long_description": null,
         "name": "sync-conflicts",
         "overlay": "none",
-        "palette": null,
+        "palette": "sync-conflicts",
         "params": [
           {
             "default": "",
@@ -13456,7 +13456,7 @@
         "long_description": null,
         "name": "team-context-search",
         "overlay": "none",
-        "palette": null,
+        "palette": "team-context-search <query>",
         "params": [
           {
             "default": null,
@@ -13540,7 +13540,7 @@
         "long_description": null,
         "name": "glossary",
         "overlay": "none",
-        "palette": null,
+        "palette": "glossary",
         "params": [
           {
             "default": "sync",
@@ -13891,7 +13891,7 @@
         "long_description": null,
         "name": "probe",
         "overlay": "none",
-        "palette": null,
+        "palette": "import supermemory probe",
         "params": [
           {
             "default": "",
@@ -13986,7 +13986,7 @@
         "long_description": null,
         "name": "dry-run",
         "overlay": "none",
-        "palette": null,
+        "palette": "import supermemory dry-run",
         "params": [
           {
             "default": "",
@@ -14082,7 +14082,7 @@
         "long_description": null,
         "name": "apply",
         "overlay": "none",
-        "palette": null,
+        "palette": "import supermemory apply",
         "params": [
           {
             "default": "",
@@ -14174,7 +14174,7 @@
         "long_description": null,
         "name": "world-models",
         "overlay": "none",
-        "palette": null,
+        "palette": "world-models <JSON> <baseline>",
         "params": [
           {
             "default": null,
@@ -14246,7 +14246,7 @@
         "long_description": null,
         "name": "branch-tournaments",
         "overlay": "none",
-        "palette": null,
+        "palette": "branch-tournaments <JSON>",
         "params": [
           {
             "default": null,
@@ -14300,7 +14300,7 @@
         "long_description": null,
         "name": "dreaming",
         "overlay": "none",
-        "palette": null,
+        "palette": "dreaming <JSON>",
         "params": [
           {
             "default": null,
@@ -14354,7 +14354,7 @@
         "long_description": null,
         "name": "antibiotics",
         "overlay": "none",
-        "palette": null,
+        "palette": "antibiotics <JSON>",
         "params": [
           {
             "default": null,
@@ -14408,7 +14408,7 @@
         "long_description": null,
         "name": "breaking-oracle",
         "overlay": "none",
-        "palette": null,
+        "palette": "breaking-oracle <JSON>",
         "params": [
           {
             "default": null,
@@ -14462,7 +14462,7 @@
         "long_description": null,
         "name": "capability-auctions",
         "overlay": "none",
-        "palette": null,
+        "palette": "capability-auctions <JSON>",
         "params": [
           {
             "default": null,
@@ -14516,7 +14516,7 @@
         "long_description": null,
         "name": "tool-genome",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-genome <JSON>",
         "params": [
           {
             "default": null,
@@ -14570,7 +14570,7 @@
         "long_description": null,
         "name": "tool-negotiation",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-negotiation <JSON>",
         "params": [
           {
             "default": null,
@@ -14624,7 +14624,7 @@
         "long_description": null,
         "name": "incident-commander",
         "overlay": "none",
-        "palette": null,
+        "palette": "incident-commander <JSON>",
         "params": [
           {
             "default": null,
@@ -14678,7 +14678,7 @@
         "long_description": null,
         "name": "review-jury",
         "overlay": "none",
-        "palette": null,
+        "palette": "review-jury <JSON>",
         "params": [
           {
             "default": null,
@@ -14732,7 +14732,7 @@
         "long_description": null,
         "name": "exit-ramp",
         "overlay": "none",
-        "palette": null,
+        "palette": "exit-ramp <path>",
         "params": [
           {
             "default": null,
@@ -14788,7 +14788,7 @@
         "long_description": null,
         "name": "consent-receipts",
         "overlay": "none",
-        "palette": null,
+        "palette": "consent-receipts <JSON>",
         "params": [
           {
             "default": null,
@@ -14842,7 +14842,7 @@
         "long_description": null,
         "name": "calibration",
         "overlay": "none",
-        "palette": null,
+        "palette": "calibration <JSON>",
         "params": [
           {
             "default": null,
@@ -14912,7 +14912,7 @@
         "long_description": null,
         "name": "expert-routing",
         "overlay": "none",
-        "palette": null,
+        "palette": "expert-routing <question> <subject>",
         "params": [
           {
             "default": null,
@@ -15032,7 +15032,7 @@
         "long_description": null,
         "name": "registry-listings",
         "overlay": "none",
-        "palette": null,
+        "palette": "registry-listings",
         "params": [
           {
             "default": null,
@@ -15086,7 +15086,7 @@
         "long_description": null,
         "name": "forget-proof",
         "overlay": "none",
-        "palette": null,
+        "palette": "forget-proof <forgotten>",
         "params": [
           {
             "default": null,
@@ -15165,7 +15165,7 @@
         "long_description": null,
         "name": "deletion-certificate",
         "overlay": "none",
-        "palette": null,
+        "palette": "deletion-certificate <JSON>",
         "params": [
           {
             "default": null,
@@ -15219,7 +15219,7 @@
         "long_description": null,
         "name": "verified-expiry",
         "overlay": "none",
-        "palette": null,
+        "palette": "verified-expiry <JSON>",
         "params": [
           {
             "default": null,
@@ -15273,7 +15273,7 @@
         "long_description": null,
         "name": "zero-charge",
         "overlay": "none",
-        "palette": null,
+        "palette": "zero-charge <JSON>",
         "params": [
           {
             "default": null,
@@ -15327,7 +15327,7 @@
         "long_description": null,
         "name": "no-token-tax",
         "overlay": "none",
-        "palette": null,
+        "palette": "no-token-tax <JSON>",
         "params": [
           {
             "default": null,
@@ -15381,7 +15381,7 @@
         "long_description": null,
         "name": "org-hierarchy",
         "overlay": "none",
-        "palette": null,
+        "palette": "org-hierarchy <JSON> <key>",
         "params": [
           {
             "default": null,
@@ -15453,7 +15453,7 @@
         "long_description": null,
         "name": "server-budget",
         "overlay": "none",
-        "palette": null,
+        "palette": "server-budget <server> <cost> <JSON>",
         "params": [
           {
             "default": null,
@@ -15543,7 +15543,7 @@
         "long_description": null,
         "name": "freshness",
         "overlay": "none",
-        "palette": null,
+        "palette": "freshness <JSON>",
         "params": [
           {
             "default": null,
@@ -15597,7 +15597,7 @@
         "long_description": null,
         "name": "review-inbox",
         "overlay": "none",
-        "palette": null,
+        "palette": "review-inbox <action> <id> <JSON>",
         "params": [
           {
             "default": null,
@@ -15691,7 +15691,7 @@
         "long_description": null,
         "name": "onboarding-proved",
         "overlay": "none",
-        "palette": null,
+        "palette": "onboarding-proved <JSON>",
         "params": [
           {
             "default": null,
@@ -15743,7 +15743,7 @@
         "long_description": null,
         "name": "env",
         "overlay": "none",
-        "palette": null,
+        "palette": "env",
         "params": [
           {
             "default": false,
@@ -15815,7 +15815,7 @@
         "long_description": null,
         "name": "retrieval-experiments",
         "overlay": "none",
-        "palette": null,
+        "palette": "retrieval-experiments",
         "params": [
           {
             "default": "all",
@@ -15889,7 +15889,7 @@
         "long_description": null,
         "name": "tool-repair",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-repair <JSON>",
         "params": [
           {
             "default": null,
@@ -15943,7 +15943,7 @@
         "long_description": null,
         "name": "deprecation-radar",
         "overlay": "none",
-        "palette": null,
+        "palette": "deprecation-radar <JSON>",
         "params": [
           {
             "default": null,
@@ -15997,7 +15997,7 @@
         "long_description": null,
         "name": "auto-wiki",
         "overlay": "none",
-        "palette": null,
+        "palette": "auto-wiki <JSON>",
         "params": [
           {
             "default": null,
@@ -16051,7 +16051,7 @@
         "long_description": null,
         "name": "cross-host-namespace",
         "overlay": "none",
-        "palette": null,
+        "palette": "cross-host-namespace",
         "params": [
           {
             "default": null,
@@ -16140,7 +16140,7 @@
         "long_description": null,
         "name": "host-recipe",
         "overlay": "none",
-        "palette": null,
+        "palette": "host-recipe <JSON>",
         "params": [
           {
             "default": null,
@@ -16194,7 +16194,7 @@
         "long_description": null,
         "name": "host-templates",
         "overlay": "none",
-        "palette": null,
+        "palette": "host-templates <JSON>",
         "params": [
           {
             "default": null,
@@ -16248,7 +16248,7 @@
         "long_description": null,
         "name": "host-discovery",
         "overlay": "none",
-        "palette": null,
+        "palette": "host-discovery <JSON>",
         "params": [
           {
             "default": null,
@@ -16302,7 +16302,7 @@
         "long_description": null,
         "name": "headless-registration",
         "overlay": "none",
-        "palette": null,
+        "palette": "headless-registration <JSON>",
         "params": [
           {
             "default": null,
@@ -16356,7 +16356,7 @@
         "long_description": null,
         "name": "windows-quoting",
         "overlay": "none",
-        "palette": null,
+        "palette": "windows-quoting <JSON>",
         "params": [
           {
             "default": null,
@@ -16410,7 +16410,7 @@
         "long_description": null,
         "name": "local-mcp-scan",
         "overlay": "none",
-        "palette": null,
+        "palette": "local-mcp-scan <JSON>",
         "params": [
           {
             "default": null,
@@ -16464,7 +16464,7 @@
         "long_description": null,
         "name": "benchmark-arena",
         "overlay": "none",
-        "palette": null,
+        "palette": "benchmark-arena",
         "params": [
           {
             "default": null,
@@ -16536,7 +16536,7 @@
         "long_description": null,
         "name": "team-mcp-registry",
         "overlay": "none",
-        "palette": null,
+        "palette": "team-mcp-registry <server> <JSON>",
         "params": [
           {
             "default": null,
@@ -16624,7 +16624,7 @@
         "long_description": null,
         "name": "usage-analytics",
         "overlay": "none",
-        "palette": null,
+        "palette": "usage-analytics <JSON>",
         "params": [
           {
             "default": null,
@@ -16678,7 +16678,7 @@
         "long_description": null,
         "name": "drift-alarms",
         "overlay": "none",
-        "palette": null,
+        "palette": "drift-alarms <JSON>",
         "params": [
           {
             "default": null,
@@ -16732,7 +16732,7 @@
         "long_description": null,
         "name": "env-contract",
         "overlay": "none",
-        "palette": null,
+        "palette": "env-contract <JSON>",
         "params": [
           {
             "default": null,
@@ -16786,7 +16786,7 @@
         "long_description": null,
         "name": "workspace-resolver",
         "overlay": "none",
-        "palette": null,
+        "palette": "workspace-resolver <JSON>",
         "params": [
           {
             "default": null,
@@ -16840,7 +16840,7 @@
         "long_description": null,
         "name": "tool-filtering",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-filtering <JSON>",
         "params": [
           {
             "default": null,
@@ -16894,7 +16894,7 @@
         "long_description": null,
         "name": "version-skew",
         "overlay": "none",
-        "palette": null,
+        "palette": "version-skew <JSON>",
         "params": [
           {
             "default": null,
@@ -16948,7 +16948,7 @@
         "long_description": null,
         "name": "mcp-firewall",
         "overlay": "none",
-        "palette": null,
+        "palette": "mcp-firewall <JSON>",
         "params": [
           {
             "default": null,
@@ -17002,7 +17002,7 @@
         "long_description": null,
         "name": "provenance-chain",
         "overlay": "none",
-        "palette": null,
+        "palette": "provenance-chain <JSON>",
         "params": [
           {
             "default": null,
@@ -17056,7 +17056,7 @@
         "long_description": null,
         "name": "self-healing-graph",
         "overlay": "none",
-        "palette": null,
+        "palette": "self-healing-graph <JSON>",
         "params": [
           {
             "default": null,
@@ -17110,7 +17110,7 @@
         "long_description": null,
         "name": "allowlist-export",
         "overlay": "none",
-        "palette": null,
+        "palette": "allowlist-export <JSON>",
         "params": [
           {
             "default": null,
@@ -17164,7 +17164,7 @@
         "long_description": null,
         "name": "custody-badges",
         "overlay": "none",
-        "palette": null,
+        "palette": "custody-badges <JSON>",
         "params": [
           {
             "default": null,
@@ -17218,7 +17218,7 @@
         "long_description": null,
         "name": "capability-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "capability-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -17272,7 +17272,7 @@
         "long_description": null,
         "name": "revision-guard",
         "overlay": "none",
-        "palette": null,
+        "palette": "revision-guard <JSON>",
         "params": [
           {
             "default": null,
@@ -17326,7 +17326,7 @@
         "long_description": null,
         "name": "session-lease",
         "overlay": "none",
-        "palette": null,
+        "palette": "session-lease <JSON>",
         "params": [
           {
             "default": null,
@@ -17380,7 +17380,7 @@
         "long_description": null,
         "name": "migration-provenance",
         "overlay": "none",
-        "palette": null,
+        "palette": "migration-provenance <JSON>",
         "params": [
           {
             "default": null,
@@ -17434,7 +17434,7 @@
         "long_description": null,
         "name": "observability",
         "overlay": "none",
-        "palette": null,
+        "palette": "observability",
         "params": [
           {
             "default": null,
@@ -17560,7 +17560,7 @@
         "long_description": null,
         "name": "contradictions",
         "overlay": "none",
-        "palette": null,
+        "palette": "contradictions",
         "params": [
           {
             "default": null,
@@ -17630,7 +17630,7 @@
         "long_description": null,
         "name": "integrations",
         "overlay": "none",
-        "palette": null,
+        "palette": "integrations",
         "params": [
           {
             "default": null,
@@ -17716,7 +17716,7 @@
         "long_description": null,
         "name": "dual-harness",
         "overlay": "none",
-        "palette": null,
+        "palette": "dual-harness <JSON>",
         "params": [
           {
             "default": null,
@@ -17770,7 +17770,7 @@
         "long_description": null,
         "name": "enabled-emission",
         "overlay": "none",
-        "palette": null,
+        "palette": "enabled-emission",
         "params": [
           {
             "default": null,
@@ -17892,7 +17892,7 @@
         "long_description": null,
         "name": "v2-fields",
         "overlay": "none",
-        "palette": null,
+        "palette": "v2-fields <JSON>",
         "params": [
           {
             "default": null,
@@ -17946,7 +17946,7 @@
         "long_description": null,
         "name": "timeout-policy",
         "overlay": "none",
-        "palette": null,
+        "palette": "timeout-policy",
         "params": [
           {
             "default": null,
@@ -18086,7 +18086,7 @@
         "long_description": null,
         "name": "tool-roaming",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-roaming",
         "params": [
           {
             "default": null,
@@ -18156,7 +18156,7 @@
         "long_description": null,
         "name": "consolidation-scheduler",
         "overlay": "none",
-        "palette": null,
+        "palette": "consolidation-scheduler",
         "params": [
           {
             "default": null,
@@ -18244,7 +18244,7 @@
         "long_description": null,
         "name": "dead-resurrection",
         "overlay": "none",
-        "palette": null,
+        "palette": "dead-resurrection <JSON>",
         "params": [
           {
             "default": null,
@@ -18298,7 +18298,7 @@
         "long_description": null,
         "name": "apprenticeship",
         "overlay": "none",
-        "palette": null,
+        "palette": "apprenticeship",
         "params": [
           {
             "default": null,
@@ -18368,7 +18368,7 @@
         "long_description": null,
         "name": "change-simulation",
         "overlay": "none",
-        "palette": null,
+        "palette": "change-simulation",
         "params": [
           {
             "default": null,
@@ -18454,7 +18454,7 @@
         "long_description": null,
         "name": "ownership-inference",
         "overlay": "none",
-        "palette": null,
+        "palette": "ownership-inference <JSON>",
         "params": [
           {
             "default": null,
@@ -18508,7 +18508,7 @@
         "long_description": null,
         "name": "parcel-shipping",
         "overlay": "none",
-        "palette": null,
+        "palette": "parcel-shipping <JSON>",
         "params": [
           {
             "default": null,
@@ -18562,7 +18562,7 @@
         "long_description": null,
         "name": "sampling-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "sampling-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -18616,7 +18616,7 @@
         "long_description": null,
         "name": "routing-headers",
         "overlay": "none",
-        "palette": null,
+        "palette": "routing-headers <JSON>",
         "params": [
           {
             "default": null,
@@ -18670,7 +18670,7 @@
         "long_description": null,
         "name": "origin-validation",
         "overlay": "none",
-        "palette": null,
+        "palette": "origin-validation <JSON>",
         "params": [
           {
             "default": null,
@@ -18724,7 +18724,7 @@
         "long_description": null,
         "name": "http-fallback",
         "overlay": "none",
-        "palette": null,
+        "palette": "http-fallback <JSON>",
         "params": [
           {
             "default": null,
@@ -18778,7 +18778,7 @@
         "long_description": null,
         "name": "stdio-only",
         "overlay": "none",
-        "palette": null,
+        "palette": "stdio-only <JSON>",
         "params": [
           {
             "default": null,
@@ -18832,7 +18832,7 @@
         "long_description": null,
         "name": "project-template",
         "overlay": "none",
-        "palette": null,
+        "palette": "project-template <JSON>",
         "params": [
           {
             "default": null,
@@ -18886,7 +18886,7 @@
         "long_description": null,
         "name": "metrics-programme",
         "overlay": "none",
-        "palette": null,
+        "palette": "metrics-programme <JSON>",
         "params": [
           {
             "default": null,
@@ -18941,7 +18941,7 @@
         "long_description": null,
         "name": "pilot-programme",
         "overlay": "none",
-        "palette": null,
+        "palette": "pilot-programme <JSON>",
         "params": [
           {
             "default": null,
@@ -18995,7 +18995,7 @@
         "long_description": null,
         "name": "services-delivery",
         "overlay": "none",
-        "palette": null,
+        "palette": "services-delivery <JSON>",
         "params": [
           {
             "default": null,
@@ -19049,7 +19049,7 @@
         "long_description": null,
         "name": "permission-retrieval",
         "overlay": "none",
-        "palette": null,
+        "palette": "permission-retrieval <JSON>",
         "params": [
           {
             "default": null,
@@ -19103,7 +19103,7 @@
         "long_description": null,
         "name": "zk-lane-matrix",
         "overlay": "none",
-        "palette": null,
+        "palette": "zk-lane-matrix <JSON>",
         "params": [
           {
             "default": null,
@@ -19157,7 +19157,7 @@
         "long_description": null,
         "name": "catalogue-probe",
         "overlay": "none",
-        "palette": null,
+        "palette": "catalogue-probe <JSON>",
         "params": [
           {
             "default": null,
@@ -19211,7 +19211,7 @@
         "long_description": null,
         "name": "catalogue-entry",
         "overlay": "none",
-        "palette": null,
+        "palette": "catalogue-entry <JSON>",
         "params": [
           {
             "default": null,
@@ -19265,7 +19265,7 @@
         "long_description": null,
         "name": "cliff-identity-probe",
         "overlay": "none",
-        "palette": null,
+        "palette": "cliff-identity-probe <JSON>",
         "params": [
           {
             "default": null,
@@ -19319,7 +19319,7 @@
         "long_description": null,
         "name": "audience-kid",
         "overlay": "none",
-        "palette": null,
+        "palette": "audience-kid <JSON>",
         "params": [
           {
             "default": null,
@@ -19373,7 +19373,7 @@
         "long_description": null,
         "name": "pin-hash",
         "overlay": "none",
-        "palette": null,
+        "palette": "pin-hash <JSON>",
         "params": [
           {
             "default": null,
@@ -19427,7 +19427,7 @@
         "long_description": null,
         "name": "schema-tax",
         "overlay": "none",
-        "palette": null,
+        "palette": "schema-tax <JSON>",
         "params": [
           {
             "default": null,
@@ -19481,7 +19481,7 @@
         "long_description": null,
         "name": "mcps-frame",
         "overlay": "none",
-        "palette": null,
+        "palette": "mcps-frame <JSON>",
         "params": [
           {
             "default": null,
@@ -19535,7 +19535,7 @@
         "long_description": null,
         "name": "protocol-negotiation",
         "overlay": "none",
-        "palette": null,
+        "palette": "protocol-negotiation <JSON>",
         "params": [
           {
             "default": null,
@@ -19589,7 +19589,7 @@
         "long_description": null,
         "name": "prompt-gating",
         "overlay": "none",
-        "palette": null,
+        "palette": "prompt-gating <JSON>",
         "params": [
           {
             "default": null,
@@ -19643,7 +19643,7 @@
         "long_description": null,
         "name": "schema-lint",
         "overlay": "none",
-        "palette": null,
+        "palette": "schema-lint <JSON>",
         "params": [
           {
             "default": null,
@@ -19697,7 +19697,7 @@
         "long_description": null,
         "name": "governed-defaults",
         "overlay": "none",
-        "palette": null,
+        "palette": "governed-defaults <JSON>",
         "params": [
           {
             "default": null,
@@ -19751,7 +19751,7 @@
         "long_description": null,
         "name": "health-tiers",
         "overlay": "none",
-        "palette": null,
+        "palette": "health-tiers <JSON>",
         "params": [
           {
             "default": null,
@@ -19805,7 +19805,7 @@
         "long_description": null,
         "name": "tool-browser",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-browser <JSON>",
         "params": [
           {
             "default": null,
@@ -19859,7 +19859,7 @@
         "long_description": null,
         "name": "mission-board",
         "overlay": "none",
-        "palette": null,
+        "palette": "mission-board <JSON>",
         "params": [
           {
             "default": null,
@@ -19913,7 +19913,7 @@
         "long_description": null,
         "name": "pinned-packs",
         "overlay": "none",
-        "palette": null,
+        "palette": "pinned-packs <JSON>",
         "params": [
           {
             "default": null,
@@ -19967,7 +19967,7 @@
         "long_description": null,
         "name": "performance-leagues",
         "overlay": "none",
-        "palette": null,
+        "palette": "performance-leagues <JSON>",
         "params": [
           {
             "default": null,
@@ -20021,7 +20021,7 @@
         "long_description": null,
         "name": "gtm-programmes",
         "overlay": "none",
-        "palette": null,
+        "palette": "gtm-programmes <JSON>",
         "params": [
           {
             "default": null,
@@ -20109,7 +20109,7 @@
         "long_description": null,
         "name": "oss-boundary",
         "overlay": "none",
-        "palette": null,
+        "palette": "oss-boundary <JSON>",
         "params": [
           {
             "default": null,
@@ -20195,7 +20195,7 @@
         "long_description": null,
         "name": "procurement-kit",
         "overlay": "none",
-        "palette": null,
+        "palette": "procurement-kit <JSON>",
         "params": [
           {
             "default": null,
@@ -20265,7 +20265,7 @@
         "long_description": null,
         "name": "nested-instructions",
         "overlay": "none",
-        "palette": null,
+        "palette": "nested-instructions <JSON>",
         "params": [
           {
             "default": null,
@@ -20319,7 +20319,7 @@
         "long_description": null,
         "name": "trust-ops",
         "overlay": "none",
-        "palette": null,
+        "palette": "trust-ops <JSON>",
         "params": [
           {
             "default": null,
@@ -20373,7 +20373,7 @@
         "long_description": null,
         "name": "review-bots",
         "overlay": "none",
-        "palette": null,
+        "palette": "review-bots <JSON>",
         "params": [
           {
             "default": null,
@@ -20427,7 +20427,7 @@
         "long_description": null,
         "name": "shared-dreaming",
         "overlay": "none",
-        "palette": null,
+        "palette": "shared-dreaming <JSON>",
         "params": [
           {
             "default": null,
@@ -20481,7 +20481,7 @@
         "long_description": null,
         "name": "vault-inheritance",
         "overlay": "none",
-        "palette": null,
+        "palette": "vault-inheritance <JSON>",
         "params": [
           {
             "default": null,
@@ -20535,7 +20535,7 @@
         "long_description": null,
         "name": "graph-time-machine",
         "overlay": "none",
-        "palette": null,
+        "palette": "graph-time-machine <JSON>",
         "params": [
           {
             "default": null,
@@ -20589,7 +20589,7 @@
         "long_description": null,
         "name": "team-completeness",
         "overlay": "none",
-        "palette": null,
+        "palette": "team-completeness <JSON>",
         "params": [
           {
             "default": null,
@@ -20644,7 +20644,7 @@
         "long_description": null,
         "name": "cost-autopilot",
         "overlay": "none",
-        "palette": null,
+        "palette": "cost-autopilot <JSON>",
         "params": [
           {
             "default": null,
@@ -20698,7 +20698,7 @@
         "long_description": null,
         "name": "push-approvals",
         "overlay": "none",
-        "palette": null,
+        "palette": "push-approvals <JSON>",
         "params": [
           {
             "default": null,
@@ -20752,7 +20752,7 @@
         "long_description": null,
         "name": "auto-review",
         "overlay": "none",
-        "palette": null,
+        "palette": "auto-review",
         "params": [
           {
             "default": null,
@@ -20823,7 +20823,7 @@
         "long_description": null,
         "name": "leaf-parity",
         "overlay": "none",
-        "palette": null,
+        "palette": "leaf-parity",
         "params": [
           {
             "default": null,
@@ -20909,7 +20909,7 @@
         "long_description": null,
         "name": "completion-parity",
         "overlay": "none",
-        "palette": null,
+        "palette": "completion-parity",
         "params": [
           {
             "default": null,
@@ -20995,7 +20995,7 @@
         "long_description": null,
         "name": "omp-config",
         "overlay": "none",
-        "palette": null,
+        "palette": "omp-config",
         "params": [
           {
             "default": null,
@@ -21100,7 +21100,7 @@
         "long_description": null,
         "name": "cline-writer",
         "overlay": "none",
-        "palette": null,
+        "palette": "cline-writer",
         "params": [
           {
             "default": null,
@@ -21207,7 +21207,7 @@
         "long_description": null,
         "name": "goose-writer",
         "overlay": "none",
-        "palette": null,
+        "palette": "goose-writer",
         "params": [
           {
             "default": null,
@@ -21363,7 +21363,7 @@
         "long_description": null,
         "name": "continue-block",
         "overlay": "none",
-        "palette": null,
+        "palette": "continue-block",
         "params": [
           {
             "default": null,
@@ -21505,7 +21505,7 @@
         "long_description": null,
         "name": "embed-generator",
         "overlay": "none",
-        "palette": null,
+        "palette": "embed-generator <JSON>",
         "params": [
           {
             "default": null,
@@ -21559,7 +21559,7 @@
         "long_description": null,
         "name": "governance-addon",
         "overlay": "none",
-        "palette": null,
+        "palette": "governance-addon <JSON>",
         "params": [
           {
             "default": null,
@@ -21613,7 +21613,7 @@
         "long_description": null,
         "name": "sponsored-packs",
         "overlay": "none",
-        "palette": null,
+        "palette": "sponsored-packs <JSON>",
         "params": [
           {
             "default": null,
@@ -21721,7 +21721,7 @@
         "long_description": null,
         "name": "help-discovery",
         "overlay": "none",
-        "palette": null,
+        "palette": "help-discovery <JSON>",
         "params": [
           {
             "default": null,
@@ -21775,7 +21775,7 @@
         "long_description": null,
         "name": "input-editing",
         "overlay": "none",
-        "palette": null,
+        "palette": "input-editing <JSON>",
         "params": [
           {
             "default": null,
@@ -21829,7 +21829,7 @@
         "long_description": null,
         "name": "presence-verify",
         "overlay": "none",
-        "palette": null,
+        "palette": "presence-verify <JSON>",
         "params": [
           {
             "default": null,
@@ -21883,7 +21883,7 @@
         "long_description": null,
         "name": "plan-mode",
         "overlay": "none",
-        "palette": null,
+        "palette": "plan-mode <JSON>",
         "params": [
           {
             "default": null,
@@ -21937,7 +21937,7 @@
         "long_description": null,
         "name": "replay-pieces",
         "overlay": "none",
-        "palette": null,
+        "palette": "replay-pieces <JSON>",
         "params": [
           {
             "default": null,
@@ -21991,7 +21991,7 @@
         "long_description": null,
         "name": "docker-import-plan",
         "overlay": "none",
-        "palette": null,
+        "palette": "docker-import-plan <JSON>",
         "params": [
           {
             "default": null,
@@ -22045,7 +22045,7 @@
         "long_description": null,
         "name": "streaming-retry",
         "overlay": "none",
-        "palette": null,
+        "palette": "streaming-retry <JSON>",
         "params": [
           {
             "default": null,
@@ -22099,7 +22099,7 @@
         "long_description": null,
         "name": "remembered-grants",
         "overlay": "none",
-        "palette": null,
+        "palette": "remembered-grants <JSON>",
         "params": [
           {
             "default": null,
@@ -22153,7 +22153,7 @@
         "long_description": null,
         "name": "proposals-wall",
         "overlay": "none",
-        "palette": null,
+        "palette": "proposals-wall <JSON>",
         "params": [
           {
             "default": null,
@@ -22207,7 +22207,7 @@
         "long_description": null,
         "name": "frame-scheduling",
         "overlay": "none",
-        "palette": null,
+        "palette": "frame-scheduling <JSON>",
         "params": [
           {
             "default": null,
@@ -22261,7 +22261,7 @@
         "long_description": null,
         "name": "plain-mode",
         "overlay": "none",
-        "palette": null,
+        "palette": "plain-mode <JSON>",
         "params": [
           {
             "default": null,
@@ -22315,7 +22315,7 @@
         "long_description": null,
         "name": "tool-discovery",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-discovery <JSON>",
         "params": [
           {
             "default": null,
@@ -22369,7 +22369,7 @@
         "long_description": null,
         "name": "price-notice",
         "overlay": "none",
-        "palette": null,
+        "palette": "price-notice <JSON>",
         "params": [
           {
             "default": null,
@@ -22423,7 +22423,7 @@
         "long_description": null,
         "name": "tax-breakup",
         "overlay": "none",
-        "palette": null,
+        "palette": "tax-breakup <JSON>",
         "params": [
           {
             "default": null,
@@ -22477,7 +22477,7 @@
         "long_description": null,
         "name": "update-policy",
         "overlay": "none",
-        "palette": null,
+        "palette": "update-policy <JSON>",
         "params": [
           {
             "default": null,
@@ -22531,7 +22531,7 @@
         "long_description": null,
         "name": "token-budget",
         "overlay": "none",
-        "palette": null,
+        "palette": "token-budget",
         "params": [
           {
             "default": null,
@@ -22640,7 +22640,7 @@
         "long_description": null,
         "name": "calls-left",
         "overlay": "none",
-        "palette": null,
+        "palette": "calls-left",
         "params": [
           {
             "default": null,
@@ -22748,7 +22748,7 @@
         "long_description": null,
         "name": "telemetry-privacy",
         "overlay": "none",
-        "palette": null,
+        "palette": "telemetry-privacy <JSON>",
         "params": [
           {
             "default": null,
@@ -22802,7 +22802,7 @@
         "long_description": null,
         "name": "text-geometry",
         "overlay": "none",
-        "palette": null,
+        "palette": "text-geometry <JSON>",
         "params": [
           {
             "default": null,
@@ -22856,7 +22856,7 @@
         "long_description": null,
         "name": "theme-resolver",
         "overlay": "none",
-        "palette": null,
+        "palette": "theme-resolver <JSON>",
         "params": [
           {
             "default": null,
@@ -22910,7 +22910,7 @@
         "long_description": null,
         "name": "import-roundtrip",
         "overlay": "none",
-        "palette": null,
+        "palette": "import-roundtrip",
         "params": [
           {
             "default": null,
@@ -23014,7 +23014,7 @@
         "long_description": null,
         "name": "transcript-find",
         "overlay": "none",
-        "palette": null,
+        "palette": "transcript-find",
         "params": [
           {
             "default": null,
@@ -23138,7 +23138,7 @@
         "long_description": null,
         "name": "key-stack",
         "overlay": "none",
-        "palette": null,
+        "palette": "key-stack",
         "params": [
           {
             "default": null,
@@ -23242,7 +23242,7 @@
         "long_description": null,
         "name": "egress-redactor",
         "overlay": "none",
-        "palette": null,
+        "palette": "egress-redactor",
         "params": [
           {
             "default": null,
@@ -23314,7 +23314,7 @@
         "long_description": null,
         "name": "legal-brand-ops",
         "overlay": "none",
-        "palette": null,
+        "palette": "legal-brand-ops <JSON>",
         "params": [
           {
             "default": null,
@@ -23368,7 +23368,7 @@
         "long_description": null,
         "name": "ops-rota",
         "overlay": "none",
-        "palette": null,
+        "palette": "ops-rota <JSON>",
         "params": [
           {
             "default": null,
@@ -23422,7 +23422,7 @@
         "long_description": null,
         "name": "docs-drift",
         "overlay": "none",
-        "palette": null,
+        "palette": "docs-drift <JSON>",
         "params": [
           {
             "default": null,
@@ -23476,7 +23476,7 @@
         "long_description": null,
         "name": "staged-restore",
         "overlay": "none",
-        "palette": null,
+        "palette": "staged-restore <JSON>",
         "params": [
           {
             "default": null,
@@ -23530,7 +23530,7 @@
         "long_description": null,
         "name": "shelf-diff",
         "overlay": "none",
-        "palette": null,
+        "palette": "shelf-diff <JSON>",
         "params": [
           {
             "default": null,
@@ -23584,7 +23584,7 @@
         "long_description": null,
         "name": "corruption-fixture",
         "overlay": "none",
-        "palette": null,
+        "palette": "corruption-fixture <JSON>",
         "params": [
           {
             "default": null,
@@ -23638,7 +23638,7 @@
         "long_description": null,
         "name": "acp-handshake",
         "overlay": "none",
-        "palette": null,
+        "palette": "acp-handshake",
         "params": [
           {
             "default": null,
@@ -23762,7 +23762,7 @@
         "long_description": null,
         "name": "lsp-tools",
         "overlay": "none",
-        "palette": null,
+        "palette": "lsp-tools",
         "params": [
           {
             "default": null,
@@ -23884,7 +23884,7 @@
         "long_description": null,
         "name": "error-envelope",
         "overlay": "none",
-        "palette": null,
+        "palette": "error-envelope",
         "params": [
           {
             "default": null,
@@ -23974,7 +23974,7 @@
         "long_description": null,
         "name": "repomap-packing",
         "overlay": "none",
-        "palette": null,
+        "palette": "repomap-packing <JSON>",
         "params": [
           {
             "default": null,
@@ -24028,7 +24028,7 @@
         "long_description": null,
         "name": "session-lifecycle",
         "overlay": "none",
-        "palette": null,
+        "palette": "session-lifecycle <JSON>",
         "params": [
           {
             "default": null,
@@ -24082,7 +24082,7 @@
         "long_description": null,
         "name": "steering",
         "overlay": "none",
-        "palette": null,
+        "palette": "steering <JSON>",
         "params": [
           {
             "default": null,
@@ -24136,7 +24136,7 @@
         "long_description": null,
         "name": "comparison-pages",
         "overlay": "none",
-        "palette": null,
+        "palette": "comparison-pages",
         "params": [
           {
             "default": null,
@@ -24190,7 +24190,7 @@
         "long_description": null,
         "name": "temporal-rectangle",
         "overlay": "none",
-        "palette": null,
+        "palette": "temporal-rectangle",
         "params": [
           {
             "default": null,
@@ -24244,7 +24244,7 @@
         "long_description": null,
         "name": "shadow-git",
         "overlay": "none",
-        "palette": null,
+        "palette": "shadow-git",
         "params": [
           {
             "default": null,
@@ -24298,7 +24298,7 @@
         "long_description": null,
         "name": "policy-decide",
         "overlay": "none",
-        "palette": null,
+        "palette": "policy-decide <JSON>",
         "params": [
           {
             "default": null,
@@ -24352,7 +24352,7 @@
         "long_description": null,
         "name": "remedy-table",
         "overlay": "none",
-        "palette": null,
+        "palette": "remedy-table <JSON>",
         "params": [
           {
             "default": null,
@@ -24406,7 +24406,7 @@
         "long_description": null,
         "name": "sandbox-corpus",
         "overlay": "none",
-        "palette": null,
+        "palette": "sandbox-corpus <JSON>",
         "params": [
           {
             "default": null,
@@ -24460,7 +24460,7 @@
         "long_description": null,
         "name": "startup-trace",
         "overlay": "none",
-        "palette": null,
+        "palette": "startup-trace <JSON>",
         "params": [
           {
             "default": null,
@@ -24514,7 +24514,7 @@
         "long_description": null,
         "name": "worktree-spawn",
         "overlay": "none",
-        "palette": null,
+        "palette": "worktree-spawn <JSON>",
         "params": [
           {
             "default": null,
@@ -24568,7 +24568,7 @@
         "long_description": null,
         "name": "permission-class",
         "overlay": "none",
-        "palette": null,
+        "palette": "permission-class <JSON>",
         "params": [
           {
             "default": null,
@@ -24622,7 +24622,7 @@
         "long_description": null,
         "name": "hook-matcher",
         "overlay": "none",
-        "palette": null,
+        "palette": "hook-matcher <JSON>",
         "params": [
           {
             "default": null,
@@ -24676,7 +24676,7 @@
         "long_description": null,
         "name": "tool-class",
         "overlay": "none",
-        "palette": null,
+        "palette": "tool-class <JSON>",
         "params": [
           {
             "default": null,
@@ -24730,7 +24730,7 @@
         "long_description": null,
         "name": "tail-checkpoint",
         "overlay": "none",
-        "palette": null,
+        "palette": "tail-checkpoint <JSON>",
         "params": [
           {
             "default": null,
@@ -24784,7 +24784,7 @@
         "long_description": null,
         "name": "delegation-doors",
         "overlay": "none",
-        "palette": null,
+        "palette": "delegation-doors <JSON>",
         "params": [
           {
             "default": null,
@@ -24838,7 +24838,7 @@
         "long_description": null,
         "name": "focus-contract",
         "overlay": "none",
-        "palette": null,
+        "palette": "focus-contract <JSON>",
         "params": [
           {
             "default": null,
@@ -24892,7 +24892,7 @@
         "long_description": null,
         "name": "pty-budget",
         "overlay": "none",
-        "palette": null,
+        "palette": "pty-budget <JSON>",
         "params": [
           {
             "default": null,
@@ -24946,7 +24946,7 @@
         "long_description": null,
         "name": "logs-pipeline",
         "overlay": "none",
-        "palette": null,
+        "palette": "logs-pipeline <JSON>",
         "params": [
           {
             "default": null,
@@ -25000,7 +25000,7 @@
         "long_description": null,
         "name": "provider-plans",
         "overlay": "none",
-        "palette": null,
+        "palette": "provider-plans <JSON>",
         "params": [
           {
             "default": null,
@@ -25054,7 +25054,7 @@
         "long_description": null,
         "name": "model-stamp",
         "overlay": "none",
-        "palette": null,
+        "palette": "model-stamp <JSON>",
         "params": [
           {
             "default": null,
@@ -25108,7 +25108,7 @@
         "long_description": null,
         "name": "decision-point",
         "overlay": "none",
-        "palette": null,
+        "palette": "decision-point <JSON>",
         "params": [
           {
             "default": null,
@@ -25162,7 +25162,7 @@
         "long_description": null,
         "name": "context-loader",
         "overlay": "none",
-        "palette": null,
+        "palette": "context-loader <JSON>",
         "params": [
           {
             "default": null,
@@ -25216,7 +25216,7 @@
         "long_description": null,
         "name": "settled-evidence",
         "overlay": "none",
-        "palette": null,
+        "palette": "settled-evidence <JSON>",
         "params": [
           {
             "default": null,
@@ -25270,7 +25270,7 @@
         "long_description": null,
         "name": "graph-query",
         "overlay": "none",
-        "palette": null,
+        "palette": "graph-query <JSON>",
         "params": [
           {
             "default": null,
@@ -25324,7 +25324,7 @@
         "long_description": null,
         "name": "confidential-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "confidential-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -25379,7 +25379,7 @@
         "long_description": null,
         "name": "cross-host-receipts",
         "overlay": "none",
-        "palette": null,
+        "palette": "cross-host-receipts <JSON>",
         "params": [
           {
             "default": null,
@@ -25434,7 +25434,7 @@
         "long_description": null,
         "name": "charter-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "charter-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -25489,7 +25489,7 @@
         "long_description": null,
         "name": "toll-refusal",
         "overlay": "none",
-        "palette": null,
+        "palette": "toll-refusal <JSON>",
         "params": [
           {
             "default": null,
@@ -25544,7 +25544,7 @@
         "long_description": null,
         "name": "pack-closings",
         "overlay": "none",
-        "palette": null,
+        "palette": "pack-closings <JSON>",
         "params": [
           {
             "default": null,
@@ -25599,7 +25599,7 @@
         "long_description": null,
         "name": "pilot-receipts",
         "overlay": "none",
-        "palette": null,
+        "palette": "pilot-receipts <JSON>",
         "params": [
           {
             "default": null,
@@ -25653,7 +25653,7 @@
         "long_description": null,
         "name": "mcp-diagnostics",
         "overlay": "none",
-        "palette": null,
+        "palette": "mcp-diagnostics <JSON>",
         "params": [
           {
             "default": null,
@@ -25707,7 +25707,7 @@
         "long_description": null,
         "name": "config-layers",
         "overlay": "none",
-        "palette": null,
+        "palette": "config-layers <JSON>",
         "params": [
           {
             "default": null,
@@ -25761,7 +25761,7 @@
         "long_description": null,
         "name": "config-migration",
         "overlay": "none",
-        "palette": null,
+        "palette": "config-migration <JSON>",
         "params": [
           {
             "default": null,
@@ -25815,7 +25815,7 @@
         "long_description": null,
         "name": "connect-flow",
         "overlay": "none",
-        "palette": null,
+        "palette": "connect-flow <JSON>",
         "params": [
           {
             "default": null,
@@ -25869,7 +25869,7 @@
         "long_description": null,
         "name": "failure-recovery",
         "overlay": "none",
-        "palette": null,
+        "palette": "failure-recovery <JSON>",
         "params": [
           {
             "default": null,
@@ -25923,7 +25923,7 @@
         "long_description": null,
         "name": "host-e2e-harness",
         "overlay": "none",
-        "palette": null,
+        "palette": "host-e2e-harness <JSON>",
         "params": [
           {
             "default": null,
@@ -25977,7 +25977,7 @@
         "long_description": null,
         "name": "host-upgrade-matrix",
         "overlay": "none",
-        "palette": null,
+        "palette": "host-upgrade-matrix <JSON>",
         "params": [
           {
             "default": null,
@@ -26031,7 +26031,7 @@
         "long_description": null,
         "name": "labor-marketplace",
         "overlay": "none",
-        "palette": null,
+        "palette": "labor-marketplace <JSON>",
         "params": [
           {
             "default": null,
@@ -26085,7 +26085,7 @@
         "long_description": null,
         "name": "live-host-smoke",
         "overlay": "none",
-        "palette": null,
+        "palette": "live-host-smoke <JSON>",
         "params": [
           {
             "default": null,
@@ -26139,7 +26139,7 @@
         "long_description": null,
         "name": "org-brain-answers",
         "overlay": "none",
-        "palette": null,
+        "palette": "org-brain-answers <JSON>",
         "params": [
           {
             "default": null,
@@ -26193,7 +26193,7 @@
         "long_description": null,
         "name": "orphan-reaper",
         "overlay": "none",
-        "palette": null,
+        "palette": "orphan-reaper <JSON>",
         "params": [
           {
             "default": null,
@@ -26247,7 +26247,7 @@
         "long_description": null,
         "name": "permissions-drill",
         "overlay": "none",
-        "palette": null,
+        "palette": "permissions-drill <JSON>",
         "params": [
           {
             "default": null,
@@ -26301,7 +26301,7 @@
         "long_description": null,
         "name": "profile-intent",
         "overlay": "none",
-        "palette": null,
+        "palette": "profile-intent <JSON>",
         "params": [
           {
             "default": null,
@@ -26355,7 +26355,7 @@
         "long_description": null,
         "name": "sandbox-perms",
         "overlay": "none",
-        "palette": null,
+        "palette": "sandbox-perms <JSON>",
         "params": [
           {
             "default": null,
@@ -26409,7 +26409,7 @@
         "long_description": null,
         "name": "skill-discovery",
         "overlay": "none",
-        "palette": null,
+        "palette": "skill-discovery <JSON>",
         "params": [
           {
             "default": null,
@@ -26463,7 +26463,7 @@
         "long_description": null,
         "name": "support-bundle",
         "overlay": "none",
-        "palette": null,
+        "palette": "support-bundle <JSON>",
         "params": [
           {
             "default": null,
@@ -26517,7 +26517,7 @@
         "long_description": null,
         "name": "airgapped-vault",
         "overlay": "none",
-        "palette": null,
+        "palette": "airgapped-vault <JSON>",
         "params": [
           {
             "default": null,
@@ -26571,7 +26571,7 @@
         "long_description": null,
         "name": "docs-mcp",
         "overlay": "none",
-        "palette": null,
+        "palette": "docs-mcp <JSON>",
         "params": [
           {
             "default": null,
@@ -26625,7 +26625,7 @@
         "long_description": null,
         "name": "template-gallery",
         "overlay": "none",
-        "palette": null,
+        "palette": "template-gallery <JSON>",
         "params": [
           {
             "default": null,
@@ -26679,7 +26679,7 @@
         "long_description": null,
         "name": "integration-directory",
         "overlay": "none",
-        "palette": null,
+        "palette": "integration-directory <JSON>",
         "params": [
           {
             "default": null,
@@ -26733,7 +26733,7 @@
         "long_description": null,
         "name": "memory-dividends",
         "overlay": "none",
-        "palette": null,
+        "palette": "memory-dividends <JSON>",
         "params": [
           {
             "default": null,
@@ -26787,7 +26787,7 @@
         "long_description": null,
         "name": "outcome-settlements",
         "overlay": "none",
-        "palette": null,
+        "palette": "outcome-settlements <JSON>",
         "params": [
           {
             "default": null,
@@ -26841,7 +26841,7 @@
         "long_description": null,
         "name": "memory-api-pilots",
         "overlay": "none",
-        "palette": null,
+        "palette": "memory-api-pilots <JSON>",
         "params": [
           {
             "default": null,
@@ -26895,7 +26895,7 @@
         "long_description": null,
         "name": "white-label",
         "overlay": "none",
-        "palette": null,
+        "palette": "white-label <JSON>",
         "params": [
           {
             "default": null,
@@ -26949,7 +26949,7 @@
         "long_description": null,
         "name": "cliff-concierge",
         "overlay": "none",
-        "palette": null,
+        "palette": "cliff-concierge <JSON>",
         "params": [
           {
             "default": null,
@@ -27003,7 +27003,7 @@
         "long_description": null,
         "name": "backup-drills",
         "overlay": "none",
-        "palette": null,
+        "palette": "backup-drills <JSON>",
         "params": [
           {
             "default": null,
@@ -27057,7 +27057,7 @@
         "long_description": null,
         "name": "eval-ops",
         "overlay": "none",
-        "palette": null,
+        "palette": "eval-ops <JSON>",
         "params": [
           {
             "default": null,
@@ -27111,7 +27111,7 @@
         "long_description": null,
         "name": "routing-consent",
         "overlay": "none",
-        "palette": null,
+        "palette": "routing-consent <JSON>",
         "params": [
           {
             "default": null,
@@ -27165,7 +27165,7 @@
         "long_description": null,
         "name": "lineage-timeline",
         "overlay": "none",
-        "palette": null,
+        "palette": "lineage-timeline <JSON>",
         "params": [
           {
             "default": null,
@@ -27219,7 +27219,7 @@
         "long_description": null,
         "name": "decision-lineage",
         "overlay": "none",
-        "palette": null,
+        "palette": "decision-lineage <JSON>",
         "params": [
           {
             "default": null,
@@ -27273,7 +27273,7 @@
         "long_description": null,
         "name": "onboarding-ladder",
         "overlay": "none",
-        "palette": null,
+        "palette": "onboarding-ladder <JSON>",
         "params": [
           {
             "default": null,
@@ -27325,7 +27325,7 @@
         "long_description": null,
         "name": "disclosure-proof",
         "overlay": "none",
-        "palette": null,
+        "palette": "disclosure-proof <JSON>",
         "params": [
           {
             "default": null,
@@ -27377,7 +27377,7 @@
         "long_description": null,
         "name": "poison-quarantine",
         "overlay": "none",
-        "palette": null,
+        "palette": "poison-quarantine <JSON>",
         "params": [
           {
             "default": null,
@@ -27429,7 +27429,7 @@
         "long_description": null,
         "name": "evidence-pack",
         "overlay": "none",
-        "palette": null,
+        "palette": "evidence-pack <JSON>",
         "params": [
           {
             "default": null,
@@ -27481,7 +27481,7 @@
         "long_description": null,
         "name": "deadman-switch",
         "overlay": "none",
-        "palette": null,
+        "palette": "deadman-switch <JSON>",
         "params": [
           {
             "default": null,
@@ -27535,7 +27535,7 @@
         "long_description": null,
         "name": "capsule-seal",
         "overlay": "none",
-        "palette": null,
+        "palette": "capsule-seal <JSON>",
         "params": [
           {
             "default": null,
@@ -27589,7 +27589,7 @@
         "long_description": null,
         "name": "annotations-hints-trust",
         "overlay": "none",
-        "palette": null,
+        "palette": "annotations-hints-trust <JSON>",
         "params": [
           {
             "default": null,
@@ -27643,7 +27643,7 @@
         "long_description": null,
         "name": "resumability",
         "overlay": "none",
-        "palette": null,
+        "palette": "resumability <JSON>",
         "params": [
           {
             "default": null,
@@ -27697,7 +27697,7 @@
         "long_description": null,
         "name": "jsonrpc-validate",
         "overlay": "none",
-        "palette": null,
+        "palette": "jsonrpc-validate <JSON>",
         "params": [
           {
             "default": null,
@@ -27751,7 +27751,7 @@
         "long_description": null,
         "name": "pagination-follower",
         "overlay": "none",
-        "palette": null,
+        "palette": "pagination-follower <JSON>",
         "params": [
           {
             "default": null,
@@ -27805,7 +27805,7 @@
         "long_description": null,
         "name": "memory-forensics",
         "overlay": "none",
-        "palette": null,
+        "palette": "memory-forensics <JSON>",
         "params": [
           {
             "default": null,
@@ -27859,7 +27859,7 @@
         "long_description": null,
         "name": "epistemic-calibration",
         "overlay": "none",
-        "palette": null,
+        "palette": "epistemic-calibration <JSON>",
         "params": [
           {
             "default": null,
@@ -27913,7 +27913,7 @@
         "long_description": null,
         "name": "meeting-to-memory",
         "overlay": "none",
-        "palette": null,
+        "palette": "meeting-to-memory <JSON>",
         "params": [
           {
             "default": null,
@@ -27967,7 +27967,7 @@
         "long_description": null,
         "name": "customer-isolation",
         "overlay": "none",
-        "palette": null,
+        "palette": "customer-isolation <JSON>",
         "params": [
           {
             "default": null,
@@ -28021,7 +28021,7 @@
         "long_description": null,
         "name": "partner-federation-core",
         "overlay": "none",
-        "palette": null,
+        "palette": "partner-federation-core <JSON>",
         "params": [
           {
             "default": null,
@@ -28075,7 +28075,7 @@
         "long_description": null,
         "name": "graph-sync-roundtrip",
         "overlay": "none",
-        "palette": null,
+        "palette": "graph-sync-roundtrip <JSON>",
         "params": [
           {
             "default": null,
@@ -28129,7 +28129,7 @@
         "long_description": null,
         "name": "transcript-visibility",
         "overlay": "none",
-        "palette": null,
+        "palette": "transcript-visibility <JSON>",
         "params": [
           {
             "default": null,
@@ -28183,7 +28183,7 @@
         "long_description": null,
         "name": "cost-grounding",
         "overlay": "none",
-        "palette": null,
+        "palette": "cost-grounding <JSON>",
         "params": [
           {
             "default": null,
@@ -28237,7 +28237,7 @@
         "long_description": null,
         "name": "claim-revision",
         "overlay": "none",
-        "palette": null,
+        "palette": "claim-revision <JSON>",
         "params": [
           {
             "default": null,
@@ -28507,7 +28507,7 @@
         "long_description": null,
         "name": "device-approval-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "device-approval-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28561,7 +28561,7 @@
         "long_description": null,
         "name": "credential-confinement-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "credential-confinement-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28615,7 +28615,7 @@
         "long_description": null,
         "name": "scim-org-scope-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "scim-org-scope-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28669,7 +28669,7 @@
         "long_description": null,
         "name": "session-pk-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "session-pk-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28723,7 +28723,7 @@
         "long_description": null,
         "name": "paid-window-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "paid-window-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28777,7 +28777,7 @@
         "long_description": null,
         "name": "audit-dual-write-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "audit-dual-write-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28831,7 +28831,7 @@
         "long_description": null,
         "name": "money-leak-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "money-leak-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28885,7 +28885,7 @@
         "long_description": null,
         "name": "erasure-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "erasure-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -28939,7 +28939,7 @@
         "long_description": null,
         "name": "host-fixture-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "host-fixture-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -28993,7 +28993,7 @@
         "long_description": null,
         "name": "metering-liability",
         "overlay": "none",
-        "palette": null,
+        "palette": "metering-liability <JSON>",
         "params": [
           {
             "default": null,
@@ -29047,7 +29047,7 @@
         "long_description": null,
         "name": "palette-honesty",
         "overlay": "none",
-        "palette": null,
+        "palette": "palette-honesty <JSON>",
         "params": [
           {
             "default": null,
@@ -29101,7 +29101,7 @@
         "long_description": null,
         "name": "evidence-change-expiry",
         "overlay": "none",
-        "palette": null,
+        "palette": "evidence-change-expiry <JSON>",
         "params": [
           {
             "default": null,
@@ -29155,7 +29155,7 @@
         "long_description": null,
         "name": "task-context-manifest",
         "overlay": "none",
-        "palette": null,
+        "palette": "task-context-manifest <JSON>",
         "params": [
           {
             "default": null,
@@ -29209,7 +29209,7 @@
         "long_description": null,
         "name": "skills-library",
         "overlay": "none",
-        "palette": null,
+        "palette": "skills-library <JSON>",
         "params": [
           {
             "default": null,
@@ -29263,7 +29263,7 @@
         "long_description": null,
         "name": "team-context-api",
         "overlay": "none",
-        "palette": null,
+        "palette": "team-context-api <JSON>",
         "params": [
           {
             "default": null,
@@ -29317,7 +29317,7 @@
         "long_description": null,
         "name": "shared-sessions",
         "overlay": "none",
-        "palette": null,
+        "palette": "shared-sessions <JSON>",
         "params": [
           {
             "default": null,
@@ -29371,7 +29371,7 @@
         "long_description": null,
         "name": "community-governance",
         "overlay": "none",
-        "palette": null,
+        "palette": "community-governance <JSON>",
         "params": [
           {
             "default": null,
@@ -29425,7 +29425,7 @@
         "long_description": null,
         "name": "summary-proof",
         "overlay": "none",
-        "palette": null,
+        "palette": "summary-proof <JSON>",
         "params": [
           {
             "default": null,
@@ -29479,7 +29479,7 @@
         "long_description": null,
         "name": "teammate-persona",
         "overlay": "none",
-        "palette": null,
+        "palette": "teammate-persona <JSON>",
         "params": [
           {
             "default": null,
@@ -29533,7 +29533,7 @@
         "long_description": null,
         "name": "sandbox-red-team",
         "overlay": "none",
-        "palette": null,
+        "palette": "sandbox-red-team <JSON>",
         "params": [
           {
             "default": null,
@@ -29587,7 +29587,7 @@
         "long_description": null,
         "name": "memory-compile",
         "overlay": "none",
-        "palette": null,
+        "palette": "memory-compile <JSON>",
         "params": [
           {
             "default": null,
@@ -29639,7 +29639,7 @@
         "long_description": null,
         "name": "watchdog-proposals",
         "overlay": "none",
-        "palette": null,
+        "palette": "watchdog-proposals <JSON>",
         "params": [
           {
             "default": null,
@@ -29691,7 +29691,7 @@
         "long_description": null,
         "name": "twin-receipt-parity",
         "overlay": "none",
-        "palette": null,
+        "palette": "twin-receipt-parity <JSON>",
         "params": [
           {
             "default": null,
@@ -29743,7 +29743,7 @@
         "long_description": null,
         "name": "index-exit-receipt",
         "overlay": "none",
-        "palette": null,
+        "palette": "index-exit-receipt <JSON>",
         "params": [
           {
             "default": null,
@@ -29795,7 +29795,7 @@
         "long_description": null,
         "name": "wiki-citation-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "wiki-citation-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -29849,7 +29849,7 @@
         "long_description": null,
         "name": "custody-grants",
         "overlay": "none",
-        "palette": null,
+        "palette": "custody-grants <JSON>",
         "params": [
           {
             "default": null,
@@ -29903,7 +29903,7 @@
         "long_description": null,
         "name": "scope-subscriptions",
         "overlay": "none",
-        "palette": null,
+        "palette": "scope-subscriptions <JSON>",
         "params": [
           {
             "default": null,
@@ -29957,7 +29957,7 @@
         "long_description": null,
         "name": "query-verb-unifier",
         "overlay": "none",
-        "palette": null,
+        "palette": "query-verb-unifier <JSON>",
         "params": [
           {
             "default": null,
@@ -30011,7 +30011,7 @@
         "long_description": null,
         "name": "scip-separation",
         "overlay": "none",
-        "palette": null,
+        "palette": "scip-separation <JSON>",
         "params": [
           {
             "default": null,
@@ -30065,7 +30065,7 @@
         "long_description": null,
         "name": "coverage-envelope",
         "overlay": "none",
-        "palette": null,
+        "palette": "coverage-envelope <JSON>",
         "params": [
           {
             "default": null,
@@ -30119,7 +30119,7 @@
         "long_description": null,
         "name": "neural-symbolic-promotion",
         "overlay": "none",
-        "palette": null,
+        "palette": "neural-symbolic-promotion <JSON>",
         "params": [
           {
             "default": null,
@@ -30173,7 +30173,7 @@
         "long_description": null,
         "name": "twin-reconcile-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "twin-reconcile-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -30227,7 +30227,7 @@
         "long_description": null,
         "name": "skill-evolution-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "skill-evolution-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -30281,7 +30281,7 @@
         "long_description": null,
         "name": "scip-tiers",
         "overlay": "none",
-        "palette": null,
+        "palette": "scip-tiers <JSON>",
         "params": [
           {
             "default": null,
@@ -30335,7 +30335,7 @@
         "long_description": null,
         "name": "skill-evolution",
         "overlay": "none",
-        "palette": null,
+        "palette": "skill-evolution <JSON>",
         "params": [
           {
             "default": null,
@@ -30389,7 +30389,7 @@
         "long_description": null,
         "name": "synthetic-personas",
         "overlay": "none",
-        "palette": null,
+        "palette": "synthetic-personas <JSON>",
         "params": [
           {
             "default": null,
@@ -30443,7 +30443,7 @@
         "long_description": null,
         "name": "console-correctness",
         "overlay": "none",
-        "palette": null,
+        "palette": "console-correctness <JSON>",
         "params": [
           {
             "default": null,
@@ -30497,7 +30497,7 @@
         "long_description": null,
         "name": "neural-symbolic",
         "overlay": "none",
-        "palette": null,
+        "palette": "neural-symbolic <JSON>",
         "params": [
           {
             "default": null,
@@ -30551,7 +30551,7 @@
         "long_description": null,
         "name": "offboarding-capsule",
         "overlay": "none",
-        "palette": null,
+        "palette": "offboarding-capsule <JSON>",
         "params": [
           {
             "default": null,
@@ -30605,7 +30605,7 @@
         "long_description": null,
         "name": "quarantine-service",
         "overlay": "none",
-        "palette": null,
+        "palette": "quarantine-service <JSON>",
         "params": [
           {
             "default": null,
@@ -30659,7 +30659,7 @@
         "long_description": null,
         "name": "reference-architecture",
         "overlay": "none",
-        "palette": null,
+        "palette": "reference-architecture <JSON>",
         "params": [
           {
             "default": null,
@@ -30713,7 +30713,7 @@
         "long_description": null,
         "name": "causal-tier-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "causal-tier-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -30767,7 +30767,7 @@
         "long_description": null,
         "name": "install-gate",
         "overlay": "none",
-        "palette": null,
+        "palette": "install-gate <JSON>",
         "params": [
           {
             "default": null,
@@ -30821,7 +30821,7 @@
         "long_description": null,
         "name": "help-dedupe",
         "overlay": "none",
-        "palette": null,
+        "palette": "help-dedupe <JSON>",
         "params": [
           {
             "default": null,
@@ -30875,7 +30875,7 @@
         "long_description": null,
         "name": "key-source",
         "overlay": "none",
-        "palette": null,
+        "palette": "key-source <JSON>",
         "params": [
           {
             "default": null,
@@ -30927,7 +30927,7 @@
         "long_description": null,
         "name": "semantic-diff",
         "overlay": "none",
-        "palette": null,
+        "palette": "semantic-diff <JSON>",
         "params": [
           {
             "default": null,
@@ -30979,7 +30979,7 @@
         "long_description": null,
         "name": "receipt-artifacts",
         "overlay": "none",
-        "palette": null,
+        "palette": "receipt-artifacts <JSON>",
         "params": [
           {
             "default": null,
@@ -31031,7 +31031,7 @@
         "long_description": null,
         "name": "sync-v2",
         "overlay": "none",
-        "palette": null,
+        "palette": "sync-v2 <JSON>",
         "params": [
           {
             "default": null,
@@ -31083,7 +31083,7 @@
         "long_description": null,
         "name": "blast-radius-v2",
         "overlay": "none",
-        "palette": null,
+        "palette": "blast-radius-v2 <JSON>",
         "params": [
           {
             "default": null,
@@ -31135,7 +31135,7 @@
         "long_description": null,
         "name": "release-signature",
         "overlay": "none",
-        "palette": null,
+        "palette": "release-signature <JSON>",
         "params": [
           {
             "default": null,
