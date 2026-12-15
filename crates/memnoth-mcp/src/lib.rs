@@ -2196,7 +2196,13 @@ fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
 }
 
 /// Store document bodies as observations. Returns `(files, observations)`.
-fn store_document_text(root: &Path, engine: &MemoryEngine) -> Result<(usize, usize)> {
+/// `provenance` is the filled attribution every stored chunk carries (see
+/// `provenance_fill`): ingested text is attributed the same way a fact is.
+fn store_document_text(
+    root: &Path,
+    engine: &MemoryEngine,
+    provenance: &str,
+) -> Result<(usize, usize)> {
     let now = memnoth_engine::now_ms();
     let mut files = 0usize;
     let mut stored = 0usize;
@@ -2246,12 +2252,14 @@ fn store_document_text(root: &Path, engine: &MemoryEngine) -> Result<(usize, usi
                 None => engine.add_entity(EntityKind::File, &rel, 1.0, now)?,
             };
             for (idx, chunk) in chunks.into_iter().take(MAX_CHUNKS_PER_FILE).enumerate() {
-                engine.add_observation(
+                engine.ingest_observation_attributed(
                     entity_id,
                     &format!("{rel}#{idx}: {chunk}"),
                     "text",
                     0.9,
                     now,
+                    provenance,
+                    Some(now),
                 )?;
                 stored += 1;
             }
@@ -2281,12 +2289,17 @@ fn run_mem_ingest(args: &Value, engine: &MemoryEngine) -> Result<Value> {
             sink.finish(&report);
         }
     });
+    // Provenance by default, same fill as `mem_add_fact`: the text chunks
+    // this tool stores carry the client identity, an explicit source wins
+    // over the default, and the ingested root's commit is read from disk.
+    let (author, source, commit) = provenance_fill(args, Some(root));
+    let provenance = provenance_json(author.as_deref(), &source, commit.as_deref());
     let (text_files, text_observations) = if ingest_text_enabled() {
-        store_document_text(root, engine)?
+        store_document_text(root, engine, &provenance)?
     } else {
         (0, 0)
     };
-    Ok(json!({
+    let mut out = json!({
         "files_seen": report.files_seen,
         "files_ingested": report.files_ingested,
         "files_unchanged": report.files_unchanged,
@@ -2299,7 +2312,12 @@ fn run_mem_ingest(args: &Value, engine: &MemoryEngine) -> Result<Value> {
         // captured too, so an operator can see what the vault now holds.
         "text_files": text_files,
         "text_observations": text_observations,
-    }))
+        "provenance_used": provenance_used(&author, &source, &commit),
+    });
+    if author.is_none() && source.is_empty() {
+        out["unattributed"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Register the task, start the work on a worker thread, and return the
@@ -3307,18 +3325,14 @@ fn mcp_registry() -> Registry {
                 .and_then(|v| v.as_str())
                 .unwrap_or("fact")
                 .to_string();
-            // Provenance mirrors the CLI's `vault remember`: a recorded user
-            // (author) and the surface that wrote it. A missing author is
-            // reported as unknown, never invented — see [`provenance_of`].
-            let author = args
-                .get("author")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    std::env::var("MEMNOTH_USER")
-                        .or_else(|_| std::env::var("USER"))
-                        .unwrap_or_else(|_| "unknown".to_string())
-                });
+            // Provenance by default: explicit `author`/`source` win; the
+            // server fills the gaps from the handshake client identity and
+            // the workspace commit (see `provenance_fill`). A still-missing
+            // author is omitted from the stored JSON, never invented as a
+            // placeholder name — `provenance_of` reports it absent the same
+            // way either way.
+            let (author, source, commit) =
+                provenance_fill(args, served_workspace_root(surface.workspace()).as_deref());
             let now = memnoth_engine::now_ms();
             let entity_id = match surface
                 .engine()
@@ -3330,7 +3344,7 @@ fn mcp_registry() -> Registry {
                     .engine()
                     .add_entity(EntityKind::Other, &entity_name, 0.9, now)?,
             };
-            let provenance = serde_json::to_string(&json!({"user": author, "agent": "mcp"}))?;
+            let provenance = provenance_json(author.as_deref(), &source, commit.as_deref());
             let observation_id = surface.engine().ingest_observation_attributed(
                 entity_id,
                 &content,
@@ -3340,7 +3354,15 @@ fn mcp_registry() -> Registry {
                 &provenance,
                 Some(now),
             )?;
-            Ok(json!({"entity_id": entity_id, "observation_id": observation_id}))
+            let mut out = json!({
+                "entity_id": entity_id,
+                "observation_id": observation_id,
+                "provenance_used": provenance_used(&author, &source, &commit),
+            });
+            if author.is_none() && source.is_empty() {
+                out["unattributed"] = json!(true);
+            }
+            Ok(out)
         },
     });
 
@@ -7710,6 +7732,95 @@ pub(crate) fn handshake_client_name() -> Option<String> {
     activity::client()
         .map(|(name, _)| name.trim().to_string())
         .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("unknown"))
+}
+
+/// Read the workspace's current commit straight from `.git/HEAD` — no
+/// shell-out. A symbolic ref is resolved one hop to its loose ref file; a
+/// packed-refs-only branch (or any unreadable shape) yields `None` and the
+/// commit is simply omitted, never guessed.
+fn git_head_commit(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+    let head = head.trim();
+    let resolved = if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        if reference.is_empty() || reference.contains("..") {
+            return None;
+        }
+        std::fs::read_to_string(root.join(".git").join(reference)).ok()?
+    } else {
+        head.to_string()
+    };
+    let commit = resolved.trim();
+    if (commit.len() == 40 || commit.len() == 64)
+        && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        Some(commit.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Provenance gaps filled by the server when the caller omitted them:
+/// author from the handshake client (else the environment identity), source
+/// from an explicit `source`/`path`/`file` argument else `mcp:<client>`
+/// else plain `mcp`, commit from `.git/HEAD`. An explicit empty string is
+/// treated as omitted. Returns `(author, source, commit)`.
+fn provenance_fill(args: &Value, root: Option<&Path>) -> (Option<String>, String, Option<String>) {
+    let explicit = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let client = handshake_client_name();
+    let author = explicit("author")
+        .or_else(|| client.clone())
+        .or_else(|| {
+            ["MEMNOTH_USER", "USER", "USERNAME"]
+                .iter()
+                .find_map(|key| std::env::var(key).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+        });
+    let source = explicit("source")
+        .or_else(|| explicit("path"))
+        .or_else(|| explicit("file"))
+        .or_else(|| client.as_ref().map(|name| format!("mcp:{name}")))
+        .unwrap_or_else(|| "mcp".to_string());
+    let commit = root.and_then(git_head_commit);
+    (author, source, commit)
+}
+
+/// The provenance JSON the vault stores on an observation, in the shape
+/// `provenance_of` reads (`user` → author, `source`, plus `agent`/`commit`
+/// carried alongside). A missing author is omitted, never stored as the
+/// placeholder `"unknown"` tenancy would mistake for a name.
+fn provenance_json(author: Option<&str>, source: &str, commit: Option<&str>) -> String {
+    let mut provenance = json!({
+        "agent": handshake_client_name().unwrap_or_else(|| "mcp".to_string()),
+        "source": source,
+    });
+    if let Some(author) = author {
+        provenance["user"] = json!(author);
+    }
+    if let Some(commit) = commit {
+        provenance["commit"] = json!(commit);
+    }
+    provenance.to_string()
+}
+
+/// The `provenance_used` response object: what was actually stored, with
+/// `author`/`commit` present only when filled.
+fn provenance_used(author: &Option<String>, source: &str, commit: &Option<String>) -> Value {
+    let mut used = json!({"source": source});
+    if let Some(author) = author {
+        used["author"] = json!(author);
+    }
+    if let Some(commit) = commit {
+        used["commit"] = json!(commit);
+    }
+    used
 }
 
 /// One indexed codebase's status row for `memnoth_status`: counts from the CLI

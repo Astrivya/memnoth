@@ -80,6 +80,21 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "string",
                     "Observation kind label, e.g. \"fact\", \"decision\", \"gotcha\" (default \"fact\")",
                 ),
+                opt(
+                    "author",
+                    "string",
+                    "Who recorded this fact; omit and it is filled from your handshake client identity (then the environment identity)",
+                ),
+                opt(
+                    "source",
+                    "string",
+                    "Where this fact came from (e.g. a file path or URL); omit and it defaults to `mcp:<client>` (or `path`/`file` when sent)",
+                ),
+                opt(
+                    "path",
+                    "string",
+                    "Alternate source naming: a client-provided path stored as the fact's source when `source` is omitted",
+                ),
             ],
             WRITE,
         ),
@@ -216,12 +231,24 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "mem_ingest",
-            "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts",
-            &[req(
-                "path",
-                "string",
-                "Filesystem path of the directory to ingest",
-            )],
+            "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts. Text chunks carry provenance by default (author from your client identity, source `mcp:<client>`), overridable with `author`/`source`; the response names what was used in `provenance_used`",
+            &[
+                req(
+                    "path",
+                    "string",
+                    "Filesystem path of the directory to ingest",
+                ),
+                opt(
+                    "author",
+                    "string",
+                    "Who recorded the ingested text; omit and it is filled from your handshake client identity",
+                ),
+                opt(
+                    "source",
+                    "string",
+                    "Where the ingested text came from; omit and it defaults to `mcp:<client>`",
+                ),
+            ],
             Annotations {
                 read_only: false,
                 destructive: true,
