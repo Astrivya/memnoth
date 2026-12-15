@@ -6156,7 +6156,7 @@ fn parse_tasks(args: &[String]) -> Parsed {
 /// The palette is the list of things that exist, so suggestions come from it
 /// rather than from a second hand-written list that can drift.
 fn unknown_command(typed: &str) -> String {
-    let mut heads: Vec<String> = crate::tui::overlays::palette::commands()
+    let mut heads: Vec<String> = crate::tui::overlays::command_rows::palette_items()
         .into_iter()
         .filter_map(|item| item.command.strip_prefix('/').map(str::to_string))
         .filter_map(|command| command.split_whitespace().next().map(str::to_string))
@@ -8758,9 +8758,9 @@ mod tests {
     /// is the form, not the verb.
     #[test]
     fn every_palette_command_without_arguments_resolves() {
-        for item in crate::tui::overlays::palette::commands() {
+        for item in crate::tui::overlays::command_rows::palette_items() {
             if !item.command.starts_with('/')
-                || crate::tui::overlays::palette::needs_arguments(&item)
+                || crate::tui::overlays::command_rows::needs_arguments(&item)
             {
                 continue;
             }

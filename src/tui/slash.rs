@@ -12,7 +12,7 @@ use std::path::Path;
 
 use memnoth_ui::palette::{PaletteItem, fuzzy_match};
 
-use crate::tui::overlays::palette::{commands, insertable, needs_arguments};
+use crate::tui::overlays::command_rows::{insertable, needs_arguments, palette_items};
 
 /// How many rows one page key moves. Small enough to stay oriented in a list
 /// this long, large enough to skip a whole group.
@@ -200,7 +200,7 @@ impl SlashMenu {
             open: false,
             query: String::new(),
             selected: 0,
-            items: commands(),
+            items: palette_items(),
             ranked_cache: Vec::new(),
             argument: None,
             subcommand_prefix: None,
@@ -1206,7 +1206,7 @@ mod tests {
         let menu = opened("/");
         assert!(menu.is_open());
         assert_eq!(menu.query(), "");
-        assert!(menu.total() < commands().len());
+        assert!(menu.total() < palette_items().len());
         assert!(menu.rows().iter().all(|row| !row.name[1..].contains(' ')));
     }
 
@@ -1228,7 +1228,7 @@ mod tests {
         menu.record("/vault status");
         assert_eq!(menu.rows()[slot].name, "/vault");
         assert!(
-            menu.total() < commands().len(),
+            menu.total() < palette_items().len(),
             "subcommands stay collapsed"
         );
     }
@@ -1374,7 +1374,7 @@ mod tests {
         let rows = menu.matches();
         assert!(!rows.is_empty());
         assert!(
-            rows.len() < commands().len(),
+            rows.len() < palette_items().len(),
             "only this root's subcommands are shown"
         );
         assert!(

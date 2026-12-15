@@ -223,7 +223,29 @@ pub(crate) fn rows() -> Vec<CommandRow> {
     cached().rows.clone()
 }
 
-/// The rows as the modal palette and the dropdown draw them.
+/// Whether a command needs an argument before it can run.
+///
+/// The usage string carries the answer: `<...>` is required, `[...]` is
+/// optional. That keeps one source of truth for the inline dropdown and the
+/// tests, instead of a second hand-maintained list that drifts.
+pub(crate) fn needs_arguments(item: &PaletteItem) -> bool {
+    item.command.contains('<') || item.description.contains('<')
+}
+
+/// The line a pick puts in the prompt.
+///
+/// The usage names the argument (`/vault recall <query>`), but typing that
+/// placeholder would leave `<query>` in the line for the person to delete. The
+/// verb goes in; the argument stays theirs to type.
+pub(crate) fn insertable(command: &str) -> String {
+    let end = command
+        .find('<')
+        .or_else(|| command.find('['))
+        .unwrap_or(command.len());
+    command[..end].trim_end().to_string()
+}
+
+/// The rows as the dropdown draws them.
 pub(crate) fn palette_items() -> Vec<PaletteItem> {
     rows()
         .into_iter()
