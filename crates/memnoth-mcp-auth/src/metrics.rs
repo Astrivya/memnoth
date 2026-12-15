@@ -201,9 +201,9 @@ mod tests {
         fn current() -> u64 {
             prometheus::gather()
                 .into_iter()
-                .find(|family| family.get_name() == "memnoth_mcp_tool_calls_total")
+                .find(|family| family.name() == "memnoth_mcp_tool_calls_total")
                 .and_then(|family| family.get_metric().first().cloned())
-                .map(|metric| metric.get_counter().get_value() as u64)
+                .map(|metric| metric.get_counter().value() as u64)
                 .unwrap_or(0)
         }
 

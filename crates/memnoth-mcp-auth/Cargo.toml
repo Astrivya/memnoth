@@ -37,7 +37,7 @@ sha2 = "0.10"
 # the in-process counter; without it the `metrics` module is a no-op
 # stub that compiles but does nothing (so Lane B can wire it in
 # without forcing every consumer of the crate to pull `prometheus`).
-prometheus = { version = "0.13", optional = true }
+prometheus = { version = "0.14", optional = true }
 
 [features]
 default = []
