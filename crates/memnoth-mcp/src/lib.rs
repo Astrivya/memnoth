@@ -898,6 +898,11 @@ where
                     stdout.write_all(resp.to_string().as_bytes()).await?;
                     stdout.write_all(b"\n").await?;
                     stdout.flush().await?;
+                    // First connect to a fresh repo: build its graph in the
+                    // background, after the handshake answer has gone out.
+                    if legacy {
+                        crate::kg_index::maybe_autoindex(vault);
+                    }
                 }
                 continue;
             }
@@ -1313,6 +1318,10 @@ pub(crate) fn handle_message_for_profile(
             if let Some((name, version)) = discover_client_info(&params) {
                 activity::set_client(&name, &version);
             }
+            // The stateless first connect (this revision has no `initialize`):
+            // same background first index as the legacy handshake, guarded to
+            // once per workspace per process inside `maybe_autoindex`.
+            crate::kg_index::maybe_autoindex(vault);
             // `supportedVersions` is the spec field name; `protocolVersions`
             // is kept as an alias with the same list for older parsers.
             // `cacheable` adds the required `ttlMs`/`cacheScope` hints.

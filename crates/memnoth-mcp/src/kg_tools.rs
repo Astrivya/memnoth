@@ -49,6 +49,11 @@ pub(crate) fn configure_trusted_workspace(vault: Option<&Path>) -> Result<()> {
     }
 }
 
+/// The trusted workspace root frozen at startup, when one was configured.
+pub(crate) fn trusted_workspace_root() -> Option<PathBuf> {
+    TRUSTED_WORKSPACE_ROOT.get().cloned()
+}
+
 /// Display form of a canonicalized path: Windows `\\?\` verbatim prefixes
 /// (and `\\?\UNC\`) are stripped so tool output names paths hosts can use.
 pub(crate) fn display_path(path: &Path) -> String {
