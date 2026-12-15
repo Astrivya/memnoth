@@ -1,5 +1,7 @@
-//! The Dreams tab of the review hub (`/inbox`, `/dreaming`) — pending dream
-//! drafts, from the dreaming core receipt.
+//! The Drafts tab of the review hub (`/inbox`, `/dreaming`) — pending
+//! drafts, unapproved candidate memories awaiting a decision, from the
+//! dreaming core receipt. (The tab reads Drafts, not Dreams: a draft here
+//! is a memory not yet believed, and `/goal` is an unrelated surface.)
 //!
 //! The dreaming core is stateless: drafts arrive as JSON and a receipt
 //! leaves, and nothing in this surface stores a draft between calls. So the
@@ -307,9 +309,9 @@ impl Overlay for DreamsTab {
         frame.render_widget(Clear, area);
         let (pending, approved) = self.counts();
         let title = if self.rows.is_empty() {
-            " Dreaming ".to_string()
+            " Drafts ".to_string()
         } else {
-            format!(" Dreaming · {} pending · {} approved ", pending, approved)
+            format!(" Drafts · {} pending · {} approved ", pending, approved)
         };
         frame.render_widget(Block::default().title(title).borders(Borders::ALL), area);
         let inner = area.inner(ratatui::layout::Margin {
@@ -516,7 +518,7 @@ mod tests {
                 text.push_str(buffer[(x, y)].symbol());
             }
         }
-        assert!(text.contains("Dreaming"), "{text}");
+        assert!(text.contains("Drafts"), "{text}");
         assert!(text.contains("[pending] dream/0001"), "{text}");
         assert!(text.contains("esc close"), "key hint was clipped: {text}");
     }
