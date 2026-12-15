@@ -3997,7 +3997,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             cli_path: vec!["set-theme".into()],
             slash: SlashSpec {
                 name: "set-theme".into(),
-                palette: None,
+                palette: Some("set-theme default".into()),
                 description: "Set UI theme".into(),
                 long_description: None,
                 params: vec![
@@ -4034,7 +4034,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             cli_path: vec!["set-screen-reader".into()],
             slash: SlashSpec {
                 name: "set-screen-reader".into(),
-                palette: None,
+                palette: Some("set-screen-reader off".into()),
                 description: "Set screen reader mode".into(),
                 long_description: None,
                 params: vec![
@@ -5925,19 +5925,23 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "goal",
             &["plan"],
         ),
-        cloud_spec(
-            "sandbox",
-            &["sandbox"],
-            "Run a command in the sandbox, or set the sandbox up",
-            vec![ParamSpec::string(
-                "command",
-                "Subcommand: test <cmd> or setup",
-            )],
-            DangerLevel::Safe,
-            AuthLevel::None,
-            "sandbox setup",
-            &["trust"],
-        ),
+        {
+            let mut spec = cloud_spec(
+                "sandbox",
+                &["sandbox"],
+                "Run a command in the sandbox, or set the sandbox up",
+                vec![ParamSpec::string(
+                    "command",
+                    "Subcommand: test <cmd> or setup",
+                )],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sandbox setup",
+                &["trust"],
+            );
+            spec.slash.palette = Some("sandbox test <command>".into());
+            spec
+        },
         cloud_spec(
             "budget",
             &["budget"],
