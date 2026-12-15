@@ -5529,6 +5529,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "usage" => Parsed::Usage("usage: /usage [--json]".to_string()),
         "diff" => Parsed::DiffOverlay,
         "rewind" => Parsed::RewindOverlay,
+        "context" => Parsed::ContextOverlay,
         "checkpoints" => Parsed::CheckpointsOverlay,
         // The JSON surfaces join every remaining word: the argument is one
         // JSON value typed with spaces, and the overlay strips one
@@ -9496,6 +9497,9 @@ mod tests {
         assert!(matches!(parse_line("/models"), Parsed::ModelsOverlay));
         assert!(matches!(parse_line("/login"), Parsed::Login));
         assert!(matches!(parse_line("/logout"), Parsed::Logout));
+        // `/context` opens its screen: the dispatch and overlay exist, so
+        // the parse arm is what stands between the typed word and them.
+        assert!(matches!(parse_line("/context"), Parsed::ContextOverlay));
         // `/whoami` runs the command line's verb rather than a second copy of
         // its output, so the two cannot drift.
         assert!(matches!(

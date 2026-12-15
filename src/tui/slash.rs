@@ -77,8 +77,8 @@ const RECENT: usize = 12;
 /// ranking in [`SlashMenu::compute_ranked`].
 ///
 /// Each head is a root row the projection actually offers. Where the natural
-/// name has no root row, the closest root stands in its slot:
-/// `context-compile` for `context`, and `checkpoint` for `checkpoints`.
+/// name has no root row, the closest root stands in its slot: `checkpoint`
+/// for `checkpoints`.
 const DEFAULT_SHORTLIST: &[&str] = &[
     "help",
     "evidence",
@@ -87,7 +87,7 @@ const DEFAULT_SHORTLIST: &[&str] = &[
     "audit",
     "memory",
     "models",
-    "context-compile",
+    "context",
     "sessions",
     "new",
     "checkpoint",
