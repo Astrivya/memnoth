@@ -58,7 +58,10 @@ impl MemoryRow {
         } else {
             ""
         };
-        format!("{} · via {} · {}{}", self.claim, self.kind, self.subject, flag)
+        format!(
+            "{} · via {} · {}{}",
+            self.claim, self.kind, self.subject, flag
+        )
     }
 }
 
@@ -154,8 +157,7 @@ impl MemoryOverlay {
             self.rows.clear();
             self.selected = 0;
             self.status = Some(
-                "no vault in this process — open a workspace to read what it believes"
-                    .to_string(),
+                "no vault in this process — open a workspace to read what it believes".to_string(),
             );
             return;
         };
@@ -319,18 +321,13 @@ impl Overlay for MemoryOverlay {
             .take(visible)
             .map(|(index, row)| {
                 let gutter = if index == self.selected { "> " } else { "  " };
-                let text = ellipsize(
-                    &format!("{gutter}{}", row.text()),
-                    chunks[1].width as usize,
-                );
+                let text = ellipsize(&format!("{gutter}{}", row.text()), chunks[1].width as usize);
                 let style = if index == self.selected {
                     Style::default()
                         .fg(t.accent)
                         .add_modifier(Modifier::REVERSED)
                 } else if row.contradicted {
-                    Style::default()
-                        .fg(t.text)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(t.text)
                 };
@@ -460,8 +457,7 @@ mod tests {
     }
 
     fn render(overlay: &mut MemoryOverlay) -> String {
-        let mut terminal =
-            Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
         let app = App::new("s", false);
         terminal
             .draw(|frame| overlay.render(frame, frame.area(), &app))

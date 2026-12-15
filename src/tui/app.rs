@@ -468,8 +468,10 @@ pub enum Parsed {
     Shell(String),
     /// `/init`: generate AGENTS.md.
     Init,
-    /// `/memory`: the vault as a hub.
+    /// `/memory <args>`: the vault status lines, as before.
     Memory,
+    /// Bare `/memory`: the current-beliefs surface over the live vault.
+    MemoryOverlay,
     /// `/feedback`: open feedback overlay.
     FeedbackOverlay,
     /// `/issue` (alias `/bug`): the same card, with the public tracker chosen.
@@ -5439,7 +5441,15 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             other => other,
         },
         "init" => Parsed::Init,
-        "memory" => Parsed::Memory,
+        "memory" => {
+            if args.is_empty() {
+                // Bare `/memory` browses what the vault believes now;
+                // `/memory <args>` keeps the status answer it always gave.
+                Parsed::MemoryOverlay
+            } else {
+                Parsed::Memory
+            }
+        }
         "theme" | "themes" | "set-theme" => {
             if args.is_empty() {
                 // Bare /theme opens the live preview picker.
@@ -8904,6 +8914,15 @@ mod tests {
             Parsed::UsageReport { json: true }
         ));
         assert!(matches!(parse_line("/usage detail"), Parsed::Usage(_)));
+    }
+
+    /// Bare `/memory` opens the current-beliefs surface; with an argument it
+    /// keeps the vault-status answer it gave before the surface existed.
+    #[test]
+    fn bare_memory_opens_the_overlay_and_an_argument_keeps_the_status_answer() {
+        assert!(matches!(parse_line("/memory"), Parsed::MemoryOverlay));
+        assert!(matches!(parse_line("/memory status"), Parsed::Memory));
+        assert!(matches!(parse_line("/memory anything"), Parsed::Memory));
     }
 
     /// The cloud groups are typed from the prompt far more often than from a

@@ -4463,6 +4463,10 @@ fn submit(
             run_memory(app, ctx);
             None
         }
+        Parsed::MemoryOverlay => {
+            open_overlay(app, crate::tui::overlays::OverlayKind::Memory);
+            None
+        }
         Parsed::Help => {
             open_overlay(app, crate::tui::overlays::OverlayKind::Help);
             None
