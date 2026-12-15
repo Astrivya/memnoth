@@ -49,8 +49,8 @@ unsafe_code = "forbid"
 [dev-dependencies]
 # Real-JWT generation in tests (HS256: ring; RS256: rsa)
 jsonwebtoken = "9"
-rsa = "0.9"
-rand = "0.8"
+rsa = "0.10"
+rand = "0.10"
 # Tiny test HTTP server for the fake JWKS endpoint (used by RS256 + singleflight tests)
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

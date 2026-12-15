@@ -23,7 +23,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use tokio::net::TcpListener;
@@ -34,19 +34,17 @@ pub struct TestKey {
     pub kid: String,
     pub n_b64: String,
     pub e_b64: String,
-    pub private: RsaPrivateKey,
+    pub private: PrivateKey,
 }
 
 impl TestKey {
     /// Generate a fresh 2048-bit RSA keypair.
     pub fn generate(kid: impl Into<String>) -> Self {
-        use rand::rngs::OsRng;
-        let mut rng = OsRng;
-        let private = RsaPrivateKey::new(&mut rng, 2048).expect("RSA keygen");
-        let n_b64 =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private.n().to_bytes_be());
-        let e_b64 =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private.e().to_bytes_be());
+        use rand::rngs::SysRng;
+        let mut rng = SysRng;
+        let private = PrivateKey::new(&mut rng, 2048).expect("RSA keygen");
+        let n_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private.n_bytes());
+        let e_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(private.e_bytes());
         Self {
             kid: kid.into(),
             n_b64,
