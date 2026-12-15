@@ -56,7 +56,6 @@ pub enum OverlayKind {
     Feedback,
     /// `/issue` and `/bug`: the feedback card, pointed at the public tracker.
     Issue,
-    Palette,
     /// `/onboarding`: the five-stage tour, replayable without changing the
     /// first-run flag.
     Onboarding,
@@ -363,7 +362,6 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Help => Box::new(HelpOverlay::new()),
         OverlayKind::Feedback => Box::new(crate::feedback::FeedbackOverlay::new()),
         OverlayKind::Issue => Box::new(crate::feedback::FeedbackOverlay::for_issue()),
-        OverlayKind::Palette => Box::new(PaletteOverlay::new()),
         OverlayKind::Onboarding => Box::new(OnboardingOverlay::replay()),
         OverlayKind::Connect => Box::new(ConnectOverlay::new()),
         OverlayKind::Permissions => Box::new(PermissionsOverlay::new()),
@@ -424,6 +422,8 @@ pub fn present(app: &mut App, mut overlay: Box<dyn Overlay>) {
 }
 
 // Import all overlay implementations
+mod audit;
+mod checkpoints;
 mod cloud_form;
 mod connect;
 mod context;
@@ -432,20 +432,15 @@ mod directory;
 pub(crate) mod directory_actions;
 mod directory_chips;
 mod directory_form;
+mod dreaming;
 mod evidence;
 mod help;
+mod inbox;
 mod mcps;
+mod mission;
 mod models;
 pub(crate) mod onboarding;
 mod organization;
-// Crate-visible because the inline slash dropdown reads the same command list
-// the modal palette does.
-mod audit;
-mod checkpoints;
-mod dreaming;
-mod inbox;
-mod mission;
-pub(crate) mod palette;
 mod permissions;
 mod questions;
 pub use questions::QuestionOverlay;
@@ -477,7 +472,6 @@ pub use inbox::InboxOverlay;
 pub use mission::MissionOverlay;
 pub use models::ModelsOverlay;
 pub use onboarding::OnboardingOverlay;
-pub use palette::PaletteOverlay;
 pub use permissions::PermissionsOverlay;
 pub use popover::PopoverOverlay;
 pub use rewind::RewindOverlay;
@@ -506,7 +500,6 @@ mod reachability {
         OverlayKind::Help,
         OverlayKind::Feedback,
         OverlayKind::Issue,
-        OverlayKind::Palette,
         OverlayKind::Onboarding,
         OverlayKind::Connect,
         OverlayKind::Teams,
