@@ -549,7 +549,7 @@ pub fn codebases_under(root: &Path) -> Vec<String> {
 
 fn has_source_files(dir: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "rs", "py", "js", "ts", "go", "java", "cpp", "cc", "c", "h", "hpp",
+        "rs", "py", "js", "ts", "go", "java", "cpp", "cc", "c", "h", "hpp", "astro",
     ];
     for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
         if entry.file_type().is_file()
@@ -854,7 +854,8 @@ pub fn indexable_files(root: &Path) -> Vec<String> {
 /// Whether a file's extension is one the indexer extracts declarations from.
 ///
 /// `tsx`/`jsx` were missing, which is why a React app indexed as zero symbols
-/// per component file.
+/// per component file. `astro` was missing the same way: an Astro site's
+/// component files indexed as zero symbols while its `.ts` files worked.
 pub fn is_source_extension(ext: &str) -> bool {
     matches!(
         ext,
@@ -879,6 +880,7 @@ pub fn is_source_extension(ext: &str) -> bool {
             | "c"
             | "h"
             | "hpp"
+            | "astro"
     )
 }
 
@@ -993,6 +995,46 @@ fn extract_symbols(
     let mut symbols = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
 
+    // An `.astro` file declares what it declares in its frontmatter (and
+    // `<script>`), which the lexical shapes below cannot see: no line of an
+    // Astro component starts a declaration the way a Rust or Python file's
+    // does. The Astro grammar declares those ranges TypeScript injections,
+    // so read them through the tree-sitter extractor and shift nothing —
+    // its ranges already name rows of this file. Any failure falls through
+    // to the lexical scan, so a malformed `.astro` file still indexes (as
+    // a counted file with whatever the scan finds) instead of failing.
+    if file.to_ascii_lowercase().ends_with(".astro")
+        && let Ok(parser) = tree_sitter::TreeSitter::new()
+        && let Ok(found) = parser.symbols("astro", content.as_bytes())
+    {
+        for symbol in found {
+            let kind = match symbol.kind.as_str() {
+                "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                    "function"
+                }
+                "class_declaration" => "class",
+                "interface_declaration" => "interface",
+                "variable_declarator" => "variable",
+                "enum_declaration" => "enum",
+                other => other,
+            }
+            .to_string();
+            let (start, end) = symbol.row_range;
+            // graph spans are line ranges a snippet can slice, so a name
+            // on one row occupies that row: `start..start + 1`.
+            let span_end = (end + 1).max(start + 1);
+            let signature = lines.get(start).map(|line| line.trim().to_string());
+            symbols.push((
+                format!("{}::{}", file, symbol.name),
+                kind,
+                start,
+                span_end,
+                signature,
+            ));
+        }
+        return symbols;
+    }
+
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
 
@@ -1096,6 +1138,7 @@ fn detect_language(path: &Path) -> Option<String> {
             "cpp" | "cc" | "cxx" => "cpp",
             "c" => "c",
             "h" | "hpp" => "cpp",
+            "astro" => "astro",
             _ => "unknown",
         })
         .map(String::from)
