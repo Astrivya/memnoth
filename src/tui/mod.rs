@@ -76,8 +76,8 @@ use crate::session::{SessionStore, validate_name};
 use crate::tui::app::VerbDone;
 use crate::tui::app::{
     App, Attention, EntryRole, Fact, Home, HomeState, Parsed, PendingConsent, PendingShell,
-    SessionSwitch, Step, TasksCommand, TeamUpdate, ToolCard, combined_search_answer,
-    display_path, parse_line,
+    SessionSwitch, Step, TasksCommand, TeamUpdate, ToolCard, combined_search_answer, display_path,
+    parse_line,
 };
 /// How far one wheel notch moves the transcript.
 ///
@@ -9491,9 +9491,17 @@ mod tests {
         assert!(!app.expanded_tools.contains(&0), "o folds the newest card");
         assert!(app.input.is_empty(), "o did not type");
 
-        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), root);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            root,
+        );
         assert_eq!(app.fold_pos.get(&0), Some(&0.9), "← scrubs the fold back");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), root);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            root,
+        );
         assert_eq!(app.fold_pos.get(&0), Some(&1.0), "→ scrubs it forward");
 
         // With a draft standing, both keys mean what they always meant.
@@ -9505,7 +9513,10 @@ mod tests {
             root,
         );
         assert_eq!(app.input, "drafto", "o types into a draft");
-        assert!(!app.expanded_tools.contains(&0), "and does not fold the card");
+        assert!(
+            !app.expanded_tools.contains(&0),
+            "and does not fold the card"
+        );
     }
 
     #[test]

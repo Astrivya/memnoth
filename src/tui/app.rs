@@ -2187,11 +2187,7 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
 /// Aliases are the ones `tool_label` already answers to. A shell card
 /// starts with no tail or outcome: those are finish-time facts, and
 /// `finish_tool_call` completes them.
-fn tool_card_from_input(
-    name: &str,
-    input: &serde_json::Value,
-    at_ms: i64,
-) -> Option<ToolCard> {
+fn tool_card_from_input(name: &str, input: &serde_json::Value, at_ms: i64) -> Option<ToolCard> {
     let text = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
     match name {
         "read_file" | "fs_read" | "read" => {
@@ -3228,9 +3224,7 @@ impl App {
 
     /// The newest entry carrying a tool card, finished or not.
     pub fn last_tool_card_index(&self) -> Option<usize> {
-        self.entries
-            .iter()
-            .rposition(|entry| entry.card.is_some())
+        self.entries.iter().rposition(|entry| entry.card.is_some())
     }
 
     /// Open or fold the newest tool card. This is the `o` key on an empty
@@ -3248,9 +3242,11 @@ impl App {
     /// prompt), clamped to 0.0..=1.0. Returns whether an edit card
     /// answered; with none standing, the arrows keep their cursor meaning.
     pub fn adjust_latest_edit_fold(&mut self, delta: f32) -> bool {
-        let Some(index) = self.entries.iter().rposition(|entry| {
-            matches!(entry.card, Some(ToolCard::Edit { .. }))
-        }) else {
+        let Some(index) = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry.card, Some(ToolCard::Edit { .. })))
+        else {
             return false;
         };
         let fold = self.fold_pos.get(&index).copied().unwrap_or(1.0);
@@ -4519,7 +4515,8 @@ impl App {
         folded.hash(&mut hash);
         let mut folded = 0u64;
         for (index, fold) in &self.fold_pos {
-            folded ^= (*index as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ u64::from(fold.to_bits());
+            folded ^=
+                (*index as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ u64::from(fold.to_bits());
         }
         folded.hash(&mut hash);
         self.follow_ups.len().hash(&mut hash);
@@ -4765,9 +4762,8 @@ impl App {
                             _ => break,
                         }
                     }
-                    let lines = crate::tui::tool_card::render_read_exhibits(
-                        &items, width, &tokens, plain,
-                    );
+                    let lines =
+                        crate::tui::tool_card::render_read_exhibits(&items, width, &tokens, plain);
                     for (position, line) in lines.into_iter().enumerate() {
                         out.push((entry.role, line, position == 0, None, Some(index)));
                     }
@@ -4812,8 +4808,7 @@ impl App {
                 // above, and folding would bury exactly the rows the cards
                 // exist to show. Non-carded rows in such a run keep their
                 // individual text rows.
-                let holds_card =
-                    self.tool_cards && run.iter().any(|item| item.card.is_some());
+                let holds_card = self.tool_cards && run.iter().any(|item| item.card.is_some());
                 if run.len() > 1 && finished && !holds_card {
                     tool_group_end = end;
                     if !run[0].group_expanded {
@@ -4878,10 +4873,7 @@ impl App {
                 let holds_card = self.tool_cards
                     && run.iter().any(|item| {
                         item.card.is_some()
-                            && matches!(
-                                item.role,
-                                EntryRole::ToolDone | EntryRole::ToolFailed
-                            )
+                            && matches!(item.role, EntryRole::ToolDone | EntryRole::ToolFailed)
                     });
                 if !holds_card {
                     tool_group_end = end;
@@ -11258,7 +11250,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new("s", false);
         app.config_path = dir.path().join("config.toml");
-        assert!(app.tool_cards, "cards are on until the config says otherwise");
+        assert!(
+            app.tool_cards,
+            "cards are on until the config says otherwise"
+        );
         assert!(app.set_tool_cards(false), "an ordinary config saves");
         assert!(!app.tool_cards);
         let saved = crate::Config::load(&app.config_path).expect("tool_cards must be saved");
@@ -11289,22 +11284,19 @@ mod tests {
                 at_ms: entry.at_ms,
             })
         );
-        assert!(
-            app.expanded_tools.contains(&0),
-            "a claim starts opened"
-        );
+        assert!(app.expanded_tools.contains(&0), "a claim starts opened");
     }
 
     #[test]
     fn an_edit_with_empty_old_is_a_creation_card_not_a_claim() {
         let mut app = App::new("s", false);
         app.start_tool_call("c1", "edit_file");
-        app.append_tool_input("c1", r#"{"path":"src/new.rs","old":"","new":"fn main() {}"}"#);
+        app.append_tool_input(
+            "c1",
+            r#"{"path":"src/new.rs","old":"","new":"fn main() {}"}"#,
+        );
         app.finish_tool_call("c1", "created src/new.rs (1 lines)", None);
-        assert!(matches!(
-            app.entries[0].card,
-            Some(ToolCard::Write { .. })
-        ));
+        assert!(matches!(app.entries[0].card, Some(ToolCard::Write { .. })));
     }
 
     #[test]
@@ -11312,9 +11304,7 @@ mod tests {
         let mut app = App::new("s", false);
         app.start_tool_call("c1", "run_command");
         app.append_tool_input("c1", r#"{"command":"cargo test"}"#);
-        let output: String = (0..12)
-            .map(|i| format!("line {i}\n"))
-            .collect::<String>();
+        let output: String = (0..12).map(|i| format!("line {i}\n")).collect::<String>();
         app.finish_tool_call("c1", &output, None);
         match &app.entries[0].card {
             Some(ToolCard::Shell {

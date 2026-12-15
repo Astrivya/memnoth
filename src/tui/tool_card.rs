@@ -74,15 +74,15 @@ fn line_count(text: &str) -> usize {
 /// so bold and the words carry the meaning.
 fn ink(plain: bool, color: Color, extra: Modifier) -> Style {
     let style = Style::default().add_modifier(extra);
-    if plain {
-        style
-    } else {
-        style.fg(color)
-    }
+    if plain { style } else { style.fg(color) }
 }
 
 fn emphasis_style(tokens: &Tokens, plain: bool, fold: f32) -> Style {
-    let dim = if fold < 1.0 { Modifier::DIM } else { Modifier::empty() };
+    let dim = if fold < 1.0 {
+        Modifier::DIM
+    } else {
+        Modifier::empty()
+    };
     ink(plain, tokens.accent, Modifier::BOLD | dim)
 }
 
@@ -96,7 +96,11 @@ fn ghost_style(tokens: &Tokens, plain: bool, fold: f32) -> Style {
 }
 
 fn added_style(tokens: &Tokens, plain: bool, fold: f32) -> Style {
-    let dim = if fold < 1.0 { Modifier::DIM } else { Modifier::empty() };
+    let dim = if fold < 1.0 {
+        Modifier::DIM
+    } else {
+        Modifier::empty()
+    };
     ink(plain, tokens.text, dim)
 }
 
@@ -134,7 +138,10 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
 }
 
 fn clipped(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
-    lines.into_iter().map(|line| clip_line(line, width)).collect()
+    lines
+        .into_iter()
+        .map(|line| clip_line(line, width))
+        .collect()
 }
 
 /// Render one card's body lines. `history` is the earlier edits to the
@@ -157,13 +164,14 @@ pub fn render_card(
             new,
             at_ms,
         } => clipped(
-            render_edit(path, old, new, *at_ms, expanded, fold, history, tokens, plain),
+            render_edit(
+                path, old, new, *at_ms, expanded, fold, history, tokens, plain,
+            ),
             width,
         ),
-        ToolCard::Write { path, new } => clipped(
-            render_write(path, new, expanded, tokens, plain),
-            width,
-        ),
+        ToolCard::Write { path, new } => {
+            clipped(render_write(path, new, expanded, tokens, plain), width)
+        }
         ToolCard::Read { items } => render_read_exhibits(items, width, tokens, plain),
         ToolCard::Shell {
             cmd,
@@ -276,13 +284,8 @@ fn render_edit(
         // The Time-Fold ruler: ● sits where the fold stands between the
         // superseded belief (T−1) and the current claim (T0).
         let pos = (fold * 4.0).round() as usize;
-        let track: String = (0..5)
-            .map(|i| if i == pos { '●' } else { '─' })
-            .collect();
-        lines.push(Line::from(Span::styled(
-            format!("T−1 {track} T0"),
-            muted,
-        )));
+        let track: String = (0..5).map(|i| if i == pos { '●' } else { '─' }).collect();
+        lines.push(Line::from(Span::styled(format!("T−1 {track} T0"), muted)));
     }
 
     lines.push(Line::from(Span::styled(
@@ -291,12 +294,7 @@ fn render_edit(
     )));
 
     if expanded {
-        lines.extend(render_strata(
-            old_lines.len(),
-            history,
-            tokens,
-            plain,
-        ));
+        lines.extend(render_strata(old_lines.len(), history, tokens, plain));
     }
     lines
 }
@@ -361,7 +359,9 @@ fn render_strata(
         } else if depth_index == 0 {
             Style::default().fg(tokens.muted)
         } else {
-            Style::default().fg(tokens.border).add_modifier(Modifier::DIM)
+            Style::default()
+                .fg(tokens.border)
+                .add_modifier(Modifier::DIM)
         };
         lines.push(Line::from(Span::styled(
             format!("{indent}{} layer", clock(prior.at_ms)),
@@ -397,10 +397,7 @@ fn render_write(
     let muted = ink(plain, tokens.muted, Modifier::empty());
     let body = ink(plain, tokens.text, Modifier::empty());
     let new_lines: Vec<&str> = new.lines().collect();
-    let mut lines = vec![Line::from(Span::styled(
-        format!("create {path}"),
-        header,
-    ))];
+    let mut lines = vec![Line::from(Span::styled(format!("create {path}"), header))];
     let shown: &[&str] = if expanded || new_lines.len() <= 12 {
         &new_lines
     } else {
@@ -433,9 +430,8 @@ pub fn render_read_exhibits(
         .iter()
         .enumerate()
         .map(|(index, (path, range))| {
-            let range_text = range.map_or_else(String::new, |(start, end)| {
-                format!(":{start}-{end}")
-            });
+            let range_text =
+                range.map_or_else(String::new, |(start, end)| format!(":{start}-{end}"));
             clip_line(
                 Line::from(Span::styled(
                     format!("Exhibit {} — {path}{range_text}", exhibit_letter(index)),
@@ -519,9 +515,15 @@ mod tests {
         let lines = render_card(&card, 80, false, 1.0, &[], &tokens(), false);
         let body = text(&lines);
         assert!(body.contains("edit src/a.rs · claim #1 · +1 −2"), "{body}");
-        assert!(body.contains("SPAN src/a.rs · was 2 lines → now 1 line"), "{body}");
+        assert!(
+            body.contains("SPAN src/a.rs · was 2 lines → now 1 line"),
+            "{body}"
+        );
         assert!(body.contains("▓▓▓▓▓▓▓▓ (2 lines superseded)"), "{body}");
-        assert!(!body.contains("let y = 2;"), "collapsed hides the ghost: {body}");
+        assert!(
+            !body.contains("let y = 2;"),
+            "collapsed hides the ghost: {body}"
+        );
         assert!(body.contains("PROV agent · "), "{body}");
     }
 
@@ -540,7 +542,10 @@ mod tests {
             ghost.style.add_modifier.contains(Modifier::CROSSED_OUT),
             "an expanded ghost is marked as superseded, not deleted: {ghost:?}"
         );
-        assert!(body.contains("T−1 ────● T0"), "fold 1.0 sits at the claim: {body}");
+        assert!(
+            body.contains("T−1 ────● T0"),
+            "fold 1.0 sits at the claim: {body}"
+        );
     }
 
     #[test]
@@ -587,7 +592,11 @@ mod tests {
             "scrubbing back solidifies it"
         );
         assert_ne!(claim_style, fold_style);
-        assert!(text(&at_fold).contains("T−1 ●──── T0"), "{}", text(&at_fold));
+        assert!(
+            text(&at_fold).contains("T−1 ●──── T0"),
+            "{}",
+            text(&at_fold)
+        );
     }
 
     #[test]
@@ -689,19 +698,24 @@ mod tests {
             ToolCard::Edit {
                 path: long_path.clone(),
                 old: "let value = some_function_call(argument_one, argument_two);".to_string(),
-                new: "let value = another_function_call(argument_three, argument_four);".to_string(),
+                new: "let value = another_function_call(argument_three, argument_four);"
+                    .to_string(),
                 at_ms: 1_800_000_000_000,
             },
             ToolCard::Write {
                 path: long_path.clone(),
-                new: (0..40).map(|i| format!("a very long line of generated code number {i}\n")).collect(),
+                new: (0..40)
+                    .map(|i| format!("a very long line of generated code number {i}\n"))
+                    .collect(),
             },
             ToolCard::Read {
                 items: vec![(long_path.clone(), Some((1, 2000)))],
             },
             ToolCard::Shell {
-                cmd: "cargo test --workspace --locked -- --test-threads=1 some_long_test_name".to_string(),
-                tail: "error: this line of output is far too long to fit the pane\nsecond line".to_string(),
+                cmd: "cargo test --workspace --locked -- --test-threads=1 some_long_test_name"
+                    .to_string(),
+                tail: "error: this line of output is far too long to fit the pane\nsecond line"
+                    .to_string(),
                 ok: false,
                 secs: Some(42.0),
             },
@@ -735,14 +749,20 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.contains("60"))
             .expect("the added line renders");
-        assert_eq!(changed.style.fg, None, "plain sets no foreground: {changed:?}");
+        assert_eq!(
+            changed.style.fg, None,
+            "plain sets no foreground: {changed:?}"
+        );
         assert!(
             changed.style.add_modifier.contains(Modifier::BOLD),
             "bold carries the emphasis instead: {changed:?}"
         );
         for line in &lines {
             for span in &line.spans {
-                assert_eq!(span.style.fg, None, "plain sets no colour anywhere: {span:?}");
+                assert_eq!(
+                    span.style.fg, None,
+                    "plain sets no colour anywhere: {span:?}"
+                );
             }
         }
         assert!(text(&lines).contains("superseded") || text(&lines).contains("SPAN"));
