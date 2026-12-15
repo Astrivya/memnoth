@@ -302,6 +302,8 @@ fn annotations_classify_all_tools() {
             "mem_duplicates",
             "mem_related",
             "mem_stats",
+            "memnoth_status",
+            "search_all",
             "web_fetch",
             "web_search",
         ]
