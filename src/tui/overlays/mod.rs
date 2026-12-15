@@ -60,8 +60,6 @@ pub enum OverlayKind {
     /// `/onboarding`: the five-stage tour, replayable without changing the
     /// first-run flag.
     Onboarding,
-    /// `/commands`: the whole registry, grouped, with no row limit.
-    Commands,
     Connect,
     /// `/teams members` with no id: pick the team from the org's list.
     Teams,
@@ -367,7 +365,6 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Issue => Box::new(crate::feedback::FeedbackOverlay::for_issue()),
         OverlayKind::Palette => Box::new(PaletteOverlay::new()),
         OverlayKind::Onboarding => Box::new(OnboardingOverlay::replay()),
-        OverlayKind::Commands => Box::new(CommandsOverlay::new()),
         OverlayKind::Connect => Box::new(ConnectOverlay::new()),
         OverlayKind::Permissions => Box::new(PermissionsOverlay::new()),
         OverlayKind::Teams => Box::new(DirectoryOverlay::teams()),
@@ -428,7 +425,6 @@ pub fn present(app: &mut App, mut overlay: Box<dyn Overlay>) {
 
 // Import all overlay implementations
 mod cloud_form;
-mod commands;
 mod connect;
 mod context;
 mod diff;
@@ -470,7 +466,6 @@ mod theme_picker;
 
 pub use audit::AuditOverlay;
 pub use cloud_form::{InviteOverlay, KeyCreateOverlay};
-pub use commands::CommandsOverlay;
 pub use connect::ConnectOverlay;
 pub use context::ContextOverlay;
 pub use diff::DiffOverlay;
@@ -513,7 +508,6 @@ mod reachability {
         OverlayKind::Issue,
         OverlayKind::Palette,
         OverlayKind::Onboarding,
-        OverlayKind::Commands,
         OverlayKind::Connect,
         OverlayKind::Teams,
         OverlayKind::Organization,
