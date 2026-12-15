@@ -94,16 +94,34 @@ impl Palette {
             // comes first: someone typing `help` means `/help`, not the row
             // whose description happens to contain those letters in order.
             let needle = self.filter.to_lowercase();
+            let mut exact: Vec<&PaletteItem> = Vec::new();
+            let mut prefix: Vec<&PaletteItem> = Vec::new();
             let mut by_command: Vec<&PaletteItem> = Vec::new();
             let mut by_description: Vec<&PaletteItem> = Vec::new();
             for item in &self.config.items {
-                if fuzzy_match(&item.command.to_lowercase(), &needle).is_some() {
+                // The command string carries its usage tail (`<input>`), so
+                // letters meant for the name can land in the tail and let a
+                // long row outrank the command the person finished spelling.
+                // Exact and prefix name matches therefore lead their tiers;
+                // registry order breaks ties inside each tier.
+                let name = item.command.trim_start_matches('/').to_lowercase();
+                let head = name.split_whitespace().next().unwrap_or(&name);
+                if head == needle {
+                    exact.push(item);
+                } else if name.starts_with(&needle) {
+                    prefix.push(item);
+                } else if fuzzy_match(&item.command.to_lowercase(), &needle).is_some() {
                     by_command.push(item);
                 } else if fuzzy_match(&item.description.to_lowercase(), &needle).is_some() {
                     by_description.push(item);
                 }
             }
-            by_command.into_iter().chain(by_description).collect()
+            exact
+                .into_iter()
+                .chain(prefix)
+                .chain(by_command)
+                .chain(by_description)
+                .collect()
         }
     }
 
