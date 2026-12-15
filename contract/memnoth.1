@@ -74,7 +74,910 @@ Print the version, build target and commit
 .TP
 memnoth\-skills(1)
 Skill management: add, list, remove, run, edit
+.TP
+memnoth\-acp\-handshake(1)
+External\-agent handshake over agent, protocol and policy_ok JSON (F113)
+.TP
+memnoth\-airgapped\-vault(1)
+Air\-gapped team vault audit over one JSON argument: outbound attempts are named, an empty pilot fails closed (F70)
+.TP
+memnoth\-allowlist\-export(1)
+Policy allowlist export over one tools JSON argument (MC\-47): only non\-destructive tools are exported as safe, destructive ones named excluded
+.TP
+memnoth\-ambient\-consent(1)
+Ambient consent receipt over one JSON argument: capture, check, revoke or list
+.TP
+memnoth\-annotations\-hints\-trust(1)
+Honest tool annotations and hints trust over one JSON argument (MC\-26): four hints carried through, named claims corrected, and a destructive tool excluded from the safe\-tools and auto\-approve admission paths
+.TP
+memnoth\-antibiotics(1)
+Poisoned\-memory antibiotics over one JSON argument: detect, quarantine, rollback
+.TP
+memnoth\-apprenticeship(1)
+Learn lessons from repeated corrections over one JSON argument (F38)
+.TP
+memnoth\-approval\-tiers\-core(1)
+Governed defaults + approval tiers T0–T3 over one JSON argument (Wave\-6 F109): one defaults table yields one verdict across every comparison surface
+.TP
+memnoth\-audience\-kid(1)
+Audience and `kid` admission over one token JSON argument: exact audience, known key, unrevoked sequence
+.TP
+memnoth\-audit\-export(1)
+Local\-first audit export over one JSON argument: events in, anchored envelope out
+.TP
+memnoth\-auto\-review(1)
+Classifier auto\-review verdict over a changes JSON argument
+.TP
+memnoth\-auto\-wiki(1)
+Regenerate a cited team wiki from supplied vault and graph sources
+.TP
+memnoth\-backup\-drills(1)
+Backup/DR drill over one backup/deleted JSON argument (F120): tombstones and later deletions are replayed, never resurrected by a restore
+.TP
+memnoth\-benchmark\-arena(1)
+Admit benchmark\-arena bundle entries: hash and denominator gate only
+.TP
+memnoth\-bitemporal\-proof(1)
+Seal or verify a bi\-temporal proof pack from one JSON argument
+.TP
+memnoth\-blast\-radius\-v2(1)
+Blast\-radius v2 kernel over one edges JSON argument (Wave\-6 F152): bounded reverse reachability over caller\-supplied evidenced edges; not the full index\-backed subsystem or a pilot gate
+.TP
+memnoth\-branch\-tournaments(1)
+Rank speculative branches by quality per token
+.TP
+memnoth\-breaking\-oracle(1)
+Breaking\-change oracle over one JSON argument: before and after declarations
+.TP
+memnoth\-calibration(1)
+Empirical calibration bins from labelled outcomes (report only)
+.TP
+memnoth\-calls\-left(1)
+Calls\-left receipt over balance, per\-call and displayed JSON (HA\-30)
+.TP
+memnoth\-capability\-auctions(1)
+Capability auction over one JSON argument: bids in, winner receipt out
+.TP
+memnoth\-capability\-receipt(1)
+Hosted capability receipt over one scopes/meter/charged JSON argument (MC\-50): any token\-secret field is ignored and never echoed
+.TP
+memnoth\-capsule\-seal(1)
+Offboarding time capsule over one items/canary JSON argument (F45): seal, canary leak count and a revival of a sealed item
+.TP
+memnoth\-catalogue\-entry(1)
+Catalogue entry translation over one JSON argument: npm needs an exact pin, http passes through, other transports refused by name
+.TP
+memnoth\-catalogue\-probe(1)
+Signed catalogue feed probe over one feed JSON argument: signed, reachable and entries decide live or refused
+.TP
+memnoth\-causal\-tier\-gate(1)
+Causal tier\-and\-backtest gate over one JSON argument (Wave\-6 F85): tiers come from evidence flags, never a fused confidence value
+.TP
+memnoth\-change\-simulation(1)
+Simulate a change over before/after declaration snapshots (F12)
+.TP
+memnoth\-charter\-gate(1)
+Data\-trust charter gate over charters JSON (F55): a trust stays live only with two distinct signed organisations and a funded pool; a kill names each failed gate
+.TP
+memnoth\-claim\-revision(1)
+Claim\-revision alignment over one JSON argument (Wave\-6 F156): document claims must be backed by lane receipts at the same revision
+.TP
+memnoth\-cliff\-concierge(1)
+Cliff concierge over one waves/now_ms JSON argument (F73): a wave is on time only when it completed before its own cliff deadline
+.TP
+memnoth\-cliff\-identity\-probe(1)
+Cliff identity probe over one probes/deadline JSON argument: identity holds only on a re\-resolution before the cliff deadline
+.TP
+memnoth\-cline\-writer(1)
+Merge one server into existing settings JSON text: server and argv, other entries preserved
+.TP
+memnoth\-community\-governance(1)
+Community/supply governance over one JSON argument (Wave\-6 F158): policies are counted against their total and audits past cadence are named overdue
+.TP
+memnoth\-comparison\-pages(1)
+Comparison pages over rows JSON: dated rows render as fact, undated rows are named gaps
+.TP
+memnoth\-completion\-parity(1)
+Completion parity between generated and expected shells over one JSON argument
+.TP
+memnoth\-confidential\-gate(1)
+Confidential\-compute measured\-cost ship/kill gate over one JSON argument
+.TP
+memnoth\-config\-layers(1)
+Config profile layering over env/project/user JSON (HA\-04): env wins, a project value counts only when trusted, and an untrusted project is named as skipped rather than silently ignored
+.TP
+memnoth\-config\-migration(1)
+Versioned config migration over old/new JSON (MC\-57): user edits are preserved, only named overrides apply, and each transaction retains a snapshot of the prior intent
+.TP
+memnoth\-connect\-flow(1)
+MCP connect\-flow receipt over steps JSON (MC\-15): a host is green only when previewed, written and probed; rollback is owed only after a write
+.TP
+memnoth\-consent\-receipts(1)
+Check, revoke or list consent receipts for retrieval, from one JSON argument
+.TP
+memnoth\-console\-correctness(1)
+Console correctness over one JSON argument (F154): transcript visibility and switch\-org decisions are recorded in an audit read
+.TP
+memnoth\-consolidation\-scheduler(1)
+Order consolidation proposals by policy; propose only, nothing committed (F03)
+.TP
+memnoth\-context\-access\-audit(1)
+Show the context access audit ledger, recording the read itself
+.TP
+memnoth\-context\-compile(1)
+Compile a task\-context manifest into shown and trimmed pieces
+.TP
+memnoth\-context\-loader(1)
+Context loader precedence over files JSON (HA\-31): root files before nested ones, provenance named per piece
+.TP
+memnoth\-context\-verify(1)
+Re\-derive a settled turn\*(Aqs context receipt from its session file
+.TP
+memnoth\-continue\-block(1)
+Render one standalone YAML server block from server JSON, with its own working directory
+.TP
+memnoth\-contradictions(1)
+Surface contradictory claims by negation, never merged (F131)
+.TP
+memnoth\-cost\-autopilot(1)
+Pilot\-task cost savings receipt over one tasks JSON argument (F126)
+.TP
+memnoth\-cost\-grounding(1)
+Per\-call figure grounding over one JSON argument (Wave\-6 F155): only counter\-sourced figures with a non\-zero denominator are grounded
+.TP
+memnoth\-counterfactual(1)
+Replay a named counterfactual branch over a named trunk state
+.TP
+memnoth\-coverage\-envelope(1)
+Coverage envelopes over one shards JSON argument (Wave\-6 F108): per\-language and per\-shard ratios travel with their denominators and an overstating shard is refused
+.TP
+memnoth\-cross\-host\-namespace(1)
+Resolve a committed repo binding to the one namespace vault it names
+.TP
+memnoth\-cross\-host\-receipts(1)
+Reconcile per\-host namespace receipts over one JSON argument
+.TP
+memnoth\-custody\-badges(1)
+Custody badges over one entries JSON argument (MC\-44): names only, never values
+.TP
+memnoth\-custody\-grants(1)
+Local custody drift board over one grants JSON argument (Wave\-6 F98): a grant is suspended when its pinned digest differs from the observed one; no secret value is ever reported
+.TP
+memnoth\-customer\-isolation(1)
+Customer context\-bundle isolation over one JSON argument (Wave\-6 F48): zero cross\-customer leakage, checked conservatively against a roster
+.TP
+memnoth\-dead\-resurrection(1)
+Stage or owner\-accept dead symbols for resurrection; staging alone never revives (F20)
+.TP
+memnoth\-deadman\-switch(1)
+Dead\-man switch check or heartbeat over one switch JSON argument (Wave\-6 F69): the timer alone never releases a key
+.TP
+memnoth\-decision\-lineage(1)
+Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens them, counted in a receipt (F43 credited via lineage\-timeline)
+.TP
+memnoth\-decision\-point(1)
+Decision point over tier/autonomy JSON (HA\-17): deny, allow or ask from consent tier and autonomy
+.TP
+memnoth\-delegation\-doors(1)
+Resolve one delegation door over door/write JSON (HA\-19): one delegator, slice\-only writes
+.TP
+memnoth\-delegation\-provenance(1)
+Walk a delegation provenance chain from links JSON
+.TP
+memnoth\-deletion\-certificate(1)
+Verifiable deletion certificates over one JSON argument: issue or verify
+.TP
+memnoth\-deprecation\-radar(1)
+Deprecation radar over one tools JSON argument: nearing sunsets named, nothing written
+.TP
+memnoth\-disclosure\-proof(1)
+Selective\-disclosure proof bundle over one claims JSON argument (Wave\-6 F63): a denied claim is refused by name and never enters a bundle
+.TP
+memnoth\-docker\-import\-plan(1)
+Docker import plan over image, digest and tools JSON (MC\-48): pinned digest only
+.TP
+memnoth\-docs\-drift(1)
+Documentation drift over one JSON argument: claims checked against code text (F162)
+.TP
+memnoth\-docs\-mcp(1)
+Docs\-as\-MCP surface over one JSON argument: public pages served, private pages absent (F75)
+.TP
+memnoth\-dreaming(1)
+Human\-gated dreaming over one JSON argument: propose, approve, recall
+.TP
+memnoth\-drift\-alarms(1)
+Architecture drift alarms over one JSON argument: raise, ack, suppress (F14)
+.TP
+memnoth\-dual\-harness(1)
+Dual\-harness receipt over harnesses JSON: both listed, secrets as env refs only
+.TP
+memnoth\-egress\-redactor(1)
+Egress redaction over text JSON (HA\-39): shaped secrets replaced, never echoed
+.TP
+memnoth\-embed\-generator(1)
+Serialise one embed config from transport, version and pinned JSON (MC\-46)
+.TP
+memnoth\-enabled\-emission(1)
+Enabled/timeout emission over one JSON object: kind, enabled, timeout and direct honoured as given
+.TP
+memnoth\-env(1)
+Explain environment keys: names and provenance only, never values
+.TP
+memnoth\-env\-contract(1)
+Host env contract over one JSON argument: merge updates, refuse literal secrets (MC\-33)
+.TP
+memnoth\-epistemic\-calibration(1)
+Epistemic calibration over one samples JSON argument (Wave\-6 F07): Brier\-scores asserted vs calibrated confidence on held\-out outcomes
+.TP
+memnoth\-error\-envelope(1)
+Parse\-error envelope over text or error JSON (HA\-03)
+.TP
+memnoth\-eval\-ops(1)
+Eval\-ops bundle gate over one frozen/judge\-grid JSON argument (F157): a rerun lands only on the exact bundle that was published
+.TP
+memnoth\-evidence\-change\-expiry(1)
+Evidence\-change expiry over one JSON argument (Wave\-6 F132): the first differing observation expires a fact; no observations are undecided
+.TP
+memnoth\-evidence\-pack(1)
+Regulatory evidence pack over one items JSON argument (Wave\-6 F68): one manifest with a total, per\-kind counts and an integrity digest
+.TP
+memnoth\-evidence\-room(1)
+Buyer evidence room over one claims JSON argument: stale claims demote
+.TP
+memnoth\-exit\-ramp(1)
+Import a code\-index export as a reconciled receipt (exit ramp)
+.TP
+memnoth\-expert\-routing(1)
+Consent\-aware routing of a question to candidate experts
+.TP
+memnoth\-failure\-recovery(1)
+Sync failure\-recovery idempotency gate over one attempt JSON (MC\-59): a duplicate call id is never re\-executed, a connect timeout is retried, and an idle timeout is surfaced rather than recorded as applied
+.TP
+memnoth\-fleet\-kernel(1)
+Fleet kernel verify\-before\-integrate over one JSON argument: spec, verified
+.TP
+memnoth\-focus\-contract(1)
+Judge the focus contract over width/footers JSON (HA\-07): no invisible focus, honest footers
+.TP
+memnoth\-forget\-proof(1)
+Forget verification: probe named surfaces for a forgotten subject
+.TP
+memnoth\-frame\-scheduling(1)
+Frame scheduling over mark/frame JSON ops (HA\-09): dirty\-only draws, coalesced
+.TP
+memnoth\-freshness(1)
+Context freshness verdict over one JSON argument: fresh or stale, with a reversible demote receipt
+.TP
+memnoth\-glossary(1)
+Glossary: sync terms from the local vault; accept or decline a proposal
+.TP
+memnoth\-goose\-writer(1)
+Render and merge one YAML extensions entry from entry and existing JSON
+.TP
+memnoth\-governance\-addon(1)
+Measure the governance add\-on attach rate over pilot teams JSON (F60)
+.TP
+memnoth\-governed\-defaults(1)
+Governed\-defaults equality over one JSON argument: advertised set must equal callable set
+.TP
+memnoth\-graph\-query(1)
+Graph\-query precision floor over rows/floor/cap JSON (HA\-33): only rows at or above the floor, caps labelled
+.TP
+memnoth\-graph\-sync\-roundtrip(1)
+Team graph\-sync round trip over one JSON argument (Wave\-6 F153): canonical encode/decode must reproduce the supplied operations exactly
+.TP
+memnoth\-graph\-time\-machine(1)
+Graph time machine over one JSON argument: the as\-of snapshot at or before `at_ms` (F17)
+.TP
+memnoth\-gtm\-programmes(1)
+GTM programmes readiness over programmes plus `now_ms` JSON (F168)
+.TP
+memnoth\-guest\-sharing(1)
+Scoped guest or contractor sharing over one JSON argument: admit or deny with real expiry
+.TP
+memnoth\-harness\-compat\-matrix(1)
+Report host compatibility against the bundled protocol manifest
+.TP
+memnoth\-headless\-registration(1)
+Apply idempotent headless registration intent from one JSON argument (MC\-39)
+.TP
+memnoth\-health\-tiers(1)
+MCP server health tier over one probe JSON argument plus `now_ms`
+.TP
+memnoth\-help\-dedupe(1)
+Help build\-once dedupe over one rows JSON argument (HA\-12): one row per id, repeats folded, conflicting text refused by name
+.TP
+memnoth\-help\-discovery(1)
+Help discovery over rows, q and all JSON (HA\-02): hidden rows only when asked
+.TP
+memnoth\-hook\-matcher(1)
+Decide one event against hooks over event/payload/hooks JSON (HA\-23): a malformed verdict denies fail\-closed
+.TP
+memnoth\-hook\-scrub\-core(1)
+Hardened hooks contract over one JSON argument (Wave\-6 F114): scrubbed env, positive timeout and hash trust; nothing is executed
+.TP
+memnoth\-host\-discovery(1)
+Classify host candidates into confidence tiers from one JSON argument (MC\-32)
+.TP
+memnoth\-host\-e2e\-harness(1)
+Per\-host e2e harness over fixtures JSON (MC\-54): a host passes only when registered, tools and vault all answer; the receipt is honest about being hermetic and names every failing host and aspect
+.TP
+memnoth\-host\-fixture\-gate(1)
+Wave\-6 F171 host\-fixture gate over one JSON argument: grades caller\-supplied host fixtures by distinct\-host, dated\-evidence and count rules; runs no host and opens no socket. A bounded admissibility checker, NOT the full multi\-host pilot proof
+.TP
+memnoth\-host\-recipe(1)
+Render one embedded\-host recipe from one JSON argument (F74)
+.TP
+memnoth\-host\-templates(1)
+Emit the canonical host\-client config type matrix from one JSON argument (MC\-31)
+.TP
+memnoth\-host\-upgrade\-matrix(1)
+Sync host upgrade matrix over cells JSON (MC\-60): broken cells are named as host@version/feature; an empty matrix is reported empty, never clean
+.TP
+memnoth\-http\-fallback(1)
+HTTP fallback typing over one JSON argument (MC\-01): kind, transport and scope
+.TP
+memnoth\-import\-roundtrip(1)
+Import round\-trip check over before/after snapshot JSON (HA\-45): lost and added ids named
+.TP
+memnoth\-incident\-commander(1)
+Incident write\-approval wall over one JSON argument: write, hash, approval
+.TP
+memnoth\-incognito(1)
+Run a named session whose passing leaves no trace
+.TP
+memnoth\-incognito\-report(1)
+Incognito zero\-trace report over one JSON argument: probe surfaces in, receipt out
+.TP
+memnoth\-index\-exit\-receipt(1)
+Exit\-ramp dry run over one JSON argument (Wave\-6 F96): a resolved index counts an import plan, with no runtime import performed
+.TP
+memnoth\-input\-editing(1)
+Line input editing over text and op/ops JSON (HA\-08): word motions, kill, yank, undo
+.TP
+memnoth\-install\-gate(1)
+Install\-onboarding gate over one artifacts JSON argument (HA\-05): an unsigned artifact refuses the whole set by name; an empty set stays empty
+.TP
+memnoth\-integration\-directory(1)
+Integration directory presence over one JSON argument: origin\-tagged activations counted (F78)
+.TP
+memnoth\-integrations(1)
+Connector importer dry run from connector and items JSON (F122)
+.TP
+memnoth\-jsonrpc\-validate(1)
+JSON\-RPC pre\-dispatch validation over one JSON argument (MC\-29): a structured refusal instead of dispatching an id\-less or unknown call
+.TP
+memnoth\-key\-source(1)
+Key\-source precedence over one sources JSON argument (HA\-29): the first present source with a value wins; presence without a value is refused
+.TP
+memnoth\-key\-stack(1)
+Keyboard stack peel over layers and key presses JSON (HA\-14): one press peels one layer
+.TP
+memnoth\-labor\-marketplace(1)
+Agent labor\-marketplace escrow settlement over one listing JSON (F32): a delivered, undisputed listing pays out; disputed or undelivered escrow is held, and a zero\-funded listing is refused by name
+.TP
+memnoth\-leaf\-parity(1)
+Leaf parity between clap leaves and registry rows over one JSON argument
+.TP
+memnoth\-legal\-brand\-ops(1)
+Legal and brand review cadence over one JSON argument: assets plus `now_ms` (F159)
+.TP
+memnoth\-lineage\-timeline(1)
+Decision lineage timeline over one decisions JSON argument (F43): outcomes close decisions and a named reopen reopens them
+.TP
+memnoth\-live\-host\-smoke(1)
+Live\-host smoke gate over env JSON (MC\-55): a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass
+.TP
+memnoth\-local\-mcp\-scan(1)
+Score a local MCP fleet from one JSON argument (F135)
+.TP
+memnoth\-logs\-pipeline(1)
+Run the redacting logs pipeline over lines JSON (HA\-57): shaped secrets replaced, paths relativized
+.TP
+memnoth\-lsp\-tools(1)
+LSP tools over method, term and rows JSON (HA\-52)
+.TP
+memnoth\-market\-maker(1)
+MCP market maker viability over one JSON argument: packs in, receipt out
+.TP
+memnoth\-mcp\-diagnostics(1)
+Redacted MCP diagnostics bundle over one JSON argument
+.TP
+memnoth\-mcp\-firewall(1)
+MCP firewall admission over one JSON argument: tool, class and policy (F25)
+.TP
+memnoth\-mcps\-frame(1)
+MCP picker first frame over one JSON argument: checkbox state is shown before any probe and only checked hosts are written
+.TP
+memnoth\-meeting\-to\-memory(1)
+Meeting\-to\-memory over one records JSON argument (Wave\-6 F47): speaker\-misattribution ceiling and reviewer\-acceptance floor
+.TP
+memnoth\-memory\-api\-pilots(1)
+Memory API pilot verdict over one pilots JSON argument (F52): volume and duration must both hold for the same pilot
+.TP
+memnoth\-memory\-compile(1)
+Memory compiler over one slots/budget JSON argument (Wave\-6 F89): retarget diff plus a verified diet fallback when a required slot misses
+.TP
+memnoth\-memory\-dividends(1)
+Team memory dividends over one contributors JSON argument (F50): a dividend is earned only when a deposit later changed behaviour
+.TP
+memnoth\-memory\-forensics(1)
+Memory forensics replay over one ops/expected JSON argument (Wave\-6 F05): exact re\-derivation of the clean fixture and closed redaction
+.TP
+memnoth\-metering\-liability(1)
+Credits ledger liability fold over one JSON argument (Wave\-6 F118): replay is inert, a void restores only its named spend, liability is non\-negative
+.TP
+memnoth\-metrics\-programme(1)
+Metrics programme payback over one cohort JSON argument (F165): own data only
+.TP
+memnoth\-migration\-provenance(1)
+Migration provenance over records JSON (MC\-42): records with an id and origin are carried forward verbatim; a missing field is named as dropped
+.TP
+memnoth\-mission\-board(1)
+Mission board over items JSON: running, queued and needs\-you lanes (HA\-49)
+.TP
+memnoth\-model\-stamp(1)
+Model stamp gate over stamped/current JSON (HA\-26): any drift refuses and demands a restamp
+.TP
+memnoth\-nested\-instructions(1)
+Nested instruction chain over one docs JSON argument (HA\-44): root first, nearer keys win
+.TP
+memnoth\-neural\-symbolic(1)
+Neural\-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked
+.TP
+memnoth\-neural\-symbolic\-promotion(1)
+Neural\-symbolic promotion gate over one claims JSON argument (Wave\-6 F82): a claim is promoted only on a named verifier\*(Aqs PROVEN verdict, never on its score
+.TP
+memnoth\-no\-token\-tax(1)
+No\-token\-tax receipt over one JSON argument: the offer partitions into served, blocked and skipped, and the tax is zero
+.TP
+memnoth\-oauth\-grant\-core(1)
+OAuth per\-grant custody over one JSON argument (Wave\-6 F112): enrol, refresh, step_up and inspect; digests only, never secrets
+.TP
+memnoth\-observability(1)
+SLO error budget and rate\-limit receipt from counts JSON (F121)
+.TP
+memnoth\-offboarding\-capsule(1)
+Offboarding capsule over one JSON argument (F45): a sealed capsule revives only for its named owner
+.TP
+memnoth\-omp\-config(1)
+Emit direct\-JSON config for one stdio server from server, argv and env refs JSON
+.TP
+memnoth\-onboarding\-ladder(1)
+Onboarding mission ladder over one missions JSON argument (F44): a day\-1 PR receipt is minted only when every mission is done
+.TP
+memnoth\-onboarding\-proved(1)
+Onboarding as proved state over one JSON steps argument: written is not verified
+.TP
+memnoth\-ops\-rota(1)
+Ops\-rota readiness over one JSON argument: runbooks plus `now_ms` (F160)
+.TP
+memnoth\-org\-brain\-answers(1)
+Org\-brain cited answers over question/sources JSON (F41): only a matching source with a citation id may become a claim
+.TP
+memnoth\-org\-hierarchy(1)
+Resolve one setting across org, team and project scopes (F146)
+.TP
+memnoth\-origin\-validation(1)
+Origin validation over one JSON argument: origin plus allowed list, exact match only
+.TP
+memnoth\-orphan\-reaper(1)
+Orphan reaper over procs/live_hosts JSON (MC\-56): names the pids to tree\-kill — alive processes whose owner host is not live
+.TP
+memnoth\-oss\-boundary(1)
+Open\-core boundary scan over lines plus forbidden JSON (F169)
+.TP
+memnoth\-outcome\-settlements(1)
+Outcome\-based settlement gate over one JSON argument (F51): live only on a voluntary settlement at or below the caller\*(Aqs dispute\-rate bar
+.TP
+memnoth\-overnight\-shifts(1)
+Overnight agent shifts over one JSON argument: a brief gates the morning decision
+.TP
+memnoth\-ownership\-inference(1)
+Ownership inference from explicit attestations only (F18)
+.TP
+memnoth\-pack\-closings(1)
+Evidence\-pack pilot\-closing gate over pilots JSON (F58): the gate is live only when two pilots closed using the pack; a kill names its gap
+.TP
+memnoth\-pack\-passport(1)
+Run the pack passport exit drill over one JSON argument
+.TP
+memnoth\-pagination\-follower(1)
+Bounded cursor\-pagination follower over one JSON argument (MC\-30): repeated and non\-string cursors stop the walk and are named
+.TP
+memnoth\-palette\-honesty(1)
+Palette honesty over one JSON argument (Wave\-6 F123): every offered command must have a runnable counterpart; an unrunable offer is named
+.TP
+memnoth\-parcel\-shipping(1)
+Parcel shipping: build or verify one content\-hashed shard manifest (F19)
+.TP
+memnoth\-partner\-federation\-core(1)
+Partner\-federated memory over one events/certs JSON argument (Wave\-6 F49): bilateral sign/revoke with a disclosure certificate for every sign
+.TP
+memnoth\-performance\-leagues(1)
+Agent performance\-league admission over entrants JSON (F34)
+.TP
+memnoth\-permission\-class(1)
+Classify one tool, or audit screen rows, over tool/rows JSON (HA\-22): unknown tools fail closed to write
+.TP
+memnoth\-permission\-retrieval(1)
+Permission\-aware retrieval over one JSON argument (F140): docs and allowed owners
+.TP
+memnoth\-permissions\-drill(1)
+MCP permissions drill\-down over tools JSON (MC\-17): effective allow/ ask/deny per tool, flagging a mutating tool reachable via a floor allow
+.TP
+memnoth\-pilot\-programme(1)
+Pilot programme receipt over one pilots JSON argument (F166): qualified denominator only
+.TP
+memnoth\-pilot\-receipts(1)
+Published\-pilot gate over pilots JSON (F59): the gate is live only when three pilots published a receipt; a kill names its gap
+.TP
+memnoth\-pin\-hash(1)
+Sync\-schema pin hash over one JSON argument: name, schema, annotations and an optional pinned hash
+.TP
+memnoth\-pinned\-packs(1)
+Pinned context packs over pin, items and trimmed JSON (HA\-48)
+.TP
+memnoth\-plain\-mode(1)
+Plain\-mode sweep over lines and plain JSON (HA\-10): decorative glyphs stripped
+.TP
+memnoth\-plan\-mode(1)
+Plan\-mode gate over op/mode/approved JSON (HA\-21): plan stays read\-only until approved
+.TP
+memnoth\-poison\-quarantine(1)
+Poisoned\-memory quarantine gate over one local/hosted scores JSON argument (Wave\-6 F65): propagation ships only on a strictly positive gain
+.TP
+memnoth\-policy\-decide(1)
+Decide one tool call over tier/mode/autonomy JSON: allow, ask or deny with its rule id
+.TP
+memnoth\-prefetch(1)
+Shadow\-mode predictive prefetch receipt from observed turn signals
+.TP
+memnoth\-presence\-verify(1)
+Registry presence verify over listings JSON (MC\-49): search plus live detail only
+.TP
+memnoth\-price\-notice(1)
+Pricing policy pack notice over one change JSON argument (F163): notice period and grandfathering
+.TP
+memnoth\-procurement\-kit(1)
+Procurement\-kit readiness over one answers JSON argument (F170)
+.TP
+memnoth\-profile\-caps\-core(1)
+Model profile caps over one JSON argument (Wave\-6 F116): exact model match, offers bounded by declared caps, honest price labels
+.TP
+memnoth\-profile\-intent(1)
+MCP profile intent precedence over layers JSON (MC\-19): deny wins, then the most\-specific present layer decides; silence fails closed
+.TP
+memnoth\-project\-template(1)
+Project\-scope template over one JSON argument (MC\-05): scope, server and argv
+.TP
+memnoth\-prompt\-gating(1)
+Prompts/resources profile gating over one JSON argument: instruction\-bearing surfaces are exposed only on an exact profile match
+.TP
+memnoth\-proof\-tours(1)
+Community proof tours over one JSON argument: unaided reruns only count
+.TP
+memnoth\-proposals\-wall(1)
+Proposals wall over path and facts JSON (HA\-32): only a proposed write is admitted; a direct assert is refused
+.TP
+memnoth\-protocol\-negotiation(1)
+Protocol version negotiation over one JSON argument: a mutual version is picked newest\-first, fail\-closed when none matches
+.TP
+memnoth\-provenance\-chain(1)
+Walk a sealed provenance receipt chain from steps JSON: genesis to terminal
+.TP
+memnoth\-provider\-plans(1)
+Provider plans for one provider over provider/plans JSON (HA\-25): exact match only, unknown provider yields none
+.TP
+memnoth\-pty\-budget(1)
+Await typed stable waits under one cumulative budget over waits/budget JSON (HA\-56)
+.TP
+memnoth\-push\-approvals(1)
+Out\-of\-band approval bound to one packet hash and expiry, over one JSON argument (F127)
+.TP
+memnoth\-quarantine\-service(1)
+Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate
+.TP
+memnoth\-query\-verb\-unifier(1)
+Single query admission surface over one aliases JSON argument (Wave\-6 F105): aliases are admitted only at the declared precision; label drift and ambiguous names are refused
+.TP
+memnoth\-receipt\-artifacts(1)
+Shareable receipt\-artefact kernel over one JSON argument (Wave\-6 F71): bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate
+.TP
+memnoth\-reference\-architecture(1)
+Reference architecture drift over one JSON argument (F156): doc claims are checked against shipped lanes and every gap is named
+.TP
+memnoth\-registry\-listings(1)
+Count live registry listings per shelf from a listings JSON batch
+.TP
+memnoth\-rehearsals(1)
+Simulated incident rehearsals over one JSON argument: predict, then replay
+.TP
+memnoth\-release\-signature(1)
+Release\-verification kernel over one attestations JSON argument (Wave\-6 F161): bounded, I/O\-free fail\-closed decisions; not the full release gate or a pilot gate
+.TP
+memnoth\-remedy\-table(1)
+Resolve one error code in the remedy table over code/table JSON (HA\-55): unknown codes refused by name
+.TP
+memnoth\-remembered\-grants(1)
+Remembered\-grants skip decision over grants, pattern, tier and now JSON (HA\-38): an exact fresh grant at a grantable tier wins unless a deny signal vetoes it
+.TP
+memnoth\-replay\-pieces(1)
+Replay pieces over lines JSON (HA\-24): ids re\-derived in order, torn tail counted
+.TP
+memnoth\-repomap\-packing(1)
+Repomap packing over one syms/budget/map_enabled JSON argument (HA\-51)
+.TP
+memnoth\-resumability(1)
+Notifications resumability over one JSON argument (MC\-27): bounded cursor replay after `after_seq`, with `list_changed` state echoed
+.TP
+memnoth\-retrieval\-experiments(1)
+Replay the offline retrieval experiments and print the receipt
+.TP
+memnoth\-review\-bots(1)
+Pre\-merge review\-bot suggestions over one findings JSON argument (F129): no receipt, no suggestion
+.TP
+memnoth\-review\-inbox(1)
+Review inbox over action, id and inbox JSON: approve, decline or undo an inferred memory
+.TP
+memnoth\-review\-jury(1)
+Code\-review jury over one JSON argument: jurors, plus optional score/baseline
+.TP
+memnoth\-revision\-guard(1)
+Revision\-token concurrent\-write gate over one JSON argument (MC\-43): a write applies only while the presented token still matches the document\*(Aqs checksum; a stale token is refused with both checksums named
+.TP
+memnoth\-routing\-consent(1)
+Routing consent loop over one proposals JSON argument (F42): accept, decline and pending decisions are recorded; no leaderboard is emitted
+.TP
+memnoth\-routing\-headers(1)
+Routing\-header decode over one JSON argument: headers plus expected method, missing or mismatched refused by name
+.TP
+memnoth\-sampling\-gate(1)
+Sampling, roots and elicitation gate over one JSON argument: admit only when granted and eliciting
+.TP
+memnoth\-sandbox\-corpus(1)
+Audit recorded spawns for confinement over spawns JSON (HA\-37): unconfined spawns and secret\-shaped env named, values never echoed
+.TP
+memnoth\-sandbox\-perms(1)
+Host sandbox permission translation over one kind/tier JSON (MC\-35): tier 0\-3 map to deny/allow/ask/prompt\-each\-time; unknown fails closed
+.TP
+memnoth\-sandbox\-red\-team(1)
+Autonomous red\-team board over one probes JSON argument (Wave\-6 F88): a single sandbox escape is a stop\-ship refusal, never averaged in
+.TP
+memnoth\-schema\-lint(1)
+Tools\-schema lint over one JSON argument: named failures across profiles, never a green claim behind an empty input
+.TP
+memnoth\-schema\-tax(1)
+Host schema tax over one tools JSON argument: loaded bytes are the tax, deferred bytes cost 0
+.TP
+memnoth\-scip\-separation(1)
+Precise\-import tier separation over one occurrences JSON argument (Wave\-6 F107): compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled
+.TP
+memnoth\-scip\-tiers(1)
+SCIP precision tiers over one JSON argument (F107): only a compiler\-grade import is labelled precise; lexical stays lexical
+.TP
+memnoth\-scope\-subscriptions(1)
+Scope transitions and subscriptions over one JSON argument (Wave\-6 F104): promotions, demotions and unchanged facts are receipted and a subscription fires only on change
+.TP
+memnoth\-self\-healing\-graph(1)
+Heal a code\-graph edge set from edges JSON: placeholders removed, nothing invented
+.TP
+memnoth\-semantic\-diff(1)
+Offline semantic\-diff kernel over one snapshots JSON argument (Wave\-6 F16): a bounded, I/O\-free recomputation over two caller\-supplied snapshots; not the full diff subsystem or a pilot gate
+.TP
+memnoth\-server\-budget(1)
+Admit or refuse one MCP server budget charge (F111)
+.TP
+memnoth\-services\-delivery(1)
+Services delivery report over one engagements JSON argument (F167): hours and conversion
+.TP
+memnoth\-session\-lease(1)
+Session\-lease fenced claim over current/req JSON (MC\-52): a newer generation fences the holder out, an equal one needs a fork, and a redelivered idempotency key is already\-applied
+.TP
+memnoth\-session\-lifecycle(1)
+Session lifecycle over one op/id/lines JSON argument (HA\-15)
+.TP
+memnoth\-settled\-evidence(1)
+Settled evidence over settled/known JSON (HA\-34): captured ids verbatim, unresolvable ids flagged by class and position
+.TP
+memnoth\-shadow\-git(1)
+Shadow checkpoint over op/files JSON: snapshot files, or restore a checkpoint byte for byte
+.TP
+memnoth\-shared\-dreaming(1)
+Shared dreaming fleet proposals over one JSON argument: identical content folds, nothing auto\-approved (F06)
+.TP
+memnoth\-shared\-sessions(1)
+Shared sessions over one JSON argument (Wave\-6 F148): a provenance packet enters shared memory only when a distinct approver reviews it
+.TP
+memnoth\-skill\-discovery(1)
+Skill discovery preview/loader parity over one manifest JSON (HA\-53): only valid and trusted files load, preview and loader cannot drift
+.TP
+memnoth\-skill\-evolution(1)
+Skill\-evolution precision core over one JSON argument (F84): per\-skill precision carries its denominator and low\-precision skills are named
+.TP
+memnoth\-skill\-evolution\-gate(1)
+Skill\-evolution promote/rollback gate over one JSON argument (Wave\-6 F84): a named human promotes; automation may only demote; rollbacks stay in history
+.TP
+memnoth\-skills\-library(1)
+Shared skills/playbooks library over one JSON argument (Wave\-6 F142): export a pinned, provenance\-carrying manifest or import one that refuses a tampered body rather than partially importing
+.TP
+memnoth\-sponsored\-packs(1)
+Sponsored verified packs gate over cohorts JSON (F56)
+.TP
+memnoth\-startup\-trace(1)
+Check startup trace segments against named budgets over segments/budgets JSON (HA\-54): over\-budget and unbudgeted segments named
+.TP
+memnoth\-stdio\-only(1)
+Stdio\-only refusal over one JSON argument (MC\-06): transport and trust flag
+.TP
+memnoth\-steering(1)
+Steering interrupts over one ops JSON argument (HA\-18): enqueue/stage/boundary
+.TP
+memnoth\-streaming\-retry(1)
+Streaming\-resilience retry decision over attempt and retries_used JSON (HA\-28): pre\-first\-delta retry only
+.TP
+memnoth\-summary\-proof(1)
+Proof\-carrying summaries over one claims JSON argument (Wave\-6 F86): every line carries a span/ledger proof and tampered descendants are refused
+.TP
+memnoth\-support\-bundle(1)
+Sync support\-bundle receipt over steps/tail/env JSON (MC\-58): the tail is capped, secret shapes redacted, env listed by name only
+.TP
+memnoth\-sync\-conflicts(1)
+Merge offline and incoming sync logs into a conflict receipt
+.TP
+memnoth\-sync\-v2(1)
+Sync\-v2 decision kernel over one replay JSON argument (Wave\-6 F117): bounded, I/O\-free replay of reservations and commits; not the full sync transport or a pilot gate
+.TP
+memnoth\-synthetic\-personas(1)
+Synthetic personas over one JSON argument (F87): a labelled persona is rendered cleanly and a real person id is refused
+.TP
+memnoth\-tail\-checkpoint(1)
+Seal or verify a signed tail checkpoint over op/events/secret JSON (HA\-40)
+.TP
+memnoth\-task\-context\-manifest(1)
+Task context load manifest over one JSON argument (Wave\-6 F138): each recorded load states loaded_from, as_of and its trim reasons
+.TP
+memnoth\-tax\-breakup(1)
+Tax\-inclusive display breakup over one lines JSON argument (F164): lines must sum to the displayed total
+.TP
+memnoth\-team\-completeness(1)
+Per\-surface trim receipts and preserved conflicts over one JSON argument (F125)
+.TP
+memnoth\-team\-context\-api(1)
+Team context API over one JSON argument (Wave\-6 F144): an external scope is admitted only when listed; the eval suite names every mismatch with its denominator
+.TP
+memnoth\-team\-context\-search(1)
+Search team context across supplied rows, with a receipt per row
+.TP
+memnoth\-team\-mcp\-registry(1)
+Admit or refuse one MCP server call against the team catalog (F137)
+.TP
+memnoth\-team\-pack(1)
+Build, preview or apply a team context pack
+.TP
+memnoth\-team\-rules(1)
+Fold team rule contributions into one gate verdict from JSON
+.TP
+memnoth\-teammate\-persona(1)
+Synthetic teammate personas over one cards JSON argument (Wave\-6 F87): a card ships only when explicitly synthetic; anything else halts the run
+.TP
+memnoth\-telemetry\-privacy(1)
+Decide telemetry collection over one JSON argument (HA\-42): consent, kill\-switch, redacted paths
+.TP
+memnoth\-template\-gallery(1)
+Template gallery over one JSON argument: instantiate placeholders or list forked templates (F77)
+.TP
+memnoth\-temporal\-distill(1)
+Distill one bi\-temporal assertion into its canonical believed(V,K) statement
+.TP
+memnoth\-temporal\-rectangle(1)
+Bi\-temporal rectangle over op/rect JSON: contains a point, or intersect two rectangles
+.TP
+memnoth\-text\-geometry(1)
+Measure text display width over one JSON argument (HA\-59): text and max_width
+.TP
+memnoth\-theme\-resolver(1)
+Resolve the effective theme over one JSON argument (HA\-11): env, config and no_color
+.TP
+memnoth\-timeout\-policy(1)
+Timeout policy over one JSON object: startup and call timeouts, read\-only disables mutating tools
+.TP
+memnoth\-token\-budget(1)
+Token\-budget receipt over estimator, text and ceiling JSON (HA\-27)
+.TP
+memnoth\-toll\-refusal(1)
+Written toll\-refusal policy over requests JSON (F57): a written refusal forces every request onto the local lane, with a decision per request
+.TP
+memnoth\-tool\-browser(1)
+Tool\-browser completeness over one tools JSON argument: only advertised, complete tools are callable
+.TP
+memnoth\-tool\-chaos(1)
+Inject named tool faults over one JSON argument and name any invariant breach
+.TP
+memnoth\-tool\-class(1)
+Classify one tool over tool/elevated JSON (HA\-41): destructive tools are unreachable without elevation
+.TP
+memnoth\-tool\-discovery(1)
+Tool discovery over tools and query JSON (F110): matching schemas loaded, the rest deferred
+.TP
+memnoth\-tool\-filtering(1)
+Host tool filtering by intersection only over one JSON argument (MC\-37)
+.TP
+memnoth\-tool\-genome(1)
+Tool genome fingerprint over one JSON argument: name plus schema
+.TP
+memnoth\-tool\-negotiation(1)
+Agent\-tool negotiation over one JSON argument: tier plus needed
+.TP
+memnoth\-tool\-repair(1)
+Autonomous tool repair over one JSON argument: broken plus candidate in, receipt out
+.TP
+memnoth\-tool\-roaming(1)
+Reconcile per\-host tool counts into one ledger: offered must equal served + blocked + skipped
+.TP
+memnoth\-transcript\-find(1)
+Transcript find over lines, needle and seen JSON (HA\-13): matches, next hit, new\-below
+.TP
+memnoth\-transcript\-visibility(1)
+Transcript visibility narrowing over one JSON argument (Wave\-6 F154): a named viewer sees only transcripts that explicitly grant it, in an audit row
+.TP
+memnoth\-trust\-ops(1)
+Trust operations readiness over one controls JSON argument (F128): missing evidence is a gap
+.TP
+memnoth\-twin\-receipt\-parity(1)
+Cross\-editor twin parity over one JSON argument (Wave\-6 F94): receipts must be byte\-identical across at least two distinct editors
+.TP
+memnoth\-twin\-reconcile\-gate(1)
+Codebase digital\-twin missed\-event gate over one JSON argument (Wave\-6 F83): a swept hash snapshot decides whether the twin may claim verified
+.TP
+memnoth\-update\-policy(1)
+Release\-update policy over one policy and available JSON argument (HA\-60): install, report or none
+.TP
+memnoth\-usage\-analytics(1)
+Rank context sources from one offer JSON argument (F134)
+.TP
+memnoth\-v2\-fields(1)
+Post\-write V2 fields over one fields JSON object: timeout, protocol, cwd, disabled, env refs
+.TP
+memnoth\-vault\-inheritance(1)
+Vault inheritance over one JSON argument: a transfer takes effect only after its grace period, never when vetoed (F10)
+.TP
+memnoth\-verified\-expiry(1)
+Verified\-fact expiry over one JSON argument: a fact and its current evidence
+.TP
+memnoth\-version\-skew(1)
+Version\-skew re\-verification over one JSON argument (MC\-38)
+.TP
+memnoth\-watchdog(1)
+Propose\-only watchdog evaluation of watch signals from a JSON file
+.TP
+memnoth\-watchdog\-proposals(1)
+Propose\-only watchdog proposals feed over one JSON argument (Wave\-6 F90): signals and decisions fold into a precision/futility receipt; never acts
+.TP
+memnoth\-white\-label(1)
+White\-label bundle gate over one JSON argument (F53): positive spread and a bounded support load, with no amount embedded in the code
+.TP
+memnoth\-wiki\-citation\-gate(1)
+Local wiki citation gate over one JSON argument (Wave\-6 F97): a page enters only when every citation resolves to a committed file
+.TP
+memnoth\-windows\-quoting(1)
+Quote a Windows command line and check its round trip from one JSON argument (MC\-40)
+.TP
+memnoth\-workspace\-resolver(1)
+Host workspace root resolution over one JSON argument (MC\-34)
+.TP
+memnoth\-worktree\-spawn(1)
+Claim one fleet worker only when its worktree was really created, over worker/path/create_ok JSON (HA\-20)
+.TP
+memnoth\-world\-models(1)
+Rolling\-origin world\-model backtest over an observed history
+.TP
+memnoth\-zero\-charge(1)
+Zero\-charge metering over one JSON argument: admitted charges, refused and discovery are free
+.TP
+memnoth\-zk\-lane\-matrix(1)
+Zero\-knowledge lane claim matrix over one lanes JSON argument (F61): plaintext and claimed\-private flags
 .SH EXTRA
-Run `memnoth doctor` when something is not wired: it reports the vault, the graph, the MCP server binary it can find and the clients whose config it can read.
+Run `memnoth doctor` when something is not wired: it reports the vault, the graph, the MCP server binary it can find and the clients whose config it can read. `mn help \-\-all` lists every verb this build accepts, including the ones still hidden.
 .SH VERSION
 v0.2.8
