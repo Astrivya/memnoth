@@ -59,7 +59,7 @@ fn dash_help_lists_the_features_section() {
         "must lead with Commands:\n{text}"
     );
     assert!(
-        text.contains("Features (301):"),
+        text.contains("Features (312):"),
         "must list the tranche under Features:\n{text}"
     );
     assert!(
@@ -181,11 +181,12 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
     );
     // The wiring-wave tranche (F/HA/MC kernels from `org-hierarchy` onward)
     // is visible under `Features:` so a user can discover it by browsing
-    // instead of knowing a name in advance. 301 verbs carry the features
-    // display order today; the P0 receipt kernels below are not among them.
+    // instead of knowing a name in advance. 312 verbs carry the features
+    // display order today; the five hidden receipt kernels below are not
+    // among them.
     assert_eq!(
         features.len(),
-        301,
+        312,
         "tranche feature count changed; update this pin deliberately"
     );
     assert!(
@@ -193,7 +194,7 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
         "the first tranche verb must be listed as a feature"
     );
 
-    // P0 receipt kernels are evidence checkers over caller-supplied JSON,
+    // Five receipt kernels are evidence checkers over caller-supplied JSON,
     // not browsable features: they stay hidden from --help (and still parse,
     // and still appear in `help --all`).
     for kernel in [
@@ -201,29 +202,39 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
         "identity-denial",
         "billing-authority",
         "mcp-audience",
-        "device-approval-receipt",
-        "credential-confinement-receipt",
-        "scim-org-scope-receipt",
-        "session-pk-receipt",
         "team-routing-check",
-        "paid-window-receipt",
-        "audit-dual-write-receipt",
-        "money-leak-receipt",
-        "shelf-diff",
-        "staged-restore",
-        "corruption-fixture",
-        "erasure-receipt",
     ] {
         let verb = command
             .find_subcommand(kernel)
             .unwrap_or_else(|| panic!("{kernel} must still parse"));
         assert!(
             verb.is_hide_set(),
-            "{kernel} is a P0 receipt kernel and must stay hidden"
+            "{kernel} is a receipt kernel and must stay hidden"
         );
         assert!(
             !features.contains(&kernel.to_string()),
             "{kernel} must not be listed as a feature"
+        );
+    }
+
+    // The other receipt kernels are browsable features like the rest of the
+    // tranche: visible in --help under Features.
+    for kernel in [
+        "device-approval-receipt",
+        "credential-confinement-receipt",
+        "scim-org-scope-receipt",
+        "session-pk-receipt",
+        "paid-window-receipt",
+        "audit-dual-write-receipt",
+        "money-leak-receipt",
+        "erasure-receipt",
+        "shelf-diff",
+        "staged-restore",
+        "corruption-fixture",
+    ] {
+        assert!(
+            features.contains(&kernel.to_string()),
+            "{kernel} must be listed as a feature"
         );
     }
 
@@ -234,7 +245,7 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
         .find("Commands:")
         .expect("help must have a Commands section");
     let features_at = rendered
-        .find("Features (301):")
+        .find("Features (312):")
         .expect("help must have a Features section");
     assert!(
         commands_at < features_at,
