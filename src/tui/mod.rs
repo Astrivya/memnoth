@@ -4617,7 +4617,7 @@ fn submit(
             app.push(
                 EntryRole::Info,
                 format!(
-                    "`mn {verb}` runs in a terminal — /help lists the commands this session runs"
+                    "`mn {verb}` could not be run from that line — run it in a terminal:\n  memnoth {verb} …"
                 ),
             );
             None
