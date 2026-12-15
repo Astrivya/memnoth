@@ -3533,10 +3533,8 @@ fn mcp_registry() -> Registry {
                          call mem_search {{\"query\": {entity:?}}} to find related entities"
                     ));
                 } else {
-                    let names: Vec<Value> = inferred
-                        .iter()
-                        .map(|edge| edge["name"].clone())
-                        .collect();
+                    let names: Vec<Value> =
+                        inferred.iter().map(|edge| edge["name"].clone()).collect();
                     out["edges"] = json!(inferred);
                     out["inferred"] = json!(true);
                     out["inferred_neighbours"] = json!(names);
@@ -7908,15 +7906,13 @@ fn provenance_fill(args: &Value, root: Option<&Path>) -> (Option<String>, String
             .map(str::to_owned)
     };
     let client = handshake_client_name();
-    let author = explicit("author")
-        .or_else(|| client.clone())
-        .or_else(|| {
-            ["MEMNOTH_USER", "USER", "USERNAME"]
-                .iter()
-                .find_map(|key| std::env::var(key).ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
-        });
+    let author = explicit("author").or_else(|| client.clone()).or_else(|| {
+        ["MEMNOTH_USER", "USER", "USERNAME"]
+            .iter()
+            .find_map(|key| std::env::var(key).ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+    });
     let source = explicit("source")
         .or_else(|| explicit("path"))
         .or_else(|| explicit("file"))
@@ -7949,9 +7945,8 @@ fn provenance_json(author: Option<&str>, source: &str, commit: Option<&str>) -> 
 /// Anything else is an error naming every accepted format — a host that
 /// typo'd a date must hear which shapes exist, not a silent epoch 0.
 pub(crate) fn parse_epoch_ms_value(value: &Value, arg: &str) -> Result<i64> {
-    let accepted = format!(
-        "{arg} must be epoch milliseconds, a YYYY-MM-DD date, or an RFC3339 timestamp"
-    );
+    let accepted =
+        format!("{arg} must be epoch milliseconds, a YYYY-MM-DD date, or an RFC3339 timestamp");
     match value {
         Value::Number(number) => number
             .as_i64()
@@ -8042,7 +8037,10 @@ fn served_codebases(root: Option<&Path>) -> Vec<Value> {
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .filter(|path| {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
             !name.starts_with('.') && !["target", "node_modules", "sandbox"].contains(&name)
         })
         .collect();
@@ -8069,10 +8067,8 @@ fn unattributed_census(engine: &MemoryEngine) -> Result<(usize, usize)> {
     let (mut total, mut unattributed) = (0usize, 0usize);
     for row in rows {
         let (provenance, recorded_at) = row?;
-        let parsed = memnoth_engine::vault_history::provenance_of(
-            provenance.as_deref(),
-            recorded_at,
-        );
+        let parsed =
+            memnoth_engine::vault_history::provenance_of(provenance.as_deref(), recorded_at);
         total += 1;
         if parsed["author"].is_null() && parsed["source"].is_null() {
             unattributed += 1;
@@ -8126,10 +8122,10 @@ fn memnoth_status(engine: &MemoryEngine, vault: Option<&Path>, profile: Profile)
     };
 
     let duplicates_count = match mem_duplicates(engine, 200, 2, false) {
-        Ok(groups) => groups["counts"]["entity_groups"]
-            .as_u64()
-            .unwrap_or(0)
-            + groups["counts"]["fact_groups"].as_u64().unwrap_or(0),
+        Ok(groups) => {
+            groups["counts"]["entity_groups"].as_u64().unwrap_or(0)
+                + groups["counts"]["fact_groups"].as_u64().unwrap_or(0)
+        }
         Err(error) => {
             section_errors.insert("duplicates".to_string(), json!(error.to_string()));
             0
@@ -8231,7 +8227,9 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                         json!({"id": entity.id, "name": entity.name, "kind": entity.kind.as_str(), "score": score})
                     })
                     .collect();
-                memory_top = hits.first().and_then(|hit| hit["name"].as_str().map(str::to_owned));
+                memory_top = hits
+                    .first()
+                    .and_then(|hit| hit["name"].as_str().map(str::to_owned));
                 let next_step = match &memory_top {
                     Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
                     None => format!("mem_search {{\"query\": {query:?}}} with different terms"),
@@ -8259,8 +8257,7 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                 for (observation, score) in found.into_iter().take(limit) {
                     note_access(engine, observation.entity_id, now);
                     if facts_top_entity.is_none()
-                        && let Ok(Some(entity)) =
-                            engine.entity_at(observation.entity_id, now)
+                        && let Ok(Some(entity)) = engine.entity_at(observation.entity_id, now)
                     {
                         facts_top_entity = Some(entity.name);
                     }
@@ -8273,7 +8270,10 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                 let next_step = match &facts_top_entity {
                     Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
                     None => {
-                        format!("mem_find_facts {{\"query\": {query:?}, \"limit\": {}}}", limit + 5)
+                        format!(
+                            "mem_find_facts {{\"query\": {query:?}, \"limit\": {}}}",
+                            limit + 5
+                        )
                     }
                 };
                 sections.push(search_section("facts", hits, has_more, next_step));
@@ -8461,7 +8461,10 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
 /// `source: "code" | "memory"`, plus a `next_step`. `resolved: false` stays
 /// — the fallbacks are candidates to run next, not a resolution.
 fn add_kg_explore_fallbacks(engine: &MemoryEngine, args: &Value, value: &mut Value) {
-    let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let now = memnoth_engine::now_ms();
     let mut fallbacks: Vec<Value> = Vec::new();
 

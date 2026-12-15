@@ -125,7 +125,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "integer",
                     "Max versions to return (default 30, clamped 1..100)",
                 ),
-                opt("offset", "integer", "Versions to skip before the page (default 0)"),
+                opt(
+                    "offset",
+                    "integer",
+                    "Versions to skip before the page (default 0)",
+                ),
             ],
             READ_ONLY,
             vault_history_schema(),
@@ -643,14 +647,15 @@ fn fuzzy_entity_name(engine: &MemoryEngine, asked: &str) -> FuzzyName {
     let names: Vec<String> = rows.flatten().collect();
     let lowered = asked.to_ascii_lowercase();
     let stages: [(&str, fn(&str, &str) -> bool); 3] = [
-        (
-            "case-insensitive exact",
-            |name: &str, needle: &str| name == needle,
-        ),
+        ("case-insensitive exact", |name: &str, needle: &str| {
+            name == needle
+        }),
         ("prefix", |name: &str, needle: &str| {
             name.starts_with(needle)
         }),
-        ("substring", |name: &str, needle: &str| name.contains(needle)),
+        ("substring", |name: &str, needle: &str| {
+            name.contains(needle)
+        }),
     ];
     for (how, matches) in stages {
         let mut candidates: Vec<String> = names
@@ -717,7 +722,10 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
     } else {
         None
     };
-    let name = fuzzy.as_ref().map(|(resolved, _)| resolved.clone()).unwrap_or_else(|| asked.clone());
+    let name = fuzzy
+        .as_ref()
+        .map(|(resolved, _)| resolved.clone())
+        .unwrap_or_else(|| asked.clone());
     // Delegate to the engine's temporal history so every surface returns the
     // same shape: each version carries its `chain` of facts with the source →
     // date → author provenance chain. A missing source is reported as null
