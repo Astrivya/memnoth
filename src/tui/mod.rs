@@ -3367,14 +3367,18 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Char('t') if ctrl => app.toggle_tasks(),
         // Ctrl+1..4 focus_pane used to live here; it was unreachable behind
         // the surface switch and is gone. Pane focus is Tab's grammar now.
-        // Ctrl+K is deliberately unbound: it is a chord in VS Code and other
-        // terminal hosts, so it must reach the IDE rather than open a palette
-        // here. The palette stays reachable through `/palette`, and `/` lists
-        // every command without a chord.
+        // Ctrl+K is the command chord: the same action as typing `/` — a
+        // bare slash at the cursor with the dropdown open over it. The
+        // dropdown is the one command surface, so the chord opens it rather
+        // than a second palette.
+        KeyCode::Char('k') if ctrl => {
+            app.insert_char('/');
+            app.sync_slash();
+        }
 
         // '/' starts a command, and the dropdown under the prompt lists them:
-        // a command is discovered instead of remembered. `/palette` opens the
-        // full modal for someone who wants it.
+        // a command is discovered instead of remembered. `/palette` lands on
+        // the same dropdown.
         KeyCode::Char('/') => {
             app.insert_char('/');
             app.sync_slash();
@@ -4626,7 +4630,12 @@ fn submit(
             None
         }
         Parsed::PaletteOverlay => {
-            open_overlay(app, crate::tui::overlays::OverlayKind::Palette);
+            // The inline dropdown is the one command surface: /palette puts
+            // a bare "/" in the prompt and sync_slash opens the dropdown
+            // over it — the same state typing "/" produces.
+            app.input = "/".to_string();
+            app.cursor = 1;
+            app.sync_slash();
             None
         }
         Parsed::Onboarding => {
@@ -4634,7 +4643,9 @@ fn submit(
             None
         }
         Parsed::CommandsOverlay => {
-            open_overlay(app, crate::tui::overlays::OverlayKind::Commands);
+            // /commands folds into Help: its Commands tab lists the same
+            // projection rows, so there is no second browser to keep.
+            open_overlay(app, crate::tui::overlays::OverlayKind::Help);
             None
         }
         Parsed::Info(message) => {

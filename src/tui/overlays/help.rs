@@ -382,6 +382,11 @@ impl HelpOverlay {
             "Type a slash to list commands under the prompt",
         ));
         global.add_binding(KeyBinding::new(
+            "Ctrl+K",
+            "Commands",
+            "Open the command dropdown, like typing /",
+        ));
+        global.add_binding(KeyBinding::new(
             "PgUp/PgDn",
             "Scroll",
             "Scroll transcript by page",
