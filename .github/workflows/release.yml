@@ -473,6 +473,9 @@ jobs:
       # cost disk and link time on the runner.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
+      # aws-lc-sys's asm builder needs NASM on Windows, which the runner
+      # lacks; the C builder (AWS_LC_SYS_NO_ASM=1) is algorithmically identical.
+      AWS_LC_SYS_NO_ASM: "1"
     strategy:
       fail-fast: false
       matrix:
