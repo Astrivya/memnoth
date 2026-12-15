@@ -3187,7 +3187,11 @@ mod tests {
         for i in 0..30 {
             app.push(EntryRole::Answer, format!("transcript filler {i}"));
         }
-        typed(&mut app, "/hel");
+        // `/feedb` is a prefix no other root fuzzy-matches, so the fixture
+        // still narrows to one row as the registry grows. (The full
+        // spelling would hide the row: an exact line needs no echo, and
+        // shorter ones like `/hel` or `/vaul` now match several roots.)
+        typed(&mut app, "/feedb");
         assert_eq!(app.slash.rows().len(), 1, "the fixture narrows to one root");
         let text = screen(&mut app, 100, 32);
         let lines: Vec<&str> = text.lines().collect();
@@ -3198,7 +3202,7 @@ mod tests {
             .expect("the composer top border renders");
         // The single match sits directly above that border...
         assert!(
-            lines[border_y - 1].contains("/help"),
+            lines[border_y - 1].contains("/feedback"),
             "the one match hugs the prompt box: {:?}",
             lines[border_y - 1]
         );
