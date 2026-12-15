@@ -7,10 +7,12 @@
 //! `SessionAction`, which is a verb that exists only inside the session and has
 //! no CLI counterpart. There is no third list, and `local_commands()` is gone.
 //!
-//! A registry row the session's own parser cannot resolve is dropped rather
-//! than shown: a dropdown entry that cannot run is a promise the screen cannot
-//! keep, and `Parsed::Unknown` is the only test of "can run" that cannot drift
-//! from the parser.
+//! A registry row the session's own parser cannot resolve — or can only
+//! answer with a pointer to a terminal — is dropped rather than shown: a
+//! dropdown entry that cannot run is a promise the screen cannot keep, and
+//! the parser is the only test of "can run" that cannot drift from itself.
+//! Every dropped candidate is recorded in [`skipped_rows`] with the reason
+//! it was dropped, so offered plus skipped accounts for the whole walk.
 
 use std::collections::HashSet;
 
@@ -101,6 +103,28 @@ pub(crate) fn rows() -> Vec<CommandRow> {
     cached().rows.clone()
 }
 
+/// One candidate the projection walked and deliberately did not offer.
+#[allow(dead_code)] // read by the projection tests; no surface consumes it yet
+#[derive(Debug, Clone)]
+pub(crate) struct SkippedRow {
+    /// The line as it would have been offered, with its leading `/`.
+    pub command: String,
+    /// Why it is not offered, in plain words.
+    pub reason: &'static str,
+}
+
+/// Every candidate the projection dropped, with its reason.
+///
+/// Offered plus skipped accounts for every candidate the walk considered:
+/// the registry rows carrying a description and a command line, plus the
+/// session-only actions. Typing a skipped command by hand keeps whatever
+/// answer the parser gives it today; this list only decides what the
+/// dropdown offers.
+#[allow(dead_code)] // tests exercise it here; no surface consumes it yet
+pub(crate) fn skipped_rows() -> Vec<SkippedRow> {
+    cached().skipped.clone()
+}
+
 /// Whether a command needs an argument before it can run.
 ///
 /// The usage string carries the answer: `<...>` is required, `[...]` is
@@ -130,17 +154,41 @@ pub(crate) fn palette_items() -> Vec<PaletteItem> {
         .map(|row| PaletteItem {
             command: row.command.clone(),
             // The chip travels with the description: the dropdown has no
-            // third column, and a command that is terminal-only should say
-            // so where it is offered, not only on the help page.
+            // third column, so availability and risk say so beside the row.
             description: format!("{} · {}", row.description, row.chip()),
         })
         .collect()
 }
 
 /// One pass over the registry, kept so every surface reads the same walk.
+#[allow(dead_code)] // `skipped` is read through `skipped_rows` in tests
 struct Projection {
     rows: Vec<CommandRow>,
+    skipped: Vec<SkippedRow>,
 }
+
+/// The parser answers this line only by pointing at a terminal: a
+/// long-running server or watcher, or a verb that needs a real terminal.
+const REASON_TERMINAL_ONLY: &str = "terminal-only — not runnable in a session";
+
+/// The parser could not build this line: it needs arguments the rendered
+/// line does not carry, so its only answer points at a terminal.
+const REASON_NEEDS_ARGUMENTS: &str =
+    "needs arguments this line does not carry — run it in a terminal with its arguments";
+
+/// The session parser does not know this line at all.
+const REASON_PARSER_UNKNOWN: &str = "the session parser cannot resolve this line";
+
+/// An earlier row already offers this two-word head.
+const REASON_DUPLICATE: &str = "duplicate of an earlier row";
+
+/// An evidence checker: typeable with its argument, not a session feature.
+const REASON_EVIDENCE_CHECKER: &str =
+    "evidence checker — typeable with its argument, not offered in the dropdown";
+
+/// The bare alias splits one surface across two rows; `/sessions` is it.
+const REASON_SESSION_SUPERSEDED: &str =
+    "superseded by /sessions, the one surface for conversations";
 
 fn cached() -> &'static Projection {
     static PROJECTION: std::sync::OnceLock<Projection> = std::sync::OnceLock::new();
@@ -163,6 +211,7 @@ fn build_projection() -> Projection {
     let projection = registry.build_command_rows();
 
     let mut rows: Vec<CommandRow> = Vec::new();
+    let mut skipped: Vec<SkippedRow> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for row in projection["commands"].as_array().into_iter().flatten() {
@@ -186,23 +235,39 @@ fn build_projection() -> Projection {
         // not offer them. Decisions, not drift: a checker added here stays
         // terminal-only until it is removed from this list on purpose.
         if curated.is_none() && P0_EVIDENCE_CHECKERS.contains(&id.as_str()) {
+            skipped.push(SkippedRow {
+                command,
+                reason: REASON_EVIDENCE_CHECKER,
+            });
             continue;
         }
-        // Every other row that resolves (an inline verb, a clap-built verb,
-        // or a `TerminalVerb` pointer for a line clap cannot yet build) is
-        // offered: `runnable()` below is the one test of "can run", and a
-        // terminal pointer is an honest answer rather than a dead entry.
         // `/sessions` (the picker) is the one surface for conversations. The
         // bare `/session` alias duplicates it in the dropdown and splits one
         // action across two rows; keep the parser compatible for scripts but
         // do not offer both.
         if command.eq_ignore_ascii_case("/session") {
+            skipped.push(SkippedRow {
+                command,
+                reason: REASON_SESSION_SUPERSEDED,
+            });
             continue;
         }
-        if !runnable(&command) {
+        // Offered only if the line runs or opens a screen in this session.
+        // A line the parser can only answer with a terminal pointer — an
+        // `Info` naming a long-running terminal verb, or a `TerminalVerb`
+        // it could not build from the arguments this line carries — is
+        // skipped, not offered: in the dropdown it could only promise a
+        // run the screen cannot make. Typing it by hand keeps the same
+        // honest pointer it gets today.
+        if let Some(reason) = offer_skip_reason(&command) {
+            skipped.push(SkippedRow { command, reason });
             continue;
         }
         if !seen.insert(command_key(&command)) {
+            skipped.push(SkippedRow {
+                command,
+                reason: REASON_DUPLICATE,
+            });
             continue;
         }
         rows.push(CommandRow {
@@ -214,32 +279,68 @@ fn build_projection() -> Projection {
         });
     }
 
-    // Session-only verbs join after the registry walk. A collision is not a
-    // registry-row skip, so it is filtered here rather than recorded above.
-    rows.extend(
-        session_actions()
-            .into_iter()
-            .filter(|row| runnable(&row.command))
-            .filter(|row| seen.insert(command_key(&row.command))),
-    );
+    // Session-only verbs join after the registry walk, under the same gate
+    // and the same accounting: a collision with a registry row is recorded
+    // as skipped here, so offered plus skipped covers these candidates too.
+    for row in session_actions() {
+        if let Some(reason) = offer_skip_reason(&row.command) {
+            skipped.push(SkippedRow {
+                command: row.command,
+                reason,
+            });
+            continue;
+        }
+        if !seen.insert(command_key(&row.command)) {
+            skipped.push(SkippedRow {
+                command: row.command,
+                reason: REASON_DUPLICATE,
+            });
+            continue;
+        }
+        rows.push(row);
+    }
 
     // Registry order, not alphabetical: the help page shows the first screen
     // only, and `/vault` reaching that screen matters more than `!cmd` first.
-    Projection { rows }
+    Projection { rows, skipped }
 }
 
-/// Whether the session's own parser knows this line.
+/// Why this line must not be offered, or `None` when it may be.
 ///
-/// The parser decides what it can run; a second hand-kept list cannot.
-fn runnable(command: &str) -> bool {
+/// The session's own parser decides; a second hand-kept list cannot. A line
+/// is offered only when the parser answers it in this session: a verb to
+/// run, a screen to open, or another in-session action. Three answers are
+/// not offers:
+///
+/// - `Parsed::Info` — in this parser every `Info` is a pointer at a
+///   terminal for a verb that runs until interrupted or needs a real
+///   terminal or pipe (`serve`, `watch` without `--once`, `acp`, the
+///   `kg serve`/`kg watch` and `mcp` terminal forms, `sync --watch`).
+/// - `Parsed::TerminalVerb` — a registered verb this line could not build,
+///   because the arguments it carries are missing or do not parse.
+/// - `Parsed::Unknown` — the parser does not know the line at all.
+///
+/// `Parsed::Usage` stays offered: it is the in-session answer of a known
+/// command that is waiting for the arguments a pick leaves the person to
+/// type, the same completion the placeholder rows ask for. It never points
+/// at a terminal. The long-running heads the parser refuses to park on its
+/// worker (`Serve`, `Watch`, `Acp`, `Session` in the clap fallback) arrive
+/// only as the `Info`/`Unknown` answers above, so they are covered here
+/// without a second list.
+fn offer_skip_reason(command: &str) -> Option<&'static str> {
+    use crate::tui::app::Parsed;
     // `/cd` and `/pwd` are answered inline by the session loop, not by the
     // worker parser. Ask the one predicate that names them before falling back
     // to the parser, so they stay visible in the palette and the dropdown.
-    crate::cd::is_session_verb(command)
-        || !matches!(
-            crate::tui::app::parse_line_quietly(command),
-            crate::tui::app::Parsed::Unknown(_)
-        )
+    if crate::cd::is_session_verb(command) {
+        return None;
+    }
+    match crate::tui::app::parse_line_quietly(command) {
+        Parsed::Unknown(_) => Some(REASON_PARSER_UNKNOWN),
+        Parsed::TerminalVerb(_) => Some(REASON_NEEDS_ARGUMENTS),
+        Parsed::Info(_) => Some(REASON_TERMINAL_ONLY),
+        _ => None,
+    }
 }
 
 /// The identity of a command: its first two words, lowercased.
@@ -491,7 +592,7 @@ mod tests {
     fn every_projected_row_can_run() {
         let mut unknown = Vec::new();
         for row in rows() {
-            if !runnable(&row.command) {
+            if offer_skip_reason(&row.command).is_some() {
                 unknown.push(row.command);
             }
         }
@@ -502,11 +603,18 @@ mod tests {
     }
 
     #[test]
-    fn every_registry_row_marked_for_the_palette_appears_once() {
+    fn every_registry_row_marked_for_the_palette_is_accounted_for() {
+        // A curated palette row is either offered or recorded as skipped
+        // with its reason — never silently missing. Terminal-bound curated
+        // rows (the `mcp serve` form is one) are skipped on purpose: the
+        // registry still marks them for the palette, and the projection
+        // accounts for them in `skipped_rows` instead of offering a row
+        // that can only point at a terminal.
         let projection = memnoth_command::build_p0_registry()
             .build()
             .build_command_rows();
         let projected = rows();
+        let skipped = skipped_rows();
         for row in projection["commands"].as_array().into_iter().flatten() {
             let Some(line) = row["palette"].as_str() else {
                 continue;
@@ -514,20 +622,161 @@ mod tests {
             let command = format!("/{}", line.trim().trim_start_matches('/'));
             let key = command_key(&command);
             assert!(
-                projected.iter().any(|row| command_key(&row.command) == key),
-                "{command} is registered for the palette but missing from the projection"
+                projected.iter().any(|row| command_key(&row.command) == key)
+                    || skipped.iter().any(|row| row.command == command),
+                "{command} is registered for the palette but is neither offered nor accounted for as skipped"
             );
         }
     }
 
     #[test]
-    fn a_terminal_only_row_says_so() {
-        let row = rows()
-            .into_iter()
-            .find(|row| row.command.starts_with("/mcp serve"))
-            .expect("mcp serve is a registry row");
-        assert_eq!(row.availability, "terminal only");
-        assert!(row.chip().contains("terminal only"));
+    fn terminal_bound_heads_are_skipped_not_offered() {
+        // The long-running and terminal-only heads answer a typed line
+        // with a pointer at a terminal, so the dropdown does not offer
+        // them. Each is recorded with the terminal-only reason.
+        let projected = rows();
+        let skipped = skipped_rows();
+        for command in ["/serve", "/watch", "/acp", "/mcp serve"] {
+            assert!(
+                !projected.iter().any(|row| row.command == command),
+                "{command} is offered but can only point at a terminal"
+            );
+            let skip = skipped
+                .iter()
+                .find(|row| row.command == command)
+                .unwrap_or_else(|| panic!("{command} is neither offered nor skipped"));
+            assert_eq!(
+                skip.reason, REASON_TERMINAL_ONLY,
+                "{command} is skipped for another reason: {}",
+                skip.reason
+            );
+        }
+        // No offered row is the bare `/session` alias `/sessions` supersedes.
+        assert!(
+            !projected
+                .iter()
+                .any(|row| row.command.eq_ignore_ascii_case("/session")),
+            "the bare /session alias is offered beside /sessions"
+        );
+    }
+
+    #[test]
+    fn skipped_rows_account_for_every_candidate() {
+        // Offered plus skipped is the whole walk: every registry row with
+        // a description and a command line, plus every session-only action.
+        let projection = memnoth_command::build_p0_registry()
+            .build()
+            .build_command_rows();
+        let mut registry_candidates = 0usize;
+        for row in projection["commands"].as_array().into_iter().flatten() {
+            if row["description"].as_str().is_none() {
+                continue;
+            }
+            let cli = row["cli_command"].as_str().unwrap_or("");
+            let line = row["palette"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| usage_line(cli, &row["params"]));
+            if !line.trim().trim_start_matches('/').is_empty() {
+                registry_candidates += 1;
+            }
+        }
+        let total = registry_candidates + session_actions().len();
+        assert_eq!(
+            rows().len() + skipped_rows().len(),
+            total,
+            "offered + skipped must equal every candidate considered"
+        );
+        // The five evidence checkers and the superseded bare alias keep
+        // their existing skips, with reasons.
+        let skipped = skipped_rows();
+        for id in P0_EVIDENCE_CHECKERS {
+            assert!(
+                skipped
+                    .iter()
+                    .any(|row| row.reason == REASON_EVIDENCE_CHECKER
+                        && row
+                            .command
+                            .trim_start_matches('/')
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|head| head == *id)),
+                "evidence checker {id} has no recorded skip"
+            );
+        }
+        // No `/session ...` form is offered: the bare alias is superseded
+        // by `/sessions` (its guard above keeps an exact `/session` row
+        // out if one appears), and the subcommand rows the registry
+        // projects today parse as unknown — the head is excluded from
+        // the session parser on purpose — so they are recorded skipped.
+        assert!(
+            !rows().iter().any(|row| row
+                .command
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .is_some_and(|h| h.eq_ignore_ascii_case("session"))),
+            "a /session form is offered beside /sessions"
+        );
+        assert!(
+            skipped
+                .iter()
+                .filter(|row| row.command.to_lowercase().starts_with("/session "))
+                .all(|row| row.reason == REASON_PARSER_UNKNOWN),
+            "a /session subcommand row was skipped for an unexpected reason"
+        );
+        assert!(
+            skipped
+                .iter()
+                .filter(|row| row.command.eq_ignore_ascii_case("/session"))
+                .all(|row| row.reason == REASON_SESSION_SUPERSEDED),
+            "an exact /session row lost the superseded reason"
+        );
+    }
+
+    #[test]
+    fn the_default_shortlist_heads_stay_offered() {
+        // The fixed empty-prompt shortlist (see `tui::slash`): no head on
+        // it may be newly skipped by the terminal gate. If one ever is,
+        // it needs a screen or a run fix, not removal from the list.
+        let projected = rows();
+        for head in [
+            "help",
+            "evidence",
+            "inbox",
+            "mission",
+            "audit",
+            "memory",
+            "models",
+            "context",
+            "sessions",
+            "new",
+            "checkpoint",
+            "theme",
+            "keys",
+            "doctor",
+            "vault",
+        ] {
+            // A head is offered when a row's first word is the head: the
+            // row may carry a placeholder tail (`/evidence <subject>`),
+            // which the dropdown strips to the head on a pick.
+            assert!(
+                projected.iter().any(|row| row
+                    .command
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(head))),
+                "shortlist head /{head} is no longer offered"
+            );
+            assert!(
+                !skipped_rows().iter().any(|row| {
+                    row.command.eq_ignore_ascii_case(&format!("/{head}"))
+                        && matches!(row.reason, REASON_TERMINAL_ONLY | REASON_NEEDS_ARGUMENTS)
+                }),
+                "shortlist head /{head} was skipped as terminal-bound"
+            );
+        }
     }
 
     /// W2-10: every registry row resolves from its own command line with no
@@ -538,15 +787,32 @@ mod tests {
         // The promise is about the list a person sees, not every verb the CLI
         // has: the session parser is still catching up with the registry, so
         // unparsable rows are dropped before they reach a surface. A row that
-        // survives must resolve.
+        // survives must resolve — and must not resolve only to a terminal
+        // pointer: no offered row may parse to `TerminalVerb`, nor to the
+        // `Info` answers that name long-running terminal verbs.
+        use crate::tui::app::Parsed;
         let projected = rows();
         assert!(!projected.is_empty(), "the session offers no commands");
         let dead: Vec<&str> = projected
             .iter()
-            .filter(|row| !runnable(&row.command))
+            .filter(|row| offer_skip_reason(&row.command).is_some())
             .map(|row| row.command.as_str())
             .collect();
         assert!(dead.is_empty(), "these rows cannot run: {dead:?}");
+        let terminal: Vec<&str> = projected
+            .iter()
+            .filter(|row| {
+                matches!(
+                    crate::tui::app::parse_line_quietly(&row.command),
+                    Parsed::TerminalVerb(_) | Parsed::Info(_)
+                )
+            })
+            .map(|row| row.command.as_str())
+            .collect();
+        assert!(
+            terminal.is_empty(),
+            "these offered rows can only point at a terminal: {terminal:?}"
+        );
     }
 
     #[test]
