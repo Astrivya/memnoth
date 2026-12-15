@@ -2249,7 +2249,7 @@ fn tool_card_from_input(
 
 /// The last eight lines of a shell result: enough to recognise the run by,
 /// not the whole log the row used to summarise as a character count.
-fn shell_tail(text: &str) -> String {
+pub(crate) fn shell_tail(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines.len().saturating_sub(8);
     lines[skip..].join("\n")

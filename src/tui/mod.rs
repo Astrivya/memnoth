@@ -76,8 +76,8 @@ use crate::session::{SessionStore, validate_name};
 use crate::tui::app::VerbDone;
 use crate::tui::app::{
     App, Attention, EntryRole, Fact, Home, HomeState, Parsed, PendingConsent, PendingShell,
-    SessionSwitch, Step, TasksCommand, TeamUpdate, combined_search_answer, display_path,
-    parse_line,
+    SessionSwitch, Step, TasksCommand, TeamUpdate, ToolCard, combined_search_answer,
+    display_path, parse_line,
 };
 /// How far one wheel notch moves the transcript.
 ///
@@ -1302,6 +1302,10 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         }
         if let Some(view) = ui.thinking.as_deref() {
             app.thinking_view = crate::tui::app::ThinkingView::parse(view).unwrap_or_default();
+            app.touch_visual();
+        }
+        if let Some(cards) = ui.tool_cards {
+            app.tool_cards = cards;
             app.touch_visual();
         }
         if let Some(mode) = ui.mode.as_deref() {
@@ -3268,6 +3272,41 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     {
         app.progress_hidden = true;
         return;
+    }
+
+    // Case-file cards own two keys on an empty prompt, where both are
+    // otherwise no-ops: `o` opens or folds the newest tool card (`ctrl-o`
+    // attaches a file by path, so it cannot be the toggle), and ←/→ scrub
+    // the newest edit's Time-Fold instead of moving a cursor that has no
+    // line to move in. With text in the prompt both keys keep their
+    // typing and cursor meanings, and with no card standing they fall
+    // through unchanged — an `o` with nothing to open is a letter.
+    if app.input.is_empty()
+        && !ctrl
+        && !alt
+        && app.active_pane == 0
+        && !app.overlay_stack.has_overlay()
+        && !app.home_showing()
+        && !app.slash.is_open()
+    {
+        match key.code {
+            KeyCode::Char('o') => {
+                if app.toggle_latest_tool_card() {
+                    return;
+                }
+            }
+            KeyCode::Left => {
+                if app.adjust_latest_edit_fold(-0.1) {
+                    return;
+                }
+            }
+            KeyCode::Right => {
+                if app.adjust_latest_edit_fold(0.1) {
+                    return;
+                }
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -6754,6 +6793,8 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
     // Activity panel's Commands list already reads. It used to push only the
     // output, which made a build vanish from the one surface built to show it.
     app.push_tool(format!("shell  {cmd}"));
+    let card_index = app.entries.len().saturating_sub(1);
+    let started = Instant::now();
     let output = Command::new(&launch.program).args(&launch.args).output();
     let code = output
         .as_ref()
@@ -6761,6 +6802,21 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
         .and_then(|result| result.status.code())
         .unwrap_or(-1);
     let ok = output.as_ref().is_ok_and(|result| result.status.success());
+    // The card's tail is stdout then stderr, the order the pushes below
+    // print them in; the full text still lands as its own rows.
+    let tail = match &output {
+        Ok(result) => {
+            let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
+            if !result.stderr.is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&String::from_utf8_lossy(&result.stderr));
+            }
+            crate::tui::app::shell_tail(&text)
+        }
+        Err(_) => String::new(),
+    };
     if let Some(entry) = app.entries.last_mut()
         && entry.role == EntryRole::Tool
     {
@@ -6771,7 +6827,16 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
         };
         entry.text = format!("shell · exit {code}");
         entry.live = false;
+        entry.card = Some(ToolCard::Shell {
+            cmd: cmd.to_string(),
+            tail,
+            ok,
+            secs: Some(started.elapsed().as_secs_f64()),
+        });
         app.touch_visual();
+    }
+    if !ok {
+        app.expanded_tools.insert(card_index);
     }
     match output {
         Ok(result) => {
@@ -9407,6 +9472,40 @@ mod tests {
         );
         assert_eq!(app.input, "first line\n");
         assert!(!app.pending_submit, "shift-enter is an edit, not a send");
+    }
+
+    #[test]
+    fn empty_prompt_o_toggles_the_newest_card_and_arrows_scrub_its_fold() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("c1", "edit_file");
+        app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
+        app.finish_tool_call("c1", "edited a.rs", None);
+        assert!(app.expanded_tools.contains(&0), "a claim starts opened");
+        let root = std::path::Path::new(".");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            root,
+        );
+        assert!(!app.expanded_tools.contains(&0), "o folds the newest card");
+        assert!(app.input.is_empty(), "o did not type");
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), root);
+        assert_eq!(app.fold_pos.get(&0), Some(&0.9), "← scrubs the fold back");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), root);
+        assert_eq!(app.fold_pos.get(&0), Some(&1.0), "→ scrubs it forward");
+
+        // With a draft standing, both keys mean what they always meant.
+        app.input = "draft".to_string();
+        app.cursor = 5;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.input, "drafto", "o types into a draft");
+        assert!(!app.expanded_tools.contains(&0), "and does not fold the card");
     }
 
     #[test]
