@@ -1918,6 +1918,57 @@ mod unified_collector_tests {
     }
 
     #[test]
+    fn an_astro_file_indexes_its_frontmatter_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/pages")).unwrap();
+        std::fs::write(
+            root.join("src/pages/index.astro"),
+            "---\nexport interface Props {\n  title?: string;\n}\nexport const pageSize = 24;\nexport async function fetchTitle(): Promise<string> {\n  return \"hi\";\n}\n---\n<h1>{fetchTitle}</h1>\n",
+        )
+        .unwrap();
+        // Unclosed frontmatter: the file is still counted, not a failure.
+        std::fs::write(
+            root.join("src/pages/broken.astro"),
+            "---\nconst broken = 1;\n<div>never closed\n",
+        )
+        .unwrap();
+
+        assert!(is_source_extension("astro"));
+        assert_eq!(
+            detect_language(Path::new("index.astro")).as_deref(),
+            Some("astro")
+        );
+        assert!(
+            source_files(root)
+                .iter()
+                .any(|path| path == "src/pages/index.astro"),
+            "an .astro component is a source file now, not counted as other"
+        );
+
+        let mut store = open_store(&root.join("graph.db")).unwrap();
+        let report = index_full(&mut store, root).unwrap();
+        assert_eq!(report.files_processed, 2, "both .astro files are read");
+        assert!(report.symbols_extracted >= 3);
+        let names: Vec<String> = store
+            .conn
+            .prepare("SELECT qname FROM symbols ORDER BY qname")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        for expected in ["Props", "pageSize", "fetchTitle"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|qname| qname.ends_with(&format!("::{expected}"))),
+                "frontmatter declaration `{expected}` is indexed: {names:?}"
+            );
+        }
+    }
+
+    #[test]
     fn call_shape_is_the_shared_lexical_rule() {
         assert!(is_call_shaped("truth_probe(1)", "truth_probe"));
         assert!(is_call_shaped("store::open::<u32>(1)", "open"));

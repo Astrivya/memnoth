@@ -554,3 +554,86 @@ mod eight_language_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod astro_tests {
+    use super::*;
+
+    /// Frontmatter declarations (an exported async function, a const and an
+    /// interface), a `<script>` declaration, and template markup around
+    /// them — the shape of a real `.astro` component.
+    const FIXTURE: &str = "---\nexport interface Props {\n  title?: string;\n}\nexport const pageSize = 24;\nexport async function fetchTitle(): Promise<string> {\n  return \"hi\";\n}\nconst local = fetchTitle();\n---\n<h1>{Props}</h1>\n<script>\nfunction onReady() { return pageSize; }\n</script>\n";
+
+    #[test]
+    fn frontmatter_and_script_declarations_become_symbols() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        let symbols = parser
+            .symbols("astro", FIXTURE.as_bytes())
+            .expect("astro symbols extract");
+        assert!(
+            symbols.len() >= 4,
+            "frontmatter and script declarations were extracted: {symbols:?}"
+        );
+        for (name, kind) in [
+            ("Props", "interface_declaration"),
+            ("pageSize", "variable_declarator"),
+            ("fetchTitle", "function_declaration"),
+            ("onReady", "function_declaration"),
+        ] {
+            let symbol = symbols
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .unwrap_or_else(|| panic!("no `{name}` symbol in {symbols:?}"));
+            assert_eq!(symbol.kind, kind, "`{name}` keeps its declaration kind");
+            assert_eq!(
+                &FIXTURE[symbol.byte_range.0..symbol.byte_range.1],
+                name,
+                "`{name}` byte range slices the name out of the .astro source"
+            );
+            assert_eq!(
+                symbol.precision,
+                Precision::TreeSitter,
+                "`{name}` must report tree-sitter precision"
+            );
+        }
+        // `fetchTitle` is declared on the sixth line of the fixture: the
+        // injection's row offset lands it back in the .astro file.
+        let fetch_title = symbols
+            .iter()
+            .find(|symbol| symbol.name == "fetchTitle")
+            .unwrap();
+        assert_eq!(fetch_title.row_range.0, 5);
+    }
+
+    #[test]
+    fn astro_references_come_from_the_frontmatter_injection() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        let refs = parser
+            .references("astro", FIXTURE.as_bytes())
+            .expect("astro references extract");
+        assert!(
+            refs.iter().any(|reference| reference.name == "fetchTitle"),
+            "the frontmatter call to fetchTitle is a reference: {refs:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_and_template_only_astro_files_do_not_fail() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        // Unclosed frontmatter and broken markup are parse errors in the
+        // grammar, not extraction failures: the file still yields whatever
+        // its (partial) injection contains and never panics.
+        let malformed = parser.symbols("astro", b"---\nconst broken = 1;\n<div>never closed\n");
+        assert!(malformed.is_ok(), "malformed astro extracts: {malformed:?}");
+        let template_only = parser
+            .symbols(
+                "astro",
+                b"<h1>Hello</h1>\n<style>.a { color: red; }</style>\n",
+            )
+            .expect("template-only astro extracts");
+        assert!(
+            template_only.is_empty(),
+            "markup and styles declare no graph symbols: {template_only:?}"
+        );
+    }
+}
