@@ -352,17 +352,110 @@ see is a profile setting (`MEMNOTH_MCP_PROFILE`), not a missing capability.
 
 - `now` → always check the clock when the task mentions dates/times/"today".
 - `think` → for multi-step plans, write the reasoning chain explicitly.
-- `fs_list` / `fs_read` → raw file content when you need config, manifests,
-  generated code (kg_explore still wins for symbol-level questions).
-- `git_status` / `git_diff` / `git_log` → before proposing edits, diff, or
-  commits, ground the plan in the actual working tree.
-- `vault_history` / `vault_asof` / `vault_contradictions` → temporal
-  reasoning: what changed, what was believed at time T, and which current
-  beliefs were contradicted (with reasons). No competitor memory layer
-  exposes this — use it before trusting a belief.
+- `fs_list` / `fs_read` → raw config/manifests/generated code (kg_explore
+  still wins for symbol questions); `git_status`/`git_diff`/`git_log` →
+  ground edits and commits in the actual tree.
+- `vault_history` / `vault_asof` / `vault_contradictions` → what changed,
+  what was believed at time T, contradicted beliefs — use before trusting.
+
+## 5. Recipes — full guide is resource `memnoth://guide`
+
+- Concept → `mem_search`, then `vault_history` on the top hit.
+- Any source → `search_all` in one call; heed `warnings[]` on disagreement.
+- Trust/freshness → `memnoth_status` (workspace, stale names, unattributed %).
+- Code → `kg_search` → `kg_explore`; unresolved answers carry fallbacks.
+- Write → `mem_add_fact` with `source`/`author` (auto-filled from your
+  client identity when omitted).
 
 When in doubt, one `kg_explore` or `mem_search` call beats a dozen
 Read/Grep/file-reading round-trips."#;
+
+/// The agent guide served at `memnoth://guide`: task recipes with one example
+/// call each. Kept beside the instructions it expands — the instructions stay
+/// compact because they ride in every system prompt; this resource is read
+/// on demand.
+const GUIDE_MARKDOWN: &str = r#"# Memnoth agent guide
+
+One call per question beats a dozen round-trips. Start here when unsure
+which tool answers what; every recipe ends at a dead-end-proof follow-up.
+
+## Orient first: trust and freshness
+
+`memnoth_status` answers in one call: the served workspace, the vault path,
+the active profile and its advertised tool count, indexed codebases with
+stale-file names, vault counters, the unattributed-fact percent, duplicate
+groups and contradictions. Call it before trusting a miss.
+
+Example: `{"name": "memnoth_status", "arguments": {}}`
+
+If `stale_names` is non-empty, the graph is behind the tree: run
+`kg_index {"incremental": true}` (or read those files directly), then ask
+again. Freshness is per codebase; the names are listed, not just counted.
+
+## Concepts: memory first, then history
+
+`mem_search` finds entities by relevance; `vault_history` on the top hit
+shows every version, why it changed, and the source → date → author
+provenance chain behind each belief (`fact` narrows the chain to one claim).
+`vault_history` resolves fuzzy names (case-insensitive, prefix, substring)
+and, when ambiguous, returns candidates plus a `next_step` instead of
+guessing; `limit`/`offset` page long histories with `total`/`has_more`.
+
+Example: `{"name": "mem_search", "arguments": {"query": "hostel management system"}}`
+then `{"name": "vault_history", "arguments": {"name": "Hostel Management System Plan"}}`
+
+## Cross-source check: do the sources agree?
+
+`search_all` searches memory, facts, code symbols and file names in one
+call and returns one section per source, each with `next_step`. Its
+`warnings[]` names disagreement — memory describing something no code or
+file matches — instead of letting the sources contradict each other
+silently. Prefer it when a concept may live in more than one source.
+
+Example: `{"name": "search_all", "arguments": {"query": "hostel management system", "limit": 5}}`
+
+## Code: search, then explore
+
+`kg_search` returns the compact ranked symbol list; `kg_explore` returns
+verbatim line-numbered source for the symbols that matter — treat it as
+already Read. When `kg_explore` cannot resolve a name it now answers
+`resolved: false` **with fallbacks in the same response** (code candidates
+from search, memory candidates from the vault, each labelled by `source`)
+plus a `next_step`, instead of a bare dead end.
+
+Example: `{"name": "kg_search", "arguments": {"query": "AuthService login"}}`
+then `{"name": "kg_explore", "arguments": {"query": "AuthService"}}`
+
+## Neighbours: relations, or honest inference
+
+`mem_related` walks typed relations. When an entity has none, it adds
+inferred neighbours — entities whose recorded facts mention it — labelled
+`inferred: true`; when neither exists it says so in `next_step` rather
+than returning a silent empty list.
+
+Example: `{"name": "mem_related", "arguments": {"entity": "Hostel Management System Plan"}}`
+
+## Writing: provenance by default
+
+`mem_add_fact` accepts optional `source` and `author`; omit them and the
+server fills author from your handshake client identity and source as
+`mcp:<client>` (plus the workspace's git commit when one is readable
+without shelling out). The response's `provenance_used` says what was
+filled, and `unattributed: true` appears only when both were still absent.
+Pass explicit values when a human or a file is the real source.
+
+Example: `{"name": "mem_add_fact", "arguments": {"entity_name": "Hostel Management System Plan", "content": "Hostel fees are collected each term", "source": "docs/plans/hostel.md"}}`
+
+## Profiles: pick the surface, pay only for it
+
+`MEMNOTH_MCP_PROFILE` selects the advertised tools: `micro` (fewest),
+`memory` (the vault surface; the default when unset), `coord`
+(coordination), `code` (graph + fs/git toolbox), `full` (everything), and
+`agent` (HTTP transport only). `memnoth_status` reports the active profile
+and its advertised count, so a host narrowing its surface can see what it
+kept. A tool you expect but cannot see is a profile setting, not a missing
+capability.
+"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Tool profile for the MCP server.
@@ -8775,6 +8868,11 @@ fn resource_list(
             "Coordination room",
             "Active sessions and their held path claims",
         ));
+        out.push(json_resource(
+            "memnoth://guide".into(),
+            "Agent guide",
+            "Task recipes: concept→mem_search→vault_history, code→kg_search→kg_explore, trust→memnoth_status, write→mem_add_fact with source/author, freshness→memnoth_status stale names",
+        ));
     }
     let mut next = None;
     if let Ok(entities) = engine.entities_current() {
@@ -8840,6 +8938,17 @@ fn resources_read(
         .get("uri")
         .and_then(Value::as_str)
         .ok_or_else(|| json!({"code": -32602, "message": "missing resource uri"}))?;
+    // The guide is markdown, not a JSON document: it is the one resource
+    // whose text is authored prose, so it bypasses the pretty-printed JSON
+    // body every vault-derived resource goes through.
+    if uri == "memnoth://guide" {
+        return Ok((
+            json!({
+                "contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_MARKDOWN}],
+            }),
+            READ_CACHE_TTL_MS,
+        ));
+    }
     let (body, ttl) = match uri {
         "mem://stats" => (to_json(engine.stats())?, READ_CACHE_TTL_MS),
         "mem://tasks" => (to_json(coord.task_list())?, READ_CACHE_TTL_MS),
