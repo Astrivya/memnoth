@@ -6887,7 +6887,7 @@
         "long_description": null,
         "name": "set-theme",
         "overlay": "none",
-        "palette": null,
+        "palette": "set-theme default",
         "params": [
           {
             "default": null,
@@ -6946,7 +6946,7 @@
         "long_description": null,
         "name": "set-screen-reader",
         "overlay": "none",
-        "palette": null,
+        "palette": "set-screen-reader off",
         "params": [
           {
             "default": null,
@@ -13053,7 +13053,7 @@
         "long_description": null,
         "name": "sandbox",
         "overlay": "none",
-        "palette": null,
+        "palette": "sandbox test <command>",
         "params": [
           {
             "default": null,
