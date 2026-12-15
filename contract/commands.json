@@ -4963,7 +4963,7 @@
           {
             "default": "",
             "deprecated": null,
-            "description": "Specific version to install (e.g. 0.2.8)",
+            "description": "Specific version to install (e.g. 0.3.0)",
             "env": null,
             "hidden": false,
             "long": null,
