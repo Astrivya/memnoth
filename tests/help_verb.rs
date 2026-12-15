@@ -106,6 +106,26 @@ fn all_lists_every_verb_including_hidden_ones() {
         .filter(|line| line.trim_start().starts_with("memnoth "))
         .count();
     assert!(listed >= 30, "expected the whole surface, listed {listed}");
+    // The `(hidden)` marker follows clap visibility, not the registry's
+    // slash flag: a feature verb visible in `--help` carries no marker, a
+    // P0 receipt kernel hidden from clap does, and a core verb does not.
+    // Match the whole `memnoth <path>` line so a longer path sharing the
+    // prefix cannot stand in for the exact one.
+    let line_for = |verb: &str| {
+        let prefix = format!("memnoth {verb}");
+        text.lines()
+            .map(str::trim_start)
+            .find(|line| {
+                line.strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest == "  (hidden)")
+            })
+            .unwrap_or_else(|| panic!("help --all must list {verb}:\n{text}"))
+    };
+    assert_eq!(line_for("ambient-consent"), "memnoth ambient-consent");
+    assert_eq!(line_for("claim-gate"), "memnoth claim-gate  (hidden)");
+    // The registry lists `vault` only through its sub-paths, so the bare
+    // core line is `vault status`.
+    assert_eq!(line_for("vault status"), "memnoth vault status");
 }
 
 #[test]
