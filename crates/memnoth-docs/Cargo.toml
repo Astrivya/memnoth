@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-docs"
-version = "0.2.8"
+version = "0.3.0"
 license.workspace = true
 edition = "2024"
 description = "Read-only documentation MCP server over a directory of markdown files"
