@@ -6,6 +6,8 @@
 
 mod activity;
 pub(crate) mod command_rows;
+/// The Live tab's pure journal reader and follow state; `mcps` drives it.
+pub(crate) mod live;
 
 // The Work surface docks in the composer band; ui.rs needs its height budget.
 pub(crate) use activity::{DOCKED_HEIGHT, MIN_DOCKED_HEIGHT};
