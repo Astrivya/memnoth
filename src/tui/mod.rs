@@ -4814,9 +4814,14 @@ fn sign_out(app: &mut App, ctx: &AppContext) {
         action: crate::cli::AuthCommand::Logout(crate::cli::AuthLogoutArgs {}),
     });
     match crate::commands::execute(ctx, &verb) {
-        Ok(_) => {
+        Ok(outcome) => {
             app.account = None;
-            app.push(EntryRole::Info, "signed out".to_string());
+            let note = if outcome.data["was_logged_in"] == false {
+                "not signed in — nothing to sign out"
+            } else {
+                "signed out"
+            };
+            app.push(EntryRole::Info, note.to_string());
         }
         Err(error) => app.push(EntryRole::Error, format!("sign out: {error:#}")),
     }
