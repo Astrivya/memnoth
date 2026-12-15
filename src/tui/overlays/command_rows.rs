@@ -338,6 +338,12 @@ fn session_actions() -> Vec<CommandRow> {
             "read-only",
         ),
         (
+            "/mission",
+            "Running, queued and needs-you work",
+            "opens a surface",
+            "read-only",
+        ),
+        (
             "/search",
             "Search vault and graph without a model",
             "opens a surface",
@@ -368,6 +374,12 @@ fn session_actions() -> Vec<CommandRow> {
             "read-only",
         ),
         (
+            "/inbox",
+            "Review pending memories, drafts and consents",
+            "opens a surface",
+            "read-only",
+        ),
+        (
             "/rewind",
             "Roll the conversation back",
             "opens a surface",
@@ -394,6 +406,12 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/model",
+            "Browse and switch models",
+            "opens a surface",
+            "read-only",
+        ),
+        (
+            "/models",
             "Browse and switch models",
             "opens a surface",
             "read-only",
