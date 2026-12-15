@@ -309,8 +309,6 @@ pub fn open_kind_for_action(action: &str) -> Option<crate::tui::overlays::Overla
         "search" => K::Search,
         "stats" => K::Stats,
         "activity" | "work" => K::Activity,
-        "palette" | "command palette" => K::Palette,
-        "commands" => K::Commands,
         "connect" => K::Connect,
         "permissions" => K::Permissions,
         "onboarding" | "tour" => K::Onboarding,
