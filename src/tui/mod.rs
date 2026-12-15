@@ -8690,6 +8690,7 @@ mod tests {
     /// the config save ran and the choice was lost on the next launch.
     #[test]
     fn theme_and_screen_reader_verbs_persist_to_config() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let mut app = App::new("s", false);

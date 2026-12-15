@@ -532,6 +532,7 @@ mod reachability {
 
     #[test]
     fn every_overlay_opens_and_closes_from_the_keyboard() {
+        let _guard = crate::tui::theme::palette_test_guard();
         // W13-15: a surface a keyboard cannot leave is a trap, and one it
         // cannot reach is invisible. Opening is `show` + `on_open` — the same
         // pair the host calls when it pushes the overlay.
@@ -552,6 +553,7 @@ mod reachability {
 
     #[test]
     fn every_overlay_survives_navigation_keys_before_anything_is_loaded() {
+        let _guard = crate::tui::theme::palette_test_guard();
         // A key pressed on an empty list must not panic: several overlays load
         // their rows asynchronously, and the arrow is the first thing a person
         // presses while that is still in flight.

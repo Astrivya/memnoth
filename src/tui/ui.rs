@@ -4065,6 +4065,7 @@ mod tests {
 
     #[test]
     fn user_turns_carry_an_ash_band_and_answers_stay_ink_only() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let mut app = App::new("s", false);
         app.push(EntryRole::User, "a question from you");
@@ -4105,6 +4106,7 @@ mod tests {
 
     #[test]
     fn a_wrapped_user_turn_has_one_glyph_one_label_and_banded_padding_rows() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let mut app = App::new("s", false);
         app.push(EntryRole::Answer, "an answer before the question");
