@@ -496,13 +496,12 @@ pub enum Parsed {
     RewindOverlay,
     /// `/checkpoints`: the rows `/checkpoint` wrote, and the one to restore.
     CheckpointsOverlay,
-    /// `/dreaming [json]`: pending dream drafts from the dreaming core's
-    /// receipt. `None` is the bare command: a usage note, not fake rows,
-    /// because the core keeps no draft store to list.
-    DreamingOverlay(Option<String>),
-    /// `/inbox [json]`: inferred memories awaiting a decision, from the
-    /// supplied inbox JSON. Decisions draft a `/review-inbox` line.
-    InboxOverlay(Option<String>),
+    /// The review hub: `/inbox [tab] [json]` and `/dreaming [json]` (the
+    /// Drafts tab). `/inbox` opens Memories, `/inbox dreams|drafts [json]`
+    /// Drafts, `/inbox consents [json]` Consents. `None` is the bare
+    /// command: a usage note on that tab, not fake rows, because every hub
+    /// core is stateless. Decisions only ever draft a line.
+    ReviewOverlay(crate::tui::overlays::ReviewTab, Option<String>),
     /// `/mission [json]`: running / queued / needs-you lanes. Bare, the
     /// lanes come from the live session roster; with JSON, from the
     /// mission-board core over the supplied items.
@@ -5131,8 +5130,22 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // The JSON surfaces join every remaining word: the argument is one
         // JSON value typed with spaces, and the overlay strips one
         // surrounding quote layer before parsing it.
-        "dreaming" => Parsed::DreamingOverlay((!args.is_empty()).then(|| args.join(" "))),
-        "inbox" => Parsed::InboxOverlay((!args.is_empty()).then(|| args.join(" "))),
+        "dreaming" => Parsed::ReviewOverlay(
+            crate::tui::overlays::ReviewTab::Dreams,
+            (!args.is_empty()).then(|| args.join(" ")),
+        ),
+        "inbox" => {
+            use crate::tui::overlays::ReviewTab;
+            // `/inbox [<tab>] [<json>]`: an exact tab word is consumed,
+            // anything else is the Memories tab's JSON as typed.
+            let (tab, rest): (ReviewTab, &[String]) = match args.first().map(String::as_str) {
+                Some("memories") => (ReviewTab::Memories, &args[1..]),
+                Some("dreams" | "drafts") => (ReviewTab::Dreams, &args[1..]),
+                Some("consents") => (ReviewTab::Consents, &args[1..]),
+                _ => (ReviewTab::Memories, &args[..]),
+            };
+            Parsed::ReviewOverlay(tab, (!rest.is_empty()).then(|| rest.join(" ")))
+        }
         "mission" | "mission-board" => {
             Parsed::MissionOverlay((!args.is_empty()).then(|| args.join(" ")))
         }
@@ -8791,6 +8804,28 @@ mod tests {
             parse_line("  /commands  "),
             Parsed::CommandsOverlay
         ));
+    }
+
+    #[test]
+    fn review_hub_lines_open_the_tab_they_name() {
+        use crate::tui::overlays::ReviewTab;
+        let hub = |line: &str| match parse_line(line) {
+            Parsed::ReviewOverlay(tab, input) => (tab, input),
+            other => panic!("{line} did not open the review hub: {other:?}"),
+        };
+        assert_eq!(hub("/inbox"), (ReviewTab::Memories, None));
+        assert_eq!(hub("/inbox dreams"), (ReviewTab::Dreams, None));
+        assert_eq!(hub("/inbox drafts"), (ReviewTab::Dreams, None));
+        assert_eq!(hub("/inbox consents"), (ReviewTab::Consents, None));
+        assert_eq!(hub("/dreaming"), (ReviewTab::Dreams, None));
+        assert_eq!(
+            hub("/inbox consents {\"subject\":\"agent\"}").1.as_deref(),
+            Some("{\"subject\":\"agent\"}")
+        );
+        assert_eq!(
+            hub("/dreaming {\"drafts\":[]}").1.as_deref(),
+            Some("{\"drafts\":[]}")
+        );
     }
 
     #[test]

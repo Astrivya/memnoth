@@ -4316,17 +4316,10 @@ fn submit(
         // The JSON surfaces open on the line they were typed with: the
         // tranche cores are stateless, so the overlay renders the receipt
         // for exactly that JSON and says nothing is stored behind it.
-        Parsed::DreamingOverlay(input) => {
+        Parsed::ReviewOverlay(tab, input) => {
             crate::tui::overlays::present(
                 app,
-                Box::new(crate::tui::overlays::DreamingOverlay::with_input(input)),
-            );
-            None
-        }
-        Parsed::InboxOverlay(input) => {
-            crate::tui::overlays::present(
-                app,
-                Box::new(crate::tui::overlays::InboxOverlay::with_input(input)),
+                Box::new(crate::tui::overlays::ReviewOverlay::with_input(tab, input)),
             );
             None
         }
