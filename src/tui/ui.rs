@@ -1535,8 +1535,14 @@ fn draw_completions(
     }
 
     // A single row the prompt already spells out is not a list: a one-row box
-    // under it would only repeat what is on the prompt.
-    if rows.len() == 1 && app.slash.exact() {
+    // under it would only repeat what is on the prompt. The same holds at any
+    // row count while choosing a command: once the prompt exactly spells the
+    // highlighted command (`/models`), that command is fully typed and there
+    // is nothing left to suggest, so the list must not paint it a second time
+    // alongside longer names it merely prefixes (`/model-stamp`). Argument
+    // lists keep their rows: an exact value there still leaves siblings to
+    // pick from, and only the one-row case above is a pure echo.
+    if app.slash.exact() && (rows.len() == 1 || app.slash.choosing_command()) {
         return None;
     }
 
