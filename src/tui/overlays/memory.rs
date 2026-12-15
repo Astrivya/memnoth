@@ -121,10 +121,10 @@ impl MemoryOverlay {
         if let Some(rows) = data["contradictions"].as_array() {
             for row in rows {
                 for key in ["previous_name", "source", "target"] {
-                    if let Some(name) = row[key].as_str() {
-                        if !name.trim().is_empty() {
-                            subjects.insert(name.to_ascii_lowercase());
-                        }
+                    if let Some(name) = row[key].as_str()
+                        && !name.trim().is_empty()
+                    {
+                        subjects.insert(name.to_ascii_lowercase());
                     }
                 }
             }
