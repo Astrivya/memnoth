@@ -496,6 +496,19 @@ pub enum Parsed {
     RewindOverlay,
     /// `/checkpoints`: the rows `/checkpoint` wrote, and the one to restore.
     CheckpointsOverlay,
+    /// `/dreaming [json]`: pending dream drafts from the dreaming core's
+    /// receipt. `None` is the bare command: a usage note, not fake rows,
+    /// because the core keeps no draft store to list.
+    DreamingOverlay(Option<String>),
+    /// `/inbox [json]`: inferred memories awaiting a decision, from the
+    /// supplied inbox JSON. Decisions draft a `/review-inbox` line.
+    InboxOverlay(Option<String>),
+    /// `/mission [json]`: running / queued / needs-you lanes. Bare, the
+    /// lanes come from the live session roster; with JSON, from the
+    /// mission-board core over the supplied items.
+    MissionOverlay(Option<String>),
+    /// `/audit` with no subcommand: chain status and the tail of the trail.
+    AuditOverlay,
     /// `/palette`: the same command list as ctrl-k, opened by name.
     PaletteOverlay,
     /// `/onboarding`: the five-stage tour, replayed with the current state and
@@ -5115,6 +5128,15 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "diff" => Parsed::DiffOverlay,
         "rewind" => Parsed::RewindOverlay,
         "checkpoints" => Parsed::CheckpointsOverlay,
+        // The JSON surfaces join every remaining word: the argument is one
+        // JSON value typed with spaces, and the overlay strips one
+        // surrounding quote layer before parsing it.
+        "dreaming" => Parsed::DreamingOverlay((!args.is_empty()).then(|| args.join(" "))),
+        "inbox" => Parsed::InboxOverlay((!args.is_empty()).then(|| args.join(" "))),
+        "mission" | "mission-board" => {
+            Parsed::MissionOverlay((!args.is_empty()).then(|| args.join(" ")))
+        }
+        "review-inbox" => parse_review_inbox(&args),
         "permissions" => Parsed::PermissionsOverlay,
         "feedback" => Parsed::FeedbackOverlay,
         "issue" | "bug" => Parsed::IssueOverlay,
@@ -5181,9 +5203,9 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // Parsed variant (which would need a second dispatcher) is introduced.
         "evidence" => {
             let (_, positional) = split_flags(&args);
-            if positional.is_empty() {
-                return Parsed::Usage("usage: /evidence <subject>".to_string());
-            }
+            // Bare `/evidence` opens the surface empty: the overlay names
+            // the missing subject on screen rather than refusing the line,
+            // because the five pages still state what composes them.
             Parsed::Run(Verb::Evidence(crate::cli::EvidenceArgs {
                 subject: positional.join(" "),
             }))
@@ -5870,9 +5892,67 @@ fn parse_telemetry(args: &[String]) -> Parsed {
     }
 }
 
-/// `/audit` and its subcommands.
+/// `/review-inbox --action <a> --id <id> --inbox '<json>'` — the decision
+/// line the inbox surface drafts, and the terminal verb's own shape.
+///
+/// `--inbox` takes the rest of the line: the JSON may be typed with spaces,
+/// and word-splitting it into flags would shred it. `--flag=value` forms
+/// are accepted for the single-token fields.
+fn parse_review_inbox(args: &[String]) -> Parsed {
+    let usage = || {
+        Parsed::Usage(
+            "usage: /review-inbox --action approve|decline|undo --id <id> --inbox '<json>'"
+                .to_string(),
+        )
+    };
+    let (mut action, mut id, mut inbox) = (None, None, None);
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if let Some(value) = token.strip_prefix("--action=") {
+            action = Some(value.to_string());
+        } else if let Some(value) = token.strip_prefix("--id=") {
+            id = Some(value.to_string());
+        } else if token == "--action" {
+            action = args.get(index + 1).cloned();
+            index += 1;
+        } else if token == "--id" {
+            id = args.get(index + 1).cloned();
+            index += 1;
+        } else if token == "--inbox" {
+            inbox = Some(args[index + 1..].join(" "));
+            break;
+        } else if let Some(value) = token.strip_prefix("--inbox=") {
+            inbox = Some(
+                format!("{value} {}", args[index + 1..].join(" "))
+                    .trim()
+                    .to_string(),
+            );
+            break;
+        } else {
+            return usage();
+        }
+        index += 1;
+    }
+    let (Some(action), Some(id), Some(inbox)) = (action, id, inbox) else {
+        return usage();
+    };
+    if !["approve", "decline", "undo"].contains(&action.as_str()) || id.trim().is_empty() {
+        return usage();
+    }
+    let inbox = crate::tui::overlays::strip_one_quote_layer(inbox.trim()).to_string();
+    Parsed::Run(Verb::ReviewInbox(crate::cli::ReviewInboxArgs {
+        action,
+        id,
+        inbox,
+    }))
+}
+
+/// `/audit` and its subcommands. Bare `/audit` is the status surface; the
+/// subcommands keep answering as verbs in the transcript.
 fn parse_audit(args: &[String]) -> Parsed {
     match args.first().map(String::as_str) {
+        None => Parsed::AuditOverlay,
         Some("show") => Parsed::Run(Verb::Audit(AuditArgs {
             action: AuditCommand::Show(AuditShowArgs {
                 limit: 50,

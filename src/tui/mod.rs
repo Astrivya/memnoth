@@ -4309,6 +4309,34 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::Checkpoints);
             None
         }
+        // The JSON surfaces open on the line they were typed with: the
+        // tranche cores are stateless, so the overlay renders the receipt
+        // for exactly that JSON and says nothing is stored behind it.
+        Parsed::DreamingOverlay(input) => {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::DreamingOverlay::with_input(input)),
+            );
+            None
+        }
+        Parsed::InboxOverlay(input) => {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::InboxOverlay::with_input(input)),
+            );
+            None
+        }
+        Parsed::MissionOverlay(input) => {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::MissionOverlay::with_input(input)),
+            );
+            None
+        }
+        Parsed::AuditOverlay => {
+            open_overlay(app, crate::tui::overlays::OverlayKind::Audit);
+            None
+        }
         Parsed::Run(Verb::Onboarding) => {
             open_overlay(app, crate::tui::overlays::OverlayKind::Onboarding);
             None
