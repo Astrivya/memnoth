@@ -529,7 +529,7 @@ pub(crate) fn fs_read(args: &Value) -> Result<Value> {
         .map(|(i, l)| json!({ "line": start + i + 1, "text": l }))
         .collect();
     Ok(json!({
-        "path": root.display().to_string(),
+        "path": crate::normalize_path_str(&root.display().to_string()),
         "lines_returned": numbered.len(),
         "total_lines": text.lines().count(),
         "content": numbered,
@@ -793,7 +793,14 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
             "missing integer argument: as_of_ms (use the `now` tool for the current instant)"
         );
     }
-    let as_of = arg_usize(args, "as_of_ms", 0) as i64;
+    // Epoch-ms numbers keep working; `YYYY-MM-DD` (day-start UTC) and
+    // RFC3339 strings are accepted too, and anything else errors naming the
+    // accepted formats instead of silently answering for the epoch.
+    let as_of = crate::parse_epoch_ms_value(&args["as_of_ms"], "as_of_ms")?;
+    let known = match args.get("known_ms") {
+        Some(value) => Some(crate::parse_epoch_ms_value(value, "known_ms")?),
+        None => None,
+    };
     // Resolve the name through the engine's lineage closure, not through
     // `supersedes` relation rows. CLI corrections write lineage as metadata;
     // a relation-based walk could not see them, so this tool and `mn vault
@@ -837,10 +844,8 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
     // The second clock. `recorded_at <= known` is a separate question from
     // `valid_from <= as_of`: the first asks what we had learned by then, the
     // second what was true then. NULL recorded_at is excluded rather than
-    // guessed, matching the SQL comparison's own semantics.
-    let known = args
-        .get("known_ms")
-        .map(|_| arg_usize(args, "known_ms", 0) as i64);
+    // guessed, matching the SQL comparison's own semantics. (`known` was
+    // parsed with `as_of` above so both clocks accept the same ISO forms.)
 
     let mut facts = Vec::new();
     let mut rels = Vec::new();

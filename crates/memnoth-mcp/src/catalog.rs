@@ -35,6 +35,26 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "integer",
                     "Characters of matched fact text to include per hit, taken from the observations that best match this query (default 1200; 0 returns names and scores only, which is much cheaper)",
                 ),
+                opt(
+                    "after",
+                    "string",
+                    "Keep only entities whose valid_from is at/after this instant (epoch ms, YYYY-MM-DD, or RFC3339). Bounded post-filter over the fetched candidate pool, not index-side filtering",
+                ),
+                opt(
+                    "before",
+                    "string",
+                    "Keep only entities whose valid_from is at/before this instant (epoch ms, YYYY-MM-DD, or RFC3339). Bounded post-filter over the fetched candidate pool",
+                ),
+                opt(
+                    "kind",
+                    "string",
+                    "Keep only entities of this kind (case-insensitive). Bounded post-filter over the fetched candidate pool",
+                ),
+                opt(
+                    "entity",
+                    "string",
+                    "Keep only entities whose name contains this substring (case-insensitive). Bounded post-filter over the fetched candidate pool",
+                ),
                 one_of(
                     "rerank",
                     "string",

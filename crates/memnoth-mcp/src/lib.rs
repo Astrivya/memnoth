@@ -3182,6 +3182,49 @@ fn mcp_registry() -> Registry {
                 (merged, relaxed)
             };
             let mut hits = hits;
+            // Bounded post-filter over the fetched candidate pool (the
+            // `over`-sized set above), never a claim of server-side index
+            // filtering: `after`/`before` bound entity `valid_from` (epoch
+            // ms, `YYYY-MM-DD`, or RFC3339), `kind` matches the entity kind,
+            // `entity` is a case-insensitive name substring.
+            let after_ms = match args.get("after") {
+                Some(value) => Some(parse_epoch_ms_value(value, "after")?),
+                None => None,
+            };
+            let before_ms = match args.get("before") {
+                Some(value) => Some(parse_epoch_ms_value(value, "before")?),
+                None => None,
+            };
+            let kind_filter = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase);
+            let entity_filter = args
+                .get("entity")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase);
+            if after_ms.is_some()
+                || before_ms.is_some()
+                || kind_filter.is_some()
+                || entity_filter.is_some()
+            {
+                hits.retain(|(entity, _score)| {
+                    kind_filter
+                        .as_ref()
+                        .is_none_or(|kind| entity.kind.as_str().eq_ignore_ascii_case(kind))
+                        && entity_filter
+                            .as_ref()
+                            .is_none_or(|name| {
+                                entity.name.to_ascii_lowercase().contains(name.as_str())
+                            })
+                        && after_ms.is_none_or(|ms| entity.valid_from >= ms)
+                        && before_ms.is_none_or(|ms| entity.valid_from <= ms)
+                });
+            }
             let mut preference_boosted = 0usize;
             if fusion.boosts_preference_docs() && preference_intent(&query) {
                 let marked = preference_marked_entities(surface.engine(), now)?;
@@ -7899,6 +7942,38 @@ fn provenance_json(author: Option<&str>, source: &str, commit: Option<&str>) -> 
         provenance["commit"] = json!(commit);
     }
     provenance.to_string()
+}
+
+/// Parse an epoch-ms argument that also accepts ISO forms: a number, a
+/// numeric string, `YYYY-MM-DD` (day-start UTC), or a full RFC3339 timestamp.
+/// Anything else is an error naming every accepted format — a host that
+/// typo'd a date must hear which shapes exist, not a silent epoch 0.
+pub(crate) fn parse_epoch_ms_value(value: &Value, arg: &str) -> Result<i64> {
+    let accepted = format!(
+        "{arg} must be epoch milliseconds, a YYYY-MM-DD date, or an RFC3339 timestamp"
+    );
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|raw| i64::try_from(raw).ok()))
+            .ok_or_else(|| anyhow::anyhow!("{accepted}; got {value}")),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Ok(ms) = text.parse::<i64>() {
+                return Ok(ms);
+            }
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                && let Some(start) = date.and_hms_opt(0, 0, 0)
+            {
+                return Ok(start.and_utc().timestamp_millis());
+            }
+            if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(text) {
+                return Ok(stamp.timestamp_millis());
+            }
+            anyhow::bail!("{accepted}; got {value:?}")
+        }
+        _ => anyhow::bail!("{accepted}; got {value}"),
+    }
 }
 
 /// The `provenance_used` response object: what was actually stored, with
