@@ -123,19 +123,6 @@ impl MemoriesTab {
         }
     }
 
-    /// `(pending, approved, other)` over the rows this tab loaded.
-    pub(crate) fn counts(&self) -> (usize, usize, usize) {
-        let mut counts = (0, 0, 0);
-        for row in &self.rows {
-            match row.disposition.as_str() {
-                "pending" => counts.0 += 1,
-                "approved" => counts.1 += 1,
-                _ => counts.2 += 1,
-            }
-        }
-        counts
-    }
-
     pub(crate) fn load(&mut self) {
         let Some(raw) = &self.input else {
             self.note = Some(format!(
@@ -867,7 +854,12 @@ mod tests {
     #[test]
     fn pending_rows_come_first_and_counts_are_on_the_title() {
         let overlay = inbox();
-        assert_eq!(overlay.counts(), (1, 1, 0));
+        let dispositions: Vec<&str> = overlay
+            .rows
+            .iter()
+            .map(|row| row.disposition.as_str())
+            .collect();
+        assert_eq!(dispositions, ["pending", "approved"]);
         assert_eq!(overlay.rows[0].id, "inferred/cache");
         assert_eq!(overlay.rows[0].label, "cache key includes tenant");
     }
