@@ -1084,6 +1084,11 @@ async fn maybe_agent_response(
         }
     };
     let ok = result.is_ok();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let journal_error = match &result {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
     let response = match result {
         Ok(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
         Err(e) => json!({
@@ -1092,6 +1097,15 @@ async fn maybe_agent_response(
         }),
     };
     activity::record(&tool_name, started, ok);
+    // No call receipt is minted on this path, so the journal mints its own.
+    activity::record_journal(
+        &tool_name,
+        params.get("arguments"),
+        ok,
+        latency_ms,
+        None,
+        journal_error.as_deref(),
+    );
     Some(json!({"jsonrpc": "2.0", "id": id, "result": response}))
 }
 
@@ -1422,8 +1436,13 @@ pub(crate) fn handle_message_for_profile(
                 .map(|result| result["isError"].as_bool() != Some(true))
                 .unwrap_or(false);
             activity::record(&tool_name, started, ok);
+            // Captured before the receipt append below, so the journal latency
+            // measures the handler rather than receipt I/O.
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let mut journal_receipt = None;
+            let mut journal_error = None;
             if let Ok(result) = &outcome {
-                call_receipt::emit_best_effort(
+                journal_receipt = call_receipt::emit_best_effort(
                     vault,
                     principal,
                     &tool_name,
@@ -1432,7 +1451,20 @@ pub(crate) fn handle_message_for_profile(
                     ok,
                     started,
                 );
+                if !ok {
+                    journal_error = activity::journal_error_text(Some(result), None);
+                }
+            } else if !ok {
+                journal_error = activity::journal_error_text(outcome.as_ref().err(), None);
             }
+            activity::record_journal(
+                &tool_name,
+                params.get("arguments"),
+                ok,
+                latency_ms,
+                journal_receipt,
+                journal_error.as_deref(),
+            );
             outcome
         }
         "prompts/list" => Ok(cacheable(

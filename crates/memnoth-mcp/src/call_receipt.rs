@@ -586,6 +586,9 @@ pub fn verify_tail_after_rotation(receipts: &[CallReceipt]) -> Result<VerifyRepo
 /// directory, an unparseable tail, an unwritable path — is logged to stderr
 /// and swallowed: observability must never be the reason a tool call fails,
 /// the same rule the activity ledger follows.
+///
+/// Returns the appended receipt's `receipt_hash` when one was recorded, so
+/// the activity journal can carry the same id; `None` when none was.
 pub fn emit_best_effort(
     vault: Option<&Path>,
     principal: Option<&str>,
@@ -594,10 +597,8 @@ pub fn emit_best_effort(
     result: &Value,
     ok: bool,
     started: Instant,
-) {
-    let Some(path) = path_for_vault(vault) else {
-        return;
-    };
+) -> Option<String> {
+    let path = path_for_vault(vault)?;
     let null = Value::Null;
     let args = args.unwrap_or(&null);
     let session_id = args
@@ -610,7 +611,7 @@ pub fn emit_best_effort(
         .or_else(|| crate::activity::client().map(|(name, _version)| name));
     let definition_hash = definition_hash_for_tool(tool_name);
     let duration_ms = started.elapsed().as_millis() as u64;
-    if let Err(error) = append_call(
+    match append_call(
         &path,
         tool_name,
         &definition_hash,
@@ -623,7 +624,11 @@ pub fn emit_best_effort(
         duration_ms,
         now_ms(),
     ) {
-        eprintln!("memnoth-mcp: call receipt not recorded for {tool_name}: {error:#}");
+        Ok(receipt) => Some(receipt.receipt_hash),
+        Err(error) => {
+            eprintln!("memnoth-mcp: call receipt not recorded for {tool_name}: {error:#}");
+            None
+        }
     }
 }
 
