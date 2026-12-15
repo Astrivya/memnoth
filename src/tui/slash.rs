@@ -68,6 +68,36 @@ fn tidy_description(command: &str, description: &str) -> String {
 /// work floats to the top, short enough that stale ones fall away.
 const RECENT: usize = 12;
 
+/// The fixed shortlist an empty prompt offers first, in this order.
+///
+/// Typing `/` with nothing after it is the one moment a person cannot know
+/// what to ask for, so the head of the list never moves: these fifteen roots
+/// lead, in this sequence, ahead of every other root. Any typed query leaves
+/// this list behind and filters the full universe with the exact-first
+/// ranking in [`SlashMenu::compute_ranked`].
+///
+/// Each head is a root row the projection actually offers. Where the natural
+/// name has no root row, the closest root stands in its slot: `review-inbox`
+/// for `inbox`, `mission-board` for `mission`, `model` for `models`,
+/// `context-compile` for `context`, and `checkpoint` for `checkpoints`.
+const DEFAULT_SHORTLIST: &[&str] = &[
+    "help",
+    "evidence",
+    "review-inbox",
+    "mission-board",
+    "audit",
+    "memory",
+    "model",
+    "context-compile",
+    "sessions",
+    "new",
+    "checkpoint",
+    "theme",
+    "keys",
+    "doctor",
+    "vault",
+];
+
 /// What this machine has run, kept across sessions.
 ///
 /// Two facts share one file because they are two views of the same history:
@@ -692,12 +722,20 @@ impl SlashMenu {
             };
             roots.sort_by_key(|(_, _, root, recent)| {
                 let lower = root.to_lowercase();
+                // An empty filter leads with the fixed shortlist, in its fixed
+                // order, ahead of every other root; recency moves nothing on
+                // an empty prompt. The remaining roots keep the ranking below.
+                if query.is_empty()
+                    && let Some(slot) = DEFAULT_SHORTLIST.iter().position(|head| *head == lower)
+                {
+                    return (0, slot, false, false, 0, *recent);
+                }
                 // A finished spelling highlights the command it names, ahead
                 // of longer names it merely prefixes and fuzzy matches after
                 // that: `/help` is `/help`, not the first `help…` row.
                 let exact = lower != query;
                 let prefix_match = !lower.starts_with(&query);
-                (exact, prefix_match, surface(root), *recent)
+                (1, 0, exact, prefix_match, surface(root), *recent)
             });
             return roots
                 .into_iter()
@@ -1101,17 +1139,54 @@ mod tests {
     }
 
     #[test]
-    fn the_slash_dropdown_offers_mcps() {
+    fn the_slash_dropdown_offers_mcps_after_the_shortlist() {
+        // The empty prompt leads with the fixed shortlist; the MCP surface
+        // follows it rather than sitting inside the first screenful.
         let menu = opened("/");
         let names: Vec<_> = menu
-            .matches()
+            .rows()
             .iter()
-            .take(12)
-            .map(|item| item.command.trim_start_matches('/').to_string())
+            .map(|row| row.name.trim_start_matches('/').to_string())
             .collect();
         assert!(
             names.iter().any(|name| name == "mcps"),
-            "the MCP surface must be near the top of the slash dropdown: {names:?}"
+            "the MCP surface must be offered by the slash dropdown: {names:?}"
+        );
+        let slot = names.iter().position(|name| name == "mcps").unwrap();
+        assert!(
+            slot >= DEFAULT_SHORTLIST.len(),
+            "mcps follows the fixed shortlist, got slot {slot}: {names:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_prompt_offers_the_fixed_default_shortlist_first() {
+        let menu = opened("/");
+        assert!(menu.is_open());
+        assert_eq!(menu.query(), "");
+        let names: Vec<String> = menu
+            .rows()
+            .iter()
+            .take(DEFAULT_SHORTLIST.len())
+            .map(|row| row.name.trim_start_matches('/').to_string())
+            .collect();
+        assert_eq!(
+            names,
+            DEFAULT_SHORTLIST
+                .iter()
+                .map(|head| head.to_string())
+                .collect::<Vec<_>>(),
+            "every shortlist head must resolve to a dropdown root row"
+        );
+    }
+
+    #[test]
+    fn a_typed_query_filters_the_full_universe_past_the_shortlist() {
+        let menu = opened("/ev");
+        let names: Vec<String> = menu.rows().iter().map(|row| row.name.clone()).collect();
+        assert!(
+            names.iter().any(|name| name == "/evidence"),
+            "/ev must still find /evidence among its filtered results: {names:?}"
         );
     }
 
@@ -1136,16 +1211,22 @@ mod tests {
     }
 
     #[test]
-    fn a_command_that_was_run_is_offered_first() {
-        // Recent children promote their root without flattening the subcommands.
+    fn a_command_that_was_run_keeps_its_shortlist_slot_on_an_empty_prompt() {
+        // The empty prompt is the fixed shortlist: history is still recorded,
+        // but running /vault does not move it out of its slot.
         let mut menu = SlashMenu::new();
         menu.record("/vault status");
         menu.sync("/", 1);
-        assert_eq!(menu.rows()[0].name, "/vault");
+        let slot = DEFAULT_SHORTLIST
+            .iter()
+            .position(|head| *head == "vault")
+            .expect("vault is on the default shortlist");
+        assert_eq!(menu.rows()[slot].name, "/vault");
+        assert_eq!(menu.rows()[0].name, "/help");
 
-        // Running the same command again moves nothing: one entry, still first.
+        // Running the same command again moves nothing either.
         menu.record("/vault status");
-        assert_eq!(menu.rows()[0].name, "/vault");
+        assert_eq!(menu.rows()[slot].name, "/vault");
         assert!(
             menu.total() < commands().len(),
             "subcommands stay collapsed"
@@ -1168,12 +1249,17 @@ mod tests {
         }
         save_usage(&path, &menu.usage()).unwrap();
 
-        // A new session starts with what the last one ran: the most recent is
-        // first in the dropdown, and the counts are what the browser shows.
+        // A new session starts with what the last one ran: the history is
+        // restored in run order, even though the empty prompt itself leads
+        // with the fixed shortlist. The counts are what the browser shows.
         let mut restored = SlashMenu::new();
         restored.adopt(load_usage(&path));
         restored.sync("/", 1);
-        assert_eq!(restored.rows()[0].name, "/vault");
+        assert_eq!(
+            restored.usage().recent,
+            vec!["/vault status".to_string(), "/kg status".to_string()]
+        );
+        assert_eq!(restored.rows()[0].name, "/help");
         assert_eq!(restored.runs().get("/vault status"), Some(&2));
         assert_eq!(restored.runs().get("/kg status"), Some(&1));
 
