@@ -1,13 +1,15 @@
-//! `/dreaming` — pending dream drafts, from the dreaming core receipt.
+//! The Dreams tab of the review hub (`/inbox`, `/dreaming`) — pending dream
+//! drafts, from the dreaming core receipt.
 //!
 //! The dreaming core is stateless: drafts arrive as JSON and a receipt
 //! leaves, and nothing in this surface stores a draft between calls. So the
-//! overlay opens on whatever the line carried — a `drafts` array, or a full
+//! tab opens on whatever the line carried — a `drafts` array, or a full
 //! core invocation (`{"action": …}`) whose receipt it renders — and says so
 //! on screen. Enter on a pending row does not pretend to approve anything:
 //! it drafts the approve command, drafts array included, into the composer
 //! (the Vault surface's `take_prompt` pattern), where sending it runs the
-//! same core the terminal verb runs.
+//! same core the terminal verb runs. Tab switching belongs to the hub
+//! (`inbox.rs`); this tab only ever sees its own keys.
 //!
 //! Keys: arrows and PgUp/PgDn move, Enter drafts the approve line for the
 //! selected pending draft, Esc/q closes. Ctrl+C peels the layer in the host
@@ -32,8 +34,12 @@ use crate::tui::theme::tokens;
 const USAGE: &str = "usage: /dreaming '<json>' — a drafts array, or one dreaming object \
 ({\"action\":\"recall|propose|approve\", …})";
 
+/// Compatibility alias while the hub lands in stages; removed once the
+/// factory and dispatch speak only `ReviewTab`/`ReviewOverlay`.
+pub type DreamingOverlay = DreamsTab;
+
 #[derive(Debug, Default)]
-pub struct DreamingOverlay {
+pub struct DreamsTab {
     visible: bool,
     input: Option<String>,
     /// Display rows, pending first. The JSON drafted on Enter is rebuilt
@@ -44,8 +50,8 @@ pub struct DreamingOverlay {
     prompt: Option<String>,
 }
 
-impl DreamingOverlay {
-    /// An empty overlay, used by the factory and the reachability test.
+impl DreamsTab {
+    /// An empty tab, used by the factory and the reachability test.
     pub fn new() -> Self {
         Self::default()
     }
@@ -58,7 +64,8 @@ impl DreamingOverlay {
         }
     }
 
-    fn counts(&self) -> (usize, usize) {
+    /// `(pending, approved)` over the rows this tab loaded.
+    pub(crate) fn counts(&self) -> (usize, usize) {
         let approved = self.rows.iter().filter(|row| row.approved).count();
         (self.rows.len() - approved, approved)
     }
@@ -85,7 +92,7 @@ impl DreamingOverlay {
         })
     }
 
-    fn load(&mut self) {
+    pub(crate) fn load(&mut self) {
         let Some(raw) = &self.input else {
             self.note = Some(format!(
                 "no drafts supplied — the dreaming core holds no state between calls, so \
@@ -225,34 +232,15 @@ impl DreamingOverlay {
         .to_string();
         self.prompt = Some(format!("/dreaming '{line}'"));
     }
-}
 
-impl Overlay for DreamingOverlay {
-    fn kind(&self) -> OverlayKind {
-        OverlayKind::Dreaming
-    }
-
-    fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    fn show(&mut self) {
-        self.visible = true;
-    }
-
-    fn on_open(&mut self, _app: &mut App) {
-        self.load();
-    }
-
-    fn hide(&mut self) {
-        self.visible = false;
-    }
-
-    fn take_prompt(&mut self) -> Option<String> {
+    /// The drafted line, handed over once. The hub drains this after the key.
+    pub(crate) fn take_prompt(&mut self) -> Option<String> {
         self.prompt.take()
     }
 
-    fn handle_key(&mut self, key: KeyEvent, _app: &mut App) -> OverlayAction {
+    /// This tab's keys only. Tab switching is the hub's, handled before
+    /// delegation, so `Tab`/`]`/`[` never reach here.
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> OverlayAction {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return OverlayAction::Close,
             KeyCode::Up => self.move_by(-1),
@@ -274,8 +262,48 @@ impl Overlay for DreamingOverlay {
         OverlayAction::None
     }
 
+    pub(crate) fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("tab / ]", "next review tab"),
+            ("[", "previous review tab"),
+            ("up / down", "move row"),
+            ("pgup / pgdn", "jump five rows"),
+            ("enter", "draft the approve command"),
+            ("esc", "close"),
+        ]
+    }
+}
+
+impl Overlay for DreamsTab {
+    fn kind(&self) -> OverlayKind {
+        OverlayKind::Dreaming
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn show(&mut self) {
+        self.visible = true;
+    }
+
+    fn on_open(&mut self, _app: &mut App) {
+        self.load();
+    }
+
+    fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    fn take_prompt(&mut self) -> Option<String> {
+        self.take_prompt()
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, _app: &mut App) -> OverlayAction {
+        DreamsTab::handle_key(self, key)
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
-        let t = tokens();
         frame.render_widget(Clear, area);
         let (pending, approved) = self.counts();
         let title = if self.rows.is_empty() {
@@ -288,6 +316,19 @@ impl Overlay for DreamingOverlay {
             vertical: 1,
             horizontal: 1,
         });
+        self.render_body(frame, inner);
+    }
+
+    fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        DreamsTab::help_text(self)
+    }
+}
+
+impl DreamsTab {
+    /// The tab's body inside whatever frame the hub gives it: source note,
+    /// rows, key line. No border of its own — the hub owns the frame.
+    pub(crate) fn render_body(&mut self, frame: &mut Frame, area: Rect) {
+        let t = tokens();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -295,7 +336,7 @@ impl Overlay for DreamingOverlay {
                 Constraint::Min(0),    // rows
                 Constraint::Length(1), // keys
             ])
-            .split(inner);
+            .split(area);
 
         let note = self.note.clone().unwrap_or_else(|| {
             if self.rows.is_empty() {
@@ -350,21 +391,12 @@ impl Overlay for DreamingOverlay {
         };
         frame.render_widget(Paragraph::new(body), chunks[1]);
 
-        let keys = "up/down row · pgup/pgdn jump · enter approve · esc close";
+        let keys = "tab/] next · [ prev · up/down · enter approve · esc close";
         frame.render_widget(
             Paragraph::new(ellipsize(keys, chunks[2].width as usize))
                 .style(Style::default().fg(t.muted)),
             chunks[2],
         );
-    }
-
-    fn help_text(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("up / down", "move row"),
-            ("pgup / pgdn", "jump five rows"),
-            ("enter", "draft the approve command"),
-            ("esc", "close"),
-        ]
     }
 }
 
@@ -379,8 +411,8 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn digest() -> DreamingOverlay {
-        let mut overlay = DreamingOverlay::with_input(Some(
+    fn digest() -> DreamsTab {
+        let mut overlay = DreamsTab::with_input(Some(
             r#"{"drafts":[{"id":"dream/0002","content":"second thought","approved":true},{"id":"dream/0001","content":"first thought"}]}"#
                 .to_string(),
         ));
@@ -402,8 +434,7 @@ mod tests {
     #[test]
     fn enter_drafts_the_approve_command_once_and_closes() {
         let mut overlay = digest();
-        let mut app = App::new("s", false);
-        let action = overlay.handle_key(key(KeyCode::Enter), &mut app);
+        let action = overlay.handle_key(key(KeyCode::Enter));
         assert_eq!(action, OverlayAction::Close);
         let draft = overlay.take_prompt().expect("enter drafts a line");
         assert!(draft.starts_with("/dreaming '"), "{draft}");
@@ -416,8 +447,7 @@ mod tests {
     fn an_approved_row_has_no_enter_to_give() {
         let mut overlay = digest();
         overlay.selected = 1;
-        let mut app = App::new("s", false);
-        let action = overlay.handle_key(key(KeyCode::Enter), &mut app);
+        let action = overlay.handle_key(key(KeyCode::Enter));
         assert_eq!(action, OverlayAction::None);
         assert_eq!(overlay.take_prompt(), None);
         assert!(
@@ -435,7 +465,7 @@ mod tests {
     fn the_core_receipt_shape_renders_too() {
         // `{"action": …}` is the terminal verb's own shape: the receipt it
         // returns is what this surface renders, drafts and all.
-        let mut overlay = DreamingOverlay::with_input(Some(
+        let mut overlay = DreamsTab::with_input(Some(
             r#"{"action":"recall","drafts":[{"id":"dream/0001","content":"kept","approved":true},{"id":"dream/0002","content":"held"}]}"#
                 .to_string(),
         ));
@@ -451,7 +481,7 @@ mod tests {
 
     #[test]
     fn bare_opening_is_a_usage_note_not_fake_rows() {
-        let mut overlay = DreamingOverlay::new();
+        let mut overlay = DreamsTab::new();
         overlay.show();
         overlay.on_open(&mut App::new("s", false));
         assert!(overlay.rows.is_empty());
@@ -465,9 +495,8 @@ mod tests {
             overlay.note
         );
         // Navigation on an empty list must not panic or move.
-        let mut app = App::new("s", false);
         for code in [KeyCode::Down, KeyCode::Up, KeyCode::PageDown, KeyCode::End] {
-            assert_eq!(overlay.handle_key(key(code), &mut app), OverlayAction::None);
+            assert_eq!(overlay.handle_key(key(code)), OverlayAction::None);
         }
         assert_eq!(overlay.selected, 0);
     }
