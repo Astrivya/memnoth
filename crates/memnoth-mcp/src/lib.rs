@@ -8721,6 +8721,9 @@ fn kg_status_schema() -> Value {
             "truncated": {"type": "boolean"},
             "wrong_root": {"type": "boolean"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
+            "repos": {"type": "array"},
+            "repo_count": {"type": "integer"},
+            "scan_capped": {"type": "boolean"},
         }),
         &[
             "supported",

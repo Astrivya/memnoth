@@ -209,6 +209,53 @@ fn looks_like_test(path: &str) -> bool {
 /// `Store::open` creates the file it is given, so opening it unconditionally
 /// turned "this workspace was never indexed" into an empty graph that answers
 /// every question with "nothing" — the most misleading answer a tool can give.
+/// How many immediate child directories one `kg_status` scan may consider.
+/// Bounds the stat/open cost at a multi-repo root; `scan_capped` says when
+/// the bound was hit instead of silently reporting a partial inventory.
+const MULTI_REPO_SCAN_CAP: usize = 32;
+
+/// Child directory names the multi-repo scan never descends into: build and
+/// dependency trees that cannot hold a workspace graph of their own here.
+const MULTI_REPO_SKIP: &[&str] = &["target", "node_modules", "sandbox"];
+
+/// Per-child-repo counts for a workspace root that has no graph of its own:
+/// immediate child directories (depth 1 only, hidden and skipped names
+/// excluded, sorted for a stable answer) holding a CLI graph, capped at
+/// [`MULTI_REPO_SCAN_CAP`] candidates. Returns the rows and whether the cap
+/// cut the candidate list. Counts only — no per-child staleness sweep.
+fn child_repo_statuses(root: &Path) -> (Vec<Value>, bool) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (Vec::new(), false);
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            !name.starts_with('.') && !MULTI_REPO_SKIP.contains(&name)
+        })
+        .collect();
+    dirs.sort();
+    let capped = dirs.len() > MULTI_REPO_SCAN_CAP;
+    dirs.truncate(MULTI_REPO_SCAN_CAP);
+    let repos = dirs
+        .iter()
+        .filter_map(|child| {
+            let graph = crate::cli_graph::CliGraph::open(child)?;
+            let (files, symbols, references) = graph.counts();
+            Some(json!({
+                "name": child.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+                "workspace": display_path(child),
+                "files_indexed": files,
+                "symbols": symbols,
+                "references": references,
+            }))
+        })
+        .collect();
+    (repos, capped)
+}
+
 fn legacy_store(root: &Path) -> Result<memnoth_codegraph::Store> {
     let path = root.join(".memnoth/kg.db");
     if !path.is_file() {
@@ -743,17 +790,54 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 // Unindexed workspace: zeros are true (nothing is indexed),
                 // but "stale_files: 0" alone reads as a fresh graph. Say why
                 // the answer has no edges and what would produce them.
-                Err(_) => Ok(unindexed(
-                    "kg_status",
-                    json!({
-                        "workspace": workspace,
-                        "files_indexed": 0,
-                        "symbols": 0,
-                        "references": 0,
-                        "stale_files": 0,
-                        "precision": "lexical",
-                    }),
-                )),
+                // At a multi-repo root the zeros would hide indexed child
+                // repos entirely, so that case aggregates them instead: the
+                // top-level counts are the per-repo sums and `repos` carries
+                // each child's own counts. Root-only answers are unchanged.
+                Err(_) => {
+                    let (repos, capped) = child_repo_statuses(root);
+                    if repos.is_empty() {
+                        return Ok(unindexed(
+                            "kg_status",
+                            json!({
+                                "workspace": workspace,
+                                "files_indexed": 0,
+                                "symbols": 0,
+                                "references": 0,
+                                "stale_files": 0,
+                                "precision": "lexical",
+                            }),
+                        ));
+                    }
+                    let sum = |key: &str| {
+                        repos
+                            .iter()
+                            .map(|repo| repo[key].as_i64().unwrap_or(0))
+                            .sum::<i64>()
+                    };
+                    let repo_count = repos.len();
+                    let mut answer = unindexed(
+                        "kg_status",
+                        json!({
+                            "workspace": workspace,
+                            "files_indexed": sum("files_indexed"),
+                            "symbols": sum("symbols"),
+                            "references": sum("references"),
+                            "stale_files": 0,
+                            "precision": "lexical",
+                        }),
+                    );
+                    answer["reason"] = json!(format!(
+                        "this workspace has no code graph at {} — {repo_count} child repo(s) under it are indexed (listed in `repos`, counts summed above); per-repo staleness was not checked here, and other kg_* tools need `workspace` set to the child repo",
+                        root.join(".memnoth/graph.db").display()
+                    ));
+                    answer["repos"] = json!(repos);
+                    answer["repo_count"] = json!(repo_count);
+                    if capped {
+                        answer["scan_capped"] = json!(true);
+                    }
+                    Ok(answer)
+                }
             }
         }
         "kg_explore" => {
@@ -1516,6 +1600,109 @@ mod tests {
             "only the added file was seen: {capped}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Seed a CLI graph at `root` holding exactly the given row counts.
+    fn seed_cli_graph_counts(root: &Path, files: usize, symbols: usize, references: usize) {
+        use rusqlite::{Connection, params};
+
+        crate::cli_graph::write_test_graph(root);
+        let conn = Connection::open(root.join(".memnoth/graph.db")).unwrap();
+        for i in 0..files {
+            conn.execute(
+                "INSERT INTO files (path, language, bytes, mtime_ms, symbols)
+                 VALUES (?1, 'rust', 1, 0, 0)",
+                params![format!("src/f{i}.rs")],
+            )
+            .unwrap();
+        }
+        for i in 0..symbols {
+            conn.execute(
+                "INSERT INTO symbols (path, name, kind, line, end_line)
+                 VALUES ('src/f0.rs', ?1, 'fn', 1, 1)",
+                params![format!("sym{i}")],
+            )
+            .unwrap();
+        }
+        for i in 0..references {
+            conn.execute(
+                "INSERT INTO refs (name, path, line) VALUES (?1, 'src/f0.rs', 1)",
+                params![format!("sym{i}")],
+            )
+            .unwrap();
+        }
+    }
+
+    /// A multi-repo root has no graph of its own, but its indexed children
+    /// must be visible: summed top-level counts plus a per-repo section,
+    /// with skipped trees (target, node_modules, sandbox, hidden) absent.
+    #[test]
+    fn kg_status_aggregates_indexed_child_repos_at_an_unindexed_root() {
+        let root =
+            std::env::temp_dir().join(format!("memnoth-mcp-kg-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        seed_cli_graph_counts(&root.join("alpha-repo"), 2, 3, 4);
+        seed_cli_graph_counts(&root.join("beta-repo"), 1, 5, 6);
+        for skipped in ["target", "node_modules", "sandbox", ".hidden"] {
+            seed_cli_graph_counts(&root.join(skipped), 9, 9, 9);
+        }
+
+        let answer = call(
+            "kg_status",
+            &json!({"workspace": root.display().to_string()}),
+        )
+        .unwrap();
+        assert_eq!(answer["files_indexed"], 3, "{answer}");
+        assert_eq!(answer["symbols"], 8, "{answer}");
+        assert_eq!(answer["references"], 10, "{answer}");
+        assert_eq!(answer["repo_count"], 2, "{answer}");
+        let repos = answer["repos"].as_array().expect("a per-repo section");
+        let names: Vec<&str> = repos
+            .iter()
+            .map(|repo| repo["name"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(names, ["alpha-repo", "beta-repo"], "{answer}");
+        assert_eq!(repos[0]["symbols"], 3, "{answer}");
+        assert_eq!(repos[1]["files_indexed"], 1, "{answer}");
+        assert!(
+            answer["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("child repo")),
+            "{answer}"
+        );
+        let text = answer.to_string();
+        assert!(text.contains("alpha-repo") && text.contains("beta-repo"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The aggregation is a fallback only: a root with its own graph, and a
+    /// root with no indexed children at all, keep today's exact shape.
+    #[test]
+    fn kg_status_root_only_answers_carry_no_repos_section() {
+        let indexed = workspace_with_a_cli_graph("rootonly");
+        let answer = call(
+            "kg_status",
+            &json!({"workspace": indexed.display().to_string()}),
+        )
+        .unwrap();
+        assert!(answer.get("repos").is_none(), "single-repo shape: {answer}");
+        assert!(answer.get("repo_count").is_none(), "{answer}");
+        let _ = std::fs::remove_dir_all(&indexed);
+
+        let bare =
+            std::env::temp_dir().join(format!("memnoth-mcp-kg-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        let answer = call(
+            "kg_status",
+            &json!({"workspace": bare.display().to_string()}),
+        )
+        .unwrap();
+        assert_eq!(answer["supported"], false, "{answer}");
+        assert_eq!(answer["files_indexed"], 0, "{answer}");
+        assert!(answer.get("repos").is_none(), "no children, no section: {answer}");
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     #[test]
