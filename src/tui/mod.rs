@@ -42,6 +42,7 @@ pub mod rail;
 pub mod slash;
 pub mod surface;
 pub mod theme;
+pub mod tool_card;
 pub mod ui;
 use anyhow::{Context, Result};
 use crossterm::cursor::Show;
