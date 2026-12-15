@@ -69,12 +69,21 @@ pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// that burns tokens until the user notices.
 pub const MAX_ROUNDS: usize = 24;
 
-/// The round at which the model gets one explicit wrap-up instruction.
+/// Extra tool rounds granted while a recoverable tool error is unresolved.
 ///
-/// Six rounds before the hard stop is late enough that real evidence exists and
-/// early enough that the model still has room to answer. The instruction is
+/// Diagnosing a failed command, editing the affected file, retrying the
+/// command, and verifying success takes more than the normal exploration
+/// budget. The extension only applies while a tool failure is still being
+/// fixed; a normal turn still stops at [`MAX_ROUNDS`], and the extended turn
+/// stops at [`MAX_ROUNDS`] + [`RECOVERY_EXTRA_ROUNDS`].
+pub const RECOVERY_EXTRA_ROUNDS: usize = 24;
+
+/// Rounds left when the model gets one explicit wrap-up instruction.
+///
+/// Six rounds before the active limit is late enough that real evidence exists
+/// and early enough that the model still has room to answer. The instruction is
 /// appended to the conversation once; it is not a tool round.
-const WRAP_UP_ROUND: usize = MAX_ROUNDS - 6;
+const WRAP_UP_ROUNDS_LEFT: usize = 6;
 
 /// Bounds for the deterministic answer used when the model never speaks.
 ///
@@ -1287,6 +1296,47 @@ impl Answer {
 fn add_reported(total: &mut Option<u64>, value: Option<u64>) {
     if let Some(value) = value {
         *total = Some(total.unwrap_or(0).saturating_add(value));
+    }
+}
+
+/// Whether a `run_command` result starts with the shell framing and reports a
+/// non-zero exit code. A failing command is an application error the turn can
+/// recover from, not a successful tool call.
+fn run_command_failed(output: &str) -> bool {
+    let mut lines = output.lines();
+    if !lines.next().is_some_and(|line| line.starts_with("$ ")) {
+        return false;
+    }
+    lines
+        .next()
+        .and_then(|line| line.strip_prefix("exit "))
+        .and_then(|code| code.trim().parse::<i32>().ok())
+        .is_some_and(|code| code != 0)
+}
+
+/// The one recoverable failure the turn is currently working through.
+///
+/// A failure stays open until a later call to the same tool succeeds. While it
+/// is open the loop keeps the extra recovery rounds and sends a recovery
+/// instruction instead of the stop-and-answer nudge.
+#[derive(Debug, Default)]
+struct RecoveryState {
+    failing_tool: Option<String>,
+}
+
+impl RecoveryState {
+    fn note_failure(&mut self, tool: &str) {
+        self.failing_tool = Some(tool.to_string());
+    }
+
+    fn note_success(&mut self, tool: &str) {
+        if self.failing_tool.as_deref() == Some(tool) {
+            self.failing_tool = None;
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.failing_tool.is_some()
     }
 }
 
@@ -4202,23 +4252,11 @@ fn wire_tools(kind: Kind) -> Value {
     wire_tools_filtered(kind, None)
 }
 
-#[cfg(test)]
 fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
-    wire_tools_with(kind, allowed, None)
-}
-
-/// The same wire list, minus tools a turn has stopped offering after repeated
-/// identical failures.
-fn wire_tools_with(
-    kind: Kind,
-    allowed: Option<&[String]>,
-    blocked: Option<&BTreeSet<String>>,
-) -> Value {
     let tools: Vec<Value> = spec()
         .into_iter()
         .filter(|(name, _, _)| {
             allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
-                && blocked.is_none_or(|blocked| !blocked.contains(*name))
         })
         .map(|(name, description, parameters)| match kind {
             Kind::Anthropic => json!({
@@ -4305,7 +4343,10 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          an `ask_user` card asking permission for it again. Never claim a change a tool did not \
          make, and never claim to have run a command - those tools are the only actions you \
          have. Turn limits: 24 tool rounds max; each tool result is clipped to 4,000 characters \
-         and expires after 5 minutes - re-call if needed.\n\n\
+         and expires after 5 minutes - re-call if needed. When a tool call fails with a \
+         recoverable error (a non-zero command exit or an edit/read error), up to 24 extra \
+         rounds are available to diagnose it, fix the affected file, retry the command, and \
+         verify that it succeeds before you answer; do not stop while the error is unresolved.\n\n\
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
@@ -5021,19 +5062,48 @@ pub(crate) fn run_turn_attached_activatable(
     // it is evidence the tools really returned, never a model conclusion.
     let mut evidence: Vec<(String, String)> = Vec::new();
     // Repeated-failure guard. A signature is the tool name plus normalised
-    // arguments; three identical failures in a row remove the tool from the
-    // wire for the rest of this turn.
+    // arguments; three identical failures in a row refuse that exact call for
+    // the rest of this turn. The tool stays on the wire so a different
+    // argument (the fixed file or the retried command) can still recover.
     let mut last_failure: Option<(String, String)> = None;
     let mut failure_streak = 0usize;
     let mut guard_notes: Vec<String> = Vec::new();
-    for round in 0..MAX_ROUNDS {
+    let mut blocked_calls: BTreeSet<String> = BTreeSet::new();
+    // A recoverable tool failure keeps the turn alive past the normal round
+    // budget until the failing tool succeeds again.
+    let mut recovery = RecoveryState::default();
+    let hard_limit = MAX_ROUNDS + RECOVERY_EXTRA_ROUNDS;
+    // Set once the turn crosses the normal budget while a failure is open.
+    // The latch keeps the extended limit for the rest of the turn so the
+    // model still gets its answer round after a successful verification.
+    let mut extended = false;
+    let mut round = 0usize;
+    loop {
+        if round >= hard_limit {
+            break;
+        }
+        if round >= MAX_ROUNDS && !extended {
+            if recovery.active() {
+                extended = true;
+            } else {
+                break;
+            }
+        }
         if conversation.cancelled() {
             bail!(
                 "cancelled; the turn stopped before round {} and nothing further was changed",
                 round + 1
             );
         }
-        if round == WRAP_UP_ROUND {
+        if extended {
+            if hard_limit - round <= WRAP_UP_ROUNDS_LEFT {
+                if recovery.active() {
+                    conversation.nudge_recovery_wrap_up();
+                } else {
+                    conversation.nudge_wrap_up();
+                }
+            }
+        } else if MAX_ROUNDS - round <= WRAP_UP_ROUNDS_LEFT && !recovery.active() {
             conversation.nudge_wrap_up();
         }
         let (body, url, headers) = conversation.request();
@@ -5170,7 +5240,8 @@ pub(crate) fn run_turn_attached_activatable(
             });
             let label = describe_call(&call.name, &call.input);
             on_note(&label);
-            let blocked = conversation.blocked_tools.contains(&call.name);
+            let signature = call_signature(&call.name, &call.input);
+            let blocked = blocked_calls.contains(&signature);
             // The allowlist filters the wire, but enforcement belongs here: a
             // model that emits an unlisted call anyway (headless read-only
             // turns, scoped children) must be refused at dispatch, not merely
@@ -5210,17 +5281,22 @@ pub(crate) fn run_turn_attached_activatable(
             } else if blocked {
                 (
                     format!(
-                        "{} is no longer offered this turn after repeated identical failures; \
-                         answer from the evidence already gathered.",
+                        "that exact `{}` call already failed three times in a row and was not \
+                         run again. Change its arguments or use a different tool to continue.",
                         call.name
                     ),
-                    Some("tool blocked after repeated identical failures".to_string()),
+                    Some("identical call blocked after repeated failures".to_string()),
                 )
             } else {
                 match tools.call(&call.name, &call.input) {
                     Ok(text) => {
                         last_failure = None;
                         failure_streak = 0;
+                        if call.name == "run_command" && run_command_failed(&text) {
+                            recovery.note_failure(&call.name);
+                        } else {
+                            recovery.note_success(&call.name);
+                        }
                         (text, None)
                     }
                     // A failing tool is information, not a dead turn: the model
@@ -5228,26 +5304,27 @@ pub(crate) fn run_turn_attached_activatable(
                     // twice running is different — that is a loop.
                     Err(error) => {
                         let text = format!("{error:#}");
-                        let signature = call_signature(&call.name, &call.input);
+                        recovery.note_failure(&call.name);
                         let repeats = last_failure
                             .as_ref()
                             .is_some_and(|(seen, old)| seen == &signature && old == &text);
                         failure_streak = if repeats { failure_streak + 1 } else { 1 };
-                        last_failure = Some((signature, text.clone()));
+                        last_failure = Some((signature.clone(), text.clone()));
                         if failure_streak == 2
                             && !guard_notes.iter().any(|note| note.contains("failed twice"))
                         {
                             guard_notes.push(
-                                "That call failed twice with the same error. Do not repeat it. \
-                                 Use a different tool or answer with the evidence you have."
+                                "That call failed twice with the same error. Do not repeat the \
+                                 same arguments: diagnose the error and change the call, the file, \
+                                 or the command so the next attempt can succeed."
                                     .to_string(),
                             );
                         }
-                        if failure_streak >= 3 && conversation.block_tool(&call.name) {
+                        if failure_streak >= 3 && blocked_calls.insert(signature) {
                             guard_notes.push(format!(
-                                "`{}` has failed three times in a row and is no longer offered \
-                                 this turn. Do not ask for it again; answer from the evidence you \
-                                 have.",
+                                "That exact `{}` call has failed three times in a row. It will not \
+                                 run again this turn; change its arguments or use a different tool \
+                                 to fix the error and verify the result.",
                                 call.name
                             ));
                         }
@@ -5272,6 +5349,7 @@ pub(crate) fn run_turn_attached_activatable(
         for note in guard_notes.drain(..) {
             conversation.add_instruction(&note);
         }
+        round += 1;
     }
 
     // Out of rounds: one last request with the tools removed, through the
@@ -5372,6 +5450,7 @@ pub(crate) fn run_turn_attached_activatable(
             evidence: &evidence,
             truncated: final_truncated,
             synthesis_failure: synthesis_failure.as_deref(),
+            rounds: round,
         },
     );
     answer.compaction_losses = turn_losses;
@@ -5392,6 +5471,7 @@ struct OutOfRoundsInputs<'a> {
     evidence: &'a [(String, String)],
     truncated: bool,
     synthesis_failure: Option<&'a str>,
+    rounds: usize,
 }
 
 fn finish_out_of_rounds(
@@ -5406,15 +5486,16 @@ fn finish_out_of_rounds(
         evidence,
         truncated,
         synthesis_failure,
+        rounds,
     } = inputs;
     let note = format!(
-        "(stopped after {MAX_ROUNDS} tool rounds; the work is incomplete — ask a narrower \
+        "(stopped after {rounds} tool rounds; the work is incomplete — ask a narrower \
          follow-up to keep going)"
     );
     let text = match final_text {
         Some(text) => format!("{}\n\n{note}", text.trim_end()),
         None => {
-            let summary = out_of_rounds_summary(spoken, evidence);
+            let summary = out_of_rounds_summary(spoken, evidence, rounds);
             match synthesis_failure {
                 // The final synthesis request failed and the summary is
                 // standing in for it: say so in the answer, instead of
@@ -5441,7 +5522,7 @@ fn finish_out_of_rounds(
         reasoning_tokens: conversation.reasoning_tokens,
         cache_read_tokens: conversation.cache_read_tokens,
         cache_write_tokens: conversation.cache_write_tokens,
-        rounds: MAX_ROUNDS,
+        rounds,
         prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
         prefix_hash: conversation.receipt.prefix_hash,
         context_tokens: conversation.receipt.total_tokens,
@@ -5478,14 +5559,14 @@ fn evidence_line(output: &str) -> String {
 /// It lists tool calls and short, real outputs, includes anything the model
 /// did say along the way, and says in so many words that no conclusion is
 /// claimed. Nothing here infers a result the tools did not return.
-fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)]) -> String {
+fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)], rounds: usize) -> String {
     let mut out = String::new();
     if !spoken.trim().is_empty() {
         out.push_str(spoken.trim_end());
         out.push_str("\n\n");
     }
     out.push_str(&format!(
-        "Stopped after {MAX_ROUNDS} tool rounds. Here is what the tools returned so far:\n"
+        "Stopped after {rounds} tool rounds. Here is what the tools returned so far:\n"
     ));
     out.push_str(
         "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it.\n\n",
@@ -5882,9 +5963,8 @@ struct Conversation<'a> {
     /// Whether the late wrap-up instruction has already been given. It is one
     /// message in one turn: a model that ignores it must not be nagged again.
     wrap_up_nudged: bool,
-    /// Tools removed from the wire after three consecutive identical failures.
-    /// A child that keeps asking for one is told to answer from evidence.
-    blocked_tools: BTreeSet<String>,
+    /// Whether the recovery-oriented wrap-up instruction has already been given.
+    recovery_wrap_up_nudged: bool,
     /// The session id a derived header (OpenCode Go) is built from. It is a
     /// turn fact, not config, so it cannot be pasted or persisted by mistake.
     session_id: String,
@@ -5950,7 +6030,7 @@ impl<'a> Conversation<'a> {
             attachments,
             allowed_tools: allowed_tools.map(<[String]>::to_vec),
             wrap_up_nudged: false,
-            blocked_tools: BTreeSet::new(),
+            recovery_wrap_up_nudged: false,
             session_id: session_id.to_string(),
             seen_call_ids: BTreeSet::new(),
             call_seq: 0,
@@ -6061,11 +6141,7 @@ impl<'a> Conversation<'a> {
                     "max_tokens": self.settings.max_tokens,
                     "system": format!("{}\n\n{}", self.prefix, self.tail),
                     "messages": self.messages,
-                    "tools": wire_tools_with(
-                        Kind::Anthropic,
-                        self.allowed_tools.as_deref(),
-                        Some(&self.blocked_tools),
-                    ),
+                    "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
                 }));
                 let url = turn_url(self.settings);
                 let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
@@ -6091,11 +6167,7 @@ impl<'a> Conversation<'a> {
                 // several gateways 400 on an explicit empty array (and on a
                 // tool_choice naming tools that are not there), while the
                 // no-tools reading is exactly what this turn means.
-                let tools = wire_tools_with(
-                    Kind::OpenAi,
-                    self.allowed_tools.as_deref(),
-                    Some(&self.blocked_tools),
-                );
+                let tools = wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref());
                 let mut body = json!({
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
@@ -6130,15 +6202,27 @@ impl<'a> Conversation<'a> {
         self.add_instruction(NOTE);
     }
 
+    /// One recovery instruction late in an extended turn.
+    ///
+    /// While a recoverable failure is open the normal stop-and-answer nudge
+    /// would abandon the fix. This message points at the remaining work
+    /// instead: diagnose, edit, retry, and verify before answering. It is sent
+    /// once, like the normal wrap-up.
+    fn nudge_recovery_wrap_up(&mut self) {
+        if self.recovery_wrap_up_nudged {
+            return;
+        }
+        self.recovery_wrap_up_nudged = true;
+        const NOTE: &str = "Only six tool rounds remain in this turn. A recoverable error is \
+             still unresolved. Diagnose the error from the tool output, fix the affected file, \
+             retry the failing command, and verify that it succeeds before answering. If it \
+             still fails, report the exact remaining error and what you changed.";
+        self.add_instruction(NOTE);
+    }
+
     /// One instruction in the existing conversation, never a new tool round.
     fn add_instruction(&mut self, note: &str) {
         append_instruction(&mut self.messages, note);
-    }
-
-    /// Stop offering a tool that has failed identically three times running.
-    /// Returns `true` only the first time, so the note is injected once.
-    fn block_tool(&mut self, name: &str) -> bool {
-        self.blocked_tools.insert(name.to_string())
     }
 
     /// The request that ends a turn with no tool rounds left.
@@ -7194,20 +7278,26 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_tool_disappears_from_the_wire_list() {
-        let before = wire_tools(Kind::OpenAi);
-        let mut blocked = BTreeSet::new();
-        blocked.insert("read_file".to_string());
-        let after = wire_tools_with(Kind::OpenAi, None, Some(&blocked));
-        let names = |list: &Value| {
-            list.as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
-                .collect::<Vec<_>>()
-        };
-        assert!(names(&before).contains(&"read_file".to_string()));
-        assert!(!names(&after).contains(&"read_file".to_string()));
+    fn a_nonzero_shell_exit_is_a_recoverable_failure_but_a_zero_exit_is_not() {
+        assert!(run_command_failed(
+            "$ python app.py\nexit 1\n--stderr--\nSyntaxError\n"
+        ));
+        assert!(!run_command_failed(
+            "$ python app.py\nexit 0\n--stdout--\nok\n"
+        ));
+        assert!(!run_command_failed("plain tool text\nexit 1\n"));
+    }
+
+    #[test]
+    fn a_failure_stays_open_until_the_same_tool_succeeds() {
+        let mut recovery = RecoveryState::default();
+        assert!(!recovery.active());
+        recovery.note_failure("run_command");
+        assert!(recovery.active());
+        recovery.note_success("read_file");
+        assert!(recovery.active(), "another tool does not close the failure");
+        recovery.note_success("run_command");
+        assert!(!recovery.active());
     }
 
     pub(super) fn settings(kind: Kind) -> Settings {
@@ -8948,7 +9038,13 @@ mod tests {
             }],
             "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
         });
-        let mock = RepeatMock::start(vec![failing.clone(), failing.clone(), failing, closing]);
+        let mock = RepeatMock::start(vec![
+            failing.clone(),
+            failing.clone(),
+            failing.clone(),
+            failing,
+            closing,
+        ]);
         let mut settings = super::tests::settings(Kind::OpenAi);
         settings.base_url = mock.base_url.clone();
         let mut tools = FailTools { calls: Vec::new() };
@@ -8965,15 +9061,21 @@ mod tests {
         assert_eq!(
             tools.calls.len(),
             3,
-            "the blocked fourth call was not replayed"
+            "the blocked fourth identical call was not replayed"
         );
         let bodies = mock.bodies();
-        assert!(bodies.len() >= 4, "{} requests", bodies.len());
+        assert!(bodies.len() >= 5, "{} requests", bodies.len());
         assert!(
             bodies
                 .iter()
                 .any(|body| body.to_string().contains("That call failed twice")),
             "the guard instruction reached the model"
+        );
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("That exact `read_file` call")),
+            "the model is told to change the call instead of giving up"
         );
         let offered: Vec<&str> = bodies[3]["tools"]
             .as_array()
@@ -8981,7 +9083,169 @@ mod tests {
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
             .collect();
-        assert!(!offered.contains(&"read_file"), "{offered:?}");
+        assert!(
+            offered.contains(&"read_file"),
+            "the tool stays on the wire so a different call can recover: {offered:?}"
+        );
+    }
+
+    fn scripted_tool_call(id: &str, name: &str, args: Value) -> Value {
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args.to_string() }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        })
+    }
+
+    fn scripted_stop_reply(text: &str) -> Value {
+        json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": text },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        })
+    }
+
+    #[test]
+    fn a_recoverable_failure_extends_the_round_budget_until_the_fix_is_verified() {
+        let mut responses = vec![scripted_tool_call(
+            "fail",
+            "run_command",
+            json!({ "command": "python app.py" }),
+        )];
+        // Keep investigating past the normal 24-round cap while the failure is open.
+        for index in 1..=MAX_ROUNDS {
+            responses.push(scripted_tool_call(
+                &format!("read-{index}"),
+                "read_file",
+                json!({ "path": "app.py" }),
+            ));
+        }
+        responses.push(scripted_tool_call(
+            "edit",
+            "edit_file",
+            json!({ "path": "app.py", "old": "x", "new": "y" }),
+        ));
+        responses.push(scripted_tool_call(
+            "retry",
+            "run_command",
+            json!({ "command": "python app.py" }),
+        ));
+        responses.push(scripted_stop_reply("Fixed and verified."));
+        let mock = RepeatMock::start(responses);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        struct RecoveryTools {
+            calls: Vec<String>,
+            commands: usize,
+        }
+        impl Tools for RecoveryTools {
+            fn call(&mut self, name: &str, _input: &Value) -> Result<String> {
+                self.calls.push(name.to_string());
+                match name {
+                    "run_command" => {
+                        self.commands += 1;
+                        if self.commands == 1 {
+                            Ok(
+                                "$ python app.py\nexit 1\n--stderr--\nSyntaxError: bad line\n"
+                                    .into(),
+                            )
+                        } else {
+                            Ok("$ python app.py\nexit 0\n--stdout--\nserver started\n".into())
+                        }
+                    }
+                    "read_file" => Ok("x".into()),
+                    "edit_file" => Ok("edited app.py".into()),
+                    other => bail!("unexpected tool {other}"),
+                }
+            }
+        }
+        let mut tools = RecoveryTools {
+            calls: Vec::new(),
+            commands: 0,
+        };
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "fix and run the backend",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("the recovery turn finishes");
+        assert!(answer.text.contains("Fixed and verified."), "{answer:?}");
+        assert_eq!(
+            answer.rounds,
+            1 + MAX_ROUNDS + 2,
+            "the turn continued past MAX_ROUNDS through edit and retry"
+        );
+        assert_eq!(tools.commands, 2, "the failing command was retried");
+        assert!(tools.calls.iter().any(|name| name == "edit_file"));
+        let bodies = mock.bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("SyntaxError: bad line")),
+            "the error output reached the model"
+        );
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| body.to_string().contains("Stop calling tools now")),
+            "the wrap-up must not tell the model to stop while fixing an error"
+        );
+    }
+
+    #[test]
+    fn a_turn_without_a_failure_still_stops_at_the_normal_round_budget() {
+        let mut responses: Vec<Value> = (0..MAX_ROUNDS + 4)
+            .map(|index| {
+                scripted_tool_call(
+                    &format!("read-{index}"),
+                    "read_file",
+                    json!({ "path": "app.py" }),
+                )
+            })
+            .collect();
+        responses.push(scripted_stop_reply("never reached"));
+        let mock = RepeatMock::start(responses);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = FakeTools;
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "read app.py",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("the turn ends at its normal budget");
+        assert_eq!(answer.rounds, MAX_ROUNDS);
+        assert!(
+            answer
+                .text
+                .contains(&format!("Stopped after {MAX_ROUNDS} tool rounds")),
+            "{answer:?}"
+        );
+        let bodies = mock.bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("Stop calling tools now")),
+            "a normal turn still gets the wrap-up nudge"
+        );
     }
 
     #[derive(Default)]
@@ -8990,6 +9254,23 @@ mod tests {
         fn call(&mut self, _name: &str, _input: &Value) -> Result<String> {
             Ok("nothing".into())
         }
+    }
+
+    #[test]
+    fn the_recovery_wrap_up_nudge_is_one_instruction_and_points_at_the_fix() {
+        let settings = settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "fix app");
+        conversation.nudge_recovery_wrap_up();
+        conversation.nudge_recovery_wrap_up();
+        let notes: Vec<&str> = conversation
+            .messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|text| text.contains("A recoverable error is still unresolved"))
+            .collect();
+        assert_eq!(notes.len(), 1, "one recovery nudge, not two");
+        assert!(notes[0].contains("fix the affected file"), "{:?}", notes);
+        assert!(notes[0].contains("verify that it succeeds"), "{:?}", notes);
     }
 
     #[test]
@@ -9033,7 +9314,7 @@ mod tests {
                 "src/ui.rs:12: use_icon()\nsrc/ui.rs:40: render()\n".into(),
             ),
         ];
-        let text = out_of_rounds_summary("", &evidence);
+        let text = out_of_rounds_summary("", &evidence, MAX_ROUNDS);
         assert!(
             text.contains(&format!("Stopped after {MAX_ROUNDS} tool rounds")),
             "{text}"
@@ -9050,7 +9331,7 @@ mod tests {
         let evidence: Vec<(String, String)> = (0..100)
             .map(|at| (format!("search_text — q{at}"), "x".repeat(400)))
             .collect();
-        let text = out_of_rounds_summary("I found a clue.", &evidence);
+        let text = out_of_rounds_summary("I found a clue.", &evidence, MAX_ROUNDS);
         assert!(text.starts_with("I found a clue."), "{text}");
         assert!(
             text.chars().count() <= FALLBACK_MAX_CHARS + 200,
@@ -9058,7 +9339,9 @@ mod tests {
             text.chars().count()
         );
         assert!(text.contains("more tool calls omitted"), "{text}");
-        assert!(out_of_rounds_summary("", &[]).contains("no tool results were recorded"));
+        assert!(
+            out_of_rounds_summary("", &[], MAX_ROUNDS).contains("no tool results were recorded")
+        );
     }
 
     #[test]
@@ -9079,6 +9362,7 @@ mod tests {
                 evidence: &evidence,
                 truncated: false,
                 synthesis_failure: None,
+                rounds: MAX_ROUNDS,
             },
         );
         assert_eq!(answer.rounds, MAX_ROUNDS);
