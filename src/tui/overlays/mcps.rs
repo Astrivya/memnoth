@@ -33,6 +33,7 @@ use crate::mcp::clients::{
     ClientKind, DiscoveredServer, Registration, Transport as ClientTransport,
 };
 use crate::tui::app::{App, ScreenReaderMode};
+use crate::tui::overlays::live::{self, LiveState};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 
@@ -392,7 +393,11 @@ fn catalog_keywords(name: &str) -> &'static [&'static str] {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
+    /// The live journal tail. First because `/mcps` is where a person goes
+    /// to answer "what is my agent doing right now", and the default open
+    /// tab for the same reason.
     #[default]
+    Live,
     Catalog,
     Wired,
     Hosts,
@@ -400,15 +405,16 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Catalog, Tab::Wired, Tab::Hosts, Tab::Agent];
+    const ALL: [Tab; 5] = [Tab::Live, Tab::Catalog, Tab::Wired, Tab::Hosts, Tab::Agent];
 
     fn next(self, delta: isize) -> Self {
         let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
-        Self::ALL[(i + delta).rem_euclid(4) as usize]
+        Self::ALL[(i + delta).rem_euclid(5) as usize]
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Live => "Live",
             Self::Catalog => "Catalog",
             Self::Wired => "Wired in",
             Self::Hosts => "Connect host",
@@ -581,11 +587,29 @@ pub struct McpsOverlay {
     toggle_zone: Option<(u16, u16)>,
     /// Screen columns each tab occupies, in draw order.
     tab_zones: Vec<(u16, u16, Tab)>,
+    /// The Live tab's journal reader and follow state: retained events,
+    /// client filter, selection, and value visibility. Survives tab
+    /// switches within one open of this screen, so returning to Live does
+    /// not re-read the journal.
+    live: LiveState,
+    /// `(y, x_start, x_end, filter)` for each client chip in the last Live
+    /// frame, so a click can set the filter.
+    chip_zones: Vec<(u16, u16, u16, Option<String>)>,
 }
 
 impl McpsOverlay {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The screen preset to the Live traffic tab, for `/live`. `/mcps`
+    /// opens the same tab by default now; this constructor keeps the alias
+    /// honest if the default ever moves.
+    pub fn with_live() -> Self {
+        Self {
+            tab: Tab::Live,
+            ..Self::default()
+        }
     }
 
     fn rows_for(&self, tab: Tab) -> Vec<String> {
@@ -675,6 +699,16 @@ impl McpsOverlay {
                     ])
                 })
                 .map(|kind| kind.name().to_string())
+                .collect(),
+            // One string per shown event, so row counts, mouse mapping, and
+            // the tab badge all read the filtered view the Live tab draws.
+            // The events themselves live in `live`; these labels are only
+            // the index the shared selection machinery walks.
+            Tab::Live => self
+                .live
+                .filtered()
+                .iter()
+                .map(|event| format!("{} {}", live::client_label(event), event.tool))
                 .collect(),
             Tab::Agent => self
                 .agent_servers
@@ -841,7 +875,14 @@ impl McpsOverlay {
             },
             None => Vec::new(),
         };
-        self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        if self.tab == Tab::Live {
+            // The Live selection indexes the filtered journal view and is
+            // clamped by `LiveState::poll`; the shared index is not its
+            // to move. A reload is also a fresh chance to tail the journal.
+            self.live.poll();
+        } else {
+            self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        }
         self.note.is_none()
     }
 
@@ -1124,6 +1165,27 @@ impl McpsOverlay {
     }
 
     fn detail_view(&self) -> Option<DetailView> {
+        if self.tab == Tab::Live {
+            let event = self.live.selected_event()?;
+            return Some(DetailView {
+                title: event.tool.clone(),
+                subtitle: format!(
+                    "{} · {} · {}ms",
+                    live::client_label(event),
+                    event.status.as_str(),
+                    event.latency_ms
+                ),
+                summary: match event.status {
+                    live::LiveStatus::Ok => "The call finished without an error.".to_string(),
+                    live::LiveStatus::Error => event
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "The call failed.".to_string()),
+                },
+                fields: live::detail_fields(event, self.live.values_visible()),
+                note: String::new(),
+            });
+        }
         let name = self.rows().get(self.selected)?.clone();
         match self.tab {
             Tab::Catalog => {
@@ -1261,6 +1323,9 @@ impl McpsOverlay {
                     note: "Enter registers Memnoth locally (no account, no key, nothing uploaded). space switches a registered host where the host keeps that in its config. X unregisters.".to_string(),
                 })
             }
+            // Handled by the Live pre-branch above; the compiler cannot see
+            // that, so the arm stays honest rather than unreachable code.
+            Tab::Live => None,
             Tab::Agent => {
                 let server = self.agent_server(&name)?;
                 let endpoint = server
@@ -1319,6 +1384,9 @@ impl McpsOverlay {
                 Tab::Wired => "No hosts are wired in yet. Connect host to link one.".into(),
                 Tab::Hosts => self.hosts_empty_line().into(),
                 Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.".into(),
+                Tab::Live => self.live.empty_message().unwrap_or_else(|| {
+                    "No MCP traffic yet — connect a host in the Connect host tab.".to_string()
+                }),
             };
         };
         let mut out = format!("{} · {}\n{}", view.title, view.subtitle, view.summary);
@@ -1344,6 +1412,7 @@ impl McpsOverlay {
             Tab::Wired => out.push_str("\nEnter copies the config path."),
             Tab::Hosts => {}
             Tab::Agent => out.push_str("\nspace toggles · enter copies the endpoint."),
+            Tab::Live => out.push_str("\nenter toggles detail · v toggles values."),
         }
         out
     }
@@ -1394,6 +1463,29 @@ impl McpsOverlay {
                     .unwrap_or("—")
                     .to_string(),
             ],
+            // Rows on this tab are `client tool` labels (see `rows_for`); the
+            // Live renderer draws the journal events directly and never
+            // reaches this table. Rebuild the cells of the first shown event
+            // carrying the label, for tests that walk the shared machinery.
+            Tab::Live => match self
+                .live
+                .filtered()
+                .iter()
+                .find(|event| format!("{} {}", live::client_label(event), event.tool) == name)
+            {
+                Some(event) => vec![
+                    live::format_hms(event.ts_ms, 0),
+                    live::client_label(event).to_string(),
+                    event.tool.clone(),
+                    format!("{}ms", event.latency_ms),
+                    if event.status.is_ok() {
+                        "ok".to_string()
+                    } else {
+                        "error".to_string()
+                    },
+                ],
+                None => vec![name.to_string()],
+            },
             Tab::Agent => {
                 let server = self.agent_server(name);
                 vec![
@@ -1585,6 +1677,7 @@ impl McpsOverlay {
                 Tab::Wired => "No hosts are wired in yet. Connect host to link one.",
                 Tab::Hosts => self.hosts_empty_line(),
                 Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.",
+                Tab::Live => "No MCP traffic yet — connect a host in the Connect host tab.",
             };
             return vec![Line::from(Span::styled(
                 message,
@@ -1795,6 +1888,9 @@ impl McpsOverlay {
                     format!("Endpoint copied for {name}."),
                 ))
             }
+            // Enter toggles the detail block here; there is no path or URL
+            // behind a journal line for the clipboard to carry.
+            Tab::Live => None,
         }
     }
 
@@ -1998,6 +2094,8 @@ impl McpsOverlay {
     /// its owner, and the note says what was written so the claim is checkable.
     fn space(&mut self) {
         match self.tab {
+            // On Live, space is the follow toggle the footer promises.
+            Tab::Live => self.live.toggle_pause(),
             Tab::Agent => self.toggle_agent(),
             Tab::Hosts => self.toggle_enabled(),
             Tab::Catalog => {
@@ -2061,6 +2159,14 @@ impl McpsOverlay {
     /// Move the selection by `delta` rows, wrapping, and drop the note that
     /// described the row it was on.
     fn step(&mut self, delta: isize) {
+        // The Live stream does not wrap and scrolling up pauses following;
+        // both facts live in `LiveState`, so the shared wrap-around walk
+        // steps aside for this tab.
+        if self.tab == Tab::Live {
+            self.clear_note();
+            self.live.move_by(delta);
+            return;
+        }
         let len = self.rows().len();
         self.clear_note();
         self.selected = if len == 0 {
@@ -2092,6 +2198,14 @@ impl McpsOverlay {
         format!("{endpoint} · {token}")
     }
 
+    /// Point the Live reader at the journal the MCP server writes. Called
+    /// on open, before the first poll; `set_dir` is a no-op afterwards.
+    fn ensure_live_dir(&mut self) {
+        if let Some(dir) = live_journal_dir() {
+            self.live.set_dir(dir);
+        }
+    }
+
     fn copy(&mut self, app: &mut App) {
         let Some((text, message)) = self.copy_target() else {
             // Enter on an empty list did nothing at all, with no way to tell
@@ -2104,6 +2218,258 @@ impl McpsOverlay {
             Ok(()) => app.notify(message, std::time::Duration::from_secs(4)),
             Err(error) => self.note = Some(format!("{text}\nClipboard unavailable: {error}")),
         }
+    }
+
+    /// The Live tab body: statistics strip, client chips, the tail-ordered
+    /// stream (oldest at top, newest at the bottom), the detail block, and
+    /// the keys this tab actually answers. Statistics are computed over the
+    /// retained window, not the filtered view, so filtering to one client
+    /// never makes the totals pretend the other traffic vanished.
+    #[allow(clippy::too_many_arguments)]
+    fn render_live(
+        &mut self,
+        frame: &mut Frame,
+        stats_area: Rect,
+        chips_area: Rect,
+        list_chunk: Rect,
+        rule_area: Rect,
+        detail_area: Rect,
+        footer_area: Rect,
+        plain: bool,
+    ) {
+        let t = tokens();
+        self.toggle_zone = None;
+        self.chip_zones.clear();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        let offset_secs = chrono::Local::now().offset().local_minus_utc();
+
+        // Statistics strip, over the retained window.
+        let (spark, requests, hosts, errors, avg_ms, paused) = {
+            let events = self.live.events();
+            (
+                live::sparkline(events, now_ms),
+                live::requests_per_minute(events, now_ms),
+                live::host_count(events),
+                live::error_count(events),
+                live::avg_latency_ms(events).round() as u64,
+                !self.live.is_following(),
+            )
+        };
+        let mut stats = format!(
+            "{spark}  req/min {requests} · hosts {hosts} · errors {errors} · avg {avg_ms}ms"
+        );
+        if paused {
+            stats.push_str(" · paused");
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&stats, stats_area.width as usize),
+                Style::default().fg(t.text),
+            ))),
+            stats_area,
+        );
+
+        // Client chips: All first, then one per named client. The selected
+        // chip is marked in ink and, in plain mode, by a `>` — colour alone
+        // is not a selection a screen reader can use.
+        let active_filter = self.live.filter().map(str::to_string);
+        let mut chip_spans = vec![Span::raw(" ")];
+        let mut used: u16 = 1;
+        for (filter, count) in self.live.chips() {
+            let selected = filter == active_filter;
+            let label = format!("[{} {}]", filter.as_deref().unwrap_or("All"), count);
+            let marker_width = if plain && selected { 2 } else { 0 };
+            let width = label.chars().count() as u16 + marker_width;
+            if used + width > chips_area.width {
+                break;
+            }
+            self.chip_zones.push((
+                chips_area.y,
+                chips_area.x + used,
+                chips_area.x + used + width,
+                filter.clone(),
+            ));
+            if plain && selected {
+                chip_spans.push(Span::styled("> ", Style::default().fg(t.accent)));
+            }
+            let style = if selected {
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            chip_spans.push(Span::styled(label, style));
+            chip_spans.push(Span::raw(" "));
+            used += width + 1;
+        }
+        frame.render_widget(Paragraph::new(Line::from(chip_spans)), chips_area);
+
+        // The stream, newest at the bottom. Rows are materialised as owned
+        // text first so the scroll bookkeeping can borrow freely below.
+        let list_area = Rect::new(
+            list_chunk.x,
+            list_chunk.y,
+            list_chunk.width.saturating_sub(1),
+            list_chunk.height,
+        );
+        let scroll_area = Rect::new(
+            list_chunk.x + list_chunk.width.saturating_sub(1),
+            list_chunk.y,
+            1,
+            list_chunk.height,
+        );
+        let selected = self.live.selected();
+        let rows: Vec<(String, bool, bool)> = self
+            .live
+            .filtered()
+            .iter()
+            .enumerate()
+            .map(|(index, event)| {
+                (
+                    live::row_text(event, offset_secs),
+                    index == selected,
+                    !event.status.is_ok(),
+                )
+            })
+            .collect();
+        let mut lines = Vec::new();
+        if rows.is_empty() {
+            let message = self.live.empty_message().unwrap_or_else(|| {
+                "No MCP traffic yet — connect a host in the Connect host tab.".to_string()
+            });
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    truncate(&message, (list_area.width as usize).saturating_sub(2))
+                ),
+                Style::default().fg(t.muted),
+            )));
+        }
+        for (text, is_selected, is_error) in &rows {
+            let marker = if *is_selected {
+                if plain { "> " } else { "▸ " }
+            } else {
+                "  "
+            };
+            let style = if *is_selected {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else if *is_error {
+                Style::default().fg(t.error)
+            } else {
+                Style::default().fg(t.text)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(if *is_selected { t.accent } else { t.muted })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate(text, (list_area.width as usize).saturating_sub(2)),
+                    style,
+                ),
+            ]));
+        }
+        let view_height = list_area.height as usize;
+        let offset = if rows.len() <= view_height {
+            0
+        } else {
+            selected
+                .saturating_sub(view_height.saturating_sub(1))
+                .min(rows.len() - view_height)
+        };
+        self.list_offset = offset as u16;
+        if lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), list_area);
+        if view_height > 0 && rows.len() > view_height {
+            let mut state = ScrollbarState::new(rows.len())
+                .position(offset)
+                .viewport_content_length(view_height);
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("▲"))
+                .end_symbol(Some("▼"))
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::default().fg(t.accent))
+                .track_style(Style::default().fg(t.border))
+                .begin_style(Style::default().fg(t.muted))
+                .end_style(Style::default().fg(t.muted));
+            frame.render_stateful_widget(scrollbar, scroll_area, &mut state);
+        }
+
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(rule_area.width as usize),
+                Style::default().fg(t.border),
+            ))),
+            rule_area,
+        );
+
+        // Detail block, only when Enter opened it. Values ride along only
+        // after `v`; a null preview then reads `values hidden by server`.
+        let detail_lines: Vec<Line<'static>> = if self.live.detail_open() {
+            match self.live.selected_event() {
+                Some(event) => {
+                    let fields = live::detail_fields(event, self.live.values_visible());
+                    let label_width = fields
+                        .iter()
+                        .map(|(label, _)| label.chars().count())
+                        .max()
+                        .unwrap_or(8)
+                        .max(8);
+                    fields
+                        .into_iter()
+                        .map(|(label, value)| {
+                            let value_width =
+                                (detail_area.width as usize).saturating_sub(label_width + 2);
+                            Line::from(vec![
+                                Span::styled(
+                                    format!("{label:<label_width$}"),
+                                    Style::default().fg(t.muted),
+                                ),
+                                Span::raw("  "),
+                                Span::styled(
+                                    truncate(&value, value_width),
+                                    Style::default().fg(t.text),
+                                ),
+                            ])
+                        })
+                        .collect()
+                }
+                None => vec![Line::from(Span::styled(
+                    self.live.empty_message().unwrap_or_else(|| {
+                        "No MCP traffic yet — connect a host in the Connect host tab.".to_string()
+                    }),
+                    Style::default().fg(t.muted),
+                ))],
+            }
+        } else {
+            vec![Line::from(Span::styled(
+                "enter detail · v values",
+                Style::default().fg(t.muted),
+            ))]
+        };
+        frame.render_widget(Paragraph::new(detail_lines), detail_area);
+
+        let footer = if plain {
+            "up/down select · end follow · space pause · enter detail · v values · esc close"
+        } else {
+            "↑↓ select · end follow · space pause · enter detail · v values · esc close"
+        };
+        frame.render_widget(
+            Paragraph::new(footer)
+                .style(Style::default().fg(t.muted))
+                .alignment(Alignment::Center),
+            footer_area,
+        );
     }
 }
 
@@ -2119,16 +2485,32 @@ impl Overlay for McpsOverlay {
     fn show(&mut self) {
         self.visible = true;
         self.selected = 0;
-        self.tab = Tab::Catalog;
+        self.tab = Tab::Live;
         self.query.clear();
         self.searching = false;
         self.clear_note();
         self.show_help = false;
+        self.live.reset_view();
     }
 
     fn on_open(&mut self, app: &mut App) {
         self.ctx = app.ctx.clone();
+        self.ensure_live_dir();
         self.reload();
+        if self.tab == Tab::Live {
+            self.live.poll();
+        }
+    }
+
+    fn on_tick(&mut self, _app: &mut App) {
+        // The run loop ticks open overlays every poll pass (the keyboard
+        // poll times out at 150ms idle / 80ms animating, see `tui::run`),
+        // so the journal tail refreshes without anyone pressing a key.
+        // `handle_key` polls as well, which keeps the stream current on
+        // the very keypress that acts on it.
+        if self.tab == Tab::Live {
+            self.live.poll();
+        }
     }
 
     fn hide(&mut self) {
@@ -2138,6 +2520,11 @@ impl Overlay for McpsOverlay {
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
+        }
+        if self.tab == Tab::Live {
+            // Every key first tails the journal, so an arrow acts on the
+            // newest stream rather than the one from the last frame.
+            self.live.poll();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -2161,6 +2548,10 @@ impl Overlay for McpsOverlay {
                     self.searching = false;
                     self.query.clear();
                     self.selected = 0;
+                } else if self.tab == Tab::Live && self.live.detail_open() {
+                    // Esc folds the detail block first; the next press
+                    // closes the screen, as the footer says.
+                    self.live.close_detail();
                 } else {
                     return OverlayAction::Close;
                 }
@@ -2170,12 +2561,18 @@ impl Overlay for McpsOverlay {
                 self.tab = self.tab.next(1);
                 self.selected = 0;
                 self.clear_note();
+                if self.tab == Tab::Live {
+                    self.live.poll();
+                }
                 OverlayAction::None
             }
             KeyCode::BackTab | KeyCode::Left if !self.searching => {
                 self.tab = self.tab.next(-1);
                 self.selected = 0;
                 self.clear_note();
+                if self.tab == Tab::Live {
+                    self.live.poll();
+                }
                 OverlayAction::None
             }
             KeyCode::Char(' ') if !ctrl && !self.searching => {
@@ -2209,7 +2606,9 @@ impl Overlay for McpsOverlay {
                 // Connect-host registers for real; a suggested catalog row
                 // installs; every other row keeps the copy affordance its
                 // detail panel describes.
-                if self.tab == Tab::Hosts {
+                if self.tab == Tab::Live {
+                    self.live.toggle_detail();
+                } else if self.tab == Tab::Hosts {
                     self.connect_host_selected();
                 } else if !(self.tab == Tab::Catalog && self.install_selected()) {
                     self.copy(app);
@@ -2308,6 +2707,9 @@ impl Overlay for McpsOverlay {
             KeyCode::Home => {
                 if self.show_help {
                     self.help_scroll = 0;
+                } else if self.tab == Tab::Live {
+                    self.clear_note();
+                    self.live.jump_home();
                 } else {
                     self.clear_note();
                     self.selected = 0;
@@ -2317,6 +2719,9 @@ impl Overlay for McpsOverlay {
             KeyCode::End => {
                 if self.show_help {
                     self.help_scroll = self.help_max_scroll;
+                } else if self.tab == Tab::Live {
+                    self.clear_note();
+                    self.live.jump_end();
                 } else {
                     self.clear_note();
                     self.selected = self.rows().len().saturating_sub(1);
@@ -2337,7 +2742,20 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Char('v') if !ctrl && !self.searching => {
-                self.check_receipt_chain();
+                // On Live, v is the footer’s values toggle; everywhere else
+                // it keeps its receipt-chain meaning.
+                if self.tab == Tab::Live {
+                    self.live.toggle_values();
+                } else {
+                    self.check_receipt_chain();
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('c') if !ctrl && !self.searching => {
+                // The Live tab’s filter cycle (the chips are also clickable).
+                if self.tab == Tab::Live {
+                    self.live.cycle_filter();
+                }
                 OverlayAction::None
             }
             KeyCode::Char('X') if !ctrl && !self.searching => {
@@ -2348,6 +2766,8 @@ impl Overlay for McpsOverlay {
                         self.note =
                             Some("Select a Wired in, Connect host or Agent MCPs row first.".into())
                     }
+                    // A journal line is a record, not a registration.
+                    Tab::Live => {}
                 }
                 OverlayAction::None
             }
@@ -2394,6 +2814,21 @@ impl Overlay for McpsOverlay {
                     self.selected = 0;
                     self.clear_note();
                     self.show_help = false;
+                    if self.tab == Tab::Live {
+                        self.live.poll();
+                    }
+                    return OverlayAction::None;
+                }
+                if self.tab == Tab::Live
+                    && let Some((_, _, _, filter)) = self
+                        .chip_zones
+                        .iter()
+                        .find(|(y, start, end, _)| {
+                            mouse.row == *y && mouse.column >= *start && mouse.column < *end
+                        })
+                        .cloned()
+                {
+                    self.live.set_filter(filter);
                     return OverlayAction::None;
                 }
                 if mouse.row >= self.rows_area.y
@@ -2409,6 +2844,11 @@ impl Overlay for McpsOverlay {
                         _ => None,
                     };
                     if let Some(index) = index {
+                        if self.tab == Tab::Live {
+                            self.live.select(index);
+                            self.clear_note();
+                            return OverlayAction::None;
+                        }
                         let on_switch = self.toggle_zone.is_some_and(|(start, end)| {
                             mouse.column >= start && mouse.column < end
                         });
@@ -2587,7 +3027,16 @@ impl Overlay for McpsOverlay {
         // mode it also gets an ASCII marker, because colour is not a signal a
         // screen reader can use.
         let rows = self.rows();
-        let position = if rows.is_empty() {
+        let position = if self.tab == Tab::Live {
+            // The Live selection lives in `LiveState`, indexed into the
+            // filtered view; the shared index belongs to the other tabs.
+            let shown = self.live.filtered_len();
+            if shown == 0 {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", self.live.selected() + 1, shown)
+            }
+        } else if rows.is_empty() {
             "0/0".to_string()
         } else {
             format!("{}/{}", self.selected + 1, rows.len())
@@ -2665,6 +3114,22 @@ impl Overlay for McpsOverlay {
         ));
         frame.render_widget(Paragraph::new(Line::from(endpoint)), endpoint_area);
 
+        // The Live tab keeps the shared chrome above (tabs, endpoint) and
+        // draws its own body below: statistics, client chips, the stream.
+        if self.tab == Tab::Live {
+            self.render_live(
+                frame,
+                context_area,
+                headings_area,
+                list_chunk,
+                rule_area,
+                detail_area,
+                footer_area,
+                plain,
+            );
+            return;
+        }
+
         // One line answers "what am I looking at?" — the section's boundary,
         // the live filter, or the query — with the row position on the right.
         let [context_area, hint_area] =
@@ -2683,6 +3148,8 @@ impl Overlay for McpsOverlay {
                 Tab::Wired => "read from host configs · r re-reads".to_string(),
                 Tab::Hosts => "hosts detected on this machine".to_string(),
                 Tab::Agent => "servers the agent itself can call · space toggles".to_string(),
+                // Drawn by `render_live`; this line is never reached on Live.
+                Tab::Live => String::new(),
             }
         };
         frame.render_widget(
@@ -2708,6 +3175,7 @@ impl Overlay for McpsOverlay {
             Tab::Wired => &["Host", "Transport", "Scope", "State"],
             Tab::Hosts => &["Host", "Scope", "Server", "Enabled", "Config"],
             Tab::Agent => &["Server", "Transport", "Enabled", "Endpoint"],
+            Tab::Live => &[],
         };
         let longest_name = rows
             .iter()
@@ -2735,6 +3203,7 @@ impl Overlay for McpsOverlay {
             Tab::Wired => 9 + 8 + 12 + 6,
             Tab::Hosts => 8 + 14 + 8 + 9,
             Tab::Agent => 10 + 8 + 9,
+            Tab::Live => 0,
         };
         let name_width = longest_name
             .clamp(8, 18)
@@ -2761,6 +3230,7 @@ impl Overlay for McpsOverlay {
                     (list_area.width as usize).saturating_sub(used).max(6),
                 ]
             }
+            Tab::Live => vec![],
         };
         // The Enabled cell is the only click target that changes something.
         // Its span is recorded from the same widths the rows use, so a click
@@ -2853,6 +3323,7 @@ impl Overlay for McpsOverlay {
                         Tab::Wired => "No hosts are wired in yet.",
                         Tab::Hosts => self.hosts_empty_line(),
                         Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.",
+                        Tab::Live => "No MCP traffic yet — connect a host in the Connect host tab.",
                     }
                 ),
                 Style::default().fg(t.muted),
@@ -2917,6 +3388,19 @@ impl Overlay for McpsOverlay {
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        if self.tab == Tab::Live {
+            return vec![
+                ("↑/↓", "select request"),
+                ("end", "follow newest traffic"),
+                ("space", "pause / resume following"),
+                ("enter", "toggle request detail"),
+                ("v", "toggle argument values"),
+                ("c", "cycle client filter (chips are clickable too)"),
+                ("tab/←→", "switch section"),
+                ("?", "toggle this help"),
+                ("esc", "back"),
+            ];
+        }
         vec![
             ("↑/↓", "choose entry"),
             ("tab/←→", "switch section"),
@@ -3034,6 +3518,23 @@ fn verify_receipt_chain(path: &std::path::Path) -> ReceiptChainStatus {
             ReceiptChainStatus::Broken { detail }
         }
     }
+}
+
+/// The journal directory, `<memnoth home>/mcp`, resolved exactly as the
+/// writer resolves its home (`MEMNOTH_HOME`, else `$HOME/.memnoth`, else
+/// `%USERPROFILE%/.memnoth`): the TUI and the server are different
+/// processes, so the path is part of the contract between them, not a
+/// detail either side may re-derive differently.
+fn live_journal_dir() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("MEMNOTH_HOME") {
+        let explicit = std::path::PathBuf::from(explicit);
+        if !explicit.as_os_str().is_empty() {
+            return Some(explicit.join("mcp"));
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| std::path::PathBuf::from(home).join(".memnoth").join("mcp"))
 }
 
 /// `C:\Users\me\.codex\config.toml` → `~\.codex\config.toml`. The path is
@@ -3201,6 +3702,9 @@ mod tests {
     fn tab_labels_are_truthful_about_what_memnoth_can_do() {
         // No "Installed"/"Recommended"/"Add custom" — each mispredicts its
         // destination. Catalog is browse-only, Wired is the real state.
+        assert_eq!(Tab::Live.label(), "Live");
+        assert_eq!(Tab::ALL[0], Tab::Live, "Live is the first tab");
+        assert_eq!(McpsOverlay::default().tab, Tab::Live, "and the default");
         assert_eq!(Tab::Catalog.label(), "Catalog");
         assert_eq!(Tab::Wired.label(), "Wired in");
         assert_eq!(Tab::Hosts.label(), "Connect host");
@@ -3576,6 +4080,7 @@ mod tests {
     fn the_full_screen_shows_counts_and_every_section() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3591,6 +4096,7 @@ mod tests {
     fn catalog_rows_are_a_table_not_a_dot_run() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3641,6 +4147,7 @@ mod tests {
     fn a_list_longer_than_the_viewport_draws_a_scrollbar() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3655,6 +4162,7 @@ mod tests {
     fn the_detail_block_puts_every_value_in_one_column() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3752,6 +4260,7 @@ mod tests {
     fn the_key_page_shows_its_last_key_instead_of_clipping_it() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let mut app = App::new("s", false);
@@ -3928,6 +4437,7 @@ mod tests {
     fn the_catalog_separates_the_machine_from_the_suggestions() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             servers: vec![DiscoveredServer {
                 name: "context7".into(),
                 host: "opencode".into(),
@@ -4081,6 +4591,7 @@ mod tests {
 
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ctx: Some(ctx),
             ..Default::default()
         };
@@ -4124,6 +4635,7 @@ mod tests {
         let missing = tempfile::tempdir().unwrap();
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ctx: Some(agent_context(missing.path())),
             ..Default::default()
         };
@@ -4142,6 +4654,7 @@ mod tests {
         // Without a vault context there is no path to check.
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let mut app = App::new("s", false);
@@ -4222,6 +4735,7 @@ mod tests {
     fn a_click_selects_its_row_and_a_tab_click_switches_section() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -4241,7 +4755,8 @@ mod tests {
         // The first line is the "suggested" rule, so the second selectable
         // row sits one line lower than its index.
         assert_eq!(overlay.selected, 1);
-        let (start, _, tab) = overlay.tab_zones[1];
+        // Live is first now, so Wired is the third zone.
+        let (start, _, tab) = overlay.tab_zones[2];
         assert_eq!(tab, Tab::Wired);
         overlay.handle_mouse(
             MouseEvent {
@@ -4253,5 +4768,205 @@ mod tests {
             &mut app,
         );
         assert_eq!(overlay.tab, Tab::Wired);
+    }
+
+    fn journal_event(
+        client: Option<&str>,
+        tool: &str,
+        status: live::LiveStatus,
+        latency_ms: u64,
+        ago_ms: i64,
+        preview: Option<&str>,
+    ) -> live::LiveEvent {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        live::LiveEvent {
+            ts_ms: now_ms - ago_ms,
+            pid: 7,
+            client: client.map(str::to_string),
+            client_version: Some("1.0".to_string()),
+            tool: tool.to_string(),
+            args_keys: vec!["q".to_string()],
+            args_bytes: 9,
+            args_preview: preview.map(str::to_string),
+            status,
+            latency_ms,
+            receipt: Some("rc_test".to_string()),
+            error: (status == live::LiveStatus::Error).then(|| "boom".to_string()),
+        }
+    }
+
+    fn live_overlay(events: Vec<live::LiveEvent>) -> McpsOverlay {
+        McpsOverlay {
+            visible: true,
+            tab: Tab::Live,
+            live: live::LiveState::from_events(events),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_live_tab_renders_statistics_chips_and_the_stream() {
+        let mut overlay = live_overlay(vec![
+            journal_event(
+                Some("cursor"),
+                "mem_now",
+                live::LiveStatus::Error,
+                3,
+                2_000,
+                None,
+            ),
+            journal_event(
+                Some("claude"),
+                "mem_search",
+                live::LiveStatus::Ok,
+                12,
+                1_000,
+                None,
+            ),
+        ]);
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("req/min 2"), "{text}");
+        assert!(text.contains("hosts 2"), "{text}");
+        assert!(text.contains("errors 1"), "{text}");
+        assert!(text.contains("avg 8ms"), "{text}");
+        assert!(text.contains("[All 2]"), "{text}");
+        assert!(text.contains("mem_search"), "{text}");
+        assert!(text.contains("mem_now"), "{text}");
+        assert!(text.contains("end follow"), "{text}");
+        assert!(text.contains("enter detail"), "{text}");
+        // Newest at the bottom: the cursor call is older, so it sits above.
+        let claude_row = text.find("mem_search").expect("claude row");
+        let cursor_row = text.find("mem_now").expect("cursor row");
+        assert!(cursor_row < claude_row, "oldest first, newest last: {text}");
+    }
+
+    #[test]
+    fn enter_opens_detail_and_v_reveals_recorded_values() {
+        let mut overlay = live_overlay(vec![journal_event(
+            Some("claude"),
+            "mem_search",
+            live::LiveStatus::Ok,
+            5,
+            1_000,
+            Some("preview-token"),
+        )]);
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        assert!(overlay.live.detail_open());
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("rc_test"), "{text}");
+        assert!(
+            !text.contains("preview-token"),
+            "values stay hidden until v: {text}"
+        );
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("preview-token"), "{text}");
+        // Esc folds the detail block instead of closing the screen.
+        let mut app = App::new("s", false);
+        let action = overlay.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
+        assert!(matches!(action, OverlayAction::None));
+        assert!(!overlay.live.detail_open());
+    }
+
+    #[test]
+    fn v_names_the_server_when_no_values_were_recorded() {
+        let mut overlay = live_overlay(vec![journal_event(
+            Some("claude"),
+            "mem_search",
+            live::LiveStatus::Ok,
+            5,
+            1_000,
+            None,
+        )]);
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("values hidden by server"), "{text}");
+    }
+
+    #[test]
+    fn space_pauses_following_and_end_resumes_it() {
+        let mut overlay = live_overlay(vec![
+            journal_event(Some("claude"), "a", live::LiveStatus::Ok, 1, 3_000, None),
+            journal_event(Some("claude"), "b", live::LiveStatus::Ok, 1, 2_000, None),
+            journal_event(Some("claude"), "c", live::LiveStatus::Ok, 1, 1_000, None),
+        ]);
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert!(!overlay.live.is_following(), "space pauses");
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &mut app);
+        assert_eq!(overlay.live.selected(), 1);
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &mut app);
+        assert!(overlay.live.is_following(), "end resumes following");
+        assert_eq!(overlay.live.selected(), 2);
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(
+            !text.contains("paused"),
+            "following shows no pause mark: {text}"
+        );
+    }
+
+    #[test]
+    fn the_live_empty_states_name_the_journal_and_the_filter() {
+        let mut absent = live_overlay(Vec::new());
+        let app = App::new("s", false);
+        let text = frame_text(&mut absent, &app, 110, 30);
+        assert!(
+            text.contains("No MCP traffic yet — connect a host in the Connect host tab."),
+            "{text}"
+        );
+
+        let mut filtered = live_overlay(vec![journal_event(
+            Some("claude"),
+            "mem_search",
+            live::LiveStatus::Ok,
+            5,
+            1_000,
+            None,
+        )]);
+        filtered.live.set_filter(Some("cursor".to_string()));
+        let app = App::new("s", false);
+        let text = frame_text(&mut filtered, &app, 110, 30);
+        assert!(text.contains("No traffic from cursor yet."), "{text}");
+    }
+
+    #[test]
+    fn c_cycles_the_client_filter_on_live() {
+        let mut overlay = live_overlay(vec![
+            journal_event(Some("cursor"), "a", live::LiveStatus::Ok, 1, 2_000, None),
+            journal_event(Some("claude"), "b", live::LiveStatus::Ok, 1, 1_000, None),
+        ]);
+        assert_eq!(overlay.live.filter(), None);
+        for expected in [Some("claude"), Some("cursor"), None] {
+            let mut app = App::new("s", false);
+            overlay.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                &mut app,
+            );
+            assert_eq!(overlay.live.filter(), expected);
+        }
     }
 }
