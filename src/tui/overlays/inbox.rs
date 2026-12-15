@@ -91,14 +91,9 @@ pub(crate) struct InboxRow {
     pub disposition: String,
 }
 
-/// Compatibility alias while the hub lands in stages; removed once the
-/// factory and dispatch speak only `ReviewOverlay`.
-pub type InboxOverlay = MemoriesTab;
-
 /// The Memories tab's state: the inbox rows and the decision drafting.
 #[derive(Debug, Default)]
 pub struct MemoriesTab {
-    visible: bool,
     input: Option<String>,
     rows: Vec<InboxRow>,
     selected: usize,
@@ -342,58 +337,6 @@ impl MemoriesTab {
     }
 }
 
-impl Overlay for MemoriesTab {
-    fn kind(&self) -> OverlayKind {
-        OverlayKind::Inbox
-    }
-
-    fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    fn show(&mut self) {
-        self.visible = true;
-    }
-
-    fn on_open(&mut self, _app: &mut App) {
-        self.load();
-    }
-
-    fn hide(&mut self) {
-        self.visible = false;
-    }
-
-    fn take_prompt(&mut self) -> Option<String> {
-        MemoriesTab::take_prompt(self)
-    }
-
-    fn handle_key(&mut self, key: KeyEvent, _app: &mut App) -> OverlayAction {
-        MemoriesTab::handle_key(self, key)
-    }
-
-    fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
-        frame.render_widget(Clear, area);
-        let (pending, approved, declined) = self.counts();
-        let title = if self.rows.is_empty() {
-            " Review Inbox ".to_string()
-        } else {
-            format!(
-                " Review Inbox · {pending} pending · {approved} approved · {declined} declined "
-            )
-        };
-        frame.render_widget(Block::default().title(title).borders(Borders::ALL), area);
-        let inner = area.inner(ratatui::layout::Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        self.render_body(frame, inner);
-    }
-
-    fn help_text(&self) -> Vec<(&'static str, &'static str)> {
-        MemoriesTab::help_text(self)
-    }
-}
-
 impl MemoriesTab {
     /// The tab's body inside whatever frame the hub gives it: source note,
     /// rows, key line. No border of its own — the hub owns the frame.
@@ -540,10 +483,10 @@ impl ConsentsTab {
             .unwrap_or_else(|| format!("consent {index}"));
         let mut parts: Vec<String> = Vec::new();
         for key in ["subject", "scope", "revoked_at_ms", "revoked", "action"] {
-            if let Some(value) = object.get(key) {
-                if !value.is_null() {
-                    parts.push(format!("{key} {}", Self::scalar_text(value)));
-                }
+            if let Some(value) = object.get(key)
+                && !value.is_null()
+            {
+                parts.push(format!("{key} {}", Self::scalar_text(value)));
             }
         }
         ConsentLine {
@@ -917,8 +860,7 @@ mod tests {
             r#"[{"id":"inferred/stack","disposition":"approved"},{"id":"inferred/cache","disposition":"pending","content":"cache key includes tenant"}]"#
                 .to_string(),
         ));
-        overlay.show();
-        overlay.on_open(&mut App::new("s", false));
+        overlay.load();
         overlay
     }
 
@@ -993,8 +935,7 @@ mod tests {
     #[test]
     fn bare_opening_is_a_usage_note_not_fake_rows() {
         let mut overlay = MemoriesTab::new();
-        overlay.show();
-        overlay.on_open(&mut App::new("s", false));
+        overlay.load();
         assert!(overlay.rows.is_empty());
         assert!(
             overlay
@@ -1011,9 +952,8 @@ mod tests {
     fn renders_eighty_by_twentyfour_with_keys_visible() {
         let mut overlay = inbox();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let app = App::new("s", false);
         terminal
-            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .draw(|frame| overlay.render_body(frame, frame.area()))
             .expect("render");
         let buffer = terminal.backend().buffer();
         let mut text = String::new();
@@ -1022,7 +962,6 @@ mod tests {
                 text.push_str(buffer[(x, y)].symbol());
             }
         }
-        assert!(text.contains("Review Inbox"), "{text}");
         assert!(text.contains("[pending] inferred/cache"), "{text}");
         assert!(text.contains("esc close"), "key hint was clipped: {text}");
     }

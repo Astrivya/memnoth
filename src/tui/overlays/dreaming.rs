@@ -29,20 +29,14 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 
 use crate::output::ellipsize;
-use crate::tui::app::App;
-use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind, strip_one_quote_layer};
+use crate::tui::overlays::{OverlayAction, strip_one_quote_layer};
 use crate::tui::theme::tokens;
 
 const USAGE: &str = "usage: /dreaming '<json>' — a drafts array, or one dreaming object \
 ({\"action\":\"recall|propose|approve\", …})";
 
-/// Compatibility alias while the hub lands in stages; removed once the
-/// factory and dispatch speak only `ReviewTab`/`ReviewOverlay`.
-pub type DreamingOverlay = DreamsTab;
-
 #[derive(Debug, Default)]
 pub struct DreamsTab {
-    visible: bool,
     input: Option<String>,
     /// Display rows, pending first. The JSON drafted on Enter is rebuilt
     /// from these, so the order a person saw is the order the core gets.
@@ -276,56 +270,6 @@ impl DreamsTab {
     }
 }
 
-impl Overlay for DreamsTab {
-    fn kind(&self) -> OverlayKind {
-        OverlayKind::Dreaming
-    }
-
-    fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    fn show(&mut self) {
-        self.visible = true;
-    }
-
-    fn on_open(&mut self, _app: &mut App) {
-        self.load();
-    }
-
-    fn hide(&mut self) {
-        self.visible = false;
-    }
-
-    fn take_prompt(&mut self) -> Option<String> {
-        self.take_prompt()
-    }
-
-    fn handle_key(&mut self, key: KeyEvent, _app: &mut App) -> OverlayAction {
-        DreamsTab::handle_key(self, key)
-    }
-
-    fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
-        frame.render_widget(Clear, area);
-        let (pending, approved) = self.counts();
-        let title = if self.rows.is_empty() {
-            " Drafts ".to_string()
-        } else {
-            format!(" Drafts · {} pending · {} approved ", pending, approved)
-        };
-        frame.render_widget(Block::default().title(title).borders(Borders::ALL), area);
-        let inner = area.inner(ratatui::layout::Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        self.render_body(frame, inner);
-    }
-
-    fn help_text(&self) -> Vec<(&'static str, &'static str)> {
-        DreamsTab::help_text(self)
-    }
-}
-
 impl DreamsTab {
     /// The tab's body inside whatever frame the hub gives it: source note,
     /// rows, key line. No border of its own — the hub owns the frame.
@@ -418,8 +362,7 @@ mod tests {
             r#"{"drafts":[{"id":"dream/0002","content":"second thought","approved":true},{"id":"dream/0001","content":"first thought"}]}"#
                 .to_string(),
         ));
-        overlay.show();
-        overlay.on_open(&mut App::new("s", false));
+        overlay.load();
         overlay
     }
 
@@ -471,8 +414,7 @@ mod tests {
             r#"{"action":"recall","drafts":[{"id":"dream/0001","content":"kept","approved":true},{"id":"dream/0002","content":"held"}]}"#
                 .to_string(),
         ));
-        overlay.show();
-        overlay.on_open(&mut App::new("s", false));
+        overlay.load();
         assert_eq!(overlay.counts(), (0, 1));
         assert!(
             overlay.note.as_deref().unwrap_or("").contains("1 hidden"),
@@ -484,8 +426,7 @@ mod tests {
     #[test]
     fn bare_opening_is_a_usage_note_not_fake_rows() {
         let mut overlay = DreamsTab::new();
-        overlay.show();
-        overlay.on_open(&mut App::new("s", false));
+        overlay.load();
         assert!(overlay.rows.is_empty());
         assert!(
             overlay
@@ -507,9 +448,8 @@ mod tests {
     fn renders_eighty_by_twentyfour_with_keys_visible() {
         let mut overlay = digest();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        let app = App::new("s", false);
         terminal
-            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .draw(|frame| overlay.render_body(frame, frame.area()))
             .expect("render");
         let buffer = terminal.backend().buffer();
         let mut text = String::new();
@@ -518,7 +458,7 @@ mod tests {
                 text.push_str(buffer[(x, y)].symbol());
             }
         }
-        assert!(text.contains("Drafts"), "{text}");
+        assert!(text.contains("source: supplied drafts"), "{text}");
         assert!(text.contains("[pending] dream/0001"), "{text}");
         assert!(text.contains("esc close"), "key hint was clipped: {text}");
     }
