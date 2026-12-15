@@ -478,9 +478,11 @@ jobs:
       # cost disk and link time on the runner.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
-      # aws-lc-sys's asm builder needs NASM on Windows, which the runner
-      # lacks; the C builder (AWS_LC_SYS_NO_ASM=1) is algorithmically identical.
-      AWS_LC_SYS_NO_ASM: "1"
+      # No AWS_LC_SYS_NO_ASM here: aws-lc-sys allows the C builder only for
+      # debug builds and panics under --release ("AWS_LC_SYS_NO_ASM only
+      # allowed for debug builds!"). Release legs use the asm builder; the
+      # Windows leg installs NASM below because its runner lacks it. (The
+      # debug archive jobs in ci.yml keep NO_ASM=1, where it is allowed.)
     strategy:
       fail-fast: false
       matrix:
@@ -534,6 +536,17 @@ jobs:
           Add-MpPreference -ExclusionPath "${{ github.workspace }}"
           Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
           Add-MpPreference -ExclusionPath "D:\a\_temp"
+
+      # The Windows leg builds aws-lc-sys with its asm builder, which needs
+      # NASM; windows-latest runners do not carry it on PATH.
+      - name: install NASM (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          choco install nasm --yes --no-progress
+          $env:PATH += ";C:\Program Files\NASM"
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
+          nasm --version
 
       # Three packages, not one. `memnoth mcp serve` execs a separate
       # `memnoth-mcp` server, so an archive that carries only `memnoth` has no
