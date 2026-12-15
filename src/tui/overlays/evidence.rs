@@ -220,6 +220,18 @@ impl Overlay for EvidenceOverlay {
             ),
         ]);
         let mut state_lines = vec![state_line];
+        // Bare `/evidence` arrives with no subject and no envelope: say what
+        // the surface is for instead of leaving five `not_recorded` tabs to
+        // explain themselves.
+        if self.subject.is_empty() && self.document.is_none() {
+            state_lines.push(Line::from(Span::styled(
+                ellipsize(
+                    "name a subject: /evidence <subject> — belief, author, approval, commit and impact compose from local stores",
+                    chunks[1].width.saturating_sub(2) as usize,
+                ),
+                Style::default().fg(tokens().muted),
+            )));
+        }
         if self.show_reason
             && let Some(note) = &self.note
         {
@@ -252,6 +264,18 @@ impl Overlay for EvidenceOverlay {
                 };
                 let width = chunks[2].width.saturating_sub(16) as usize;
                 let text = format!("[{row_state}] {}{}", ellipsize(label, width), value);
+                // Detail mode (`v`) appends the row's source span: claim →
+                // where it was read from, in the envelope's own vocabulary.
+                let text = if self.show_reason
+                    && let Some(source) = row["source"].as_str()
+                {
+                    ellipsize(
+                        &format!("{text} · via {source}"),
+                        chunks[2].width.saturating_sub(2) as usize,
+                    )
+                } else {
+                    text
+                };
                 Line::from(Span::styled(
                     text,
                     if selected {
@@ -288,7 +312,7 @@ impl Overlay for EvidenceOverlay {
             ("tab / ]", "next page"),
             ("[", "previous page"),
             ("↑ / ↓", "move row"),
-            ("v", "toggle state reason"),
+            ("v", "toggle detail (reason + source)"),
             ("l", "author page"),
             ("c", "commit page"),
             ("i", "impact page"),
@@ -342,6 +366,62 @@ mod tests {
         assert_eq!(action, OverlayAction::Close);
         overlay.hide();
         assert!(!overlay.is_visible());
+    }
+
+    fn rendered_text(overlay: &mut EvidenceOverlay) -> String {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test terminal");
+        let app = App::new("s", false);
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn bare_evidence_opens_empty_and_names_the_missing_subject() {
+        // The parser hands the empty subject through instead of refusing
+        // the line, so the surface itself can say what it needs.
+        let parsed = crate::tui::app::parse_line("/evidence");
+        assert!(
+            matches!(parsed, crate::tui::app::Parsed::Run(crate::cli::Verb::Evidence(args)) if args.subject.is_empty()),
+            "bare /evidence must reach the evidence verb with an empty subject"
+        );
+        let mut overlay = EvidenceOverlay::new();
+        overlay.show();
+        let text = rendered_text(&mut overlay);
+        assert!(text.contains("name a subject"), "{text}");
+        assert!(text.contains("esc close"), "{text}");
+    }
+
+    #[test]
+    fn detail_mode_shows_each_rows_source_span() {
+        let mut overlay = EvidenceOverlay::with_subject("rate_limit");
+        overlay.document = Some(serde_json::json!({
+            "pages": [{
+                "id": "belief", "state": "measured", "state_reason": "one fact",
+                "rows": [{"label": "claim about limits", "state": "measured", "source": "vault.asof"}]
+            }]
+        }));
+        overlay.show_reason = true;
+        let text = rendered_text(&mut overlay);
+        assert!(
+            text.contains("claim about limits · via vault.asof"),
+            "detail mode must name the source span: {text}"
+        );
+        overlay.show_reason = false;
+        let text = rendered_text(&mut overlay);
+        assert!(
+            !text.contains("via vault.asof"),
+            "the source span is detail, not the default row: {text}"
+        );
     }
 
     #[test]
