@@ -310,6 +310,11 @@ jobs:
     needs: verify-archive
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # The clap registry tree can exceed libtest's default 2 MiB test-thread
+      # stack; give every test process room without changing any gate
+      # (mirrors the ci.yml test jobs).
+      RUST_MIN_STACK: "67108864"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
