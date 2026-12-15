@@ -104,7 +104,7 @@ async fn stdio_supports_legacy_initialize_and_legacy_tools_list() {
     responses.read_line(&mut line).await.unwrap();
     let listed: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(listed["id"], 2);
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 24);
     assert!(listed["result"].get("resultType").is_none());
     assert!(listed["result"].get("_meta").is_none());
     assert!(listed["result"].get("ttlMs").is_none());
@@ -181,17 +181,17 @@ async fn legacy_stdio_lifecycle_keeps_the_profile_tool_boundary() {
 }
 
 #[test]
-fn tools_list_full_surface_has_49() {
+fn tools_list_full_surface_has_51() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(2, "tools/list", json!({}))).unwrap();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 49);
+    assert_eq!(tools.len(), 51);
 }
 
 #[test]
 fn schemas_declare_required_and_descriptions() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 43);
+    assert_eq!(defs.len(), 45);
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         let s = &def["inputSchema"];
@@ -251,7 +251,7 @@ fn kg_index_advertises_the_embed_opt_out() {
 #[test]
 fn annotations_classify_all_tools() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 43);
+    assert_eq!(defs.len(), 45);
     let mut read_only = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap().to_string();
@@ -613,7 +613,7 @@ async fn serve_loop_end_to_end_over_in_memory_pipes() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(listed.len(), 4, "{listed:?}");
+    assert_eq!(listed.len(), 6, "{listed:?}");
 
     let (rejected, extra) = rpc(
         &mut req_tx,
@@ -749,11 +749,11 @@ fn profile_filters_tool_list() {
             .unwrap()
             .len()
     };
-    assert_eq!(count(Profile::Micro), 4);
-    assert_eq!(count(Profile::Memory), 22);
-    assert_eq!(count(Profile::Code), 20);
+    assert_eq!(count(Profile::Micro), 6);
+    assert_eq!(count(Profile::Memory), 24);
+    assert_eq!(count(Profile::Code), 22);
     assert_eq!(count(Profile::Coord), 14);
-    assert_eq!(count(Profile::Full), 49);
+    assert_eq!(count(Profile::Full), 51);
 }
 
 /// The moat, asserted by name — with the docstring's own reason in the
