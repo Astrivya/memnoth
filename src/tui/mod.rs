@@ -3290,21 +3290,9 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         && !app.slash.is_open()
     {
         match key.code {
-            KeyCode::Char('o') => {
-                if app.toggle_latest_tool_card() {
-                    return;
-                }
-            }
-            KeyCode::Left => {
-                if app.adjust_latest_edit_fold(-0.1) {
-                    return;
-                }
-            }
-            KeyCode::Right => {
-                if app.adjust_latest_edit_fold(0.1) {
-                    return;
-                }
-            }
+            KeyCode::Char('o') if app.toggle_latest_tool_card() => return,
+            KeyCode::Left if app.adjust_latest_edit_fold(-0.1) => return,
+            KeyCode::Right if app.adjust_latest_edit_fold(0.1) => return,
             _ => {}
         }
     }

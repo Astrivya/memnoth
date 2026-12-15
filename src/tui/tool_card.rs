@@ -185,6 +185,7 @@ pub fn render_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_edit(
     path: &str,
     old: &str,
@@ -723,7 +724,7 @@ mod tests {
         for card in &cards {
             for width in [80usize, 40, 20, 10, 3] {
                 for expanded in [false, true] {
-                    let lines = render_card(&card, width, expanded, 0.5, &[], &tokens(), false);
+                    let lines = render_card(card, width, expanded, 0.5, &[], &tokens(), false);
                     for line in &lines {
                         assert!(
                             line.width() <= width,
