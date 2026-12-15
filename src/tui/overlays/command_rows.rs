@@ -397,6 +397,12 @@ fn session_actions() -> Vec<CommandRow> {
             "opens a surface",
             "writes",
         ),
+        (
+            "/live",
+            "Watch live MCP traffic from your coding agents",
+            "opens a surface",
+            "read-only",
+        ),
         ("/palette", "This palette", "opens a surface", "read-only"),
         (
             "/commands",
