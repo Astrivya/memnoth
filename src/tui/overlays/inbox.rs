@@ -151,15 +151,12 @@ impl InboxOverlay {
                 .unwrap_or(id)
                 .to_string();
             (id.to_string(), disposition.to_string(), label)
-        } else if let Some(pair) = row.as_array() {
-            if pair.len() != 2 {
-                return None;
-            }
+        } else {
+            let pair = row.as_array()?;
+            (pair.len() == 2).then_some(())?;
             let id = pair[0].as_str()?;
             let disposition = pair[1].as_str()?;
             (id.to_string(), disposition.to_string(), id.to_string())
-        } else {
-            return None;
         };
         // An unrecognised state is kept as supplied, never normalised into
         // a belief: it ranks with the decided rows (see `disposition_rank`)
