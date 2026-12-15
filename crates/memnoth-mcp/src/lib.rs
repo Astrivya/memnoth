@@ -3305,8 +3305,46 @@ fn mcp_registry() -> Registry {
             let text_chars = arg_usize(args, "text_chars", DEFAULT_SNIPPET_CHARS);
             let query_tokens = content_tokens(&query);
             let results = attach_evidence(surface.engine(), &query_tokens, results, text_chars, now)?;
+            let pre_pack_len = results.len();
             let (results, packing) = pack_search_results(results);
-            let mut out = json!({"results": results, "ranking": ranking, "packing": packing});
+            let has_more = pre_pack_len > results.len();
+            let fact_count: i64 = {
+                let ids: Vec<i64> = results
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(Value::as_i64))
+                    .collect();
+                if ids.is_empty() {
+                    0
+                } else {
+                    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    let sql = format!(
+                        "SELECT COUNT(*) FROM observations WHERE valid_to IS NULL \
+                         AND entity_id IN ({placeholders})"
+                    );
+                    surface
+                        .engine()
+                        .connection()
+                        .query_row(&sql, rusqlite::params_from_iter(&ids), |row| row.get(0))
+                        .unwrap_or(0)
+                }
+            };
+            let top_name = results
+                .first()
+                .and_then(|row| row.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let next_step = if has_more {
+                match &top_name {
+                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let mut out = json!({
+                "results": results, "ranking": ranking, "packing": packing,
+                "fact_count": fact_count, "has_more": has_more, "next_step": next_step,
+            });
             let workspace = served_workspace_display(surface.workspace());
             if !workspace.is_empty() {
                 out["workspace"] = json!(workspace);
@@ -3405,10 +3443,63 @@ fn mcp_registry() -> Registry {
                 edges.extend(surface.engine().expand_frontier(&frontier, now)?);
             }
             let items: Vec<Value> = edges
-                .into_iter()
+                .iter()
                 .map(|r| json!({"source": r.source_id, "target": r.target_id, "kind": r.kind}))
                 .collect();
-            Ok(json!({"edges": items}))
+            let relations_empty = items.is_empty();
+            let mut out = json!({"edges": items});
+            if relations_empty {
+                // No typed relations: infer neighbours honestly from recorded
+                // facts that mention this entity (co-mention over the
+                // existing observation search), labelled `inferred: true`
+                // so they can never be mistaken for typed edges. When no
+                // fact mentions it either, say so plainly in `next_step`.
+                let mut inferred: Vec<Value> = Vec::new();
+                let mut seen: HashSet<i64> = HashSet::new();
+                if let Ok(mentions) = surface.engine().search_observations(&entity, 20, now) {
+                    let needle = entity.to_ascii_lowercase();
+                    for (observation, _score) in mentions {
+                        if observation.entity_id == found.id
+                            || seen.contains(&observation.entity_id)
+                        {
+                            continue;
+                        }
+                        if !observation.content.to_ascii_lowercase().contains(&needle) {
+                            continue;
+                        }
+                        if let Ok(Some(other)) =
+                            surface.engine().entity_at(observation.entity_id, now)
+                        {
+                            seen.insert(other.id);
+                            inferred.push(json!({
+                                "source": found.id,
+                                "target": other.id,
+                                "kind": "mentions",
+                                "inferred": true,
+                                "name": other.name,
+                            }));
+                            if inferred.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if inferred.is_empty() {
+                    out["next_step"] = json!(format!(
+                        "no relations and no recorded fact mentions {entity:?}; \
+                         call mem_search {{\"query\": {entity:?}}} to find related entities"
+                    ));
+                } else {
+                    let names: Vec<Value> = inferred
+                        .iter()
+                        .map(|edge| edge["name"].clone())
+                        .collect();
+                    out["edges"] = json!(inferred);
+                    out["inferred"] = json!(true);
+                    out["inferred_neighbours"] = json!(names);
+                }
+            }
+            Ok(out)
         },
     });
 

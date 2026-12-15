@@ -112,7 +112,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         typed_tool(
             "vault_history",
-            "Full temporal history of an entity: every birth/rename/revoke/supersede with validity windows and change reasons, from the engine journal. Every version carries a `chain` of facts with the source -> date -> author provenance behind that belief; pass `fact` to narrow the chain to one claim and answer 'why do we believe X' without reading unrelated facts. Missing provenance is reported as null with the fields nobody recorded named in `unknown`, never invented.",
+            "Full temporal history of an entity: every birth/rename/revoke/supersede with validity windows and change reasons, from the engine journal. Every version carries a `chain` of facts with the source -> date -> author provenance behind that belief; pass `fact` to narrow the chain to one claim and answer 'why do we believe X' without reading unrelated facts. Missing provenance is reported as null with the fields nobody recorded named in `unknown`, never invented. Names resolve fuzzily when no exact lineage exists (case-insensitive exact, then prefix, then substring); an ambiguous name returns `candidates` and a `next_step` instead of guessing. `limit`/`offset` page the versions (`total`/`has_more` say when there is more).",
             &[
                 req("name", "string", "Entity name (current or historical)"),
                 opt(
@@ -120,6 +120,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "string",
                     "Only keep chain facts whose text contains this substring (case-insensitive). Omit for the whole chain. Empty result means the vault recorded no such fact — not that the entity has no history.",
                 ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Max versions to return (default 30, clamped 1..100)",
+                ),
+                opt("offset", "integer", "Versions to skip before the page (default 0)"),
             ],
             READ_ONLY,
             vault_history_schema(),
@@ -263,6 +269,13 @@ fn vault_history_schema() -> Value {
             },
             "count": {"type": "integer", "description": "Number of versions returned"},
             "unattributed_facts": {"type": "integer", "description": "Facts in the chain whose author nobody recorded"},
+            "total": {"type": "integer", "description": "Versions in the full history before paging"},
+            "has_more": {"type": "boolean", "description": "True when a later page exists; next_step carries the exact follow-up call"},
+            "next_step": {"type": "string", "description": "Ready-to-run follow-up vault_history call when has_more, or the resolution guidance when unresolved; empty otherwise"},
+            "resolved": {"type": "boolean", "description": "False when the asked name matched no single entity (see candidates)"},
+            "resolved_name": {"type": "string", "description": "The entity name actually resolved, when fuzzy matching rewrote the asked name"},
+            "name_match": {"type": "string", "description": "How a fuzzy name resolved: case-insensitive exact, prefix, or substring"},
+            "candidates": {"type": "array", "items": {"type": "string"}, "description": "Candidate entity names when the asked name is ambiguous (capped at 10)"},
         }),
         &["entity", "versions", "count", "unattributed_facts"],
     )
@@ -606,8 +619,105 @@ pub(crate) fn git_log(args: &Value) -> Result<Value> {
 // relation — so the two surfaces disagreed about which entities belonged to one
 // belief. Every temporal tool now resolves names through the one engine helper.
 
+/// Fuzzy name resolution outcome for `vault_history`: one entity, several
+/// candidates (the caller must choose — guessing here would attribute one
+/// entity's history to another), or nothing at all.
+enum FuzzyName {
+    Unique(String, &'static str),
+    Ambiguous(Vec<String>),
+    None,
+}
+
+/// Resolve a name the exact lineage walk could not find, in widening stages:
+/// case-insensitive exact, then prefix, then substring — over every entity
+/// name the vault has ever carried. The first stage that matches anything
+/// decides; more than one candidate at that stage is ambiguous.
+fn fuzzy_entity_name(engine: &MemoryEngine, asked: &str) -> FuzzyName {
+    let conn = engine.connection();
+    let Ok(mut stmt) = conn.prepare("SELECT DISTINCT name FROM entities") else {
+        return FuzzyName::None;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return FuzzyName::None;
+    };
+    let names: Vec<String> = rows.flatten().collect();
+    let lowered = asked.to_ascii_lowercase();
+    let stages: [(&str, fn(&str, &str) -> bool); 3] = [
+        (
+            "case-insensitive exact",
+            |name: &str, needle: &str| name == needle,
+        ),
+        ("prefix", |name: &str, needle: &str| {
+            name.starts_with(needle)
+        }),
+        ("substring", |name: &str, needle: &str| name.contains(needle)),
+    ];
+    for (how, matches) in stages {
+        let mut candidates: Vec<String> = names
+            .iter()
+            .filter(|name| matches(&name.to_ascii_lowercase(), &lowered))
+            .cloned()
+            .collect();
+        candidates.sort();
+        candidates.dedup();
+        match candidates.len() {
+            0 => continue,
+            1 => return FuzzyName::Unique(candidates.pop().expect("one candidate"), how),
+            _ => {
+                candidates.truncate(10);
+                return FuzzyName::Ambiguous(candidates);
+            }
+        }
+    }
+    FuzzyName::None
+}
+
 pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value> {
-    let name = arg_str(args, "name")?;
+    let asked = arg_str(args, "name")?;
+    let limit = arg_usize(args, "limit", 30).clamp(1, 100);
+    let offset = arg_usize(args, "offset", 0);
+    // Fuzzy resolution only when the exact lineage walk finds nothing — a
+    // name that resolves exactly (including through canonical names and
+    // aliases) keeps today's answer byte-for-byte. An ambiguous fuzzy name
+    // is never guessed: candidates plus a next step come back instead.
+    let fuzzy = if memnoth_engine::vault_history::lineage_ids(engine, &asked)?.is_empty() {
+        match fuzzy_entity_name(engine, &asked) {
+            FuzzyName::Unique(name, how) => Some((name, how)),
+            FuzzyName::Ambiguous(candidates) => {
+                return Ok(json!({
+                    "entity": asked,
+                    "resolved": false,
+                    "candidates": candidates,
+                    "versions": [],
+                    "count": 0,
+                    "total": 0,
+                    "has_more": false,
+                    "unattributed_facts": 0,
+                    "next_step": format!(
+                        "{asked:?} is ambiguous; call vault_history with one exact candidate name from `candidates`"
+                    ),
+                }));
+            }
+            FuzzyName::None => {
+                return Ok(json!({
+                    "entity": asked,
+                    "resolved": false,
+                    "candidates": [],
+                    "versions": [],
+                    "count": 0,
+                    "total": 0,
+                    "has_more": false,
+                    "unattributed_facts": 0,
+                    "next_step": format!(
+                        "no entity matches {asked:?}; call mem_search {{\"query\": {asked:?}}} to find the right name"
+                    ),
+                }));
+            }
+        }
+    } else {
+        None
+    };
+    let name = fuzzy.as_ref().map(|(resolved, _)| resolved.clone()).unwrap_or_else(|| asked.clone());
     // Delegate to the engine's temporal history so every surface returns the
     // same shape: each version carries its `chain` of facts with the source →
     // date → author provenance chain. A missing source is reported as null
@@ -639,6 +749,37 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
             }
         }
         result["unattributed_facts"] = json!(unattributed);
+    }
+    // Page the versions (`limit`/`offset`): `total` is the full history,
+    // `count` the page, and `next_step` the exact follow-up call when more
+    // remains — a truncated history must never read as a complete one.
+    let versions: Vec<Value> = result["versions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let total = result["count"].as_u64().unwrap_or(0) as usize;
+    let returned = versions.len();
+    let has_more = offset + returned < total;
+    result["versions"] = json!(versions);
+    result["count"] = json!(returned);
+    result["total"] = json!(total);
+    result["has_more"] = json!(has_more);
+    result["next_step"] = json!(if has_more {
+        format!(
+            "vault_history {{\"name\": {name:?}, \"limit\": {limit}, \"offset\": {}}}",
+            offset + returned
+        )
+    } else {
+        String::new()
+    });
+    result["resolved"] = json!(true);
+    if let Some((resolved_name, how)) = &fuzzy {
+        result["resolved_name"] = json!(resolved_name);
+        result["name_match"] = json!(how);
     }
     Ok(result)
 }
