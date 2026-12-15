@@ -579,8 +579,10 @@ jobs:
     # Execute-only: download, extract, run. A hang should fail in minutes, not
     # keep a runner for over an hour. The macOS runners are capacity-constrained
     # and both test slices need longer than the Linux/Windows execute budget;
-    # only those get the extra room.
-    timeout-minutes: 15
+    # only those get the extra room. The windows-cli scope runs the whole
+    # memnoth package (~5k tests) and needs more than 15 minutes on a
+    # windows-latest runner, so the Windows job gets the same headroom.
+    timeout-minutes: 30
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
