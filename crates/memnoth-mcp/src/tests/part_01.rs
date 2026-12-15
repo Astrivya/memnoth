@@ -947,6 +947,9 @@ fn profile_membership_is_a_pure_function_of_metadata() {
 /// Raised 20 → 21 once, deliberately, for `mem_supersede` + `mem_forget`: the
 /// write half of the temporal vocabulary. Raised 21 → 22 for `vault_invariants`,
 /// the gate that proves the journal's ten rules without trusting a green CI run.
+/// Raised 22 → 24 for `memnoth_status` + `search_all`: the one-call composite
+/// status and cross-source search every profile orients with before spending
+/// calls per source.
 /// Every read of that journal already
 /// existed while nothing could write to one, which made the moat unexercisable
 /// — a host could see a superseded belief and not supersede anything. Two tools
@@ -957,8 +960,8 @@ fn profile_membership_is_a_pure_function_of_metadata() {
 fn memory_profile_stays_within_a_defensible_size() {
     let names = Profile::Memory.tool_names();
     assert!(
-        names.len() <= 22,
-        "Profile::Memory exposes {} tools, over the 22-tool ceiling.\n\
+        names.len() <= 24,
+        "Profile::Memory exposes {} tools, over the 24-tool ceiling.\n\
              Profiles exist to cut context tax, which memorix markets explicitly: it ships micro \
              9 / lite 20, codegraph advertises one tool, codebase-memory-mcp ships scout 7 / \
              analysis 11. A host that wanted everything would load `full`.\n\
