@@ -535,6 +535,59 @@ enum ListEntry {
     Row(usize),
 }
 
+/// The hosted endpoint's token, as this screen knows it. `Ready` from the
+/// environment carries no expiry (the mint that issued it is not this
+/// process's to read); `Ready` from a mint here carries the expiry it
+/// answered with. A minted token is session state only: the cloud client
+/// keeps no MCP token store, and the bearer lives about an hour.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum TokenState {
+    #[default]
+    Missing,
+    Minting,
+    Ready {
+        expires_hhmm: String,
+        token: String,
+        endpoint: String,
+    },
+    Failed(String),
+}
+
+impl TokenState {
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// A state the `g` key (and its click twin) can act on.
+    fn wants_token(&self) -> bool {
+        matches!(self, Self::Missing | Self::Failed(_))
+    }
+
+    /// Fold the environment token read (`mcp::list` reports only whether
+    /// `MEMNOTH_MCP_TOKEN` is set) into the state. A mint in flight, a mint
+    /// already held, and a failure all survive a reload: re-reading host
+    /// configs must not unmint a token or resurrect one that went away.
+    /// Pure and field-free so `reload` can call it while its `ctx` borrow
+    /// of `self.ctx` is still live.
+    fn synced(self, present: bool, env_token: Option<String>, endpoint: &str) -> Self {
+        if present {
+            if matches!(self, Self::Missing) {
+                return Self::Ready {
+                    expires_hhmm: String::new(),
+                    token: env_token.unwrap_or_default(),
+                    endpoint: endpoint.to_string(),
+                };
+            }
+        } else if matches!(&self, Self::Ready { expires_hhmm, .. } if expires_hhmm.is_empty()) {
+            // An environment ready has no expiry; a minted one always
+            // carries the `HH:MM` (or its `--:--` fallback), so this arm
+            // only ever drops the environment copy.
+            return Self::Missing;
+        }
+        self
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct McpsOverlay {
     visible: bool,
@@ -565,10 +618,10 @@ pub struct McpsOverlay {
     /// block; cleared with the note so it never describes a stale row.
     receipt_status: Option<ReceiptChainStatus>,
     show_help: bool,
-    /// Endpoint Memnoth registers, and whether a token was available when the
-    /// configs were last read.
+    /// Endpoint Memnoth registers, and the hosted token state last read or
+    /// minted on this screen.
     endpoint: String,
-    token_present: bool,
+    token_state: TokenState,
     /// Typed wiring per client, straight from `mcp::list`.
     registrations: BTreeMap<String, Registration>,
     /// Last live probe of each registered stdio entry, keyed by host name.
@@ -595,6 +648,9 @@ pub struct McpsOverlay {
     /// `(y, x_start, x_end, filter)` for each client chip in the last Live
     /// frame, so a click can set the filter.
     chip_zones: Vec<(u16, u16, u16, Option<String>)>,
+    /// `(y, x_start, x_end)` of the `[get token]` span in the last frame, so
+    /// a click on it mints exactly as `g` does.
+    token_zone: Option<(u16, u16, u16)>,
 }
 
 impl McpsOverlay {
@@ -803,7 +859,13 @@ impl McpsOverlay {
         match crate::mcp::list(ctx) {
             Ok(report) => {
                 self.endpoint = report.url.clone();
-                self.token_present = report.token_present;
+                let env_token = ctx.mcp_token();
+                let endpoint = self.endpoint.clone();
+                self.token_state = std::mem::take(&mut self.token_state).synced(
+                    report.token_present,
+                    env_token,
+                    &endpoint,
+                );
                 self.registrations = report.registrations;
                 let registrations = self.registrations.clone();
                 self.hosts = report
@@ -848,7 +910,11 @@ impl McpsOverlay {
                 self.hosts.clear();
                 self.registrations.clear();
                 self.endpoint = ctx.mcp_url();
-                self.token_present = ctx.mcp_token().is_some();
+                let env_token = ctx.mcp_token();
+                let present = env_token.is_some();
+                let endpoint = self.endpoint.clone();
+                self.token_state =
+                    std::mem::take(&mut self.token_state).synced(present, env_token, &endpoint);
             }
         }
         self.detected = crate::mcp::clients::home_dir().map(|home| {
@@ -1255,6 +1321,15 @@ impl McpsOverlay {
                     ),
                     ("Endpoint", self.endpoint_line()),
                 ];
+                // The minted bearer's own line, on the user's own screen.
+                // `detail_lines` truncates the value to the panel width, so
+                // a long token is clipped here rather than wrapping the row.
+                if self.token_present()
+                    && let TokenState::Ready { token, .. } = &self.token_state
+                    && !token.is_empty()
+                {
+                    fields.push(("Authorization", format!("Bearer {token}")));
+                }
                 if let Some(field) = self.probe_field(&name) {
                     fields.push(field);
                 }
@@ -2182,6 +2257,93 @@ impl McpsOverlay {
         self.help_scroll = (self.help_scroll as isize + delta).clamp(0, max) as u16;
     }
 
+    /// Whether a token is available, derived from the state rather than
+    /// stored beside it: the environment read and a mint here are two doors
+    /// to the same fact, and a second bool is how they drifted apart.
+    fn token_present(&self) -> bool {
+        self.token_state.is_present()
+    }
+
+    /// Apply one finished mint. Pure: the worker, the channel and the login
+    /// chaining all live elsewhere, so the three answers (minted, no
+    /// credits, anything else) can be asserted without a network.
+    fn apply_mint_result(
+        &mut self,
+        result: Result<memnoth_cloud_client::McpTokenResponse, memnoth_cloud_client::CloudError>,
+    ) {
+        match result {
+            Ok(response) => {
+                if !response.endpoint.is_empty() {
+                    self.endpoint = response.endpoint.clone();
+                }
+                self.token_state = TokenState::Ready {
+                    expires_hhmm: expiry_hhmm(&response.expires_at),
+                    token: response.token,
+                    endpoint: response.endpoint,
+                };
+            }
+            Err(memnoth_cloud_client::CloudError::CreditsExhausted(_)) => {
+                self.token_state = TokenState::Failed(format!(
+                    "no credits — top up at {}",
+                    credits_topup_url(&self.endpoint)
+                ));
+            }
+            Err(error) => {
+                let first = error
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let first = if first.is_empty() {
+                    "mint failed".to_string()
+                } else {
+                    first
+                };
+                self.token_state =
+                    TokenState::Failed(format!("{} · press g to retry", truncate(&first, 56)));
+            }
+        }
+    }
+
+    /// Ask for a hosted token: mint it now when signed in, or start the
+    /// device sign-in and let its success site start the mint. `g` is the
+    /// key (`t` already switches host configs on the Catalog tab); the
+    /// `[get token]` span is the same ask for a mouse.
+    fn request_token(&mut self, app: &mut App) {
+        match &self.token_state {
+            TokenState::Ready { .. } => {
+                self.note = Some("A hosted MCP token is already set on this screen.".into());
+                return;
+            }
+            TokenState::Minting => {
+                self.note = Some("Minting a hosted MCP token…".into());
+                return;
+            }
+            TokenState::Missing | TokenState::Failed(_) => {}
+        }
+        self.token_state = TokenState::Minting;
+        if app.signed_in() {
+            if app.start_mcp_token_mint() || app.mcp_token_inflight {
+                self.note = Some("Minting a hosted MCP token…".into());
+            } else {
+                self.token_state =
+                    TokenState::Failed("could not start mint · press g to retry".into());
+            }
+            return;
+        }
+        app.mint_token_after_login = true;
+        if app.login_busy {
+            self.note = Some("Sign-in already in progress — the token follows it.".into());
+        } else if let Some(ctx) = self.ctx.clone().or_else(|| app.ctx.clone()) {
+            crate::tui::start_login(app, &ctx);
+            self.note = Some("Sign in to mint a hosted MCP token…".into());
+        } else {
+            self.note = Some("Press g again after signing in with /login.".into());
+        }
+    }
+
     /// The endpoint and token state in one sentence, for the header and the
     /// Wired detail block.
     fn endpoint_line(&self) -> String {
@@ -2190,10 +2352,14 @@ impl McpsOverlay {
         } else {
             self.endpoint.as_str()
         };
-        let token = if self.token_present {
-            "token set"
-        } else {
-            "no token"
+        let token = match &self.token_state {
+            TokenState::Ready { expires_hhmm, .. } if !expires_hhmm.is_empty() => {
+                format!("token set · expires {expires_hhmm}")
+            }
+            TokenState::Ready { .. } => "token set".to_string(),
+            TokenState::Minting => "minting…".to_string(),
+            TokenState::Failed(message) => message.clone(),
+            TokenState::Missing => "no token".to_string(),
         };
         format!("{endpoint} · {token}")
     }
@@ -2462,10 +2628,20 @@ impl McpsOverlay {
         };
         frame.render_widget(Paragraph::new(detail_lines), detail_area);
 
+        let get_hint =
+            if self.token_state.wants_token() || matches!(self.token_state, TokenState::Minting) {
+                " · g get token"
+            } else {
+                ""
+            };
         let footer = if plain {
-            "up/down select · end follow · space pause · enter detail · v values · esc close"
+            format!(
+                "up/down select · end follow · space pause · enter detail · v values{get_hint} · esc close"
+            )
         } else {
-            "↑↓ select · end follow · space pause · enter detail · v values · esc close"
+            format!(
+                "↑↓ select · end follow · space pause · enter detail · v values{get_hint} · esc close"
+            )
         };
         frame.render_widget(
             Paragraph::new(footer)
@@ -2500,12 +2676,18 @@ impl Overlay for McpsOverlay {
         self.ctx = app.ctx.clone();
         self.ensure_live_dir();
         self.reload();
+        // A mint that finished while this screen was closed was parked on
+        // the app; opening is where it lands, after the reload above has
+        // had its say about the environment token.
+        if let Some(minted) = app.pending_mcp_token.take() {
+            self.apply_mint_result(minted.result);
+        }
         if self.tab == Tab::Live {
             self.live.poll();
         }
     }
 
-    fn on_tick(&mut self, _app: &mut App) {
+    fn on_tick(&mut self, app: &mut App) {
         // The run loop ticks open overlays every poll pass (the keyboard
         // poll times out at 150ms idle / 80ms animating, see `tui::run`),
         // so the journal tail refreshes without anyone pressing a key.
@@ -2513,6 +2695,11 @@ impl Overlay for McpsOverlay {
         // the very keypress that acts on it.
         if self.tab == Tab::Live {
             self.live.poll();
+        }
+        // A finished mint parks on the app (the run loop drained it there);
+        // an open screen collects it here, a closed one on its next open.
+        if let Some(minted) = app.pending_mcp_token.take() {
+            self.apply_mint_result(minted.result);
         }
     }
 
@@ -2659,6 +2846,12 @@ impl Overlay for McpsOverlay {
                 }
                 OverlayAction::None
             }
+            KeyCode::Char('g') if !ctrl && !self.searching => {
+                // `t` already means the host switch above, so the hosted
+                // token's key is the other half of its own name: get token.
+                self.request_token(app);
+                OverlayAction::None
+            }
             KeyCode::Char('p') if !ctrl && !self.searching => {
                 if let Some(path) = self.path_target() {
                     match crate::auth::copy_to_clipboard(&path) {
@@ -2786,7 +2979,7 @@ impl Overlay for McpsOverlay {
 
     /// The same work the keys do: the wheel moves the selection, a click on a
     /// tab switches section, and a click on a row selects it.
-    fn handle_mouse(&mut self, mouse: MouseEvent, _app: &mut App) -> OverlayAction {
+    fn handle_mouse(&mut self, mouse: MouseEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
         }
@@ -2806,6 +2999,12 @@ impl Overlay for McpsOverlay {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.token_zone.is_some_and(|(y, start, end)| {
+                    mouse.row == y && mouse.column >= start && mouse.column < end
+                }) {
+                    self.request_token(app);
+                    return OverlayAction::None;
+                }
                 if mouse.row == self.tabs_area.y
                     && let Some((_, _, tab)) = self
                         .tab_zones
@@ -2890,6 +3089,9 @@ impl Overlay for McpsOverlay {
                 }
             }
         }
+        // Rebuilt by the endpoint row below; clearing here keeps the help
+        // page and the too-small notice from honouring a stale click span.
+        self.token_zone = None;
         if area.width < 60 || area.height < 20 {
             let message = vec![
                 Line::from("Terminal too small for /mcps."),
@@ -3092,29 +3294,56 @@ impl Overlay for McpsOverlay {
         );
 
         // The endpoint the rows are compared against, and whether this machine
-        // has a token for it. Both come from the same `mcp list` read.
+        // has a token for it. Both come from the same `mcp list` read. With
+        // no token the row carries the ask itself: a warning `no token` and
+        // an accent `[get token]` whose span is the click zone for `g`.
+        let endpoint_text = if self.endpoint.is_empty() {
+            "—".to_string()
+        } else {
+            self.endpoint.clone()
+        };
+        let mut used = "endpoint  ".chars().count() as u16
+            + endpoint_text.chars().count() as u16
+            + "   ·   ".chars().count() as u16;
         let mut endpoint = vec![Span::styled("endpoint  ", Style::default().fg(t.muted))];
-        endpoint.push(Span::styled(
-            if self.endpoint.is_empty() {
-                "—".to_string()
-            } else {
-                self.endpoint.clone()
-            },
-            Style::default().fg(t.text),
-        ));
+        endpoint.push(Span::styled(endpoint_text, Style::default().fg(t.text)));
         endpoint.push(Span::styled("   ·   ", Style::default().fg(t.border)));
-        endpoint.push(Span::styled(
-            if self.token_present {
-                "token set"
-            } else {
-                "no token"
-            },
-            Style::default().fg(if self.token_present {
-                t.accent
-            } else {
-                t.warning
-            }),
-        ));
+        match &self.token_state {
+            TokenState::Ready { expires_hhmm, .. } => {
+                let text = if expires_hhmm.is_empty() {
+                    "token set".to_string()
+                } else {
+                    format!("token set · expires {expires_hhmm}")
+                };
+                endpoint.push(Span::styled(text, Style::default().fg(t.accent)));
+            }
+            TokenState::Minting => {
+                endpoint.push(Span::styled("minting…", Style::default().fg(t.accent)));
+            }
+            TokenState::Missing => {
+                endpoint.push(Span::styled("no token", Style::default().fg(t.warning)));
+                used += "no token".chars().count() as u16;
+                self.token_zone = Some((
+                    endpoint_area.y,
+                    endpoint_area.x + used,
+                    endpoint_area.x + used + " [get token]".chars().count() as u16,
+                ));
+                endpoint.push(Span::styled(" [get token]", Style::default().fg(t.accent)));
+            }
+            TokenState::Failed(message) => {
+                endpoint.push(Span::styled(
+                    message.clone(),
+                    Style::default().fg(t.warning),
+                ));
+                used += message.chars().count() as u16;
+                self.token_zone = Some((
+                    endpoint_area.y,
+                    endpoint_area.x + used,
+                    endpoint_area.x + used + " [get token]".chars().count() as u16,
+                ));
+                endpoint.push(Span::styled(" [get token]", Style::default().fg(t.accent)));
+            }
+        }
         frame.render_widget(Paragraph::new(Line::from(endpoint)), endpoint_area);
 
         // The Live tab keeps the shared chrome above (tabs, endpoint) and
@@ -3377,10 +3606,20 @@ impl Overlay for McpsOverlay {
             detail_area,
         );
 
+        let get_hint =
+            if self.token_state.wants_token() || matches!(self.token_state, TokenState::Minting) {
+                "   g get token"
+            } else {
+                ""
+            };
         let footer = if plain {
-            "up/down move   space toggle   t host switch   enter install/copy   v receipts   ? keys"
+            format!(
+                "up/down move   space toggle   t host switch   enter install/copy   v receipts{get_hint}   ? keys"
+            )
         } else {
-            "↑↓ move   space toggle   t host switch   enter install/copy   / filter   v receipts   ? keys"
+            format!(
+                "↑↓ move   space toggle   t host switch   enter install/copy   / filter   v receipts{get_hint}   ? keys"
+            )
         };
         frame.render_widget(
             Paragraph::new(footer)
@@ -3398,6 +3637,10 @@ impl Overlay for McpsOverlay {
                 ("space", "pause / resume following"),
                 ("enter", "toggle request detail"),
                 ("v", "toggle argument values"),
+                (
+                    "g",
+                    "get a hosted MCP token (signs in first when signed out)",
+                ),
                 ("c", "cycle client filter (chips are clickable too)"),
                 ("tab/←→", "switch section"),
                 ("?", "toggle this help"),
@@ -3414,6 +3657,10 @@ impl Overlay for McpsOverlay {
             (
                 "t",
                 "on the catalog, switch this server in the host app configs",
+            ),
+            (
+                "g",
+                "get a hosted MCP token (signs in first when signed out)",
             ),
             ("/", "filter by name, task or source"),
             (
@@ -3550,6 +3797,35 @@ fn short_path(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+/// `HH:MM` local for an RFC 3339 instant, the stats clock's shape, with the
+/// same `--:--` for one the server sent in a form chrono cannot read.
+fn expiry_hhmm(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|_| "--:--".to_string())
+}
+
+/// The customer console page that sells credits, built from the endpoint's
+/// own origin: the console mounts at `/app` on that origin and the credits
+/// card lives on its Usage page. An endpoint with no origin falls back to
+/// the one console URL definition every other link uses.
+fn credits_topup_url(endpoint: &str) -> String {
+    if endpoint.is_empty() {
+        return crate::context::console_url("usage");
+    }
+    let origin = match endpoint.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &endpoint[scheme_end + 3..];
+            match after_scheme.find('/') {
+                Some(host_end) => &endpoint[..scheme_end + 3 + host_end],
+                None => endpoint.trim_end_matches('/'),
+            }
+        }
+        None => endpoint.trim_end_matches('/'),
+    };
+    format!("{origin}/app/usage")
 }
 
 /// Truncate to `width` characters, marking the cut with an ellipsis.
@@ -4286,16 +4562,159 @@ mod tests {
         let mut overlay = McpsOverlay {
             visible: true,
             endpoint: "https://memnoth.astrivya.ai/mcp".into(),
-            token_present: false,
             ..Default::default()
         };
         let app = App::new("s", false);
         let text = frame_text(&mut overlay, &app, 100, 30);
         assert!(text.contains("https://memnoth.astrivya.ai/mcp"), "{text}");
         assert!(text.contains("no token"), "{text}");
-        overlay.token_present = true;
+        assert!(text.contains("[get token]"), "{text}");
+        assert!(overlay.token_zone.is_some(), "the ask must be clickable");
+        assert!(text.contains("g get token"), "{text}");
+        let endpoint = overlay.endpoint.clone();
+        overlay.token_state = TokenState::Ready {
+            expires_hhmm: String::new(),
+            token: String::new(),
+            endpoint,
+        };
         let text = frame_text(&mut overlay, &app, 100, 30);
         assert!(text.contains("token set"), "{text}");
+        assert!(!text.contains("[get token]"), "{text}");
+        assert!(overlay.token_zone.is_none());
+    }
+
+    fn minted_response() -> memnoth_cloud_client::McpTokenResponse {
+        memnoth_cloud_client::McpTokenResponse {
+            token: "test-token-value".into(),
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            expires_at: "2099-01-02T03:04:05Z".into(),
+        }
+    }
+
+    #[test]
+    fn applying_a_mint_shows_token_set_with_its_expiry() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_state: TokenState::Minting,
+            ..Default::default()
+        };
+        overlay.apply_mint_result(Ok(minted_response()));
+        assert!(overlay.token_present());
+        let TokenState::Ready { expires_hhmm, .. } = &overlay.token_state else {
+            panic!("a mint must land Ready, got {:?}", overlay.token_state);
+        };
+        assert_eq!(expires_hhmm.len(), 5, "{expires_hhmm}");
+        assert_ne!(expires_hhmm, "--:--");
+        let line = overlay.endpoint_line();
+        assert!(line.contains("token set"), "{line}");
+        assert!(line.contains("expires "), "{line}");
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("token set"), "{text}");
+        assert!(text.contains("expires"), "{text}");
+    }
+
+    #[test]
+    fn a_zero_balance_mint_points_at_the_credits_page() {
+        let mut overlay = McpsOverlay {
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_state: TokenState::Minting,
+            ..Default::default()
+        };
+        overlay.apply_mint_result(Err(memnoth_cloud_client::CloudError::CreditsExhausted(
+            "zero balance".into(),
+        )));
+        let TokenState::Failed(message) = &overlay.token_state else {
+            panic!("402 must land Failed, got {:?}", overlay.token_state);
+        };
+        assert!(
+            message.contains("no credits — top up at https://memnoth.astrivya.ai/app/usage"),
+            "{message}"
+        );
+        assert!(!overlay.token_present());
+    }
+
+    #[test]
+    fn another_mint_error_is_one_clipped_line_with_a_retry_key() {
+        let mut overlay = McpsOverlay {
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_state: TokenState::Minting,
+            ..Default::default()
+        };
+        overlay.apply_mint_result(Err(memnoth_cloud_client::CloudError::NetworkError(
+            "connection refused\nsecond line that must not show".into(),
+        )));
+        let TokenState::Failed(message) = &overlay.token_state else {
+            panic!(
+                "other errors must land Failed, got {:?}",
+                overlay.token_state
+            );
+        };
+        assert!(message.contains("connection refused"), "{message}");
+        assert!(!message.contains("second line"), "{message}");
+        assert!(message.contains("press g to retry"), "{message}");
+    }
+
+    #[test]
+    fn g_asks_for_a_token_and_waits_for_sign_in_when_signed_out() {
+        // No ctx and no account: the transition and the ask are the whole
+        // observable, and neither may touch the network or the keyring.
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert!(matches!(overlay.token_state, TokenState::Minting));
+        assert!(app.mint_token_after_login, "login success must mint next");
+    }
+
+    #[test]
+    fn clicking_get_token_asks_exactly_like_g() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let _ = frame_text(&mut overlay, &app, 100, 30);
+        let (y, start, end) = overlay.token_zone.expect("the ask has a hit area");
+        assert!(end > start);
+        let mut app = App::new("s", false);
+        overlay.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: start,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        );
+        assert!(matches!(overlay.token_state, TokenState::Minting));
+        assert!(app.mint_token_after_login);
+    }
+
+    #[test]
+    fn a_mint_parked_on_the_app_lands_on_the_next_open() {
+        let mut overlay = McpsOverlay {
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        app.pending_mcp_token = Some(crate::tui::app::McpTokenMinted {
+            result: Ok(minted_response()),
+        });
+        overlay.on_open(&mut app);
+        assert!(overlay.token_present());
+        assert!(app.pending_mcp_token.is_none());
+        let line = overlay.endpoint_line();
+        assert!(line.contains("token set"), "{line}");
+        assert!(line.contains("expires"), "{line}");
     }
 
     #[test]
