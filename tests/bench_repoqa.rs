@@ -72,8 +72,10 @@ fn a_regression_against_the_baseline_exits_nonzero() {
 
 #[test]
 fn a_healthy_baseline_exits_zero() {
-    let outcome = bench_repoqa::run(&bench_repoqa::RepoQaVerifyArgs { cases: None })
-        .expect("run default fixture");
+    let outcome = bench_repoqa::run(&bench_repoqa::RepoQaVerifyArgs {
+        cases: Some(fixture_path()),
+    })
+    .expect("run default fixture");
     assert_eq!(outcome.exit_code, 0);
     assert!(outcome.text.contains("NOT an official RepoQA score"));
 }

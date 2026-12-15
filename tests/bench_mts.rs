@@ -116,8 +116,10 @@ fn the_committed_deterministic_suite_passes_without_a_model() {
         assert_eq!(row["passed"], true, "row: {row}");
     }
 
-    let outcome =
-        bench_mts::run(&bench_mts::MtsVerifyArgs { cases: None }).expect("run default fixture");
+    let outcome = bench_mts::run(&bench_mts::MtsVerifyArgs {
+        cases: Some(fixture_path()),
+    })
+    .expect("run default fixture");
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.command, "bench.mts-verify");
     assert!(
