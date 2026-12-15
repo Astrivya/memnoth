@@ -1847,6 +1847,19 @@ pub struct App {
     /// Channel for provider test results from background threads
     pub provider_test_tx: mpsc::Sender<ProviderTestResult>,
     pub provider_test_rx: mpsc::Receiver<ProviderTestResult>,
+    /// Channel for hosted MCP token mints finishing on a worker thread. The
+    /// mint is one cloud call, so it shares the provider-test shape: the
+    /// overlay asks, the run loop drains, and no frame waits on the network.
+    pub mcp_token_tx: mpsc::Sender<McpTokenMinted>,
+    pub mcp_token_rx: mpsc::Receiver<McpTokenMinted>,
+    /// A mint already in flight, so a second press cannot spawn a second one.
+    pub mcp_token_inflight: bool,
+    /// A mint that finished while no `/mcps` overlay was open. The next open
+    /// applies it, so the answer is not lost with the screen that asked.
+    pub pending_mcp_token: Option<McpTokenMinted>,
+    /// Set by `/mcps` when a token was asked for while signed out. The login
+    /// success site consumes it and starts the mint it was waiting for.
+    pub mint_token_after_login: bool,
     /// Channel for provider model lists, fetched off the UI thread. A
     /// synchronous fetch here blocks the frame, which is how `/model` used to
     /// freeze for the length of an eight-second timeout.
@@ -1908,6 +1921,14 @@ pub struct ProviderTestResult {
     pub message: String,
     pub model_count: usize,
     pub timestamp: String,
+}
+
+/// One hosted MCP token mint, finished on its own thread. The result is the
+/// cloud client's own, carried whole so the overlay can tell a zero balance
+/// (402) from any other refusal without re-reading an error string.
+#[derive(Debug, Clone)]
+pub struct McpTokenMinted {
+    pub result: Result<memnoth_cloud_client::McpTokenResponse, memnoth_cloud_client::CloudError>,
 }
 
 /// How long a fetched model list stays authoritative before the next open
@@ -2602,6 +2623,7 @@ impl App {
     /// A fresh screen.
     pub fn new(name: &str, resumed: bool) -> Self {
         let (provider_test_tx, provider_test_rx) = mpsc::channel();
+        let (mcp_token_tx, mcp_token_rx) = mpsc::channel();
         let (models_tx, models_rx) = mpsc::channel();
         let (login_tx, login_rx) = mpsc::channel();
         let (verb_tx, verb_rx) = mpsc::channel();
@@ -2745,6 +2767,11 @@ impl App {
             running_verb: None,
             provider_test_tx,
             provider_test_rx,
+            mcp_token_tx,
+            mcp_token_rx,
+            mcp_token_inflight: false,
+            pending_mcp_token: None,
+            mint_token_after_login: false,
             models_tx,
             models_rx,
             model_cache: BTreeMap::new(),
@@ -3839,6 +3866,44 @@ impl App {
     /// Try to receive a provider test result without blocking
     pub fn try_recv_provider_test_result(&mut self) -> Option<ProviderTestResult> {
         self.provider_test_rx.try_recv().ok()
+    }
+
+    /// Whether this screen knows a signed-in account. `account` is seeded
+    /// from the credential store at launch and set again at the login success
+    /// site, so it is the TUI's own answer and needs no keyring read here.
+    pub fn signed_in(&self) -> bool {
+        self.account.is_some()
+    }
+
+    /// Try to receive a minted MCP token without blocking.
+    pub fn try_recv_mcp_token(&mut self) -> Option<McpTokenMinted> {
+        self.mcp_token_rx.try_recv().ok()
+    }
+
+    /// Mint a hosted MCP token on a worker thread, the provider-test shape:
+    /// the caller records that a mint is wanted and the answer arrives on
+    /// `mcp_token_rx` for the run loop to apply. Returns whether a thread was
+    /// started. No thread starts without a context, so a unit test that never
+    /// filled `ctx` in (it must not open the keyring) also never networks.
+    pub fn start_mcp_token_mint(&mut self) -> bool {
+        if self.mcp_token_inflight {
+            return false;
+        }
+        let Some(ctx) = self.ctx.clone() else {
+            return false;
+        };
+        self.mcp_token_inflight = true;
+        let tx = self.mcp_token_tx.clone();
+        std::thread::spawn(move || {
+            let result = match crate::cloud::signed_in_client(&ctx) {
+                Ok(client) => client.mcp_token(),
+                Err(error) => Err(memnoth_cloud_client::CloudError::ConfigError(format!(
+                    "{error:#}"
+                ))),
+            };
+            let _ = tx.send(McpTokenMinted { result });
+        });
+        true
     }
 
     /// Try to receive a provider's model list without blocking.

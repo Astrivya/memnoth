@@ -1621,6 +1621,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     // waits on the organisation to say who signed in.
                     app.push(EntryRole::Info, login::status_line(Some(&email)));
                     refresh(ctx, &mut app, &session);
+                    // `/mcps` asked for a hosted token while signed out: the
+                    // credential is stored by now, so the mint it waited for
+                    // can start here, at the one login success site.
+                    if app.mint_token_after_login {
+                        app.mint_token_after_login = false;
+                        app.start_mcp_token_mint();
+                    }
                 }
                 login::LoginEvent::Enriched { org_name, .. } => {
                     app.push(EntryRole::Info, format!("organization {org_name}"));
@@ -1629,6 +1636,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     app.login_busy = false;
                     app.login_started = None;
                     app.login_prompt = None;
+                    app.mint_token_after_login = false;
                     app.push(
                         EntryRole::Info,
                         "sign in cancelled — nothing was stored".to_string(),
@@ -1638,6 +1646,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     app.login_busy = false;
                     app.login_started = None;
                     app.login_prompt = None;
+                    app.mint_token_after_login = false;
                     app.push(EntryRole::Error, format!("sign in failed: {message}"));
                 }
             }
@@ -1663,6 +1672,15 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         while let Some(result) = app.try_recv_provider_test_result() {
             force_next_draw = true;
             app.overlay_stack.deliver_provider_test(&result);
+        }
+
+        // Hosted token mints finish the same way. The answer is parked on the
+        // app rather than handed to a screen by position: an open `/mcps`
+        // collects it on its next tick, and a closed one finds it on open.
+        while let Some(minted) = app.try_recv_mcp_token() {
+            force_next_draw = true;
+            app.mcp_token_inflight = false;
+            app.pending_mcp_token = Some(minted);
         }
 
         // Model lists do the same, for the same reason: `/model` asks the
