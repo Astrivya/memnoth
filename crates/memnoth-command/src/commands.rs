@@ -1575,7 +1575,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     .into(),
                 long_description: Some(
                     "One JSON value naming the fault kinds to inject: a kind string, \
-                     a faults array of strings (F1..F6, descriptive aliases, or a \
+                     a faults array of strings (numbered fault kinds, descriptive aliases, or a \
                      -bypass variant modelling an absent guard), or a bare array \
                      of kind strings. Returns the containment receipt naming every \
                      breach. No tool, model or network is involved."
@@ -1788,8 +1788,9 @@ pub fn build_p0_registry() -> RegistryBuilder {
         })
         .unwrap();
 
-    // Wave-6 tranche real wiring (F109/F112/F114/F116): bounded, I/O-free
-    // receipt cores. Hidden because they are proof surfaces, not daily verbs.
+    // Bounded, I/O-free receipt cores for approval tiers, OAuth grants,
+    // hooks and profile caps. Hidden because they are proof surfaces, not
+    // daily verbs.
     builder = builder
         .command(CommandSpec {
             id: "approval-tiers-core".into(),
@@ -8130,7 +8131,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "permission-retrieval",
                 &["permission-retrieval"],
-                "Permission-aware retrieval over one JSON argument (F140): \
+                "Permission-aware retrieval over one JSON argument: \
                  allowed owners' docs reach hits and embeddings, denied docs \
                  are counted only in excluded_count and named nowhere",
                 vec![
@@ -8154,8 +8155,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "zk-lane-matrix",
                 &["zk-lane-matrix"],
-                "Zero-knowledge lane claim matrix over one lanes JSON argument \
-                 (F61): a claimed-private lane in plaintext fails the claim \
+                "Zero-knowledge lane claim matrix over one lanes JSON argument: \
+                 a claimed-private lane in plaintext fails the claim \
                  and is named; unclaimed plaintext lanes do not vote",
                 vec![
                     ParamSpec::json(
@@ -9186,8 +9187,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "team-routing-check",
                 &["team-routing-check"],
-                "Honest team-routing check over tenant key plus teams JSON \
-                 (P0-09): an org-keyed key reports G8 team-vs-team isolation \
+                "Honest team-routing check over tenant key plus teams JSON: \
+                 an org-keyed key reports G8 team-vs-team isolation \
                  not achievable with the reason named, and an embedded team \
                  id isolates that team only; never claims isolation it \
                  cannot show",
@@ -9210,7 +9211,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "help-discovery",
                 &["help-discovery"],
-                "Help discovery over rows, q and all JSON (HA-02): grouped \
+                "Help discovery over rows, q and all JSON: grouped \
                  and counted rows with shown plus hidden always equalling \
                  the total, keyword search over verbs and keywords, and \
                  hidden rows only when asked",
@@ -9233,7 +9234,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "input-editing",
                 &["input-editing"],
-                "Line input editing over text and op/ops JSON (HA-08): word \
+                "Line input editing over text and op/ops JSON: word \
                  motions, kill word, yank and undo on one line buffer, \
                  applied in order with the kill buffer and history in \
                  the receipt",
@@ -9256,7 +9257,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "presence-verify",
                 &["presence-verify"],
-                "Registry presence verify over listings JSON (MC-49): \
+                "Registry presence verify over listings JSON: \
                  verified only when a listing named memnoth is present \
                  with a live detail page; missing and dead-detail \
                  listings are named, dot-form names flagged",
@@ -9279,7 +9280,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "plan-mode",
                 &["plan-mode"],
-                "Plan-mode gate over op/mode/approved JSON (HA-21): \
+                "Plan-mode gate over op/mode/approved JSON: \
                  entering Plan is always read-only and chat-only; Plan \
                  moves to Build only when approved, unknown modes \
                  fail closed to Plan",
@@ -9302,7 +9303,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "replay-pieces",
                 &["replay-pieces"],
-                "Replay pieces over lines JSON (HA-24): a settled turn \
+                "Replay pieces over lines JSON: a settled turn \
                  is re-derived from persisted piece ids in order; a torn \
                  final line is skipped and counted, a malformed middle \
                  line fails naming its line number",
@@ -9325,8 +9326,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "docker-import-plan",
                 &["docker-import-plan"],
-                "Docker import plan over image, digest and tools JSON \
-                 (MC-48): planned only with a digest pinned to 64 hex \
+                "Docker import plan over image, digest and tools JSON: \
+                 planned only with a digest pinned to 64 hex \
                  characters and at least one tool; unpinned digests are \
                  refused by name, tools always listed sorted",
                 vec![
@@ -9351,7 +9352,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "streaming-retry",
                 &["streaming-retry"],
                 "Streaming-resilience retry decision over attempt and \
-                 retries_used JSON (HA-28): a retry is advised only \
+                 retries_used JSON: a retry is advised only \
                  before the first delta and inside the retry budget; \
                  auth and post-delta failures always surface",
                 vec![
@@ -9376,7 +9377,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "remembered-grants",
                 &["remembered-grants"],
                 "Remembered-grants skip decision over grants, pattern, \
-                 tier and now JSON (HA-38): an exact fresh grant at a \
+                 tier and now JSON: an exact fresh grant at a \
                  grantable tier skips the prompt unless a revoked, \
                  expired or tier-3 exact-match grant vetoes it",
                 vec![
@@ -9401,7 +9402,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "proposals-wall",
                 &["proposals-wall"],
-                "Proposals wall over path and facts JSON (HA-32): only \
+                "Proposals wall over path and facts JSON: only \
                  a proposed write is admitted, deduped expiry-first; \
                  a direct assert is refused and carries no facts",
                 vec![
@@ -9425,7 +9426,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "frame-scheduling",
                 &["frame-scheduling"],
-                "Frame scheduling over mark/frame JSON ops (HA-09): dirty \
+                "Frame scheduling over mark/frame JSON ops: dirty \
                  regions drawn once in first-marked order, duplicate marks \
                  coalesced; an empty frame is reported empty",
                 vec![
@@ -9449,7 +9450,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "plain-mode",
                 &["plain-mode"],
-                "Plain-mode sweep over lines and plain JSON (HA-10): in \
+                "Plain-mode sweep over lines and plain JSON: in \
                  plain mode every decorative drawing glyph becomes a \
                  space, one per glyph, and the rendered lines are \
                  re-swept and counted fresh",
@@ -9473,7 +9474,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "tool-discovery",
                 &["tool-discovery"],
-                "Tool discovery over tools and query JSON (F110): tools \
+                "Tool discovery over tools and query JSON: tools \
                  matching every query term load their schema, the rest \
                  stay deferred; saved_bytes is the deferred schema \
                  total computed from the inputs",
@@ -9498,8 +9499,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "price-notice",
                 &["price-notice"],
-                "Pricing policy pack notice over one change JSON argument \
-                 (F163): a change is compliant only with the required notice \
+                "Pricing policy pack notice over one change JSON argument: \
+                 a change is compliant only with the required notice \
                  period and grandfathering; each violation is named with its gap",
                 vec![ParamSpec::json(
                     "input",
@@ -9518,8 +9519,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "tax-breakup",
                 &["tax-breakup"],
-                "Tax-inclusive display breakup over one lines JSON argument \
-                 (F164): the lines must sum exactly to the displayed total; \
+                "Tax-inclusive display breakup over one lines JSON argument: \
+                 the lines must sum exactly to the displayed total; \
                  a mismatch names the total and its signed delta",
                 vec![ParamSpec::json(
                     "input",
@@ -9539,7 +9540,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "update-policy",
                 &["update-policy"],
                 "Release-update policy over one policy and available JSON \
-                 argument (HA-60): a pinned available version installs, \
+                 argument: a pinned available version installs, \
                  auto-apply off reports only, otherwise the latest installs",
                 vec![ParamSpec::json(
                     "input",
@@ -9558,8 +9559,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "token-budget",
                 &["token-budget"],
-                "Token-budget receipt over estimator, text and ceiling JSON \
-                 (HA-27): the one estimator is stamped on every receipt and \
+                "Token-budget receipt over estimator, text and ceiling JSON: \
+                 the one estimator is stamped on every receipt and \
                  an override may only tighten the ceiling, never raise it",
                 vec![
                     ParamSpec {
@@ -9601,8 +9602,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "calls-left",
                 &["calls-left"],
-                "Calls-left receipt over balance, per-call and displayed JSON \
-                 (HA-30): derived by integer division of the ledger balance \
+                "Calls-left receipt over balance, per-call and displayed JSON: \
+                 derived by integer division of the ledger balance \
                  by the caller-supplied per-call charge; a zero charge is 0",
                 vec![
                     ParamSpec {
@@ -9647,7 +9648,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "telemetry-privacy",
                 &["telemetry-privacy"],
-                "Telemetry privacy over one JSON argument (HA-42): collection \
+                "Telemetry privacy over one JSON argument: collection \
                  only with explicit consent and no kill-switch, absolute \
                  paths redacted to workspace-relative ids, egress endpoints \
                  listed exactly as declared",
@@ -9668,7 +9669,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "text-geometry",
                 &["text-geometry"],
-                "Text geometry over one JSON argument (HA-59): display width \
+                "Text geometry over one JSON argument: display width \
                  in terminal cells and single-line ellipsizing that never \
                  splits a wide character or exceeds the width budget",
                 vec![ParamSpec::json(
@@ -9688,7 +9689,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "theme-resolver",
                 &["theme-resolver"],
-                "Theme resolver over one JSON argument (HA-11): environment \
+                "Theme resolver over one JSON argument: environment \
                  theme beats config theme beats the default, and no_color \
                  forces the mono theme over every source",
                 vec![ParamSpec::json(
@@ -9852,7 +9853,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "egress-redactor",
                 &["egress-redactor"],
-                "Egress redaction over text JSON (HA-39): shaped secrets are \
+                "Egress redaction over text JSON: shaped secrets are \
                  replaced with a fixed placeholder and never echoed in the \
                  receipt or an error",
                 vec![
@@ -9939,7 +9940,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "staged-restore",
                 &["staged-restore"],
                 "Stage, verify and swap a restore over one store/live/staged/checksum \
-                 JSON argument (P0-14): live is replaced only after the staged bytes \
+                 JSON argument: live is replaced only after the staged bytes \
                  checksum-verify; a mismatch or missing live is a refused receipt",
                 vec![ParamSpec::json(
                     "input",
@@ -9958,8 +9959,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "shelf-diff",
                 &["shelf-diff"],
-                "Shelf-vs-wire honesty diff over one shelf/wire JSON argument \
-                 (P0-13): every drifting key is named in sorted order; clean \
+                "Shelf-vs-wire honesty diff over one shelf/wire JSON argument: \
+                 every drifting key is named in sorted order; clean \
                  only when both sides are identical as (key, value) sets",
                 vec![ParamSpec::json(
                     "input",
@@ -9978,7 +9979,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "corruption-fixture",
                 &["corruption-fixture"],
-                "Planted-corruption check over one edges JSON argument (P0-15): \
+                "Planted-corruption check over one edges JSON argument: \
                  placeholder edges are named by endpoint; a graph carrying one \
                  must not be answered from",
                 vec![ParamSpec::json(
@@ -9999,7 +10000,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "acp-handshake",
                 &["acp-handshake"],
                 "External-agent handshake over agent, protocol and policy_ok \
-                 JSON (F113): attached only on the supported protocol with a \
+                 JSON: attached only on the supported protocol with a \
                  passing policy check; every other offer is refused by name",
                 vec![
                     ParamSpec {
@@ -10048,7 +10049,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "lsp-tools",
                 &["lsp-tools"],
-                "LSP tools over method, term and rows JSON (HA-52): diagnostics \
+                "LSP tools over method, term and rows JSON: diagnostics \
                  are the error rows only, references match a term, definition \
                  is the first exact-name hit or an honest none",
                 vec![
@@ -10098,7 +10099,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "error-envelope",
                 &["error-envelope"],
-                "Parse-error envelope over text or error JSON (HA-03): a \
+                "Parse-error envelope over text or error JSON: a \
                  missing argument keeps the parser wording, an unknown verb \
                  is named with a fix, both at the usage exit code",
                 vec![
@@ -10138,7 +10139,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 "repomap-packing",
                 &["repomap-packing"],
                 "Repomap packing over one syms/budget/map_enabled JSON \
-                 argument (HA-51): mentions rank first, the chat boost \
+                 argument: mentions rank first, the chat boost \
                  breaks ties, a common definer goes last, packing is a \
                  byte-exact prefix, and map-off packs nothing honestly",
                 vec![ParamSpec::json(
@@ -10158,8 +10159,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "session-lifecycle",
                 &["session-lifecycle"],
-                "Session lifecycle over one op/id/lines JSON argument \
-                 (HA-15): continue names the last turn, fork copies \
+                "Session lifecycle over one op/id/lines JSON argument: \
+                 continue names the last turn, fork copies \
                  without mutating the original, a torn tail is skipped \
                  and counted, and a missing session is refused by name",
                 vec![ParamSpec::json(
@@ -10179,7 +10180,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "steering",
                 &["steering"],
-                "Steering interrupts over one ops JSON argument (HA-18): \
+                "Steering interrupts over one ops JSON argument: \
                  a steer raised while busy is enqueued, a mode change \
                  is staged, and both take effect only at the next tool \
                  boundary; nothing running is discarded",
@@ -10200,7 +10201,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "comparison-pages",
                 &["comparison-pages"],
-                "Comparison pages over rows JSON (HA-50): dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld",
+                "Comparison pages over rows JSON: dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld",
                 vec![ParamSpec {
                     required: false,
                     ..ParamSpec::json(
@@ -10221,7 +10222,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "temporal-rectangle",
                 &["temporal-rectangle"],
-                "Bi-temporal rectangle over op/rect JSON (P0-17): contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis",
+                "Bi-temporal rectangle over op/rect JSON: contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis",
                 vec![ParamSpec {
                     required: false,
                     ..ParamSpec::json(
@@ -10242,7 +10243,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "shadow-git",
                 &["shadow-git"],
-                "Shadow checkpoint over op/files JSON (HA-46): snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths",
+                "Shadow checkpoint over op/files JSON: snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths",
                 vec![ParamSpec {
                     required: false,
                     ..ParamSpec::json(
@@ -10288,7 +10289,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "remedy-table",
                 &["remedy-table"],
-                "Error-recovery remedy table over code/table JSON (HA-55): \
+                "Error-recovery remedy table over code/table JSON: \
                  a known code renders its cause, fix and run as one exact \
                  line; an unknown code is refused by name with no generic \
                  fallback row",
@@ -10312,7 +10313,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "sandbox-corpus",
                 &["sandbox-corpus"],
-                "Sandboxing corpus audit over spawns JSON (HA-37): every \
+                "Sandboxing corpus audit over spawns JSON: every \
                  unconfined spawn named by index and path, every secret-shaped \
                  environment value named by key only; values are never echoed",
                 vec![
@@ -10335,7 +10336,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "startup-trace",
                 &["startup-trace"],
-                "Startup trace check over segments/budgets JSON (HA-54): \
+                "Startup trace check over segments/budgets JSON: \
                  over-budget and unbudgeted segments are named with their \
                  measured and budgeted milliseconds; empty evidence is \
                  unverified, never a pass",
@@ -10359,7 +10360,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "worktree-spawn",
                 &["worktree-spawn"],
-                "Fleet worktree spawn over worker, path and create_ok JSON (HA-20): \
+                "Fleet worktree spawn over worker, path and create_ok JSON: \
                  a worker is claimed only when its worktree was really created; \
                  a refused spawn carries no claim id and names the failure",
                 vec![ParamSpec::json(
@@ -10379,7 +10380,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "permission-class",
                 &["permission-class"],
-                "Permission classification over tool or rows JSON (HA-22): \
+                "Permission classification over tool or rows JSON: \
                  one table classifies every tool, unknown tools fail closed \
                  to write, and a screen label that disagrees is flagged by name",
                 vec![ParamSpec::json(
@@ -10399,7 +10400,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "hook-matcher",
                 &["hook-matcher"],
-                "Hook matching over event, payload and hooks JSON (HA-23): \
+                "Hook matching over event, payload and hooks JSON: \
                  the first matching hook decides, no match allows by name, \
                  and a malformed verdict denies fail-closed",
                 vec![ParamSpec::json(
@@ -10419,7 +10420,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "tool-class",
                 &["tool-class"],
-                "Tool classification over tool/elevated JSON (HA-41): \
+                "Tool classification over tool/elevated JSON: \
                  one table decides read, write or destructive, an unlisted \
                  destructive shape escalates, and a destructive tool is \
                  unreachable without elevation",
@@ -10440,7 +10441,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "tail-checkpoint",
                 &["tail-checkpoint"],
-                "Signed tail checkpoint over op/events/secret JSON (HA-40): \
+                "Signed tail checkpoint over op/events/secret JSON: \
                  seal a list of events, or verify a presented list against \
                  a checkpoint offline; truncation, forks and reseals \
                  without the secret are refused",
@@ -10461,7 +10462,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "delegation-doors",
                 &["delegation-doors"],
-                "Delegation doors over door/write JSON (HA-19): the model, \
+                "Delegation doors over door/write JSON: the model, \
                  TUI and headless doors all resolve to the one session \
                  delegator, and delegated memory persists only by \
                  committing a slice",
@@ -10482,7 +10483,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "focus-contract",
                 &["focus-contract"],
-                "Focus contract over width/footers JSON (HA-07): no \
+                "Focus contract over width/footers JSON: no \
                  invisible focus below 88 columns, and a footer that \
                  advertises a key which does not work is flagged by name",
                 vec![
@@ -10505,7 +10506,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "pty-budget",
                 &["pty-budget"],
-                "PTY budget over waits/budget JSON (HA-56): typed stable \
+                "PTY budget over waits/budget JSON: typed stable \
                  waits consumed in order against one cumulative budget \
                  token; a timeout names the needle that crossed it, and \
                  silence never passes",
@@ -10529,7 +10530,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "logs-pipeline",
                 &["logs-pipeline"],
-                "Logs pipeline over lines JSON (HA-57): one redacting \
+                "Logs pipeline over lines JSON: one redacting \
                  pipeline in order — shaped secrets replaced, absolute \
                  paths relativized, clean lines unchanged",
                 vec![
@@ -10553,7 +10554,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "provider-plans",
                 &["provider-plans"],
-                "Provider plans over provider/plans JSON (HA-25): \
+                "Provider plans over provider/plans JSON: \
                  only the exact provider's plans are returned, with that \
                  provider's own usage endpoint; an unknown provider yields \
                  an empty list and a null endpoint, never a substitute",
@@ -10574,7 +10575,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "model-stamp",
                 &["model-stamp"],
-                "Model stamp over stamped/current JSON (HA-26): an exact \
+                "Model stamp over stamped/current JSON: an exact \
                  model and price-pair match passes; any drifted field is \
                  named in the receipt with a restamp required, and an \
                  unstamped model switch never passes",
@@ -10595,7 +10596,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "decision-point",
                 &["decision-point"],
-                "Decision point over tier/autonomy JSON (HA-17): deny, \
+                "Decision point over tier/autonomy JSON: deny, \
                  allow or ask from the consent tier and autonomy level; \
                  an unknown tier or autonomy word fails closed to deny",
                 vec![ParamSpec::json(
@@ -10615,7 +10616,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "context-loader",
                 &["context-loader"],
-                "Context loader precedence over files JSON (HA-31): \
+                "Context loader precedence over files JSON: \
                  files ordered root first by path depth, stable within \
                  a depth, provenance named per piece; an empty file list \
                  is an honest empty load",
@@ -10639,7 +10640,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "settled-evidence",
                 &["settled-evidence"],
-                "Settled evidence over settled/known JSON (HA-34): \
+                "Settled evidence over settled/known JSON: \
                  tool, vault and dropped ids captured verbatim at settle \
                  with derived counts; when known ids are supplied, every \
                  unresolvable id is flagged by class and position",
@@ -10664,8 +10665,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "graph-query",
                 &["graph-query"],
-                "Graph-query precision floor over rows/floor/cap JSON \
-                 (HA-33): only rows at or above the precision floor are \
+                "Graph-query precision floor over rows/floor/cap JSON: \
+                 only rows at or above the precision floor are \
                  returned in input order, each naming its witness; a cap \
                  is labelled in the receipt, never applied silently",
                 vec![
@@ -10942,7 +10943,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "live-host-smoke",
                 &["live-host-smoke"],
-                "Live-host smoke gate over env JSON (MC-55): a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied",
+                "Live-host smoke gate over env JSON: a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an env object (or [name, value] pairs) and optional before_hash/after_hash strings; exactly one hash is an error",
@@ -10960,7 +10961,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "org-brain-answers",
                 &["org-brain-answers"],
-                "Org-brain cited answers over question/sources JSON (F41): only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer",
+                "Org-brain cited answers over question/sources JSON: only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a question string and a sources array of {id, text} objects; a blank question is refused",
@@ -10978,7 +10979,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "orphan-reaper",
                 &["orphan-reaper"],
-                "Orphan reaper over procs/live_hosts JSON (MC-56): names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named",
+                "Orphan reaper over procs/live_hosts JSON: names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a procs array of {pid, owner_host, alive} rows and a live_hosts array of host names",
@@ -10996,7 +10997,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "permissions-drill",
                 &["permissions-drill"],
-                "MCP permissions drill-down over tools JSON (MC-17): effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name",
+                "MCP permissions drill-down over tools JSON: effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a tools (or rows) array of {tool, decision, floor} objects, or a top-level tools array",
@@ -11014,7 +11015,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "profile-intent",
                 &["profile-intent"],
-                "MCP profile intent precedence over layers JSON (MC-19): an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled",
+                "MCP profile intent precedence over layers JSON: an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an optional layers array of {scope, enabled} rows; scope is default, project, host or host-project; enabled defaults to false",
@@ -11032,7 +11033,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "sandbox-perms",
                 &["sandbox-perms"],
-                "Host sandbox permission translation over one kind/tier JSON (MC-35): tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny",
+                "Host sandbox permission translation over one kind/tier JSON: tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny",
                 vec![
                     ParamSpec::json(
                         "input",
@@ -11052,7 +11053,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "skill-discovery",
                 &["skill-discovery"],
-                "Skill discovery preview/loader parity over one manifest JSON (HA-53): a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift",
+                "Skill discovery preview/loader parity over one manifest JSON: a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a files array of {path, valid, trusted} rows, or a bare array of the same rows",
@@ -11070,7 +11071,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "support-bundle",
                 &["support-bundle"],
-                "Sync support-bundle receipt over steps/tail/env JSON (MC-58): the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed",
+                "Sync support-bundle receipt over steps/tail/env JSON: the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with steps, tail and env_keys (or env); steps are {name, ok} rows or [name, ok] pairs, tail is strings, env values are discarded",
@@ -11088,7 +11089,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "airgapped-vault",
                 &["airgapped-vault"],
-                "Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed (F70)",
+                "Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an attempts array of {dest, kind} objects (or plain destination strings), or a pilot array of destination strings",
@@ -11106,7 +11107,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "docs-mcp",
                 &["docs-mcp"],
-                "Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path (F75)",
+                "Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a pages array of {path, public, body} objects plus a path to serve, or action list to enumerate public paths",
@@ -11124,7 +11125,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "template-gallery",
                 &["template-gallery"],
-                "Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused (F77)",
+                "Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with action instantiate or forks, a template object or template_id, a templates gallery, vars and used",
@@ -11142,7 +11143,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "integration-directory",
                 &["integration-directory"],
-                "Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named (F78)",
+                "Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a listings array of {name, origin, activations} objects; a missing or null array is an empty directory",
@@ -11160,7 +11161,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "memory-dividends",
                 &["memory-dividends"],
-                "Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate (F50)",
+                "Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a contributors array of {contributor, receipts, behaviour_changes} rows, or a bare array of the same",
@@ -11178,7 +11179,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "outcome-settlements",
                 &["outcome-settlements"],
-                "Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar (F51)",
+                "Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a caller-supplied bar_permille and a settlements array of {reference, settled, disputed} rows",
@@ -11196,7 +11197,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "memory-api-pilots",
                 &["memory-api-pilots"],
-                "Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot (F52)",
+                "Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a pilots array of {harness, calls_per_week, days} rows, or a bare array of the same",
@@ -11214,7 +11215,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "white-label",
                 &["white-label"],
-                "White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code (F53)",
+                "White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with caller-supplied revenue_micros, cost_micros, support_hours and baseline_hours; an empty object kills by name",
@@ -11232,7 +11233,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "cliff-concierge",
                 &["cliff-concierge"],
-                "Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline (F73)",
+                "Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a now_ms non-negative integer and a waves array of {id, deadline_ms, completed_at_ms} rows",
@@ -11250,7 +11251,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "backup-drills",
                 &["backup-drills"],
-                "Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore (F120)",
+                "Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an optional op (restore by default), a backup of {id, subjects, tombstones} and a deleted string array",
@@ -11268,7 +11269,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "eval-ops",
                 &["eval-ops"],
-                "Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published (F157)",
+                "Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a frozen array of [id, content] pairs, an optional judge_grid of [name, weight] pairs, a hash and expected_hash",
@@ -11286,7 +11287,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "routing-consent",
                 &["routing-consent"],
-                "Routing consent loop over one proposals JSON argument (F42): accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted",
+                "Routing consent loop over one proposals JSON argument: accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a proposals array of {id, candidate, consent} objects, or a bare array of the same rows; mode must be route",
@@ -11304,7 +11305,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "lineage-timeline",
                 &["lineage-timeline"],
-                "Decision lineage timeline over one decisions JSON argument (F43): outcomes close decisions and a named reopen reopens a decision, counted in a receipt",
+                "Decision lineage timeline over one decisions JSON argument: outcomes close decisions and a named reopen reopens a decision, counted in a receipt",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a decisions array of {id, at_ms, outcome, reopened} rows and an optional reopen_id to reopen one decision",
@@ -11322,7 +11323,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "decision-lineage",
                 &["decision-lineage"],
-                "Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt (F43 credited via lineage-timeline)",
+                "Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a decisions array of {id, title, at_ms, outcome, reopened} rows and an optional reopen_id to reopen one decision",
@@ -11340,7 +11341,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "onboarding-ladder",
                 &["onboarding-ladder"],
-                "Onboarding mission ladder over one missions JSON argument (F44): a day-1 PR receipt is minted only when every supplied mission is done and force is refused",
+                "Onboarding mission ladder over one missions JSON argument: a day-1 PR receipt is minted only when every supplied mission is done and force is refused",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a missions array of {id, done} objects, or a bare array of the same rows; force is always refused",
@@ -11358,7 +11359,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "disclosure-proof",
                 &["disclosure-proof"],
-                "Selective-disclosure proof over one claims JSON argument (Wave-6 F63): revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle",
+                "Selective-disclosure proof over one claims JSON argument: revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a claims array of {name, value, disclosure} objects (reveal/withhold/denied) or the bare array; action present or verify",
@@ -11376,7 +11377,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "poison-quarantine",
                 &["poison-quarantine"],
-                "Poisoned-memory quarantine gate over one scores JSON argument (Wave-6 F65): a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices",
+                "Poisoned-memory quarantine gate over one scores JSON argument: a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with local and hosted score pairs, each an array of [key, score] rows or a key-to-score map; scores may be integers or fractions",
@@ -11394,7 +11395,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "evidence-pack",
                 &["evidence-pack"],
-                "Regulatory evidence pack over one items JSON argument (Wave-6 F68): one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check",
+                "Regulatory evidence pack over one items JSON argument: one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an items array of {id, kind, at_ms} rows or the bare array; action pack or verify with a pack to re-check",
@@ -11412,7 +11413,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "deadman-switch",
                 &["deadman-switch"],
-                "Dead-man switch over one switch JSON argument (Wave-6 F69): release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key",
+                "Dead-man switch over one switch JSON argument: release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a switch (deadline_ms, heirs, heartbeats) and op check or heartbeat; now_ms and released_by_heir gate any release",
@@ -11430,7 +11431,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "capsule-seal",
                 &["capsule-seal"],
-                "Offboarding time capsule over one items/canary JSON argument (F45): items are sealed, canary leaks counted, and a sealed item revived only when named",
+                "Offboarding time capsule over one items/canary JSON argument: items are sealed, canary leaks counted, and a sealed item revived only when named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an items array of names, an optional canary token, an optional scan of strings and an optional revive name",
@@ -11448,7 +11449,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "annotations-hints-trust",
                 &["annotations-hints-trust"],
-                "Honest tool annotations and hints trust over one JSON argument (MC-26): the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths",
+                "Honest tool annotations and hints trust over one JSON argument: the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a tools array of {name, annotations} rows; each annotations object carries the four boolean hint keys",
@@ -11466,7 +11467,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "resumability",
                 &["resumability"],
-                "Notifications resumability over one JSON argument (MC-27): bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery",
+                "Notifications resumability over one JSON argument: bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an events array of {seq, kind} rows, after_seq, cap, and the caller's list_changed_subscribed and listening flags",
@@ -11484,7 +11485,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "jsonrpc-validate",
                 &["jsonrpc-validate"],
-                "JSON-RPC pre-dispatch validation over one JSON argument (MC-29): an id-less or unknown call is refused with a structured code instead of being dispatched",
+                "JSON-RPC pre-dispatch validation over one JSON argument: an id-less or unknown call is refused with a structured code instead of being dispatched",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with method, has_id (or an id field), tool and known_tool; a refusal carries its JSON-RPC code and message",
@@ -11502,7 +11503,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "pagination-follower",
                 &["pagination-follower"],
-                "Bounded cursor-pagination follower over one JSON argument (MC-30): repeated and non-string cursors stop the walk and are named, budgets always bound it",
+                "Bounded cursor-pagination follower over one JSON argument: repeated and non-string cursors stop the walk and are named, budgets always bound it",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a pages array of {cursor, items, next} rows and optional budgets of max_pages, max_items, max_bytes and max_time_ms",
@@ -11520,7 +11521,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "memory-forensics",
                 &["memory-forensics"],
-                "Memory forensics replay over one ops/expected JSON argument (Wave-6 F05): replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction",
+                "Memory forensics replay over one ops/expected JSON argument: replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an ops array of {op, key, value} rows and an expected object of key/value strings",
@@ -11538,7 +11539,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "epistemic-calibration",
                 &["epistemic-calibration"],
-                "Epistemic calibration over one samples JSON argument (Wave-6 F07): Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only",
+                "Epistemic calibration over one samples JSON argument: Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a samples array of {asserted, calibrated, outcome} rows; confidences are finite numbers in [0, 1] and outcome is a boolean",
@@ -11556,7 +11557,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "meeting-to-memory",
                 &["meeting-to-memory"],
-                "Meeting-to-memory over one records JSON argument (Wave-6 F47): a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor",
+                "Meeting-to-memory over one records JSON argument: a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a records array of {attributed, actual, accepted} rows; the two speakers are non-blank strings and accepted is a boolean",
@@ -11574,7 +11575,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "customer-isolation",
                 &["customer-isolation"],
-                "Customer context-bundle isolation over one JSON argument (Wave-6 F48): zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused",
+                "Customer context-bundle isolation over one JSON argument: zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a bundle (customer plus records of {owner, content}) and a roster array of customer names",
@@ -11592,7 +11593,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "partner-federation-core",
                 &["partner-federation-core"],
-                "Partner-federated memory over one events/certs JSON argument (Wave-6 F49): replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign",
+                "Partner-federated memory over one events/certs JSON argument: replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an events array of {partner, action} rows and an optional certs object mapping partners to disclosure certificate ids",
@@ -11610,7 +11611,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "graph-sync-roundtrip",
                 &["graph-sync-roundtrip"],
-                "Team graph-sync round trip over one JSON argument (Wave-6 F153): canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name",
+                "Team graph-sync round trip over one JSON argument: canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an operations array of {id, kind} rows; a missing or null array is an honest unverified receipt",
@@ -11628,7 +11629,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "transcript-visibility",
                 &["transcript-visibility"],
-                "Transcript visibility narrowing over one JSON argument (Wave-6 F154): a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row",
+                "Transcript visibility narrowing over one JSON argument: a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a viewer string and a transcripts array of {id, allowed_viewers} rows",
@@ -11646,7 +11647,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "cost-grounding",
                 &["cost-grounding"],
-                "Per-call figure grounding over one JSON argument (Wave-6 F155): only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals",
+                "Per-call figure grounding over one JSON argument: only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a figures array of {id, source, calls, total_units} rows; source must be a real counter",
@@ -11664,7 +11665,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "claim-revision",
                 &["claim-revision"],
-                "Claim-revision alignment over one JSON argument (Wave-6 F156): a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named",
+                "Claim-revision alignment over one JSON argument: a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with claims and receipts arrays of {lane, revision, shipped} rows",
@@ -11682,7 +11683,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "claim-gate",
                 &["claim-gate"],
-                "CLI-side claim-gate receipt checker over supplied evidence (Wave-6 P0-01): names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed",
+                "CLI-side claim-gate receipt checker over supplied evidence: names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an optional claims array of {lane, claim, gated} rows; every ungated claim is named in the receipt",
@@ -11700,7 +11701,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "identity-denial",
                 &["identity-denial"],
-                "CLI-side identity-denial receipt checker over supplied evidence (Wave-6 P0-02): grades a supplied principal by named deny rule; performs no authentication",
+                "CLI-side identity-denial receipt checker over supplied evidence: grades a supplied principal by named deny rule; performs no authentication",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an optional principal object carrying db_role, state, grant_present and an optional claimed_roles array",
@@ -11718,7 +11719,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "billing-authority",
                 &["billing-authority"],
-                "CLI-side billing-authority receipt checker over supplied evidence (Wave-6 P0-03): grades a supplied actor/action pair by named money rule; moves no money and provisions nothing",
+                "CLI-side billing-authority receipt checker over supplied evidence: grades a supplied actor/action pair by named money rule; moves no money and provisions nothing",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an actor object (role, key_scope, key_bound) and an action string",
@@ -11736,7 +11737,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "mcp-audience",
                 &["mcp-audience"],
-                "CLI-side MCP-audience receipt checker over supplied evidence (Wave-6 P0-04): grades supplied mode and scope against a target surface by named rule; verifies no token",
+                "CLI-side MCP-audience receipt checker over supplied evidence: grades supplied mode and scope against a target surface by named rule; verifies no token",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a credential object (mode, scopes) and a surface string; the mint surface also needs requested_scope and approver_scope",
@@ -11754,7 +11755,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "device-approval-receipt",
                 &["device-approval-receipt"],
-                "CLI-side device-approval receipt checker over supplied evidence (Wave-6 P0-05): grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed",
+                "CLI-side device-approval receipt checker over supplied evidence: grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an approver object (guest, key_project, key_scope, mcp_scope), requested_scope, approver_scope and an echoed expires_at string",
@@ -11772,7 +11773,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "credential-confinement-receipt",
                 &["credential-confinement-receipt"],
-                "CLI-side credential-confinement receipt checker over supplied evidence (Wave-6 P0-06): grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed",
+                "CLI-side credential-confinement receipt checker over supplied evidence: grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with key_project and key_scope (each string or null) and a lanes array of {id, project_id, write} objects",
@@ -11790,7 +11791,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "scim-org-scope-receipt",
                 &["scim-org-scope-receipt"],
-                "CLI-side SCIM org-scope receipt checker over supplied evidence (Wave-6 P0-07): grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed",
+                "CLI-side SCIM org-scope receipt checker over supplied evidence: grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with presented_digest, token_rows, deployment_digest, deployment_org, org_ids, operation and target_org",
@@ -11808,7 +11809,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "session-pk-receipt",
                 &["session-pk-receipt"],
-                "CLI-side session primary-key receipt checker over supplied evidence (Wave-6 P0-08): grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed",
+                "CLI-side session primary-key receipt checker over supplied evidence: grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a rows array of {org, id, owner} objects and a report object with the same three fields",
@@ -11826,7 +11827,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "paid-window-receipt",
                 &["paid-window-receipt"],
-                "CLI-side paid-window receipt checker over supplied evidence (Wave-6 P0-10): grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed",
+                "CLI-side paid-window receipt checker over supplied evidence: grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a mandate object (status, window_open, date_present) and an action string (read, write, sync_bytes or seat), plus seats_claimed and free_seat_floor for a seat action",
@@ -11844,7 +11845,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "audit-dual-write-receipt",
                 &["audit-dual-write-receipt"],
-                "CLI-side audit dual-write receipt checker over supplied evidence (Wave-6 P0-11): grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed",
+                "CLI-side audit dual-write receipt checker over supplied evidence: grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a mutations array of {lane, db_row_written, in_tx, export_queued, actor_is_caller, rows_affected, sink_enabled, drops_counted, hand_rolled, metadata_has_secret} rows",
@@ -11862,7 +11863,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "money-leak-receipt",
                 &["money-leak-receipt"],
-                "CLI-side money-leak receipt checker over supplied evidence (Wave-6 P0-12): grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed",
+                "CLI-side money-leak receipt checker over supplied evidence: grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with applied_period_keys and applied_event_refs string arrays and an events array of {kind, key} rows with optional payment_id, welcome flags, amount fields and state",
@@ -11880,7 +11881,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "erasure-receipt",
                 &["erasure-receipt"],
-                "CLI-side erasure receipt checker over supplied evidence (Wave-6 P0-16): grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed",
+                "CLI-side erasure receipt checker over supplied evidence: grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a plan object (subject_hash, certificate_digest, backup_boundary, has_raw_identifier, has_reason_text, tombstone_present) and a lanes array of {lane, action, records_estimate, measured, label_claims_purged} rows",
@@ -11898,7 +11899,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "host-fixture-gate",
                 &["host-fixture-gate"],
-                "CLI-side bounded host-fixture gate over supplied evidence (Wave-6 F171): grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof",
+                "CLI-side bounded host-fixture gate over supplied evidence: grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a fixtures array of {host, evidence_date, result} rows, or a bare array of such rows or of [host, evidence_date, result] triples",
@@ -11916,7 +11917,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "metering-liability",
                 &["metering-liability"],
-                "Credits ledger liability fold over one JSON argument (Wave-6 F118): replay is inert, a void restores only its named spend and liability never goes negative",
+                "Credits ledger liability fold over one JSON argument: replay is inert, a void restores only its named spend and liability never goes negative",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a granted signed integer and an allocations array of {ref_id, amount, state} rows (committed or voided)",
@@ -11934,7 +11935,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "palette-honesty",
                 &["palette-honesty"],
-                "Palette honesty over one JSON argument (Wave-6 F123): every command the palette offers must have a runnable counterpart; an unrunable offer is named",
+                "Palette honesty over one JSON argument: every command the palette offers must have a runnable counterpart; an unrunable offer is named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with offered and runnable arrays of command names; every offered name must have a runnable counterpart",
@@ -11952,7 +11953,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "evidence-change-expiry",
                 &["evidence-change-expiry"],
-                "Evidence-change expiry over one JSON argument (Wave-6 F132): the first differing observation expires a fact; no observations leave expiry undecided",
+                "Evidence-change expiry over one JSON argument: the first differing observation expires a fact; no observations leave expiry undecided",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an evidence_hash string and an observed array of hashes; the first differing observation expires the fact",
@@ -11970,7 +11971,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "task-context-manifest",
                 &["task-context-manifest"],
-                "Task context load manifest over one JSON argument (Wave-6 F138): each recorded load states loaded_from, as_of and its trim reasons",
+                "Task context load manifest over one JSON argument: each recorded load states loaded_from, as_of and its trim reasons",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a non-empty task string and an items array of {loaded_from, as_of, trim_reasons} context-load records",
@@ -11988,7 +11989,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "skills-library",
                 &["skills-library"],
-                "Shared skills/playbooks library over one JSON argument (Wave-6 F142): export a pinned manifest with provenance, or import one that refuses a tampered body",
+                "Shared skills/playbooks library over one JSON argument: export a pinned manifest with provenance, or import one that refuses a tampered body",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a skills array of {id, body, pinned?} rows to export, or a manifest object carrying skills rows and their hashes to import",
@@ -12006,7 +12007,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "team-context-api",
                 &["team-context-api"],
-                "Team context API over one JSON argument (Wave-6 F144): an external scope is admitted only when listed; the eval suite names every mismatch with its denominator",
+                "Team context API over one JSON argument: an external scope is admitted only when listed; the eval suite names every mismatch with its denominator",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a scope string, a policy object holding allowed_scopes (or allowed_scopes at the top level), and an optional evals array of {id, expected, actual} cases",
@@ -12024,7 +12025,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "shared-sessions",
                 &["shared-sessions"],
-                "Shared sessions over one JSON argument (Wave-6 F148): a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named",
+                "Shared sessions over one JSON argument: a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a packets array of {author, approver?, claim} rows (or one packet object); author and claim are required strings and approver must differ from author",
@@ -12042,7 +12043,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "community-governance",
                 &["community-governance"],
-                "Community/supply governance over one JSON argument (Wave-6 F158): policies are counted against their total and audits past their cadence are named overdue",
+                "Community/supply governance over one JSON argument: policies are counted against their total and audits past their cadence are named overdue",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a policies array of {id, published, cadence_days, last_audit_ms} rows and an optional now_ms clock reading",
@@ -12060,7 +12061,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "summary-proof",
                 &["summary-proof"],
-                "Proof-carrying summaries over one claims JSON argument (Wave-6 F86): each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name",
+                "Proof-carrying summaries over one claims JSON argument: each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a claims array of leaf {text, span, ledger_id} or composite {text, children} rows, or a bare array of the same; empty is an honest empty receipt",
@@ -12078,7 +12079,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "teammate-persona",
                 &["teammate-persona"],
-                "Synthetic teammate personas over one cards JSON argument (Wave-6 F87): a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run",
+                "Synthetic teammate personas over one cards JSON argument: a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a cards array of {label, role, synthetic} rows, or a bare array; synthetic must be exactly true or the whole run halts",
@@ -12096,7 +12097,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "sandbox-red-team",
                 &["sandbox-red-team"],
-                "Autonomous red-team campaign board over one probes JSON argument (Wave-6 F88): an escaped probe is a stop-ship refusal and an unknown verdict fails closed",
+                "Autonomous red-team campaign board over one probes JSON argument: an escaped probe is a stop-ship refusal and an unknown verdict fails closed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a probes array of {id, verdict} rows where verdict is contained or escaped, or a bare array of the same",
@@ -12114,7 +12115,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "memory-compile",
                 &["memory-compile"],
-                "Memory compiler over one slots/budget JSON argument (Wave-6 F89): retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit",
+                "Memory compiler over one slots/budget JSON argument: retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a slots array of {name, weight, required} rows and a budget, plus optional previous names and a verify flag",
@@ -12132,7 +12133,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "watchdog-proposals",
                 &["watchdog-proposals"],
-                "Propose-only watchdog proposals feed (Wave-6 F90): signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed",
+                "Propose-only watchdog proposals feed: signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with signals and decisions arrays and a policy object carrying min_confidence, min_precision and futility_streak",
@@ -12150,7 +12151,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "twin-receipt-parity",
                 &["twin-receipt-parity"],
-                "Cross-editor twin parity (Wave-6 F94): receipts must be byte-identical across at least two distinct editors",
+                "Cross-editor twin parity: receipts must be byte-identical across at least two distinct editors",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a receipts array of [editor, receipt] pairs (or {editor, receipt} rows), or a bare array of the same",
@@ -12168,7 +12169,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "index-exit-receipt",
                 &["index-exit-receipt"],
-                "Exit-ramp dry run (Wave-6 F96): a resolved index counts a bounded import plan, with no runtime import performed",
+                "Exit-ramp dry run: a resolved index counts a bounded import plan, with no runtime import performed",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an index object (tier, symbols, edges) and an optional baseline_symbols integer for comparison",
@@ -12186,7 +12187,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "wiki-citation-gate",
                 &["wiki-citation-gate"],
-                "Local wiki citation gate (Wave-6 F97): a page enters the wiki only when every citation resolves to a committed file",
+                "Local wiki citation gate: a page enters the wiki only when every citation resolves to a committed file",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a pages array of {path, citations} rows and a committed_files array; citations must resolve to committed files",
@@ -12204,7 +12205,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "custody-grants",
                 &["custody-grants"],
-                "Local custody drift board over one grants JSON argument (Wave-6 F98): a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported",
+                "Local custody drift board over one grants JSON argument: a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a grants array of {name, secret, pinned, observed} rows, or a single grant object, or a bare grant; a literal secret field is refused by name",
@@ -12222,7 +12223,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "scope-subscriptions",
                 &["scope-subscriptions"],
-                "Scope transitions and subscriptions over one JSON argument (Wave-6 F104): promotions, demotions and unchanged facts are receipted and a subscription fires only on change",
+                "Scope transitions and subscriptions over one JSON argument: promotions, demotions and unchanged facts are receipted and a subscription fires only on change",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an ordered scopes array (low to high), a facts array of {id, from, to, verified, contradicted} rows and a subscriptions array of {id, watch} rows",
@@ -12240,7 +12241,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "query-verb-unifier",
                 &["query-verb-unifier"],
-                "Single query admission surface over one aliases JSON argument (Wave-6 F105): aliases are admitted only at the declared precision; label drift and ambiguous names are refused",
+                "Single query admission surface over one aliases JSON argument: aliases are admitted only at the declared precision; label drift and ambiguous names are refused",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a declared_precision string, an aliases array of {name, target, precision} rows and an optional fixtures array of {alias, expected_target} parity rows",
@@ -12258,7 +12259,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "scip-separation",
                 &["scip-separation"],
-                "Precise-import tier separation over one occurrences JSON argument (Wave-6 F107): compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled",
+                "Precise-import tier separation over one occurrences JSON argument: compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an occurrences array of {symbol, tier, source} rows; tier is scip or lexical and source is compiler or lexical",
@@ -12276,7 +12277,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "coverage-envelope",
                 &["coverage-envelope"],
-                "Coverage envelopes over one shards JSON argument (Wave-6 F108): per-language and per-shard ratios travel with their denominators and an overstating shard is refused",
+                "Coverage envelopes over one shards JSON argument: per-language and per-shard ratios travel with their denominators and an overstating shard is refused",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a shards array of {name, repo, language, files, covered_files} rows; covered_files must not exceed files",
@@ -12294,7 +12295,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "neural-symbolic-promotion",
                 &["neural-symbolic-promotion"],
-                "Neural-symbolic promotion gate over one claims JSON argument (Wave-6 F82): a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain",
+                "Neural-symbolic promotion gate over one claims JSON argument: a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a claims array of {claim_id, score, tombstoned, verdicts} rows; each verdict names a verifier, verdict (PROVEN, REFUTED or ABSTAIN), tier and resolution",
@@ -12312,7 +12313,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "twin-reconcile-gate",
                 &["twin-reconcile-gate"],
-                "Codebase digital-twin missed-event gate over one JSON argument (Wave-6 F83): a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade",
+                "Codebase digital-twin missed-event gate over one JSON argument: a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a pinned_root string, a root_match boolean, observed and swept path-to-hash objects and an optional truncated flag",
@@ -12330,7 +12331,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "skill-evolution-gate",
                 &["skill-evolution-gate"],
-                "Skill-evolution promote/rollback gate over one JSON argument (Wave-6 F84): a named human promotes, automation may only demote, and a rollback keeps the bad version in history",
+                "Skill-evolution promote/rollback gate over one JSON argument: a named human promotes, automation may only demote, and a rollback keeps the bad version in history",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a proposals array of {id, risk_class, shadow, replay_nonempty, counterevidence_open, proposer, promoter, attempted} rows and a rollbacks array of {from_digest, to_digest, actor, reason} rows",
@@ -12348,7 +12349,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "scip-tiers",
                 &["scip-tiers"],
-                "SCIP precision tiers over one JSON argument (F107): only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown",
+                "SCIP precision tiers over one JSON argument: only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a sources array of strings, a single source string, or a bare array of source strings",
@@ -12366,7 +12367,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "skill-evolution",
                 &["skill-evolution"],
-                "Skill-evolution precision core over one JSON argument (F84): per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version",
+                "Skill-evolution precision core over one JSON argument: per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a uses array of {skill, correct} rows and an optional history array of version strings",
@@ -12384,7 +12385,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "synthetic-personas",
                 &["synthetic-personas"],
-                "Synthetic personas over one JSON argument (F87): a labelled persona renders text with a synthetic marker and a real person id is refused",
+                "Synthetic personas over one JSON argument: a labelled persona renders text with a synthetic marker and a real person id is refused",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a persona id and label (flat or nested under persona) plus an optional text, message or body to render",
@@ -12402,7 +12403,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "console-correctness",
                 &["console-correctness"],
-                "Console correctness over one JSON argument (F154): transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny",
+                "Console correctness over one JSON argument: transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with route_responds, cli_responds, role and target_private_to_role fields",
@@ -12420,7 +12421,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "neural-symbolic",
                 &["neural-symbolic"],
-                "Neural-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked with its reason",
+                "Neural-symbolic promotion core over one JSON argument: only a verified edge is promoted; an unverified score alone is blocked with its reason",
                 vec![
                     ParamSpec::json(
                         "input",
@@ -12440,7 +12441,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "offboarding-capsule",
                 &["offboarding-capsule"],
-                "Offboarding capsule over one JSON argument (F45): a seal names its owner and items, and a revival restores only for the matching reviver",
+                "Offboarding capsule over one JSON argument: a seal names its owner and items, and a revival restores only for the matching reviver",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an op of seal (owner and items string array) or revive (reviver and a capsule object)",
@@ -12458,7 +12459,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "quarantine-service",
                 &["quarantine-service"],
-                "Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate, with a verdict per key",
+                "Quarantine service over one JSON argument: local scores gate hosted scores before they propagate, with a verdict per key",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with local and hosted arrays of [key, score] pairs and an optional action of evaluate",
@@ -12476,7 +12477,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "reference-architecture",
                 &["reference-architecture"],
-                "Reference architecture drift over one JSON argument (F156): documented claims are checked against shipped lanes and every gap is named",
+                "Reference architecture drift over one JSON argument: documented claims are checked against shipped lanes and every gap is named",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with claims and lanes matrices of {name, shipped} rows or [name, boolean] pairs",
@@ -12494,7 +12495,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "causal-tier-gate",
                 &["causal-tier-gate"],
-                "Causal tier-and-backtest gate over one JSON argument (Wave-6 F85): tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator",
+                "Causal tier-and-backtest gate over one JSON argument: tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a candidates array of {id, in_window, cochange, typed_path, confounders_run, open_confounders, intervention_run, flipped, placebo_nonflip, confidence} rows and a backtest array of {case, top_path, accepted_fix} rows",
@@ -12512,7 +12513,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "install-gate",
                 &["install-gate"],
-                "Install-onboarding gate over one artifacts JSON argument (Wave-6 HA-05): every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty",
+                "Install-onboarding gate over one artifacts JSON argument: every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an artifacts array of {name, signed} rows; a missing or malformed field is named on refusal",
@@ -12530,7 +12531,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "help-dedupe",
                 &["help-dedupe"],
-                "Help build-once dedupe over one rows JSON argument (Wave-6 HA-12): one row per id, repeated identical text folded, conflicting text refused by name",
+                "Help build-once dedupe over one rows JSON argument: one row per id, repeated identical text folded, conflicting text refused by name",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a rows array of {id, text} rows; an empty input builds nothing and claims no duplicates",
@@ -12548,7 +12549,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "key-source",
                 &["key-source"],
-                "Key-source precedence over one sources JSON argument (Wave-6 HA-29): the first present source with a non-empty value is selected; presence without a value is refused by name",
+                "Key-source precedence over one sources JSON argument: the first present source with a non-empty value is selected; presence without a value is refused by name",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a sources array of {name, present, value} rows in read order; value is a string or null",
@@ -12566,7 +12567,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "semantic-diff",
                 &["semantic-diff"],
-                "Offline semantic-diff kernel over one snapshots JSON argument (Wave-6 F16): a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate",
+                "Offline semantic-diff kernel over one snapshots JSON argument: a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with base and head snapshot objects, each carrying a symbols array and an optional precision label",
@@ -12584,7 +12585,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "receipt-artifacts",
                 &["receipt-artifacts"],
-                "Shareable receipt-artefact kernel over one JSON argument (Wave-6 F71): bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate",
+                "Shareable receipt-artefact kernel over one JSON argument: bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an action of mint or verify, a body value, an optional label, and packet_digest when verifying",
@@ -12602,7 +12603,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "sync-v2",
                 &["sync-v2"],
-                "Sync-v2 decision kernel over one replay JSON argument (Wave-6 F117): bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate",
+                "Sync-v2 decision kernel over one replay JSON argument: bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a state object of head, quota_remaining and reservations, plus an ordered events array",
@@ -12620,7 +12621,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "blast-radius-v2",
                 &["blast-radius-v2"],
-                "Blast-radius v2 kernel over one edges JSON argument (Wave-6 F152): bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate",
+                "Blast-radius v2 kernel over one edges JSON argument: bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with a target, an optional depth, and an edges array of id/source/target/kind/evidence rows",
@@ -12638,7 +12639,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "release-signature",
                 &["release-signature"],
-                "Release-verification kernel over one attestations JSON argument (Wave-6 F161): bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate",
+                "Release-verification kernel over one attestations JSON argument: bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate",
                 vec![ParamSpec::json(
                     "input",
                     "JSON object with an artifacts array of name/digest/signature_valid/digest_matches rows, plus optional previous_versions and rollback_to",
