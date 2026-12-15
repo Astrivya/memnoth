@@ -2199,10 +2199,13 @@ impl McpsOverlay {
     }
 
     /// Point the Live reader at the journal the MCP server writes. Called
-    /// on open, before the first poll; `set_dir` is a no-op afterwards.
+    /// on open, before the first poll; a state that already tails a
+    /// directory keeps its retained window and offsets.
     fn ensure_live_dir(&mut self) {
-        if let Some(dir) = live_journal_dir() {
-            self.live.set_dir(dir);
+        if self.live.dir().is_none()
+            && let Some(dir) = live_journal_dir()
+        {
+            self.live = LiveState::new(dir);
         }
     }
 

@@ -185,16 +185,9 @@ impl JournalReader {
         }
     }
 
-    /// Point the reader at a different directory, forgetting offsets and
-    /// retained events. A no-op when the directory is already current.
-    pub fn set_dir(&mut self, dir: PathBuf) {
-        if self.dir.as_deref() == Some(dir.as_path()) {
-            return;
-        }
-        self.dir = Some(dir);
-        self.events.clear();
-        self.offsets = [0; 3];
-        self.seeded = false;
+    /// The directory being tailed, when one has been set.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     /// The retained events, oldest first.
@@ -484,10 +477,9 @@ impl LiveState {
         }
     }
 
-    /// Point the underlying reader at `dir` (see [`JournalReader::set_dir`]).
-    pub fn set_dir(&mut self, dir: PathBuf) {
-        self.reader.set_dir(dir);
-        self.clamp_selection();
+    /// The journal directory being tailed, when one has been set.
+    pub fn dir(&self) -> Option<&Path> {
+        self.reader.dir()
     }
 
     /// Ingest new journal lines, then keep the selection where the follow
@@ -942,7 +934,7 @@ mod tests {
         let mut text = String::new();
         for index in 0..1_005 {
             text.push_str(&journal_line(
-                NOW + i64::try_from(index).unwrap_or(0),
+                NOW + i64::from(index),
                 Some("claude"),
                 &format!("tool-{index}"),
             ));
