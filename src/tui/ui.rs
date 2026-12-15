@@ -77,17 +77,13 @@ fn footer_hint(app: &App) -> String {
     }
     // The tranche surfaces own the same keys their in-window key line names;
     // the footer repeats only what the top overlay actually does.
-    if app
-        .overlay_stack
-        .top_is(crate::tui::overlays::OverlayKind::Dreaming)
-    {
-        return "↑↓ row · pgup/pgdn jump · enter approve · esc close".to_string();
-    }
+    // The review hub reports as Inbox whichever tab it opened on; its keys
+    // act on the active tab (Memories a/d/u, Drafts/Consents enter).
     if app
         .overlay_stack
         .top_is(crate::tui::overlays::OverlayKind::Inbox)
     {
-        return "↑↓ row · a approve · d decline · u undo · esc close".to_string();
+        return "tab/] tab · [ back · ↑↓ row · a/d/u or enter act · esc close".to_string();
     }
     if app
         .overlay_stack

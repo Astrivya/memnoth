@@ -375,8 +375,9 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Focus => Box::new(crate::tui::agents::focus::AgentFocus::new()),
         OverlayKind::Trace => Box::new(crate::tui::agents::trace::AgentTrace::new()),
         OverlayKind::Checkpoints => Box::new(checkpoints::CheckpointsOverlay::new()),
-        OverlayKind::Dreaming => Box::new(dreaming::DreamingOverlay::new()),
-        OverlayKind::Inbox => Box::new(inbox::InboxOverlay::new()),
+        // Both kinds open the one review hub; Dreaming lands on Drafts.
+        OverlayKind::Dreaming => Box::new(inbox::ReviewOverlay::with_tab(inbox::ReviewTab::Dreams)),
+        OverlayKind::Inbox => Box::new(inbox::ReviewOverlay::new()),
         OverlayKind::Mission => Box::new(mission::MissionOverlay::new()),
         OverlayKind::Audit => Box::new(audit::AuditOverlay::new()),
         // Usually opened with a request and a reply channel, which is why it
@@ -468,7 +469,7 @@ pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
 pub use dreaming::DreamingOverlay;
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
-pub use inbox::InboxOverlay;
+pub use inbox::{InboxOverlay, ReviewOverlay, ReviewTab};
 pub use mission::MissionOverlay;
 pub use models::ModelsOverlay;
 pub use onboarding::OnboardingOverlay;
