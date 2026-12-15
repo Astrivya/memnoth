@@ -4528,6 +4528,15 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::Mcps);
             None
         }
+        Parsed::LiveOverlay => {
+            // `/live` is the Mcps screen preset to its traffic tab, not a
+            // second overlay kind: one surface, two doors.
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::McpsOverlay::with_live()),
+            );
+            None
+        }
         Parsed::ThemePicker => {
             open_overlay(app, crate::tui::overlays::OverlayKind::ThemePicker);
             None

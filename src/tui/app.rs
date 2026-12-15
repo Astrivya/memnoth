@@ -447,6 +447,8 @@ pub enum Parsed {
     ModelsOverlay,
     /// `/mcps`: browse recommended MCPs and Memnoth's host registrations.
     McpsOverlay,
+    /// `/live`: the Mcps overlay preset to its Live traffic tab.
+    LiveOverlay,
     /// `/theme` with no argument: live preview picker for every palette.
     ThemePicker,
     /// `/theme <id>`: apply one palette directly and save it.
@@ -5494,6 +5496,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // alias now, so both spellings open the surface that actually works.
         "model" | "models" => Parsed::ModelsOverlay,
         "mcps" => Parsed::McpsOverlay,
+        "live" => Parsed::LiveOverlay,
         // `/cd` and `/pwd` are user-only session verbs, never model tools.
         // Joining the arguments keeps paths with spaces intact.
         "cd" => Parsed::Run(Verb::Cd(CdArgs {
@@ -9487,6 +9490,8 @@ mod tests {
         assert!(matches!(parse_line("/search"), Parsed::SearchOverlay));
         assert!(matches!(parse_line("/model"), Parsed::ModelsOverlay));
         assert!(matches!(parse_line("/models"), Parsed::ModelsOverlay));
+        assert!(matches!(parse_line("/live"), Parsed::LiveOverlay));
+        assert!(matches!(parse_line("/mcps"), Parsed::McpsOverlay));
         assert!(matches!(parse_line("/login"), Parsed::Login));
         assert!(matches!(parse_line("/logout"), Parsed::Logout));
         // `/context` opens its screen: the dispatch and overlay exist, so

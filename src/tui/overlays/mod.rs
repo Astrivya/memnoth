@@ -475,6 +475,7 @@ pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
 pub use inbox::{ReviewOverlay, ReviewTab};
+pub use mcps::McpsOverlay;
 pub use memory::MemoryOverlay;
 pub use mission::MissionOverlay;
 pub use models::ModelsOverlay;
