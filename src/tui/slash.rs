@@ -77,17 +77,16 @@ const RECENT: usize = 12;
 /// ranking in [`SlashMenu::compute_ranked`].
 ///
 /// Each head is a root row the projection actually offers. Where the natural
-/// name has no root row, the closest root stands in its slot: `review-inbox`
-/// for `inbox`, `mission-board` for `mission`, `model` for `models`,
+/// name has no root row, the closest root stands in its slot:
 /// `context-compile` for `context`, and `checkpoint` for `checkpoints`.
 const DEFAULT_SHORTLIST: &[&str] = &[
     "help",
     "evidence",
-    "review-inbox",
-    "mission-board",
+    "inbox",
+    "mission",
     "audit",
     "memory",
-    "model",
+    "models",
     "context-compile",
     "sessions",
     "new",
