@@ -41,10 +41,13 @@ fn slash_line_parses_to_the_verb_not_a_second_list() {
         Parsed::Run(Verb::Evidence(args)) => assert_eq!(args.subject, "rate_limit"),
         other => panic!("expected the evidence verb, got {other:?}"),
     }
-    assert!(matches!(
-        parse_line("/evidence"),
-        Parsed::Usage(message) if message.contains("/evidence <subject>")
-    ));
+    // Bare `/evidence` reaches the verb with an empty subject: the overlay
+    // opens and names the missing subject on screen instead of the parser
+    // refusing the line with a usage message.
+    match parse_line("/evidence") {
+        Parsed::Run(Verb::Evidence(args)) => assert_eq!(args.subject, ""),
+        other => panic!("expected the evidence verb with an empty subject, got {other:?}"),
+    }
 }
 
 #[test]
