@@ -112,6 +112,13 @@ fn run_agent(ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutc
         .worker_create("agent", &session_id, &args.task)
         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
 
+    // The session was joined under this short-lived process's pid. Leaving it
+    // now keeps `agents list` from showing an "in progress" session whose
+    // process is already gone. The worker row keeps its `session_id`.
+    coord
+        .leave(&session_id)
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+
     let data = json!({
         "session_id": session_id,
         "task_id": task_id,
@@ -120,9 +127,19 @@ fn run_agent(ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutc
         "started_at": worker.started_at,
     });
 
+    // Nothing executes a headless worker yet: it is created `pending` and stays
+    // there. Say exactly that, in the same word the JSON status carries, rather
+    // than "running".
     Ok(Outcome::new(
         "agents.run",
-        format!("agent {} running: {}", worker.id, args.task),
+        format!(
+            "agent {id} {status}: {task}\n\
+             no runner executes headless agents yet, so it stays {status}; \
+             check it with `mn agents result {id}`",
+            id = worker.id,
+            status = worker.status.as_str(),
+            task = args.task,
+        ),
         data,
     ))
 }
@@ -213,6 +230,65 @@ mod tests {
             result: None,
             error: None,
         }
+    }
+
+    fn scratch_context(dir: &std::path::Path) -> AppContext {
+        let home = dir.join(".memnoth");
+        std::fs::create_dir_all(&home).unwrap();
+        AppContext {
+            root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: true,
+            home: home.clone(),
+            vault_path: home.join("vault.db"),
+            namespace: "default".into(),
+            graph_path: home.join("graph.db"),
+            sessions_dir: dir.join("sessions"),
+            config_path: dir.join("config.toml"),
+            exe_path: std::path::PathBuf::from("memnoth"),
+            config: crate::context::Config::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+        }
+    }
+
+    fn run_args(task: &str) -> AgentRunArgs {
+        AgentRunArgs {
+            task: task.to_string(),
+            json: false,
+        }
+    }
+
+    #[test]
+    fn run_reports_the_status_it_stored_and_leaves_no_ghost_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+
+        let outcome = run_agent(&ctx, &run_args("write hello.txt")).unwrap();
+
+        let status = outcome.data["status"].as_str().unwrap();
+        assert_eq!(status, "pending");
+        assert!(
+            !outcome.text.contains("running"),
+            "nothing runs the worker, so the text must not say it is running: {}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains(status),
+            "the text names the same status the JSON stores: {}",
+            outcome.text
+        );
+
+        let coord = Coord::open(&ctx.coord_path()).unwrap();
+        assert!(
+            coord.status().unwrap().is_empty(),
+            "the short-lived session must be left, not shown as in progress"
+        );
+        let workers = coord.worker_list(None).unwrap();
+        assert_eq!(workers.len(), 1, "the queued worker is still recorded");
+        assert_eq!(workers[0].id, outcome.data["worker_id"].as_str().unwrap());
     }
 
     #[test]
