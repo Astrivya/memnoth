@@ -55,6 +55,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "kg_refs",
     "kg_status",
     "read_file",
+    "get_diagnostics",
     "search_text",
 ];
 
@@ -384,6 +385,7 @@ mod tests {
             "kg_refs",
             "kg_status",
             "read_file",
+            "get_diagnostics",
             "search_text",
         ]
         .iter()
@@ -393,6 +395,7 @@ mod tests {
         for forbidden in [
             "ask_user",
             "edit_file",
+            "write_file",
             "create_dir",
             "vault_remember",
             "run_command",
