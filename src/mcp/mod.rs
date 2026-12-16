@@ -260,8 +260,13 @@ pub struct TestReport {
     pub tool_called: String,
     /// The call result or error.
     pub call_result: Value,
-    /// Endpoint tested.
+    /// The configured hosted endpoint. Kept for scripts that read it, but it
+    /// is NOT what this test reached: see `server`.
     pub url: String,
+    /// What the test actually talked to: the local `memnoth-mcp` binary over
+    /// stdio. Printed instead of `url`, which named the cloud endpoint while
+    /// the probe never left the machine.
+    pub server: String,
     /// Profile used.
     pub profile: String,
 }
@@ -3912,9 +3917,12 @@ pub fn test(
                 "error": "no `memnoth-mcp` binary found; build `crates/memnoth-mcp` or set MEMNOTH_MCP_BIN"
             }),
             url,
+            server: "local stdio (no `memnoth-mcp` binary found)".to_string(),
             profile: profile.name().to_string(),
         });
     };
+
+    let tested_server = format!("local stdio · {}", binary.display());
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -3958,6 +3966,7 @@ pub fn test(
                     "error": format!("cannot start `{}`: {error:#}", binary.display())
                 }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -3978,6 +3987,7 @@ pub fn test(
                 // `error:#` already starts with `initialize failed`, so no prefix.
                 call_result: json!({ "error": format!("{error:#}") }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -4014,6 +4024,7 @@ pub fn test(
                 tool_called: requested.clone(),
                 call_result: json!({ "error": format!("tools/list failed: {error:#}") }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -4041,6 +4052,7 @@ pub fn test(
                 }
             }),
             url,
+            server: tested_server.clone(),
             profile: profile.name().to_string(),
         });
     };
@@ -4070,6 +4082,7 @@ pub fn test(
                     )
                 }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -4092,6 +4105,7 @@ pub fn test(
                 tool_called: tool_name.clone(),
                 call_result: decode_content(outcome.content, text),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             })
         }
@@ -4106,6 +4120,7 @@ pub fn test(
             tool_called: tool_name.clone(),
             call_result: json!({ "error": format!("tools/call failed: {error:#}") }),
             url,
+            server: tested_server.clone(),
             profile: profile.name().to_string(),
         }),
     }
