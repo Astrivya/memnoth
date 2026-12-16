@@ -4315,6 +4315,15 @@ fn profile_source(ctx: &AppContext) -> String {
     }
 }
 
+/// The headers that authenticate one request to the hosted MCP endpoint: a
+/// bearer when a token is set, nothing otherwise.
+fn bearer_headers(token: Option<String>) -> BTreeMap<String, String> {
+    token
+        .map(|token| ("Authorization".to_string(), format!("Bearer {token}")))
+        .into_iter()
+        .collect()
+}
+
 /// `memnoth mcp logs`.
 /// `memnoth mcp logs` implementation.
 pub fn logs_impl(
@@ -4334,13 +4343,22 @@ pub fn logs_impl(
 
     // If URL is set (HTTP), we can connect and query
     if let Ok(http_url) = reqwest::Url::parse(&url) {
-        let transport = HttpTransport::new(
-            http_url.to_string(),
-            std::collections::BTreeMap::new(),
-            None,
-        )?;
+        // The hosted endpoint answers 401 to a request with no bearer, so the
+        // token `mcp list` reports as set has to travel with this request too.
+        let token = ctx.mcp_token();
+        let has_token = token.is_some();
+        let transport = HttpTransport::new(http_url.to_string(), bearer_headers(token), None)?;
         let mut client = Client::connect(Box::new(transport), CALL_TIMEOUT)
-            .context("failed to connect to MCP server")?;
+            .context("failed to connect to MCP server")
+            .map_err(|error| {
+                if has_token {
+                    error
+                } else {
+                    error.context(
+                        "no MCP token is set — mint one at https://memnoth.astrivya.ai/app/api-keys, then export MEMNOTH_MCP_TOKEN",
+                    )
+                }
+            })?;
 
         // Call the agent_events tool and read its single JSON payload.
         let args = if let Some(sess) = session {
@@ -4349,31 +4367,34 @@ pub fn logs_impl(
             json!({ "tail": tail })
         };
 
-        if let Ok(outcome) = client.call("agent_events", args) {
-            let text = outcome.text();
-            if let Ok(events_json) = serde_json::from_str::<Value>(&text)
-                && let Some(events) = events_json["events"].as_array()
-            {
-                let session_log = SessionLogEntry {
-                    session: events_json["session"]
-                        .as_str()
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    status: events_json["status"]
-                        .as_str()
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    events: events
-                        .iter()
-                        .map(|event| LogEvent {
-                            age_ms: event["age_ms"].as_u64().unwrap_or(0),
-                            kind: event["kind"].as_str().unwrap_or("unknown").to_string(),
-                            detail: event["detail"].as_str().map(String::from),
-                        })
-                        .collect(),
-                };
-                sessions_log.push(session_log);
-            }
+        // A failed call used to be dropped here, so a server error read as
+        // "no logs". Say what went wrong instead.
+        let outcome = client
+            .call("agent_events", args)
+            .context("the server did not return its logs (`agent_events`)")?;
+        let text = outcome.text();
+        if let Ok(events_json) = serde_json::from_str::<Value>(&text)
+            && let Some(events) = events_json["events"].as_array()
+        {
+            let session_log = SessionLogEntry {
+                session: events_json["session"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                status: events_json["status"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                events: events
+                    .iter()
+                    .map(|event| LogEvent {
+                        age_ms: event["age_ms"].as_u64().unwrap_or(0),
+                        kind: event["kind"].as_str().unwrap_or("unknown").to_string(),
+                        detail: event["detail"].as_str().map(String::from),
+                    })
+                    .collect(),
+            };
+            sessions_log.push(session_log);
         }
     }
 
@@ -4703,6 +4724,54 @@ pub fn restart_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accept one HTTP request on a local port, answer 401, and hand back the
+    /// request's `Authorization` header (or `None`).
+    fn record_authorization() -> (String, std::thread::JoinHandle<Option<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().ok()?;
+            let mut reader = BufReader::new(stream.try_clone().ok()?);
+            let mut authorization = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).ok()? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = Some(value.trim().to_string());
+                }
+            }
+            let mut stream = stream;
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
+            authorization
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn the_logs_request_carries_the_token_as_a_bearer() {
+        // `mcp logs` used to build its transport with no headers at all, so a
+        // set MEMNOTH_MCP_TOKEN never left the machine and every call got 401.
+        let (url, seen) = record_authorization();
+        let transport =
+            memnoth_mcp_client::HttpTransport::new(url, bearer_headers(Some("tok-1".into())), None)
+                .expect("transport");
+        assert!(Client::connect(Box::new(transport), CALL_TIMEOUT).is_err());
+        assert_eq!(
+            seen.join().expect("server"),
+            Some("Bearer tok-1".to_string())
+        );
+    }
+
+    #[test]
+    fn no_token_sends_no_authorization_header() {
+        assert!(bearer_headers(None).is_empty());
+    }
 
     #[test]
     fn an_ancient_ledger_is_compacted_on_read() {
