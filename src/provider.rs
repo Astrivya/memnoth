@@ -2273,6 +2273,9 @@ impl<'a> Toolbox<'a> {
                 set.names().join(", ")
             );
         };
+        if let Some(refusal) = isolation_refusal(&spec) {
+            bail!("{refusal}");
+        }
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
@@ -2499,9 +2502,17 @@ impl<'a> Toolbox<'a> {
                 _ => None,
             }
         };
+        // A spec's `isolation` and `memory` are promises about what the child
+        // can change. They used to be labels only: a `readonly` spec that also
+        // listed `edit_file` or a bare `run_command` got both, and only its
+        // prompt asked it not to write. Grants that break the promise are
+        // dropped here, so a prompt the child reads cannot talk it into a write.
+        let granted =
+            |pattern: &&ToolPattern| spec.is_none_or(|spec| grant_permitted(spec, pattern));
         let mut allowed: Vec<String> = spec
             .into_iter()
             .flat_map(|spec| spec.tools.iter())
+            .filter(granted)
             .filter_map(|pattern| match pattern {
                 ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. } => {
                     runtime(name).map(str::to_string)
@@ -2543,6 +2554,7 @@ impl<'a> Toolbox<'a> {
         let mut patterns: Vec<ToolPattern> = spec
             .into_iter()
             .flat_map(|spec| spec.tools.iter())
+            .filter(granted)
             .filter_map(&translate)
             .collect();
         let disallowed: Vec<ToolPattern> = spec
@@ -3197,6 +3209,54 @@ fn scoped_pattern_allows(
                 )
         }
         _ => pattern.allows(tool, args),
+    }
+}
+
+/// Why a spec cannot be delegated in this runtime, if it cannot.
+///
+/// `isolation: worktree` promises the child its own git worktree. No runner
+/// creates one for a delegated child, so it would edit the person's own
+/// checkout while its spec said otherwise. Refusing is the honest answer until
+/// a worktree runner exists.
+fn isolation_refusal(spec: &memnoth_agent::AgentSpec) -> Option<String> {
+    (spec.isolation == memnoth_agent::Isolation::Worktree).then(|| {
+        format!(
+            "subagent `{}` asks for `isolation: worktree`, but delegated subagents run in this \
+             checkout and no worktree runner exists yet, so it was not started. Set \
+             `isolation: shared` in its spec to run it here, or `readonly` to keep it from writing.",
+            spec.name
+        )
+    })
+}
+
+/// Whether one of a spec's tool grants fits its `isolation` and `memory`.
+///
+/// `readonly` means the child writes nothing in the workspace: no file edits,
+/// no directories, and no unscoped shell, which can write anything. A
+/// `run_command(prefix*)` grant stays, because its prefix is a named command
+/// shape and shell metacharacters are refused inside it. A vault write needs
+/// `memory: propose`.
+fn grant_permitted(spec: &memnoth_agent::AgentSpec, pattern: &ToolPattern) -> bool {
+    let name = match pattern {
+        ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. } => name.as_str(),
+        ToolPattern::Mcp { .. } => return true,
+    };
+    if matches!(name, "vault_remember") && spec.memory != memnoth_agent::MemoryAccess::Propose {
+        return false;
+    }
+    if spec.isolation.may_write() {
+        return true;
+    }
+    match name {
+        "fs_write" | "edit_file" | "fs_mkdir" | "create_dir" => false,
+        "command" | "bash" | "shell" | "run_command" => matches!(
+            pattern,
+            ToolPattern::Scoped {
+                spec: memnoth_agent::spec::ScopeSpec::CommandPrefix(_),
+                ..
+            }
+        ),
+        _ => true,
     }
 }
 
@@ -8361,6 +8421,106 @@ mod tests {
         let (generic, mcp, ..) = Toolbox::delegate_tools(None);
         assert_eq!(generic, vec!["kg_search", "read_file"]);
         assert!(mcp.is_empty());
+    }
+
+    fn scoped_patterns_allow(patterns: &[ToolPattern], tool: &str, command: &str) -> bool {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let args = memnoth_agent::CallArgs::argv(&words);
+        patterns
+            .iter()
+            .any(|pattern| scoped_pattern_allows(pattern, tool, &args, command))
+    }
+
+    fn scoped_patterns_allow_path(patterns: &[ToolPattern], tool: &str, path: &str) -> bool {
+        let args = memnoth_agent::CallArgs::path(path);
+        patterns
+            .iter()
+            .any(|pattern| scoped_pattern_allows(pattern, tool, &args, ""))
+    }
+
+    #[test]
+    fn a_readonly_child_gets_no_write_tools_whatever_its_spec_lists() {
+        let spec = memnoth_agent::AgentSpec::from_markdown(
+            None,
+            "---\nname: snoop\ndescription: Read things\nisolation: readonly\nmemory: read\n\
+             tools: [read_file, edit_file, create_dir, run_command, run_command(git log*), vault_remember]\n---\nRead.\n",
+        )
+        .expect("spec parses");
+        let (allowed, _, patterns, _) = Toolbox::delegate_tools(Some(&spec));
+        for write in ["edit_file", "create_dir", "vault_remember"] {
+            assert!(
+                !allowed.contains(&write.to_string()),
+                "{write}: {allowed:?}"
+            );
+        }
+        assert!(allowed.contains(&"read_file".to_string()), "{allowed:?}");
+        // The named-shape `git log*` grant stays; the bare shell does not.
+        assert!(allowed.contains(&"run_command".to_string()), "{allowed:?}");
+        assert!(
+            !patterns.iter().any(
+                |pattern| matches!(pattern, ToolPattern::Bare { name } if name == "run_command")
+            ),
+            "{patterns:?}"
+        );
+        assert!(
+            !scoped_patterns_allow(&patterns, "run_command", "rm -rf src"),
+            "{patterns:?}"
+        );
+        assert!(scoped_patterns_allow(
+            &patterns,
+            "run_command",
+            "git log -3"
+        ));
+    }
+
+    #[test]
+    fn every_builtin_spec_keeps_the_promise_its_isolation_makes() {
+        for spec in memnoth_agent::builtin_specs() {
+            assert_eq!(isolation_refusal(&spec), None, "{} is refused", spec.name);
+            let dropped: Vec<String> = spec
+                .tools
+                .iter()
+                .filter(|pattern| !grant_permitted(&spec, pattern))
+                .map(|pattern| format!("{pattern:?}"))
+                .collect();
+            assert!(
+                dropped.is_empty(),
+                "`{}` lists grants its isolation/memory forbid: {dropped:?}",
+                spec.name
+            );
+        }
+        let plan = memnoth_agent::builtin_specs()
+            .into_iter()
+            .find(|spec| spec.name == "plan")
+            .expect("plan spec");
+        let (_, _, patterns, _) = Toolbox::delegate_tools(Some(&plan));
+        assert!(scoped_patterns_allow_path(
+            &patterns,
+            "edit_file",
+            "plans/auth.md"
+        ));
+        assert!(!scoped_patterns_allow_path(
+            &patterns,
+            "edit_file",
+            "src/main.rs"
+        ));
+        assert!(!scoped_patterns_allow_path(
+            &patterns,
+            "edit_file",
+            "plans/../src/main.rs"
+        ));
+    }
+
+    #[test]
+    fn a_worktree_spec_is_refused_instead_of_editing_this_checkout() {
+        let spec = memnoth_agent::AgentSpec::from_markdown(
+            None,
+            "---\nname: porter\ndescription: Port things\nisolation: worktree\ntools: [edit_file]\n---\nPort.\n",
+        )
+        .expect("spec parses");
+        let refusal = isolation_refusal(&spec).expect("worktree is refused");
+        assert!(refusal.contains("porter"), "{refusal}");
+        assert!(refusal.contains("isolation: shared"), "{refusal}");
     }
 
     #[test]
