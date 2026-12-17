@@ -76,6 +76,140 @@ pub const MAX_ROUNDS: usize = 24;
 /// appended to the conversation once; it is not a tool round.
 const WRAP_UP_ROUND: usize = MAX_ROUNDS - 6;
 
+/// Ceilings one turn must stop at, beyond the global [`MAX_ROUNDS`].
+///
+/// A delegated child's spec declares `max_turns`, `max_runtime_s` and a
+/// `budget` of tokens and USD. They used to be parsed, range-checked and then
+/// ignored, so a spec that said `budget: { usd: 0.25 }` ran as far as the
+/// global round cap allowed. Every check here runs before a provider request
+/// is made: a stop spends nothing more.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TurnLimits {
+    /// Most tool rounds; clamped to `1..=MAX_ROUNDS`.
+    pub max_rounds: usize,
+    /// Wall-clock stop, with the seconds it came from for the stop note.
+    pub deadline: Option<(Instant, u32)>,
+    /// Token ceiling across every request of the turn.
+    pub max_tokens: Option<u64>,
+    /// USD ceiling across every request of the turn.
+    pub max_usd: Option<f64>,
+}
+
+impl Default for TurnLimits {
+    fn default() -> Self {
+        Self {
+            max_rounds: MAX_ROUNDS,
+            deadline: None,
+            max_tokens: None,
+            max_usd: None,
+        }
+    }
+}
+
+impl TurnLimits {
+    /// A delegated child's limits, from its spec, starting now.
+    pub(crate) fn for_spec(spec: &memnoth_agent::AgentSpec) -> Self {
+        Self {
+            max_rounds: spec.max_turns as usize,
+            deadline: Some((
+                Instant::now() + Duration::from_secs(u64::from(spec.max_runtime_s)),
+                spec.max_runtime_s,
+            )),
+            max_tokens: spec.budget.tokens,
+            max_usd: spec.budget.usd,
+        }
+    }
+
+    /// Tool rounds this turn may take.
+    fn rounds(&self) -> usize {
+        self.max_rounds.clamp(1, MAX_ROUNDS)
+    }
+
+    /// The round that carries the one wrap-up instruction: six before the
+    /// stop, as the global cap does, or the last round of a shorter turn.
+    fn wrap_up_round(&self) -> usize {
+        let rounds = self.rounds();
+        let lead = MAX_ROUNDS - WRAP_UP_ROUND;
+        if rounds > lead {
+            rounds - lead
+        } else {
+            rounds - 1
+        }
+    }
+
+    /// Why the turn has to stop before a request of about `next_tokens`, if it
+    /// does. `spent` is what the turn's requests have used so far.
+    fn stop_before(
+        &self,
+        settings: &Settings,
+        spent: Spent,
+        next_tokens: u64,
+        now: Instant,
+    ) -> Option<String> {
+        if let Some((deadline, seconds)) = self.deadline
+            && now >= deadline
+        {
+            return Some(format!(
+                "stopped at the subagent's {seconds}s max_runtime_s"
+            ));
+        }
+        let total = spent.total().saturating_add(next_tokens);
+        if let Some(limit) = self.max_tokens
+            && total > limit
+        {
+            return Some(format!(
+                "stopped at the subagent's {limit}-token budget ({} used, about {next_tokens} \
+                 more for the next request)",
+                spent.total()
+            ));
+        }
+        if let Some(limit) = self.max_usd {
+            let micros = settings
+                .cost_micros(spent.input.saturating_add(next_tokens), spent.output)
+                .unwrap_or(u64::MAX);
+            if micros as f64 / 1_000_000.0 > limit {
+                return Some(format!(
+                    "stopped at the subagent's ${limit} budget (about ${:.4} with the next request)",
+                    micros as f64 / 1_000_000.0
+                ));
+            }
+        }
+        None
+    }
+
+    /// A USD ceiling needs a price to be checked against. Without one it is
+    /// refused up front rather than silently not enforced.
+    pub(crate) fn unenforceable(&self, settings: &Settings) -> Option<String> {
+        (self.max_usd.is_some() && settings.cost_micros(0, 0).is_none()).then(|| {
+            format!(
+                "its spec sets `budget.usd`, but no price is known for `{}`, so that ceiling \
+                 cannot be enforced; set provider.input_per_mtok and provider.output_per_mtok, \
+                 or use `budget.tokens`",
+                settings.model
+            )
+        })
+    }
+}
+
+/// Tokens a turn has used: the provider's own counts when it reports them,
+/// otherwise an estimate from the bytes sent and received.
+#[derive(Debug, Clone, Copy, Default)]
+struct Spent {
+    input: u64,
+    output: u64,
+}
+
+impl Spent {
+    fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+}
+
+/// About how many tokens `text` is: four bytes a token, never zero.
+fn estimate_tokens(text: &str) -> u64 {
+    (text.len() as u64).div_ceil(4).max(1)
+}
+
 /// Bounds for the deterministic answer used when the model never speaks.
 ///
 /// A turn that spent 24 rounds scraping a workspace can have thousands of
@@ -2323,6 +2457,20 @@ impl<'a> Toolbox<'a> {
             });
             bail!("{error}");
         }
+        let limits = TurnLimits::for_spec(&spec);
+        if let Some(reason) = limits.unenforceable(&settings) {
+            let error = format!("the `{name}` subagent was not started: {reason}");
+            self.observe_subagent(SubagentEvent {
+                run_id,
+                name,
+                task,
+                kind: SubagentKind::Failed,
+                detail: error.clone(),
+                usage: None,
+                at_ms: memnoth_engine::now_ms(),
+            });
+            bail!("{error}");
+        }
         let (allowed, mcp, patterns, disallowed) = Self::delegate_tools(Some(&spec));
         let prompt = child_prompt(
             &name,
@@ -2360,6 +2508,7 @@ impl<'a> Toolbox<'a> {
             mcp,
             calls: 0,
             max_calls,
+            deadline: limits.deadline,
             observer,
         };
         let mut silent = |_line: &str| {};
@@ -2375,12 +2524,17 @@ impl<'a> Toolbox<'a> {
             &wire_tools,
             activatable,
             cancel,
+            limits,
         );
         let tool_calls = child_tools.calls;
         drop(child_tools);
         match result {
             Ok(answer) => {
-                let measured = answer.input_usage_reported || answer.output_usage_reported;
+                // A child a limit stopped before its first request spent
+                // nothing; that is a measured zero, not something to estimate.
+                let measured = answer.provider_requests == 0
+                    || answer.input_usage_reported
+                    || answer.output_usage_reported;
                 let tokens = if measured {
                     answer.input_tokens.saturating_add(answer.output_tokens)
                 } else {
@@ -2397,7 +2551,11 @@ impl<'a> Toolbox<'a> {
                 let usage = Some(SubagentUsage {
                     tokens,
                     usd,
-                    turns: (answer.rounds as u32).saturating_add(1),
+                    turns: if answer.provider_requests == 0 {
+                        0
+                    } else {
+                        (answer.rounds as u32).saturating_add(1)
+                    },
                     tool_calls,
                     estimated: !measured,
                 });
@@ -3216,6 +3374,9 @@ struct ChildTools<'a, 'b> {
     mcp: Vec<McpGrant>,
     calls: u32,
     max_calls: u32,
+    /// The spec's `max_runtime_s`, as an instant and the seconds it came from.
+    /// A tool call past it is refused so the child answers with what it has.
+    deadline: Option<(Instant, u32)>,
     observer: Option<Arc<Mutex<SubagentObserver<'b>>>>,
 }
 
@@ -3331,6 +3492,14 @@ impl Tools for ChildTools<'_, '_> {
         }
         if name == "mcp_call" {
             self.check_mcp(input)?;
+        }
+        if let Some((deadline, seconds)) = self.deadline
+            && Instant::now() >= deadline
+        {
+            bail!(
+                "the subagent's {seconds}s max_runtime_s has run out; return what you have \
+                 instead of calling again"
+            );
         }
         self.calls = self.calls.saturating_add(1);
         if self.calls > self.max_calls {
@@ -4073,7 +4242,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "delegate",
-            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; it inherits your mode/autonomy approval behaviour; bounded by its spec's tool-call budget and 24 tool rounds. Its result returns here. Use it for independent work, not for a question one search answers.",
+            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; it inherits your mode/autonomy approval behaviour; bounded by its spec's max_turns (at most 24 tool rounds), max_runtime_s, max_tool_calls and token/USD budget. Its result returns here. Use it for independent work, not for a question one search answers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4797,6 +4966,7 @@ pub(crate) fn run_turn_scoped_activatable(
     allowed_tools: &[String],
     activatable: bool,
     cancel: Option<CancelToken>,
+    limits: TurnLimits,
 ) -> Result<Answer> {
     run_turn_attached_activatable(
         settings,
@@ -4811,6 +4981,7 @@ pub(crate) fn run_turn_scoped_activatable(
         emit,
         activatable,
         cancel,
+        limits,
     )
 }
 
@@ -4904,6 +5075,7 @@ pub fn run_turn_attached(
         emit,
         root_activatable(root),
         None,
+        TurnLimits::default(),
     )
 }
 
@@ -4938,6 +5110,7 @@ pub fn run_turn_attached_with_cancel(
         emit,
         root_activatable(root),
         Some(cancel),
+        TurnLimits::default(),
     )
 }
 
@@ -4959,6 +5132,7 @@ pub(crate) fn run_turn_attached_activatable(
     emit: &mut dyn FnMut(ApiEvent),
     activatable: bool,
     cancel: Option<CancelToken>,
+    limits: TurnLimits,
 ) -> Result<Answer> {
     // Readiness is the settings' own judgement: a keyless local server (or
     // the Memnoth lane, which resolves its token at request time) is ready
@@ -5026,17 +5200,46 @@ pub(crate) fn run_turn_attached_activatable(
     let mut last_failure: Option<(String, String)> = None;
     let mut failure_streak = 0usize;
     let mut guard_notes: Vec<String> = Vec::new();
-    for round in 0..MAX_ROUNDS {
+    let max_rounds = limits.rounds();
+    // Bytes sent and received, for a provider that reports no usage.
+    let mut estimated = Spent::default();
+    let spent = |conversation: &Conversation<'_>, estimated: Spent| {
+        if conversation.input_usage_reported || conversation.output_usage_reported {
+            Spent {
+                input: conversation.input_tokens,
+                output: conversation.output_tokens,
+            }
+        } else {
+            estimated
+        }
+    };
+    // Set when a limit stops the turn before a request: nothing more is sent,
+    // not even the final synthesis request.
+    let mut limit_stop: Option<String> = None;
+    let mut rounds_taken = max_rounds;
+    for round in 0..max_rounds {
         if conversation.cancelled() {
             bail!(
                 "cancelled; the turn stopped before round {} and nothing further was changed",
                 round + 1
             );
         }
-        if round == WRAP_UP_ROUND {
+        if round == limits.wrap_up_round() {
             conversation.nudge_wrap_up();
         }
         let (body, url, headers) = conversation.request();
+        let next_tokens = estimate_tokens(&body.to_string());
+        if let Some(stop) = limits.stop_before(
+            settings,
+            spent(&conversation, estimated),
+            next_tokens,
+            Instant::now(),
+        ) {
+            limit_stop = Some(stop);
+            rounds_taken = round;
+            break;
+        }
+        estimated.input = estimated.input.saturating_add(next_tokens);
         // The URL can carry a model-supplied endpoint; resolve it now, with the
         // network about to be used, and refuse a private answer.
         crate::net_guard::validate_provider_before_request(&url, settings.allow_local_network)
@@ -5108,6 +5311,14 @@ pub(crate) fn run_turn_attached_activatable(
                 }
             );
         }
+        estimated.output = estimated.output.saturating_add(estimate_tokens(&format!(
+            "{}{}",
+            step.text,
+            step.calls
+                .iter()
+                .map(|call| call.input.to_string())
+                .collect::<String>()
+        )));
         if !step.text.trim().is_empty() {
             spoken = step.text.clone();
         }
@@ -5285,7 +5496,18 @@ pub(crate) fn run_turn_attached_activatable(
     let mut final_truncated = false;
     let mut synthesis_failure: Option<String> = None;
     let (body, url, headers) = conversation.request_final();
-    if conversation.cancelled() {
+    if limit_stop.is_none() {
+        limit_stop = limits.stop_before(
+            settings,
+            spent(&conversation, estimated),
+            estimate_tokens(&body.to_string()),
+            Instant::now(),
+        );
+    }
+    if limit_stop.is_some() {
+        // A spent limit allows no further request, the synthesis included:
+        // the evidence already gathered becomes the answer.
+    } else if conversation.cancelled() {
         synthesis_failure = Some("cancelled before the final request".to_string());
     } else if let Err(error) =
         crate::net_guard::validate_provider_before_request(&url, settings.allow_local_network)
@@ -5372,6 +5594,9 @@ pub(crate) fn run_turn_attached_activatable(
             evidence: &evidence,
             truncated: final_truncated,
             synthesis_failure: synthesis_failure.as_deref(),
+            stopped: &limit_stop
+                .unwrap_or_else(|| format!("stopped after {rounds_taken} tool rounds")),
+            rounds: rounds_taken,
         },
     );
     answer.compaction_losses = turn_losses;
@@ -5392,6 +5617,10 @@ struct OutOfRoundsInputs<'a> {
     evidence: &'a [(String, String)],
     truncated: bool,
     synthesis_failure: Option<&'a str>,
+    /// Why the turn stopped, as a clause: `stopped after 24 tool rounds`.
+    stopped: &'a str,
+    /// Tool rounds the turn actually took.
+    rounds: usize,
 }
 
 fn finish_out_of_rounds(
@@ -5406,15 +5635,15 @@ fn finish_out_of_rounds(
         evidence,
         truncated,
         synthesis_failure,
+        stopped,
+        rounds,
     } = inputs;
-    let note = format!(
-        "(stopped after {MAX_ROUNDS} tool rounds; the work is incomplete — ask a narrower \
-         follow-up to keep going)"
-    );
+    let note =
+        format!("({stopped}; the work is incomplete — ask a narrower follow-up to keep going)");
     let text = match final_text {
         Some(text) => format!("{}\n\n{note}", text.trim_end()),
         None => {
-            let summary = out_of_rounds_summary(spoken, evidence);
+            let summary = out_of_rounds_summary(spoken, evidence, stopped);
             match synthesis_failure {
                 // The final synthesis request failed and the summary is
                 // standing in for it: say so in the answer, instead of
@@ -5441,7 +5670,7 @@ fn finish_out_of_rounds(
         reasoning_tokens: conversation.reasoning_tokens,
         cache_read_tokens: conversation.cache_read_tokens,
         cache_write_tokens: conversation.cache_write_tokens,
-        rounds: MAX_ROUNDS,
+        rounds,
         prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
         prefix_hash: conversation.receipt.prefix_hash,
         context_tokens: conversation.receipt.total_tokens,
@@ -5478,14 +5707,22 @@ fn evidence_line(output: &str) -> String {
 /// It lists tool calls and short, real outputs, includes anything the model
 /// did say along the way, and says in so many words that no conclusion is
 /// claimed. Nothing here infers a result the tools did not return.
-fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)]) -> String {
+fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)], stopped: &str) -> String {
     let mut out = String::new();
     if !spoken.trim().is_empty() {
         out.push_str(spoken.trim_end());
         out.push_str("\n\n");
     }
+    let mut stopped_chars = stopped.chars();
+    let stopped = match stopped_chars.next() {
+        Some(first) => first
+            .to_uppercase()
+            .chain(stopped_chars)
+            .collect::<String>(),
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "Stopped after {MAX_ROUNDS} tool rounds. Here is what the tools returned so far:\n"
+        "{stopped}. Here is what the tools returned so far:\n"
     ));
     out.push_str(
         "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it.\n\n",
@@ -8392,6 +8629,7 @@ mod tests {
             mcp,
             calls: 0,
             max_calls: 4,
+            deadline: None,
             observer: None,
         };
         // The granted server and glob pass the scope check; the call itself
@@ -8427,6 +8665,7 @@ mod tests {
             mcp: Vec::new(),
             calls: 0,
             max_calls: 4,
+            deadline: None,
             observer: None,
         };
         let error = child
@@ -8984,6 +9223,158 @@ mod tests {
         assert!(!offered.contains(&"read_file"), "{offered:?}");
     }
 
+    fn tool_round(id: &str) -> Value {
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json!({ "path": format!("{id}.rs") }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        })
+    }
+
+    fn limited_turn(settings: &Settings, limits: TurnLimits) -> Answer {
+        let mut tools = FakeTools;
+        run_turn_attached_activatable(
+            settings,
+            Path::new("/ws"),
+            &[],
+            "list the assets folder",
+            &[],
+            None,
+            &mut tools,
+            &mut |_| {},
+            "child",
+            &mut |_| {},
+            false,
+            None,
+            limits,
+        )
+        .expect("a limit ends the turn with an answer, not an error")
+    }
+
+    #[test]
+    fn a_child_stops_at_its_spec_max_turns_not_the_global_round_cap() {
+        let rounds: Vec<Value> = (0..20).map(|at| tool_round(&format!("c{at}"))).collect();
+        let mock = RepeatMock::start(rounds);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let answer = limited_turn(
+            &settings,
+            TurnLimits {
+                max_rounds: 2,
+                ..TurnLimits::default()
+            },
+        );
+        assert_eq!(answer.rounds, 2, "{answer:?}");
+        assert!(
+            answer
+                .text
+                .to_lowercase()
+                .contains("stopped after 2 tool rounds"),
+            "{}",
+            answer.text
+        );
+        // Two tool rounds and the tool-less synthesis request, each at most a
+        // stream attempt plus its whole-reply fallback: far short of 20.
+        assert!(mock.bodies().len() <= 6, "{} requests", mock.bodies().len());
+    }
+
+    #[test]
+    fn a_token_budget_stops_the_turn_before_the_request_that_would_cross_it() {
+        let mock = RepeatMock::start(vec![tool_round("c0"), tool_round("c1")]);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let answer = limited_turn(
+            &settings,
+            TurnLimits {
+                max_tokens: Some(1),
+                ..TurnLimits::default()
+            },
+        );
+        assert_eq!(answer.provider_requests, 0, "{answer:?}");
+        assert!(mock.bodies().is_empty(), "nothing was sent");
+        assert!(answer.text.contains("1-token budget"), "{}", answer.text);
+    }
+
+    #[test]
+    fn spent_limits_name_the_ceiling_that_stopped_the_turn() {
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        let now = Instant::now();
+        let spent = Spent {
+            input: 900,
+            output: 50,
+        };
+        let open = TurnLimits::default();
+        assert_eq!(open.stop_before(&settings, spent, 100, now), None);
+        assert_eq!(open.rounds(), MAX_ROUNDS);
+        assert_eq!(open.wrap_up_round(), WRAP_UP_ROUND);
+
+        let short = TurnLimits {
+            max_rounds: 3,
+            ..TurnLimits::default()
+        };
+        assert_eq!(
+            short.wrap_up_round(),
+            2,
+            "a short turn wraps up on its last round"
+        );
+        let huge = TurnLimits {
+            max_rounds: 400,
+            ..TurnLimits::default()
+        };
+        assert_eq!(
+            huge.rounds(),
+            MAX_ROUNDS,
+            "a spec never raises the global cap"
+        );
+
+        let tokens = TurnLimits {
+            max_tokens: Some(1_000),
+            ..TurnLimits::default()
+        };
+        assert_eq!(tokens.stop_before(&settings, spent, 50, now), None);
+        let stop = tokens.stop_before(&settings, spent, 51, now).expect("over");
+        assert!(stop.contains("1000-token budget"), "{stop}");
+
+        let timed = TurnLimits {
+            deadline: Some((now, 60)),
+            ..TurnLimits::default()
+        };
+        let stop = timed
+            .stop_before(&settings, spent, 0, now)
+            .expect("out of time");
+        assert!(stop.contains("60s max_runtime_s"), "{stop}");
+
+        let usd = TurnLimits {
+            max_usd: Some(0.01),
+            ..TurnLimits::default()
+        };
+        assert!(
+            usd.unenforceable(&settings).is_some(),
+            "a USD ceiling with no price is refused, not ignored"
+        );
+        settings.pricing = Some(Pricing {
+            input_per_mtok: 10.0,
+            output_per_mtok: 10.0,
+        });
+        assert_eq!(usd.unenforceable(&settings), None);
+        assert_eq!(usd.stop_before(&settings, spent, 0, now), None);
+        let stop = usd.stop_before(&settings, spent, 100, now).expect("over");
+        assert!(stop.contains("$0.01 budget"), "{stop}");
+    }
+
     #[derive(Default)]
     struct FakeTools;
     impl Tools for FakeTools {
@@ -9020,6 +9411,10 @@ mod tests {
         );
     }
 
+    fn default_stop() -> String {
+        format!("stopped after {MAX_ROUNDS} tool rounds")
+    }
+
     #[test]
     fn an_exhausted_turn_reports_real_tool_evidence_without_a_conclusion() {
         let evidence = vec![
@@ -9033,7 +9428,7 @@ mod tests {
                 "src/ui.rs:12: use_icon()\nsrc/ui.rs:40: render()\n".into(),
             ),
         ];
-        let text = out_of_rounds_summary("", &evidence);
+        let text = out_of_rounds_summary("", &evidence, &default_stop());
         assert!(
             text.contains(&format!("Stopped after {MAX_ROUNDS} tool rounds")),
             "{text}"
@@ -9050,7 +9445,7 @@ mod tests {
         let evidence: Vec<(String, String)> = (0..100)
             .map(|at| (format!("search_text — q{at}"), "x".repeat(400)))
             .collect();
-        let text = out_of_rounds_summary("I found a clue.", &evidence);
+        let text = out_of_rounds_summary("I found a clue.", &evidence, &default_stop());
         assert!(text.starts_with("I found a clue."), "{text}");
         assert!(
             text.chars().count() <= FALLBACK_MAX_CHARS + 200,
@@ -9058,7 +9453,10 @@ mod tests {
             text.chars().count()
         );
         assert!(text.contains("more tool calls omitted"), "{text}");
-        assert!(out_of_rounds_summary("", &[]).contains("no tool results were recorded"));
+        assert!(
+            out_of_rounds_summary("", &[], &default_stop())
+                .contains("no tool results were recorded")
+        );
     }
 
     #[test]
@@ -9079,6 +9477,8 @@ mod tests {
                 evidence: &evidence,
                 truncated: false,
                 synthesis_failure: None,
+                stopped: &default_stop(),
+                rounds: MAX_ROUNDS,
             },
         );
         assert_eq!(answer.rounds, MAX_ROUNDS);
@@ -9735,6 +10135,7 @@ mod attachment_tests {
             mcp: Vec::new(),
             calls: 0,
             max_calls: 8,
+            deadline: None,
             observer: None,
         };
         let smuggled = child
