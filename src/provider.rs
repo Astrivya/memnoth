@@ -1403,6 +1403,13 @@ pub trait Tools {
     fn take_approvals(&mut self) -> Vec<memnoth_session::ApprovalRecord> {
         Vec::new()
     }
+
+    /// Bind the turn's resolved provider settings before the tool loop starts.
+    ///
+    /// A toolbox that can spawn delegated children uses this to give them the
+    /// same provider/model/endpoint the parent turn is using, instead of
+    /// reloading a stale startup config.
+    fn bind_settings(&mut self, _settings: &Settings) {}
 }
 /// How the policy layer classified a confirmable call before consent.
 ///
@@ -1728,6 +1735,12 @@ pub struct Toolbox<'a> {
     activatable: bool,
     /// Shared cancellation flag for the turn, when the host supplied one.
     cancel: Option<CancelToken>,
+    /// The host's resolved provider settings for this turn, when it supplied
+    /// them. A delegated child inherits these instead of reloading the startup
+    /// config, so a provider/model switch in the session reaches its children
+    /// and the child sees the same endpoint, environment and credentials as
+    /// the parent.
+    settings: Option<Settings>,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
@@ -1759,6 +1772,7 @@ impl<'a> Toolbox<'a> {
             questioner: None,
             activatable,
             cancel: None,
+            settings: None,
         }
     }
 
@@ -2287,7 +2301,12 @@ impl<'a> Toolbox<'a> {
             usage: None,
             at_ms: started,
         });
-        let mut settings = match Settings::load(&self.ctx.config) {
+        let mut settings = match self
+            .settings
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| Settings::load(&self.ctx.config))
+        {
             Ok(settings) => settings,
             Err(error) => {
                 let detail =
@@ -3420,6 +3439,10 @@ impl Tools for Toolbox<'_> {
 
     fn take_approvals(&mut self) -> Vec<memnoth_session::ApprovalRecord> {
         std::mem::take(&mut self.approvals)
+    }
+
+    fn bind_settings(&mut self, settings: &Settings) {
+        self.settings = Some(settings.clone());
     }
 }
 
@@ -4960,6 +4983,7 @@ pub(crate) fn run_turn_attached_activatable(
     activatable: bool,
     cancel: Option<CancelToken>,
 ) -> Result<Answer> {
+    tools.bind_settings(settings);
     // Readiness is the settings' own judgement: a keyless local server (or
     // the Memnoth lane, which resolves its token at request time) is ready
     // with no key in hand, and a keyed provider is ready with one. Gating
