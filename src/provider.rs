@@ -1318,6 +1318,107 @@ fn call_signature(name: &str, input: &Value) -> String {
     format!("{name}:{}", canonical(input))
 }
 
+/// Tracks failed tool calls inside one turn so a loop cannot burn every round.
+///
+/// A call counts as failed when the tool returns `Err`, and also when
+/// `run_command` returns `Ok` with a non-zero exit code. Three failures of the
+/// same tool while no tool call succeeds remove that tool from the wire for the
+/// rest of the turn, even when the model changes the arguments each time.
+struct FailureGuard {
+    last: Option<(String, String)>,
+    repeat_streak: usize,
+    tool_failures: BTreeMap<String, usize>,
+}
+
+impl FailureGuard {
+    fn new() -> Self {
+        Self {
+            last: None,
+            repeat_streak: 0,
+            tool_failures: BTreeMap::new(),
+        }
+    }
+
+    fn succeeded(&mut self) {
+        self.last = None;
+        self.repeat_streak = 0;
+        self.tool_failures.clear();
+    }
+
+    fn failed(&mut self, name: &str, signature: String, error: &str) -> (Option<String>, bool) {
+        let repeats = self
+            .last
+            .as_ref()
+            .is_some_and(|(seen, old)| seen == &signature && old == error);
+        self.repeat_streak = if repeats { self.repeat_streak + 1 } else { 1 };
+        self.last = Some((signature, error.to_string()));
+        let count = self.tool_failures.entry(name.to_string()).or_insert(0);
+        *count += 1;
+        let count = *count;
+        let note = if self.repeat_streak == 2 {
+            Some(
+                "That call failed twice with the same error. Do not repeat it. \
+                 Use a different tool or answer with the evidence you have."
+                    .to_string(),
+            )
+        } else if count == 2 {
+            Some(format!(
+                "`{name}` failed twice in a row. Diagnose the error and do not retry the \
+                 same approach. Try at most one different tool or command, then answer \
+                 with what you could verify."
+            ))
+        } else {
+            None
+        };
+        (note, count >= 3)
+    }
+}
+
+fn note_tool_failure(
+    guard: &mut FailureGuard,
+    notes: &mut Vec<String>,
+    conversation: &mut Conversation,
+    name: &str,
+    input: &Value,
+    error: &str,
+) {
+    let signature = call_signature(name, input);
+    let (note, block) = guard.failed(name, signature, error);
+    if let Some(note) = note {
+        notes.push(note);
+    }
+    if block && conversation.block_tool(name) {
+        notes.push(format!(
+            "`{name}` has failed three times in a row and is no longer offered \
+             this turn. Do not ask for it again; answer from the evidence you \
+             have."
+        ));
+    }
+}
+
+/// A tool call that returned `Ok` can still report a failed shell command:
+/// `run_command` returns the captured output with `exit <code>` in its header,
+/// and a non-zero code is a failure for the repeated-call guard.
+fn tool_output_failure(name: &str, output: &str) -> Option<String> {
+    if name != "run_command" {
+        return None;
+    }
+    let header = output.split("\n--stdout--").next().unwrap_or(output);
+    let header = header.split("\n--stderr--").next().unwrap_or(header);
+    let (_, tail) = header.rsplit_once("\nexit ")?;
+    let code: i32 = tail.lines().next()?.trim().parse().ok()?;
+    if code == 0 {
+        return None;
+    }
+    let detail = output
+        .split_once("--stderr--\n")
+        .and_then(|(_, stderr)| stderr.lines().next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("no stderr");
+    Some(format!("exit {code}: {detail}"))
+}
+
 /// The shared cancellation flag for one turn: `memnoth-agent`'s own scoped
 /// token, threaded through the turn loop, the stream reader and the toolbox.
 ///
@@ -4173,7 +4274,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "run_command",
-            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
+            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). Use it for repository checks, reproducing a bug, and reading a diff. If a command exits non-zero, diagnose the error and try at most one compatible alternative; if it still fails, stop and report what you could not verify instead of retrying variants. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4305,7 +4406,9 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          an `ask_user` card asking permission for it again. Never claim a change a tool did not \
          make, and never claim to have run a command - those tools are the only actions you \
          have. Turn limits: 24 tool rounds max; each tool result is clipped to 4,000 characters \
-         and expires after 5 minutes - re-call if needed.\n\n\
+         and expires after 5 minutes - re-call if needed. If a command or tool fails, diagnose the \
+         error and try at most one compatible alternative; if it still fails, stop and report what \
+         you could not verify instead of retrying variants.\n\n\
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
@@ -4337,7 +4440,9 @@ const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
   their history. vault_remember is a write, for curator roles only.\n\
 - Files: read_file reads one file (never a directory); search_text finds literal text or a \
   regex. Prefer the graph before whole files.\n\
-- Shell: run_command verifies a check with a timeout; never for open-ended browsing.\n\
+- Shell: run_command verifies a check with a timeout; never for open-ended browsing. After a \
+  failure, diagnose it and try at most one compatible alternative, then report what you could \
+  not verify instead of retrying variants.\n\
 - Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and may need approval; never use \
   them for private or loopback URLs. If web research is off, say so from local evidence only.\n\
 - If a query turns into a broad sweep, stop and report what you found instead of calling more \
@@ -5020,11 +5125,10 @@ pub(crate) fn run_turn_attached_activatable(
     // This is the raw material for the deterministic answer at the hard stop:
     // it is evidence the tools really returned, never a model conclusion.
     let mut evidence: Vec<(String, String)> = Vec::new();
-    // Repeated-failure guard. A signature is the tool name plus normalised
-    // arguments; three identical failures in a row remove the tool from the
-    // wire for the rest of this turn.
-    let mut last_failure: Option<(String, String)> = None;
-    let mut failure_streak = 0usize;
+    // Repeated-failure guard. It counts both `Err` results and `run_command`
+    // results with a non-zero exit code; three failures of the same tool while
+    // no call succeeds remove that tool from the wire for the rest of the turn.
+    let mut failure_guard = FailureGuard::new();
     let mut guard_notes: Vec<String> = Vec::new();
     for round in 0..MAX_ROUNDS {
         if conversation.cancelled() {
@@ -5217,40 +5321,41 @@ pub(crate) fn run_turn_attached_activatable(
                     Some("tool blocked after repeated identical failures".to_string()),
                 )
             } else {
-                match tools.call(&call.name, &call.input) {
+                let result = tools.call(&call.name, &call.input);
+                let failure = match &result {
+                    Ok(text) => tool_output_failure(&call.name, text),
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                match result {
                     Ok(text) => {
-                        last_failure = None;
-                        failure_streak = 0;
-                        (text, None)
+                        if let Some(error) = failure {
+                            note_tool_failure(
+                                &mut failure_guard,
+                                &mut guard_notes,
+                                &mut conversation,
+                                &call.name,
+                                &call.input,
+                                &error,
+                            );
+                            (text, Some(error))
+                        } else {
+                            failure_guard.succeeded();
+                            (text, None)
+                        }
                     }
                     // A failing tool is information, not a dead turn: the model
-                    // can report it or try a narrower query. The same failure
-                    // twice running is different — that is a loop.
-                    Err(error) => {
-                        let text = format!("{error:#}");
-                        let signature = call_signature(&call.name, &call.input);
-                        let repeats = last_failure
-                            .as_ref()
-                            .is_some_and(|(seen, old)| seen == &signature && old == &text);
-                        failure_streak = if repeats { failure_streak + 1 } else { 1 };
-                        last_failure = Some((signature, text.clone()));
-                        if failure_streak == 2
-                            && !guard_notes.iter().any(|note| note.contains("failed twice"))
-                        {
-                            guard_notes.push(
-                                "That call failed twice with the same error. Do not repeat it. \
-                                 Use a different tool or answer with the evidence you have."
-                                    .to_string(),
-                            );
-                        }
-                        if failure_streak >= 3 && conversation.block_tool(&call.name) {
-                            guard_notes.push(format!(
-                                "`{}` has failed three times in a row and is no longer offered \
-                                 this turn. Do not ask for it again; answer from the evidence you \
-                                 have.",
-                                call.name
-                            ));
-                        }
+                    // can report it or try a narrower query. Repeated failures
+                    // with the same or different arguments are a loop.
+                    Err(_) => {
+                        let text = failure.unwrap_or_else(|| "tool failed".to_string());
+                        note_tool_failure(
+                            &mut failure_guard,
+                            &mut guard_notes,
+                            &mut conversation,
+                            &call.name,
+                            &call.input,
+                            &text,
+                        );
                         (format!("tool error: {text}"), Some(text))
                     }
                 }
@@ -8982,6 +9087,46 @@ mod tests {
             .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
             .collect();
         assert!(!offered.contains(&"read_file"), "{offered:?}");
+    }
+
+    #[test]
+    fn a_nonzero_shell_exit_counts_as_a_failed_tool_call() {
+        let failed = tool_output_failure(
+            "run_command",
+            "$ ls\nexit 1\n--stderr--\n'ls' is not recognized\n",
+        )
+        .expect("a non-zero exit must count as a failure");
+        assert!(failed.contains("exit 1"), "{failed}");
+        assert!(failed.contains("not recognized"), "{failed}");
+        assert_eq!(
+            tool_output_failure("run_command", "$ ls\nexit 0\n--stdout--\na\n"),
+            None
+        );
+        assert_eq!(
+            tool_output_failure("read_file", "$ ls\nexit 1\n"),
+            None,
+            "only run_command results carry an exit code"
+        );
+    }
+
+    #[test]
+    fn varying_arguments_for_one_tool_still_trip_the_failure_guard() {
+        let mut guard = FailureGuard::new();
+        let (note, block) = guard.failed("run_command", "sig-1".into(), "exit 1");
+        assert_eq!(note, None);
+        assert!(!block);
+        let (note, block) = guard.failed("run_command", "sig-2".into(), "exit 1");
+        assert!(
+            note.expect("note").contains("failed twice in a row"),
+            "a second failed call with new arguments is still a loop"
+        );
+        assert!(!block);
+        let (_, block) = guard.failed("run_command", "sig-3".into(), "exit 1");
+        assert!(block, "the third failure of the tool blocks it");
+        guard.succeeded();
+        let (note, block) = guard.failed("run_command", "sig-4".into(), "exit 1");
+        assert_eq!(note, None, "a successful call resets the guard");
+        assert!(!block);
     }
 
     #[derive(Default)]

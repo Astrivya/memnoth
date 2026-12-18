@@ -18,8 +18,8 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 
 use memnoth::provider::{
-    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, run_turn,
-    run_turn_attached_with_cancel, run_turn_scoped,
+    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, assemble_system_prompt,
+    run_turn, run_turn_attached_with_cancel, run_turn_scoped,
 };
 
 /// A server that answers `responses` in order, on loopback, then stops.
@@ -808,4 +808,117 @@ fn a_turn_with_no_tools_offered_omits_tools_from_the_wire() {
         "tool_choice follows tools off the wire: {body}"
     );
     mock.finish().join().expect("mock server");
+}
+
+/// Regression coverage for issue #35: a shell command with a non-zero exit is
+/// a failed call for the repeated-failure guard even though `run_command`
+/// returns `Ok`. Different commands still count, so the model cannot burn all
+/// 24 rounds on directory and file inspection variants.
+#[test]
+fn repeated_failing_shell_commands_are_guarded_even_with_new_arguments() {
+    fn tool_call(id: &str, command: &str) -> Value {
+        json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": command}).to_string()
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        })
+    }
+    let closing = json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "I could not inspect the folder." }
+        }],
+        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+    });
+    let mock = Mock::start(vec![
+        tool_call("c1", "ls"),
+        tool_call("c2", "dir"),
+        tool_call("c3", "type README.md"),
+        closing,
+    ]);
+    let settings = settings(Kind::OpenAi, &mock.base_url);
+    struct FailingShell {
+        calls: Vec<String>,
+    }
+    impl Tools for FailingShell {
+        fn call(&mut self, name: &str, input: &Value) -> anyhow::Result<String> {
+            let command = input["command"].as_str().unwrap_or(name).to_string();
+            self.calls.push(command.clone());
+            Ok(format!("$ {command}\nexit 1\n--stderr--\nnot recognized\n"))
+        }
+    }
+    let mut tools = FailingShell { calls: Vec::new() };
+    let answer = run_turn(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "inspect the workspace",
+        &mut tools,
+        &mut |_| {},
+    )
+    .expect("the guarded turn still answers");
+    assert_eq!(tools.calls, vec!["ls", "dir", "type README.md"]);
+    assert!(answer.text.contains("could not inspect"), "{}", answer.text);
+    let bodies: Vec<Value> = mock
+        .requests()
+        .iter()
+        .map(|raw| request_body(raw))
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.to_string().contains("failed twice in a row")),
+        "the varied-failure note reached the model"
+    );
+    let offered: Vec<&str> = bodies[3]["tools"]
+        .as_array()
+        .expect("the fourth request offers tools")
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
+        .collect();
+    assert!(!offered.contains(&"run_command"), "{offered:?}");
+    mock.finish().join().expect("mock server");
+}
+
+/// The prompt and tool description must tell the model to stop after a
+/// limited retry, so it reports what it could not verify.
+#[test]
+fn the_prompt_and_run_command_description_limit_retries() {
+    let assembly = assemble_system_prompt(Path::new("/ws"));
+    let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+    assert!(
+        prompt.contains("at most one compatible alternative"),
+        "{prompt}"
+    );
+    assert!(
+        assembly
+            .receipt
+            .pieces
+            .iter()
+            .any(|piece| piece.slot == "identity"),
+        "the identity slot must survive its budget so the retry rule ships"
+    );
+    let descriptions = memnoth::provider::tool_descriptions();
+    let run_command = descriptions
+        .iter()
+        .find(|(name, _)| *name == "run_command")
+        .map(|(_, description)| *description)
+        .expect("run_command description");
+    assert!(
+        run_command.contains("exits non-zero") && run_command.contains("at most one compatible"),
+        "{run_command}"
+    );
 }
