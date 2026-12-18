@@ -18,8 +18,8 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 
 use memnoth::provider::{
-    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, run_turn,
-    run_turn_attached_with_cancel, run_turn_scoped,
+    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, assemble_system_prompt,
+    run_turn, run_turn_attached_with_cancel, run_turn_scoped,
 };
 
 /// A server that answers `responses` in order, on loopback, then stops.
@@ -808,4 +808,42 @@ fn a_turn_with_no_tools_offered_omits_tools_from_the_wire() {
         "tool_choice follows tools off the wire: {body}"
     );
     mock.finish().join().expect("mock server");
+}
+
+/// Regression coverage for issue #36: the prompt must separate an attempt from
+/// a confirmed result, require a fresh check before claiming workspace state,
+/// and mark truncated or evicted output as unverified.
+#[test]
+fn the_prompt_separates_attempts_from_confirmed_state() {
+    let assembly = assemble_system_prompt(Path::new("/ws"));
+    let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+    for phrase in [
+        "A tool call is an attempt, not proof of success",
+        "exit 0 for `run_command`",
+        "non-zero exit means it failed",
+        "re-check the current workspace",
+        "Treat evicted, truncated, or unavailable",
+        "which one you confirmed",
+    ] {
+        assert!(prompt.contains(phrase), "missing {phrase:?}: {prompt}");
+    }
+    assert!(
+        assembly
+            .receipt
+            .pieces
+            .iter()
+            .any(|piece| piece.slot == "identity"),
+        "the identity slot must survive its budget so the state rules ship"
+    );
+    let descriptions = memnoth::provider::tool_descriptions();
+    let run_command = descriptions
+        .iter()
+        .find(|(name, _)| *name == "run_command")
+        .map(|(_, description)| *description)
+        .expect("run_command description");
+    assert!(
+        run_command.contains("Exit 0 confirms success")
+            && run_command.contains("attempted and failed"),
+        "{run_command}"
+    );
 }
