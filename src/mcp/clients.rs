@@ -249,6 +249,31 @@ impl ClientKind {
         self.registration_strategy() == "deep-link"
     }
 
+    /// Whether this host keeps a project-scoped config file beside the
+    /// workspace, so a registration can be scoped `project` instead of
+    /// `user`. This is the same pair [`Self::config_path_for`] honours:
+    /// every other host resolves its user path even when a workspace is
+    /// given, so offering it a project toggle would be a lie.
+    pub fn supports_project_scope(self) -> bool {
+        matches!(self, Self::VSCode | Self::OpenCode)
+    }
+
+    /// What a person does to make this host re-read its config after a
+    /// registration changes. Hosts cache their server list at startup, so
+    /// the write is not live until this step; the Connect-host tab shows
+    /// it verbatim instead of claiming the connection is immediate.
+    pub fn restart_hint(self) -> &'static str {
+        match self {
+            Self::Claude => "start a new session",
+            Self::Cursor => "restart Cursor",
+            Self::Codex => "restart the CLI",
+            Self::Zed => "restart Zed",
+            Self::OpenCode => "restart OpenCode",
+            Self::VSCode => "reload window",
+            Self::Gemini => "restart the CLI",
+        }
+    }
+
     /// Where this client keeps its config.
     ///
     /// Zed is the only client whose path is not `~/.<name>`: its settings live
@@ -3740,6 +3765,34 @@ mod tests {
             assert!(row["user_config_path"].as_str().is_some());
             assert!(row["project_config_path"].as_str().is_some());
         }
+    }
+
+    #[test]
+    fn project_scope_support_matches_the_config_paths_that_honour_a_workspace() {
+        // The toggle the Connect-host tab offers must be the same pair
+        // `config_path_for` resolves differently at project scope.
+        let home = Path::new("<home>");
+        let workspace = Path::new("<workspace>");
+        for kind in ClientKind::ALL {
+            let differs =
+                kind.config_path_for(home, Some(workspace)) != kind.config_path_for(home, None);
+            assert_eq!(
+                kind.supports_project_scope(),
+                differs,
+                "{}: toggle support and path behaviour must agree",
+                kind.name()
+            );
+            assert!(
+                !kind.restart_hint().is_empty(),
+                "{}: every host names its restart step",
+                kind.name()
+            );
+        }
+        assert!(ClientKind::VSCode.supports_project_scope());
+        assert!(ClientKind::OpenCode.supports_project_scope());
+        assert!(!ClientKind::Claude.supports_project_scope());
+        assert_eq!(ClientKind::VSCode.restart_hint(), "reload window");
+        assert_eq!(ClientKind::Claude.restart_hint(), "start a new session");
     }
 
     #[test]

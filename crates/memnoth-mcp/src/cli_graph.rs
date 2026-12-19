@@ -285,6 +285,17 @@ impl CliGraph {
         self.status_with_checks(MAX_STALENESS_STATS)
     }
 
+    /// File, symbol and reference counts only, with no staleness sweep: the
+    /// multi-repo `kg_status` fallback sums these across child repos, where
+    /// a per-child tree walk would dominate the answer's cost.
+    pub(crate) fn counts(&self) -> (i64, i64, i64) {
+        (
+            self.count("files"),
+            self.count("symbols"),
+            self.count("refs"),
+        )
+    }
+
     /// The same status, with the staleness sweep capped at `max_checks` rows
     /// (0 checks every row).
     pub(crate) fn status_with_checks(&self, max_checks: usize) -> Value {

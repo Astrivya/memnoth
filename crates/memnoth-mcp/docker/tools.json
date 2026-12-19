@@ -234,6 +234,9 @@
         },
         "tool": {
           "type": "string"
+        },
+        "workspace": {
+          "type": "string"
         }
       },
       "required": [
@@ -285,6 +288,15 @@
         },
         "references": {
           "type": "integer"
+        },
+        "repo_count": {
+          "type": "integer"
+        },
+        "repos": {
+          "type": "array"
+        },
+        "scan_capped": {
+          "type": "boolean"
         },
         "stale_files": {
           "type": "integer"
@@ -351,6 +363,10 @@
     "description": "Attach an atomic fact to an entity, creating the entity if it does not exist",
     "inputSchema": {
       "properties": {
+        "author": {
+          "description": "Who recorded this fact; omit and it is filled from your handshake client identity (then the environment identity)",
+          "type": "string"
+        },
         "content": {
           "description": "Atomic fact text to store as an observation on the entity",
           "type": "string"
@@ -361,6 +377,14 @@
         },
         "kind": {
           "description": "Observation kind label, e.g. \"fact\", \"decision\", \"gotcha\" (default \"fact\")",
+          "type": "string"
+        },
+        "path": {
+          "description": "Alternate source naming: a client-provided path stored as the fact's source when `source` is omitted",
+          "type": "string"
+        },
+        "source": {
+          "description": "Where this fact came from (e.g. a file path or URL); omit and it defaults to `mcp:<client>` (or `path`/`file` when sent)",
           "type": "string"
         }
       },
@@ -460,11 +484,19 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts",
+    "description": "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts. Text chunks carry provenance by default (author from your client identity, source `mcp:<client>`), overridable with `author`/`source`; the response names what was used in `provenance_used`",
     "inputSchema": {
       "properties": {
+        "author": {
+          "description": "Who recorded the ingested text; omit and it is filled from your handshake client identity",
+          "type": "string"
+        },
         "path": {
           "description": "Filesystem path of the directory to ingest",
+          "type": "string"
+        },
+        "source": {
+          "description": "Where the ingested text came from; omit and it defaults to `mcp:<client>`",
           "type": "string"
         }
       },
@@ -542,6 +574,22 @@
     "description": "Search the memory vault by relevance: ranked entities with the best-matching fact text for each hit",
     "inputSchema": {
       "properties": {
+        "after": {
+          "description": "Keep only entities whose valid_from is at/after this instant (epoch ms, YYYY-MM-DD, or RFC3339). Bounded post-filter over the fetched candidate pool, not index-side filtering",
+          "type": "string"
+        },
+        "before": {
+          "description": "Keep only entities whose valid_from is at/before this instant (epoch ms, YYYY-MM-DD, or RFC3339). Bounded post-filter over the fetched candidate pool",
+          "type": "string"
+        },
+        "entity": {
+          "description": "Keep only entities whose name contains this substring (case-insensitive). Bounded post-filter over the fetched candidate pool",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Keep only entities of this kind (case-insensitive). Bounded post-filter over the fetched candidate pool",
+          "type": "string"
+        },
         "limit": {
           "description": "Maximum number of results to return (default 20)",
           "type": "integer"
@@ -633,6 +681,21 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "One-call composite status, read-only: the served workspace (canonical, verbatim-prefix stripped), vault path, active profile and advertised tool count, indexed codebases (counts, indexed age, stale file count and up to 10 stale names each), vault counters, unattributed-fact count and percent, duplicate-group count and contradiction count. Call this first to orient — which workspace am I talking to, is the graph fresh, can I trust the vault — instead of spending several calls per source. A missing graph or vault section degrades to explicit zeros/absent markers; one failing section never errors the whole call.",
+    "inputSchema": {
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "memnoth_status"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Current wall-clock time (ms epoch + ISO-ish local string). Call when the task mentions 'now', 'today', dates, or relative time — models drift without a clock.",
     "inputSchema": {
       "properties": {},
@@ -640,6 +703,39 @@
       "type": "object"
     },
     "name": "now"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Search every source in ONE call: memory entities (mem_search core), atomic facts (mem_find_facts core), code symbols (kg_search FTS core) and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
+    "inputSchema": {
+      "properties": {
+        "kinds": {
+          "description": "Limit sections: any of \"memory\", \"facts\", \"code\", \"files\" (default: all four)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "description": "Per-kind hit cap (default 5, clamped to 20)",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Search text matched against memory, facts, code symbols and file names",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "search_all"
   },
   {
     "annotations": {
@@ -792,16 +888,24 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Full temporal history of an entity: every birth/rename/revoke/supersede with validity windows and change reasons, from the engine journal. Every version carries a `chain` of facts with the source -> date -> author provenance behind that belief; pass `fact` to narrow the chain to one claim and answer 'why do we believe X' without reading unrelated facts. Missing provenance is reported as null with the fields nobody recorded named in `unknown`, never invented.",
+    "description": "Full temporal history of an entity: every birth/rename/revoke/supersede with validity windows and change reasons, from the engine journal. Every version carries a `chain` of facts with the source -> date -> author provenance behind that belief; pass `fact` to narrow the chain to one claim and answer 'why do we believe X' without reading unrelated facts. Missing provenance is reported as null with the fields nobody recorded named in `unknown`, never invented. Names resolve fuzzily when no exact lineage exists (case-insensitive exact, then prefix, then substring); an ambiguous name returns `candidates` and a `next_step` instead of guessing. `limit`/`offset` page the versions (`total`/`has_more` say when there is more).",
     "inputSchema": {
       "properties": {
         "fact": {
           "description": "Only keep chain facts whose text contains this substring (case-insensitive). Omit for the whole chain. Empty result means the vault recorded no such fact — not that the entity has no history.",
           "type": "string"
         },
+        "limit": {
+          "description": "Max versions to return (default 30, clamped 1..100)",
+          "type": "integer"
+        },
         "name": {
           "description": "Entity name (current or historical)",
           "type": "string"
+        },
+        "offset": {
+          "description": "Versions to skip before the page (default 0)",
+          "type": "integer"
         }
       },
       "required": [
@@ -814,6 +918,13 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "candidates": {
+          "description": "Candidate entity names when the asked name is ambiguous (capped at 10)",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "count": {
           "description": "Number of versions returned",
           "type": "integer"
@@ -821,6 +932,30 @@
         "entity": {
           "description": "The entity name as asked",
           "type": "string"
+        },
+        "has_more": {
+          "description": "True when a later page exists; next_step carries the exact follow-up call",
+          "type": "boolean"
+        },
+        "name_match": {
+          "description": "How a fuzzy name resolved: case-insensitive exact, prefix, or substring",
+          "type": "string"
+        },
+        "next_step": {
+          "description": "Ready-to-run follow-up vault_history call when has_more, or the resolution guidance when unresolved; empty otherwise",
+          "type": "string"
+        },
+        "resolved": {
+          "description": "False when the asked name matched no single entity (see candidates)",
+          "type": "boolean"
+        },
+        "resolved_name": {
+          "description": "The entity name actually resolved, when fuzzy matching rewrote the asked name",
+          "type": "string"
+        },
+        "total": {
+          "description": "Versions in the full history before paging",
+          "type": "integer"
         },
         "unattributed_facts": {
           "description": "Facts in the chain whose author nobody recorded",

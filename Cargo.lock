@@ -2534,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2581,6 +2581,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "tempfile",
  "tokio",
  "toml",
@@ -2596,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-agent"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "memnoth-capability",
@@ -2609,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-auth"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2627,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-capability"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2636,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-cloud-client"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "mockito",
@@ -2651,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-codegraph"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2662,6 +2663,7 @@ dependencies = [
  "streaming-iterator",
  "tempfile",
  "tree-sitter",
+ "tree-sitter-astro-next",
  "tree-sitter-cpp",
  "tree-sitter-go",
  "tree-sitter-java",
@@ -2674,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-command"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2692,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-command-macros"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "ctor",
  "proc-macro2",
@@ -2702,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-context"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2710,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-coord"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -2721,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-docs"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2730,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-embedding"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ndarray 0.16.1",
@@ -2741,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-embedding-wasm"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tract-hir",
@@ -2750,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-engine"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2764,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-ext"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -2781,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-fuzz"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libfuzzer-sys",
@@ -2792,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-harness-api"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "proptest",
@@ -2802,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-ingest"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2815,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-lsp"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "memnoth-codegraph",
@@ -2826,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-mcp"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -2852,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-mcp-auth"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2879,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-mcp-client"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -2890,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-protocol-v2"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -2899,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-provider-config"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2917,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-provider-registry"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2925,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-sandbox"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -2939,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-search"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "globset",
  "ignore",
@@ -2951,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-session"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -2962,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-skills"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2980,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-transport"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2990,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-ui"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -3002,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-update"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3025,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "memnoth-worktree"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "memnoth-coord",
@@ -5378,6 +5380,16 @@ dependencies = [
  "regex-syntax 0.8.11",
  "serde_json",
  "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-astro-next"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "794a4a59fc2d88e49b4bc41fef9522d77184a36f4e68bbaf545cd1eb2364c46e"
+dependencies = [
+ "cc",
  "tree-sitter-language",
 ]
 

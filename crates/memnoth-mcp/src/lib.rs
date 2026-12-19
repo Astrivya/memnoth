@@ -24,17 +24,17 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth exposes 51 tools on the full profile (49 advertised by default;
+//! memnoth exposes 53 tools on the full profile (49 advertised by default;
 //! the two `MEMNOTH_WEB_RESEARCH=1` egress tools and seven secondary KG tools
 //! are hidden from `tools/list`), plus 6 agent-mode tools, across 6 profiles:
 //!
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
-//! | `micro` | 4 | Minimal context (coding agents) |
-//! | `memory` | 22 | Memory-focused workflows, incl. the temporal quartet |
-//! | `code` | 22 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
+//! | `micro` | 6 | Minimal context (coding agents) |
+//! | `memory` | 24 | Memory-focused workflows, incl. the temporal quartet |
+//! | `code` | 24 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
 //! | `coord` | 14 | Multi-agent coordination |
-//! | `full` | 51 | Complete feature set; 49 advertised by default |
+//! | `full` | 53 | Complete feature set; 49 advertised by default |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -352,17 +352,110 @@ see is a profile setting (`MEMNOTH_MCP_PROFILE`), not a missing capability.
 
 - `now` → always check the clock when the task mentions dates/times/"today".
 - `think` → for multi-step plans, write the reasoning chain explicitly.
-- `fs_list` / `fs_read` → raw file content when you need config, manifests,
-  generated code (kg_explore still wins for symbol-level questions).
-- `git_status` / `git_diff` / `git_log` → before proposing edits, diff, or
-  commits, ground the plan in the actual working tree.
-- `vault_history` / `vault_asof` / `vault_contradictions` → temporal
-  reasoning: what changed, what was believed at time T, and which current
-  beliefs were contradicted (with reasons). No competitor memory layer
-  exposes this — use it before trusting a belief.
+- `fs_list` / `fs_read` → raw config/manifests/generated code (kg_explore
+  still wins for symbol questions); `git_status`/`git_diff`/`git_log` →
+  ground edits and commits in the actual tree.
+- `vault_history` / `vault_asof` / `vault_contradictions` → what changed,
+  what was believed at time T, contradicted beliefs — use before trusting.
+
+## 5. Recipes — full guide is resource `memnoth://guide`
+
+- Concept → `mem_search`, then `vault_history` on the top hit.
+- Any source → `search_all` in one call; heed `warnings[]` on disagreement.
+- Trust/freshness → `memnoth_status` (workspace, stale names, unattributed %).
+- Code → `kg_search` → `kg_explore`; unresolved answers carry fallbacks.
+- Write → `mem_add_fact` with `source`/`author` (auto-filled from your
+  client identity when omitted).
 
 When in doubt, one `kg_explore` or `mem_search` call beats a dozen
 Read/Grep/file-reading round-trips."#;
+
+/// The agent guide served at `memnoth://guide`: task recipes with one example
+/// call each. Kept beside the instructions it expands — the instructions stay
+/// compact because they ride in every system prompt; this resource is read
+/// on demand.
+const GUIDE_MARKDOWN: &str = r#"# Memnoth agent guide
+
+One call per question beats a dozen round-trips. Start here when unsure
+which tool answers what; every recipe ends at a dead-end-proof follow-up.
+
+## Orient first: trust and freshness
+
+`memnoth_status` answers in one call: the served workspace, the vault path,
+the active profile and its advertised tool count, indexed codebases with
+stale-file names, vault counters, the unattributed-fact percent, duplicate
+groups and contradictions. Call it before trusting a miss.
+
+Example: `{"name": "memnoth_status", "arguments": {}}`
+
+If `stale_names` is non-empty, the graph is behind the tree: run
+`kg_index {"incremental": true}` (or read those files directly), then ask
+again. Freshness is per codebase; the names are listed, not just counted.
+
+## Concepts: memory first, then history
+
+`mem_search` finds entities by relevance; `vault_history` on the top hit
+shows every version, why it changed, and the source → date → author
+provenance chain behind each belief (`fact` narrows the chain to one claim).
+`vault_history` resolves fuzzy names (case-insensitive, prefix, substring)
+and, when ambiguous, returns candidates plus a `next_step` instead of
+guessing; `limit`/`offset` page long histories with `total`/`has_more`.
+
+Example: `{"name": "mem_search", "arguments": {"query": "hostel management system"}}`
+then `{"name": "vault_history", "arguments": {"name": "Hostel Management System Plan"}}`
+
+## Cross-source check: do the sources agree?
+
+`search_all` searches memory, facts, code symbols and file names in one
+call and returns one section per source, each with `next_step`. Its
+`warnings[]` names disagreement — memory describing something no code or
+file matches — instead of letting the sources contradict each other
+silently. Prefer it when a concept may live in more than one source.
+
+Example: `{"name": "search_all", "arguments": {"query": "hostel management system", "limit": 5}}`
+
+## Code: search, then explore
+
+`kg_search` returns the compact ranked symbol list; `kg_explore` returns
+verbatim line-numbered source for the symbols that matter — treat it as
+already Read. When `kg_explore` cannot resolve a name it now answers
+`resolved: false` **with fallbacks in the same response** (code candidates
+from search, memory candidates from the vault, each labelled by `source`)
+plus a `next_step`, instead of a bare dead end.
+
+Example: `{"name": "kg_search", "arguments": {"query": "AuthService login"}}`
+then `{"name": "kg_explore", "arguments": {"query": "AuthService"}}`
+
+## Neighbours: relations, or honest inference
+
+`mem_related` walks typed relations. When an entity has none, it adds
+inferred neighbours — entities whose recorded facts mention it — labelled
+`inferred: true`; when neither exists it says so in `next_step` rather
+than returning a silent empty list.
+
+Example: `{"name": "mem_related", "arguments": {"entity": "Hostel Management System Plan"}}`
+
+## Writing: provenance by default
+
+`mem_add_fact` accepts optional `source` and `author`; omit them and the
+server fills author from your handshake client identity and source as
+`mcp:<client>` (plus the workspace's git commit when one is readable
+without shelling out). The response's `provenance_used` says what was
+filled, and `unattributed: true` appears only when both were still absent.
+Pass explicit values when a human or a file is the real source.
+
+Example: `{"name": "mem_add_fact", "arguments": {"entity_name": "Hostel Management System Plan", "content": "Hostel fees are collected each term", "source": "docs/plans/hostel.md"}}`
+
+## Profiles: pick the surface, pay only for it
+
+`MEMNOTH_MCP_PROFILE` selects the advertised tools: `micro` (fewest),
+`memory` (the vault surface; the default when unset), `coord`
+(coordination), `code` (graph + fs/git toolbox), `full` (everything), and
+`agent` (HTTP transport only). `memnoth_status` reports the active profile
+and its advertised count, so a host narrowing its surface can see what it
+kept. A tool you expect but cannot see is a profile setting, not a missing
+capability.
+"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Tool profile for the MCP server.
@@ -523,7 +616,7 @@ impl Profile {
 /// applies: `memorix` ships micro 9 / lite 20 / team 28 / full 40+, `codegraph`
 /// advertises one tool by default, `codebase-memory-mcp` ships 15. `Memory` is
 /// what a memory-focused host loads *instead of* a bigger profile, so it is
-/// held at 22 — two over memorix lite's solo-memory tier. The shape rule behind
+/// held at 24 — four over memorix lite's solo-memory tier. The shape rule behind
 /// that ceiling outlived the number: code navigation stays in `code` rather than
 /// being absorbed, so `Memory` grows only when the memory category itself does.
 const _: () = ();
@@ -898,6 +991,11 @@ where
                     stdout.write_all(resp.to_string().as_bytes()).await?;
                     stdout.write_all(b"\n").await?;
                     stdout.flush().await?;
+                    // First connect to a fresh repo: build its graph in the
+                    // background, after the handshake answer has gone out.
+                    if legacy {
+                        crate::kg_index::maybe_autoindex(vault);
+                    }
                 }
                 continue;
             }
@@ -1084,6 +1182,11 @@ async fn maybe_agent_response(
         }
     };
     let ok = result.is_ok();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let journal_error = match &result {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
     let response = match result {
         Ok(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
         Err(e) => json!({
@@ -1092,6 +1195,15 @@ async fn maybe_agent_response(
         }),
     };
     activity::record(&tool_name, started, ok);
+    // No call receipt is minted on this path, so the journal mints its own.
+    activity::record_journal(
+        &tool_name,
+        params.get("arguments"),
+        ok,
+        latency_ms,
+        None,
+        journal_error.as_deref(),
+    );
     Some(json!({"jsonrpc": "2.0", "id": id, "result": response}))
 }
 
@@ -1299,6 +1411,10 @@ pub(crate) fn handle_message_for_profile(
             if let Some((name, version)) = discover_client_info(&params) {
                 activity::set_client(&name, &version);
             }
+            // The stateless first connect (this revision has no `initialize`):
+            // same background first index as the legacy handshake, guarded to
+            // once per workspace per process inside `maybe_autoindex`.
+            crate::kg_index::maybe_autoindex(vault);
             // `supportedVersions` is the spec field name; `protocolVersions`
             // is kept as an alias with the same list for older parsers.
             // `cacheable` adds the required `ttlMs`/`cacheScope` hints.
@@ -1422,8 +1538,13 @@ pub(crate) fn handle_message_for_profile(
                 .map(|result| result["isError"].as_bool() != Some(true))
                 .unwrap_or(false);
             activity::record(&tool_name, started, ok);
+            // Captured before the receipt append below, so the journal latency
+            // measures the handler rather than receipt I/O.
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let mut journal_receipt = None;
+            let mut journal_error = None;
             if let Ok(result) = &outcome {
-                call_receipt::emit_best_effort(
+                journal_receipt = call_receipt::emit_best_effort(
                     vault,
                     principal,
                     &tool_name,
@@ -1432,7 +1553,20 @@ pub(crate) fn handle_message_for_profile(
                     ok,
                     started,
                 );
+                if !ok {
+                    journal_error = activity::journal_error_text(Some(result), None);
+                }
+            } else if !ok {
+                journal_error = activity::journal_error_text(outcome.as_ref().err(), None);
             }
+            activity::record_journal(
+                &tool_name,
+                params.get("arguments"),
+                ok,
+                latency_ms,
+                journal_receipt,
+                journal_error.as_deref(),
+            );
             outcome
         }
         "prompts/list" => Ok(cacheable(
@@ -2062,7 +2196,13 @@ fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
 }
 
 /// Store document bodies as observations. Returns `(files, observations)`.
-fn store_document_text(root: &Path, engine: &MemoryEngine) -> Result<(usize, usize)> {
+/// `provenance` is the filled attribution every stored chunk carries (see
+/// `provenance_fill`): ingested text is attributed the same way a fact is.
+fn store_document_text(
+    root: &Path,
+    engine: &MemoryEngine,
+    provenance: &str,
+) -> Result<(usize, usize)> {
     let now = memnoth_engine::now_ms();
     let mut files = 0usize;
     let mut stored = 0usize;
@@ -2112,12 +2252,14 @@ fn store_document_text(root: &Path, engine: &MemoryEngine) -> Result<(usize, usi
                 None => engine.add_entity(EntityKind::File, &rel, 1.0, now)?,
             };
             for (idx, chunk) in chunks.into_iter().take(MAX_CHUNKS_PER_FILE).enumerate() {
-                engine.add_observation(
+                engine.ingest_observation_attributed(
                     entity_id,
                     &format!("{rel}#{idx}: {chunk}"),
                     "text",
                     0.9,
                     now,
+                    provenance,
+                    Some(now),
                 )?;
                 stored += 1;
             }
@@ -2147,12 +2289,17 @@ fn run_mem_ingest(args: &Value, engine: &MemoryEngine) -> Result<Value> {
             sink.finish(&report);
         }
     });
+    // Provenance by default, same fill as `mem_add_fact`: the text chunks
+    // this tool stores carry the client identity, an explicit source wins
+    // over the default, and the ingested root's commit is read from disk.
+    let (author, source, commit) = provenance_fill(args, Some(root));
+    let provenance = provenance_json(author.as_deref(), &source, commit.as_deref());
     let (text_files, text_observations) = if ingest_text_enabled() {
-        store_document_text(root, engine)?
+        store_document_text(root, engine, &provenance)?
     } else {
         (0, 0)
     };
-    Ok(json!({
+    let mut out = json!({
         "files_seen": report.files_seen,
         "files_ingested": report.files_ingested,
         "files_unchanged": report.files_unchanged,
@@ -2165,7 +2312,12 @@ fn run_mem_ingest(args: &Value, engine: &MemoryEngine) -> Result<Value> {
         // captured too, so an operator can see what the vault now holds.
         "text_files": text_files,
         "text_observations": text_observations,
-    }))
+        "provenance_used": provenance_used(&author, &source, &commit),
+    });
+    if author.is_none() && source.is_empty() {
+        out["unattributed"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Register the task, start the work on a worker thread, and return the
@@ -2276,14 +2428,24 @@ struct McpSurface {
     /// receipt verifier to find `.memnoth/receipts/<commit>.json`; it never
     /// widens what a tool may read beyond the workspace it was launched for.
     workspace: Option<PathBuf>,
+    /// The profile this dispatch runs under, for answers that report their
+    /// own exposure (`memnoth_status` names the active profile and how many
+    /// tools it advertises).
+    profile: Profile,
 }
 
 impl McpSurface {
-    fn new(engine: &MemoryEngine, coord: &Coord, workspace: Option<&Path>) -> Self {
+    fn new(
+        engine: &MemoryEngine,
+        coord: &Coord,
+        workspace: Option<&Path>,
+        profile: Profile,
+    ) -> Self {
         Self {
             engine: engine as *const MemoryEngine,
             coord: coord as *const Coord,
             workspace: workspace.map(Path::to_path_buf),
+            profile,
         }
     }
 
@@ -2297,6 +2459,10 @@ impl McpSurface {
 
     fn workspace(&self) -> Option<&Path> {
         self.workspace.as_deref()
+    }
+
+    fn profile(&self) -> Profile {
+        self.profile
     }
 }
 /// Raw pointers are `Send` but not `Sync`; the surface is only ever
@@ -2379,6 +2545,22 @@ tool_def!(
     "Vault counters",
     Approval::ReadOnly,
     CostClass::Cheap,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_MEMNOTH_STATUS,
+    "memnoth_status",
+    "Composite status: workspace, vault, codebases, provenance",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_SEARCH_ALL,
+    "search_all",
+    "Cross-source search: memory, facts, code and files in one call",
+    Approval::ReadOnly,
+    CostClass::Moderate,
     CacheClass::Session,
 );
 
@@ -2929,12 +3111,18 @@ pub fn read_only() -> bool {
     )
 }
 
+/// Tools a read-only server may still run, because they write only a derived
+/// cache and never a user belief: `kg_index` builds `.memnoth/graph.db`
+/// (via the CLI) or the legacy `.memnoth/kg.db`, both rebuildable from source
+/// alone. Every vault/memory mutation stays refused.
+const READ_ONLY_EXEMPT_TOOLS: &[&str] = &["kg_index"];
+
 /// The refusal for a mutating tool on a read-only server, if it needs one.
 ///
 /// Split out from the dispatcher so the rule can be tested without mutating a
 /// process-wide environment variable.
 fn read_only_refusal(tool: &str, read_only: bool) -> Option<String> {
-    if read_only && required_scope(tool).is_some() {
+    if read_only && !READ_ONLY_EXEMPT_TOOLS.contains(&tool) && required_scope(tool).is_some() {
         Some(format!(
             "tool `{tool}` changes the vault or workspace, and this MCP server was started \
              read-only. Re-register with `memnoth mcp add --local --allow-writes`, or unset \
@@ -2942,6 +3130,37 @@ fn read_only_refusal(tool: &str, read_only: bool) -> Option<String> {
         ))
     } else {
         None
+    }
+}
+
+/// The read-only projection of an advertised tool list.
+///
+/// A read-only server refuses every mutating tool at dispatch, so advertising
+/// one only invites a call that is certain to fail: those are removed. What
+/// remains writes nothing to the vault here — even the lookups that record an
+/// access counter on a writable server skip it (`note_access`) — so each is
+/// labelled `readOnlyHint: true`. The exempt cache writers (`kg_index`) keep
+/// their own annotations, since they do write a derived file. Pure, so the
+/// rule is tested without touching the process environment.
+pub(crate) fn read_only_surface(tools: &mut Vec<Value>, read_only: bool) {
+    if !read_only {
+        return;
+    }
+    tools.retain(|tool| {
+        tool["name"]
+            .as_str()
+            .is_none_or(|name| read_only_refusal(name, true).is_none())
+    });
+    for tool in tools.iter_mut() {
+        let exempt = tool["name"]
+            .as_str()
+            .is_some_and(|name| READ_ONLY_EXEMPT_TOOLS.contains(&name));
+        if exempt {
+            continue;
+        }
+        if let Some(hints) = tool.get_mut("annotations").and_then(Value::as_object_mut) {
+            hints.insert("readOnlyHint".to_string(), Value::Bool(true));
+        }
     }
 }
 
@@ -2994,6 +3213,49 @@ fn mcp_registry() -> Registry {
                 (merged, relaxed)
             };
             let mut hits = hits;
+            // Bounded post-filter over the fetched candidate pool (the
+            // `over`-sized set above), never a claim of server-side index
+            // filtering: `after`/`before` bound entity `valid_from` (epoch
+            // ms, `YYYY-MM-DD`, or RFC3339), `kind` matches the entity kind,
+            // `entity` is a case-insensitive name substring.
+            let after_ms = match args.get("after") {
+                Some(value) => Some(parse_epoch_ms_value(value, "after")?),
+                None => None,
+            };
+            let before_ms = match args.get("before") {
+                Some(value) => Some(parse_epoch_ms_value(value, "before")?),
+                None => None,
+            };
+            let kind_filter = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase);
+            let entity_filter = args
+                .get("entity")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase);
+            if after_ms.is_some()
+                || before_ms.is_some()
+                || kind_filter.is_some()
+                || entity_filter.is_some()
+            {
+                hits.retain(|(entity, _score)| {
+                    kind_filter
+                        .as_ref()
+                        .is_none_or(|kind| entity.kind.as_str().eq_ignore_ascii_case(kind))
+                        && entity_filter
+                            .as_ref()
+                            .is_none_or(|name| {
+                                entity.name.to_ascii_lowercase().contains(name.as_str())
+                            })
+                        && after_ms.is_none_or(|ms| entity.valid_from >= ms)
+                        && before_ms.is_none_or(|ms| entity.valid_from <= ms)
+                });
+            }
             let mut preference_boosted = 0usize;
             if fusion.boosts_preference_docs() && preference_intent(&query) {
                 let marked = preference_marked_entities(surface.engine(), now)?;
@@ -3117,8 +3379,51 @@ fn mcp_registry() -> Registry {
             let text_chars = arg_usize(args, "text_chars", DEFAULT_SNIPPET_CHARS);
             let query_tokens = content_tokens(&query);
             let results = attach_evidence(surface.engine(), &query_tokens, results, text_chars, now)?;
+            let pre_pack_len = results.len();
             let (results, packing) = pack_search_results(results);
-            Ok(json!({"results": results, "ranking": ranking, "packing": packing}))
+            let has_more = pre_pack_len > results.len();
+            let fact_count: i64 = {
+                let ids: Vec<i64> = results
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(Value::as_i64))
+                    .collect();
+                if ids.is_empty() {
+                    0
+                } else {
+                    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    let sql = format!(
+                        "SELECT COUNT(*) FROM observations WHERE valid_to IS NULL \
+                         AND entity_id IN ({placeholders})"
+                    );
+                    surface
+                        .engine()
+                        .connection()
+                        .query_row(&sql, rusqlite::params_from_iter(&ids), |row| row.get(0))
+                        .unwrap_or(0)
+                }
+            };
+            let top_name = results
+                .first()
+                .and_then(|row| row.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let next_step = if has_more {
+                match &top_name {
+                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let mut out = json!({
+                "results": results, "ranking": ranking, "packing": packing,
+                "fact_count": fact_count, "has_more": has_more, "next_step": next_step,
+            });
+            let workspace = served_workspace_display(surface.workspace());
+            if !workspace.is_empty() {
+                out["workspace"] = json!(workspace);
+            }
+            Ok(out)
         },
     });
 
@@ -3132,18 +3437,14 @@ fn mcp_registry() -> Registry {
                 .and_then(|v| v.as_str())
                 .unwrap_or("fact")
                 .to_string();
-            // Provenance mirrors the CLI's `vault remember`: a recorded user
-            // (author) and the surface that wrote it. A missing author is
-            // reported as unknown, never invented — see [`provenance_of`].
-            let author = args
-                .get("author")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    std::env::var("MEMNOTH_USER")
-                        .or_else(|_| std::env::var("USER"))
-                        .unwrap_or_else(|_| "unknown".to_string())
-                });
+            // Provenance by default: explicit `author`/`source` win; the
+            // server fills the gaps from the handshake client identity and
+            // the workspace commit (see `provenance_fill`). A still-missing
+            // author is omitted from the stored JSON, never invented as a
+            // placeholder name — `provenance_of` reports it absent the same
+            // way either way.
+            let (author, source, commit) =
+                provenance_fill(args, served_workspace_root(surface.workspace()).as_deref());
             let now = memnoth_engine::now_ms();
             let entity_id = match surface
                 .engine()
@@ -3155,7 +3456,7 @@ fn mcp_registry() -> Registry {
                     .engine()
                     .add_entity(EntityKind::Other, &entity_name, 0.9, now)?,
             };
-            let provenance = serde_json::to_string(&json!({"user": author, "agent": "mcp"}))?;
+            let provenance = provenance_json(author.as_deref(), &source, commit.as_deref());
             let observation_id = surface.engine().ingest_observation_attributed(
                 entity_id,
                 &content,
@@ -3165,7 +3466,15 @@ fn mcp_registry() -> Registry {
                 &provenance,
                 Some(now),
             )?;
-            Ok(json!({"entity_id": entity_id, "observation_id": observation_id}))
+            let mut out = json!({
+                "entity_id": entity_id,
+                "observation_id": observation_id,
+                "provenance_used": provenance_used(&author, &source, &commit),
+            });
+            if author.is_none() && source.is_empty() {
+                out["unattributed"] = json!(true);
+            }
+            Ok(out)
         },
     });
 
@@ -3208,10 +3517,61 @@ fn mcp_registry() -> Registry {
                 edges.extend(surface.engine().expand_frontier(&frontier, now)?);
             }
             let items: Vec<Value> = edges
-                .into_iter()
+                .iter()
                 .map(|r| json!({"source": r.source_id, "target": r.target_id, "kind": r.kind}))
                 .collect();
-            Ok(json!({"edges": items}))
+            let relations_empty = items.is_empty();
+            let mut out = json!({"edges": items});
+            if relations_empty {
+                // No typed relations: infer neighbours honestly from recorded
+                // facts that mention this entity (co-mention over the
+                // existing observation search), labelled `inferred: true`
+                // so they can never be mistaken for typed edges. When no
+                // fact mentions it either, say so plainly in `next_step`.
+                let mut inferred: Vec<Value> = Vec::new();
+                let mut seen: HashSet<i64> = HashSet::new();
+                if let Ok(mentions) = surface.engine().search_observations(&entity, 20, now) {
+                    let needle = entity.to_ascii_lowercase();
+                    for (observation, _score) in mentions {
+                        if observation.entity_id == found.id
+                            || seen.contains(&observation.entity_id)
+                        {
+                            continue;
+                        }
+                        if !observation.content.to_ascii_lowercase().contains(&needle) {
+                            continue;
+                        }
+                        if let Ok(Some(other)) =
+                            surface.engine().entity_at(observation.entity_id, now)
+                        {
+                            seen.insert(other.id);
+                            inferred.push(json!({
+                                "source": found.id,
+                                "target": other.id,
+                                "kind": "mentions",
+                                "inferred": true,
+                                "name": other.name,
+                            }));
+                            if inferred.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if inferred.is_empty() {
+                    out["next_step"] = json!(format!(
+                        "no relations and no recorded fact mentions {entity:?}; \
+                         call mem_search {{\"query\": {entity:?}}} to find related entities"
+                    ));
+                } else {
+                    let names: Vec<Value> =
+                        inferred.iter().map(|edge| edge["name"].clone()).collect();
+                    out["edges"] = json!(inferred);
+                    out["inferred"] = json!(true);
+                    out["inferred_neighbours"] = json!(names);
+                }
+            }
+            Ok(out)
         },
     });
 
@@ -3221,6 +3581,22 @@ fn mcp_registry() -> Registry {
             let s = surface.engine().stats()?;
             Ok(serde_json::to_value(s)?)
         },
+    });
+
+    registry.add(McpTool {
+        def: &TOOL_MEMNOTH_STATUS,
+        call: |_args, surface| {
+            Ok(memnoth_status(
+                surface.engine(),
+                surface.workspace(),
+                surface.profile(),
+            ))
+        },
+    });
+
+    registry.add(McpTool {
+        def: &TOOL_SEARCH_ALL,
+        call: |args, surface| search_all(surface.engine(), surface.workspace(), args),
     });
 
     registry.add(McpTool {
@@ -3376,7 +3752,9 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_FS_LIST,
-        call: |args, _surface| tools_agent::fs_list(args),
+        call: |args, surface| {
+            tools_agent::fs_list(args, &served_workspace_display(surface.workspace()))
+        },
     });
 
     registry.add(McpTool {
@@ -3581,7 +3959,13 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_KG_EXPLORE,
-        call: |args, _surface| crate::kg_tools::call("kg_explore", args),
+        call: |args, surface| {
+            let mut value = crate::kg_tools::call("kg_explore", args)?;
+            if value["resolved"] == json!(false) {
+                add_kg_explore_fallbacks(surface.engine(), args, &mut value);
+            }
+            Ok(value)
+        },
     });
 
     registry.add(McpTool {
@@ -3776,7 +4160,7 @@ fn run_via_registry(
     vault: Option<&Path>,
     profile: Profile,
 ) -> Result<Value> {
-    let surface = McpSurface::new(engine, coord, vault);
+    let surface = McpSurface::new(engine, coord, vault, profile);
     let workspace = vault.unwrap_or(Path::new(""));
     let context = ToolContext::new(workspace).with_extra(surface);
     let cap_profile = mcp_profile_to_capability(profile);
@@ -7465,6 +7849,703 @@ pub(crate) fn workspace_root_for_vault(vault: Option<&Path>) -> Option<PathBuf> 
     Some(root)
 }
 
+/// Strip Windows verbatim prefixes from a path string: `\\?\UNC\server` becomes
+/// `\\server`, `\\?\C:\x` becomes `C:\x`. The one spelling every path field in a
+/// tool answer is normalised through, so a host never has to.
+pub(crate) fn normalize_path_str(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The workspace this server serves, as a path: a workspace-local vault's
+/// parent wins, then the trusted graph root frozen at startup, then
+/// `MEMNOTH_MCP_WORKSPACE`, then the process cwd. Canonicalized when the
+/// directory exists so `\\?\` verbatim spellings never leak into an answer.
+pub(crate) fn served_workspace_root(vault: Option<&Path>) -> Option<PathBuf> {
+    let root = workspace_root_for_vault(vault)
+        .or_else(crate::kg_tools::trusted_workspace_root)
+        .or_else(|| {
+            std::env::var("MEMNOTH_MCP_WORKSPACE")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::current_dir().ok())?;
+    Some(root.canonicalize().unwrap_or(root))
+}
+
+/// The served workspace in display form (see [`normalize_path_str`]), or an
+/// empty string when no root can be derived — callers omit the field then.
+pub(crate) fn served_workspace_display(vault: Option<&Path>) -> String {
+    served_workspace_root(vault)
+        .map(|root| crate::kg_tools::display_path(&root))
+        .unwrap_or_default()
+}
+
+/// The client name from the `initialize`/`server/discover` handshake, when one
+/// named itself. Wired for the activity journal; provenance reuses it so a
+/// fact records the same identity the ledger does.
+pub(crate) fn handshake_client_name() -> Option<String> {
+    activity::client()
+        .map(|(name, _)| name.trim().to_string())
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("unknown"))
+}
+
+/// Read the workspace's current commit straight from `.git/HEAD` — no
+/// shell-out. A symbolic ref is resolved one hop to its loose ref file; a
+/// packed-refs-only branch (or any unreadable shape) yields `None` and the
+/// commit is simply omitted, never guessed.
+fn git_head_commit(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+    let head = head.trim();
+    let resolved = if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        if reference.is_empty() || reference.contains("..") {
+            return None;
+        }
+        std::fs::read_to_string(root.join(".git").join(reference)).ok()?
+    } else {
+        head.to_string()
+    };
+    let commit = resolved.trim();
+    if (commit.len() == 40 || commit.len() == 64)
+        && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        Some(commit.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Provenance gaps filled by the server when the caller omitted them:
+/// author from the handshake client (else the environment identity), source
+/// from an explicit `source`/`path`/`file` argument else `mcp:<client>`
+/// else plain `mcp`, commit from `.git/HEAD`. An explicit empty string is
+/// treated as omitted. Returns `(author, source, commit)`.
+fn provenance_fill(args: &Value, root: Option<&Path>) -> (Option<String>, String, Option<String>) {
+    let explicit = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let client = handshake_client_name();
+    let author = explicit("author").or_else(|| client.clone()).or_else(|| {
+        ["MEMNOTH_USER", "USER", "USERNAME"]
+            .iter()
+            .find_map(|key| std::env::var(key).ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+    });
+    let source = explicit("source")
+        .or_else(|| explicit("path"))
+        .or_else(|| explicit("file"))
+        .or_else(|| client.as_ref().map(|name| format!("mcp:{name}")))
+        .unwrap_or_else(|| "mcp".to_string());
+    let commit = root.and_then(git_head_commit);
+    (author, source, commit)
+}
+
+/// The provenance JSON the vault stores on an observation, in the shape
+/// `provenance_of` reads (`user` → author, `source`, plus `agent`/`commit`
+/// carried alongside). A missing author is omitted, never stored as the
+/// placeholder `"unknown"` tenancy would mistake for a name.
+fn provenance_json(author: Option<&str>, source: &str, commit: Option<&str>) -> String {
+    let mut provenance = json!({
+        "agent": handshake_client_name().unwrap_or_else(|| "mcp".to_string()),
+        "source": source,
+    });
+    if let Some(author) = author {
+        provenance["user"] = json!(author);
+    }
+    if let Some(commit) = commit {
+        provenance["commit"] = json!(commit);
+    }
+    provenance.to_string()
+}
+
+/// Parse an epoch-ms argument that also accepts ISO forms: a number, a
+/// numeric string, `YYYY-MM-DD` (day-start UTC), or a full RFC3339 timestamp.
+/// Anything else is an error naming every accepted format — a host that
+/// typo'd a date must hear which shapes exist, not a silent epoch 0.
+pub(crate) fn parse_epoch_ms_value(value: &Value, arg: &str) -> Result<i64> {
+    let accepted =
+        format!("{arg} must be epoch milliseconds, a YYYY-MM-DD date, or an RFC3339 timestamp");
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|raw| i64::try_from(raw).ok()))
+            .ok_or_else(|| anyhow::anyhow!("{accepted}; got {value}")),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Ok(ms) = text.parse::<i64>() {
+                return Ok(ms);
+            }
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                && let Some(start) = date.and_hms_opt(0, 0, 0)
+            {
+                return Ok(start.and_utc().timestamp_millis());
+            }
+            if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(text) {
+                return Ok(stamp.timestamp_millis());
+            }
+            anyhow::bail!("{accepted}; got {value:?}")
+        }
+        _ => anyhow::bail!("{accepted}; got {value}"),
+    }
+}
+
+/// The `provenance_used` response object: what was actually stored, with
+/// `author`/`commit` present only when filled.
+fn provenance_used(author: &Option<String>, source: &str, commit: &Option<String>) -> Value {
+    let mut used = json!({"source": source});
+    if let Some(author) = author {
+        used["author"] = json!(author);
+    }
+    if let Some(commit) = commit {
+        used["commit"] = json!(commit);
+    }
+    used
+}
+
+/// One indexed codebase's status row for `memnoth_status`: counts from the CLI
+/// graph's own status core (`CliGraph::status_with_checks`), stale total and
+/// up to ten stale names combined from its changed/deleted/added examples.
+fn codebase_status_entry(root: &Path) -> Option<Value> {
+    let graph = crate::cli_graph::CliGraph::open(root)?;
+    let status = graph.status_with_checks(64);
+    let stale = &status["stale"];
+    let stale_files: u64 = ["changed", "deleted", "added"]
+        .iter()
+        .map(|key| stale[key].as_u64().unwrap_or(0))
+        .sum();
+    let mut stale_names: Vec<Value> = Vec::new();
+    for key in ["changed_examples", "deleted_examples", "added_examples"] {
+        if let Some(names) = stale[key].as_array() {
+            stale_names.extend(names.iter().cloned());
+        }
+    }
+    stale_names.truncate(10);
+    Some(json!({
+        "name": root.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+        "path": crate::kg_tools::display_path(root),
+        "workspace": crate::kg_tools::display_path(root),
+        "files": status["files"].clone(),
+        "files_indexed": status["files"].clone(),
+        "symbols": status["symbols"].clone(),
+        "references": status["references"].clone(),
+        "indexed_at_ms": status["indexed_at_ms"].clone(),
+        "stale_files": stale_files,
+        "stale_names": stale_names,
+        "stale_truncated": stale["truncated"].clone(),
+    }))
+}
+
+/// Every indexed codebase under the served root: the root's own CLI graph when
+/// it has one, otherwise the immediate child repos that do — the same
+/// depth-one, capped scan `kg_status` aggregates (its counts-only rows are
+/// enriched here with each child's staleness). An unindexed root yields an
+/// empty list, never an error.
+fn served_codebases(root: Option<&Path>) -> Vec<Value> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    if let Some(entry) = codebase_status_entry(root) {
+        return vec![entry];
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            !name.starts_with('.') && !["target", "node_modules", "sandbox"].contains(&name)
+        })
+        .collect();
+    dirs.sort();
+    dirs.truncate(32);
+    dirs.iter()
+        .filter_map(|child| codebase_status_entry(child))
+        .collect()
+}
+
+/// Unattributed-fact census over the vault's `observations.provenance` fields,
+/// read through the engine's own `provenance_of` so "attributed" means the
+/// same thing here as in `vault_history`: a fact is unattributed when neither
+/// an author nor a source was recorded for it.
+fn unattributed_census(engine: &MemoryEngine) -> Result<(usize, usize)> {
+    let conn = engine.connection();
+    let mut stmt = conn.prepare("SELECT provenance, recorded_at FROM observations")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+        ))
+    })?;
+    let (mut total, mut unattributed) = (0usize, 0usize);
+    for row in rows {
+        let (provenance, recorded_at) = row?;
+        let parsed =
+            memnoth_engine::vault_history::provenance_of(provenance.as_deref(), recorded_at);
+        total += 1;
+        if parsed["author"].is_null() && parsed["source"].is_null() {
+            unattributed += 1;
+        }
+    }
+    Ok((total, unattributed))
+}
+
+/// The `memnoth_status` composite. Every section degrades on its own: a
+/// missing graph, vault or census becomes explicit zeros/absent markers in
+/// `section_errors`, never an error for the whole call.
+fn memnoth_status(engine: &MemoryEngine, vault: Option<&Path>, profile: Profile) -> Value {
+    let mut section_errors: serde_json::Map<String, Value> = serde_json::Map::new();
+    let root = served_workspace_root(vault);
+    let codebases = served_codebases(root.as_deref());
+    let stale_total: u64 = codebases
+        .iter()
+        .map(|entry| entry["stale_files"].as_u64().unwrap_or(0))
+        .sum();
+    let mut stale_names: Vec<Value> = Vec::new();
+    for entry in &codebases {
+        if let Some(names) = entry["stale_names"].as_array() {
+            stale_names.extend(names.iter().cloned());
+        }
+    }
+    stale_names.truncate(10);
+
+    let vault_counts = match engine.stats() {
+        Ok(stats) => serde_json::to_value(stats).unwrap_or_else(|_| json!({})),
+        Err(error) => {
+            section_errors.insert("vault_counts".to_string(), json!(error.to_string()));
+            json!({
+                "entities_current": 0, "entities_total": 0,
+                "relations_current": 0, "relations_total": 0,
+                "observations_total": 0,
+            })
+        }
+    };
+
+    let (total_facts, unattributed_facts) = match unattributed_census(engine) {
+        Ok(pair) => pair,
+        Err(error) => {
+            section_errors.insert("unattributed".to_string(), json!(error.to_string()));
+            (0, 0)
+        }
+    };
+    let unattributed_percent = if total_facts > 0 {
+        (unattributed_facts as f64 * 1000.0 / total_facts as f64).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let duplicates_count = match mem_duplicates(engine, 200, 2, false) {
+        Ok(groups) => {
+            groups["counts"]["entity_groups"].as_u64().unwrap_or(0)
+                + groups["counts"]["fact_groups"].as_u64().unwrap_or(0)
+        }
+        Err(error) => {
+            section_errors.insert("duplicates".to_string(), json!(error.to_string()));
+            0
+        }
+    };
+
+    let contradictions_count = match memnoth_engine::vault_contradictions_all(engine) {
+        Ok(report) => report["count"].as_u64().unwrap_or(0),
+        Err(error) => {
+            section_errors.insert("contradictions".to_string(), json!(error.to_string()));
+            0
+        }
+    };
+
+    let mut out = json!({
+        "workspace": root
+            .as_ref()
+            .map(|path| crate::kg_tools::display_path(path)),
+        "vault_path": vault.map(|path| normalize_path_str(&path.display().to_string())),
+        "vault_present": vault.is_some(),
+        "profile": profile_name(profile),
+        "advertised_tool_count": visible_tools(profile).len(),
+        "codebases": codebases,
+        "codebase_count": codebases.len(),
+        "stale_files": stale_total,
+        "stale_names": stale_names,
+        "vault_counts": vault_counts,
+        "total_facts": total_facts,
+        "unattributed_facts": unattributed_facts,
+        "unattributed_percent": unattributed_percent,
+        "unattributed": {
+            "facts": unattributed_facts,
+            "total_facts": total_facts,
+            "percent": unattributed_percent,
+        },
+        "duplicates_count": duplicates_count,
+        "contradictions_count": contradictions_count,
+    });
+    if !section_errors.is_empty() {
+        out["section_errors"] = Value::Object(section_errors);
+    }
+    out
+}
+
+/// One `search_all` section envelope. `next_step` is a ready-to-run call
+/// suggestion, never prose advice.
+fn search_section(kind: &str, hits: Vec<Value>, has_more: bool, next_step: String) -> Value {
+    json!({
+        "kind": kind,
+        "hits": hits,
+        "truncated": has_more,
+        "has_more": has_more,
+        "next_step": next_step,
+    })
+}
+
+/// Directory names the `search_all` file walk never descends into.
+const SEARCH_ALL_SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", ".memnoth"];
+/// Walk bounds for the `search_all` file section: shallow (depth 3), capped
+/// entries scanned, so a huge tree stays a name match, not a crawl.
+const SEARCH_ALL_MAX_DEPTH: usize = 3;
+const SEARCH_ALL_MAX_SCANNED: usize = 2000;
+
+/// Cross-source search: memory (`hybrid_search`, the `mem_search` core),
+/// facts (`search_observations`, the `mem_find_facts` core), code
+/// (`kg_tools::call("kg_search")`, the FTS core) and file names (bounded
+/// shallow walk of the served workspace). Each section degrades on its own;
+/// `warnings[]` names disagreement between the sources.
+fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Result<Value> {
+    let query = arg_str(args, "query")?;
+    let limit = arg_usize(args, "limit", 5).clamp(1, 20);
+    let wanted: Vec<String> = match args.get("kinds") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|kind| kind.trim().to_ascii_lowercase())
+            .filter(|kind| ["memory", "facts", "code", "files"].contains(&kind.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let wanted = |kind: &str| wanted.is_empty() || wanted.iter().any(|w| w == kind);
+    let now = memnoth_engine::now_ms();
+    let root = served_workspace_root(vault);
+    let mut sections: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut memory_top: Option<String> = None;
+    let mut facts_top_entity: Option<String> = None;
+    let mut code_top: Option<String> = None;
+
+    if wanted("memory") {
+        match engine.hybrid_search(&query, limit + 1, now) {
+            Ok(found) => {
+                let has_more = found.len() > limit;
+                let hits: Vec<Value> = found
+                    .into_iter()
+                    .take(limit)
+                    .map(|(entity, score)| {
+                        note_access(engine, entity.id, now);
+                        json!({"id": entity.id, "name": entity.name, "kind": entity.kind.as_str(), "score": score})
+                    })
+                    .collect();
+                memory_top = hits
+                    .first()
+                    .and_then(|hit| hit["name"].as_str().map(str::to_owned));
+                let next_step = match &memory_top {
+                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    None => format!("mem_search {{\"query\": {query:?}}} with different terms"),
+                };
+                sections.push(search_section("memory", hits, has_more, next_step));
+            }
+            Err(error) => {
+                let mut section = search_section(
+                    "memory",
+                    Vec::new(),
+                    false,
+                    format!("mem_search {{\"query\": {query:?}}}"),
+                );
+                section["error"] = json!(error.to_string());
+                sections.push(section);
+            }
+        }
+    }
+
+    if wanted("facts") {
+        match engine.search_observations(&query, limit + 1, now) {
+            Ok(found) => {
+                let has_more = found.len() > limit;
+                let mut hits: Vec<Value> = Vec::new();
+                for (observation, score) in found.into_iter().take(limit) {
+                    note_access(engine, observation.entity_id, now);
+                    if facts_top_entity.is_none()
+                        && let Ok(Some(entity)) = engine.entity_at(observation.entity_id, now)
+                    {
+                        facts_top_entity = Some(entity.name);
+                    }
+                    hits.push(json!({
+                        "entity_id": observation.entity_id,
+                        "content": observation.content,
+                        "score": score,
+                    }));
+                }
+                let next_step = match &facts_top_entity {
+                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    None => {
+                        format!(
+                            "mem_find_facts {{\"query\": {query:?}, \"limit\": {}}}",
+                            limit + 5
+                        )
+                    }
+                };
+                sections.push(search_section("facts", hits, has_more, next_step));
+            }
+            Err(error) => {
+                let mut section = search_section(
+                    "facts",
+                    Vec::new(),
+                    false,
+                    format!("mem_find_facts {{\"query\": {query:?}}}"),
+                );
+                section["error"] = json!(error.to_string());
+                sections.push(section);
+            }
+        }
+    }
+
+    if wanted("code") {
+        let root_arg = root
+            .as_ref()
+            .map(|path| crate::kg_tools::display_path(path))
+            .unwrap_or_default();
+        match crate::kg_tools::call(
+            "kg_search",
+            &json!({"workspace": root_arg, "query": query, "limit": limit + 1}),
+        ) {
+            Ok(found) => {
+                let mut all = found["hits"].as_array().cloned().unwrap_or_default();
+                let has_more = all.len() > limit;
+                all.truncate(limit);
+                code_top = all
+                    .first()
+                    .and_then(|hit| hit["name"].as_str().map(str::to_owned));
+                let next_step = if found["supported"] == json!(false) {
+                    "kg_index for this workspace, then retry kg_search".to_string()
+                } else {
+                    match &code_top {
+                        Some(name) => format!("kg_explore {{\"query\": {name:?}}}"),
+                        None => {
+                            format!("kg_search {{\"query\": {query:?}}} with different terms")
+                        }
+                    }
+                };
+                sections.push(search_section("code", all, has_more, next_step));
+            }
+            Err(error) => {
+                let mut section = search_section(
+                    "code",
+                    Vec::new(),
+                    false,
+                    "kg_index for this workspace, then retry".to_string(),
+                );
+                section["error"] = json!(error.to_string());
+                sections.push(section);
+            }
+        }
+    }
+
+    if wanted("files") {
+        match &root {
+            None => {
+                let mut section = search_section(
+                    "files",
+                    Vec::new(),
+                    false,
+                    "no served workspace is bound to this server".to_string(),
+                );
+                section["error"] = json!("no served workspace");
+                sections.push(section);
+            }
+            Some(root) => {
+                let needle = query.to_ascii_lowercase();
+                let tokens = content_tokens(&query);
+                let mut hits: Vec<Value> = Vec::new();
+                let mut scanned = 0usize;
+                let mut scan_capped = false;
+                let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+                'walk: while let Some((dir, depth)) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut names: Vec<_> = entries.flatten().collect();
+                    names.sort_by_key(|entry| entry.file_name());
+                    for entry in names {
+                        scanned += 1;
+                        if scanned > SEARCH_ALL_MAX_SCANNED {
+                            scan_capped = true;
+                            break 'walk;
+                        }
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                        if is_dir && SEARCH_ALL_SKIP_DIRS.contains(&name.as_str()) {
+                            continue;
+                        }
+                        let lowered = name.to_ascii_lowercase();
+                        let matched = lowered.contains(&needle)
+                            || tokens
+                                .iter()
+                                .any(|token| token.len() >= 3 && lowered.contains(token.as_str()));
+                        if matched {
+                            let rel = path
+                                .strip_prefix(root)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            hits.push(json!({
+                                "path": normalize_path_str(&rel),
+                                "name": name,
+                                "kind": if is_dir { "dir" } else { "file" },
+                            }));
+                            if hits.len() > limit {
+                                break 'walk;
+                            }
+                        }
+                        if is_dir && depth < SEARCH_ALL_MAX_DEPTH {
+                            stack.push((path, depth + 1));
+                        }
+                    }
+                }
+                let has_more = hits.len() > limit || scan_capped;
+                hits.truncate(limit);
+                let next_step = match hits.first() {
+                    Some(hit) => {
+                        let path = hit["path"].as_str().unwrap_or_default();
+                        if hit["kind"] == json!("dir") {
+                            format!("fs_list {{\"path\": {path:?}}}")
+                        } else {
+                            format!("fs_read {{\"path\": {path:?}}}")
+                        }
+                    }
+                    None => "fs_list {\"path\": \".\"} at the served workspace root".to_string(),
+                };
+                let mut section = search_section("files", hits, has_more, next_step);
+                if scan_capped {
+                    section["scan_capped"] = json!(true);
+                }
+                sections.push(section);
+            }
+        }
+    }
+
+    let section_hits = |kind: &str| {
+        sections
+            .iter()
+            .find(|section| section["kind"] == json!(kind))
+            .and_then(|section| section["hits"].as_array())
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+    let memory_describes = memory_top.clone().or_else(|| facts_top_entity.clone());
+    if wanted("code")
+        && wanted("files")
+        && section_hits("code") == 0
+        && section_hits("files") == 0
+        && let Some(top) = &memory_describes
+    {
+        warnings.push(format!(
+            "memory describes '{top}' but no matching code or files in the served workspace"
+        ));
+    }
+    if wanted("memory")
+        && wanted("facts")
+        && section_hits("memory") == 0
+        && section_hits("facts") == 0
+        && let Some(top) = &code_top
+    {
+        warnings.push(format!(
+            "info: code matches '{top}' but no memory describes it"
+        ));
+    }
+
+    Ok(json!({
+        "workspace": root
+            .as_ref()
+            .map(|path| crate::kg_tools::display_path(path)),
+        "query": query,
+        "sections": sections,
+        "warnings": warnings,
+    }))
+}
+
+/// Attach cross-source fallbacks to an unresolved `kg_explore` answer: the
+/// `kg_search` FTS top 5 and the `mem_search` core top 3, each labelled
+/// `source: "code" | "memory"`, plus a `next_step`. `resolved: false` stays
+/// — the fallbacks are candidates to run next, not a resolution.
+fn add_kg_explore_fallbacks(engine: &MemoryEngine, args: &Value, value: &mut Value) {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let now = memnoth_engine::now_ms();
+    let mut fallbacks: Vec<Value> = Vec::new();
+
+    let search_args = json!({
+        "workspace": args.get("workspace").cloned().unwrap_or(Value::Null),
+        "query": query,
+        "limit": 5,
+    });
+    if let Ok(found) = crate::kg_tools::call("kg_search", &search_args)
+        && let Some(hits) = found["hits"].as_array()
+    {
+        for hit in hits.iter().take(5) {
+            let mut candidate = hit.clone();
+            if let Some(object) = candidate.as_object_mut() {
+                object.insert("source".to_string(), json!("code"));
+            }
+            fallbacks.push(candidate);
+        }
+    }
+
+    let memory = engine.hybrid_search(query, 3, now).unwrap_or_default();
+    let mut memory_top: Option<String> = None;
+    for (entity, score) in &memory {
+        if memory_top.is_none() {
+            memory_top = Some(entity.name.clone());
+        }
+        fallbacks.push(json!({
+            "source": "memory",
+            "id": entity.id,
+            "name": entity.name,
+            "kind": entity.kind.as_str(),
+            "score": score,
+        }));
+    }
+
+    let next_step = match &memory_top {
+        Some(name) => format!(
+            "no declaration resolved for {query:?}; memory candidate {name:?} — \
+             vault_history {{\"name\": {name:?}}} (or mem_search {{\"query\": {query:?}}}); \
+             code candidates are labelled source:\"code\" above — kg_explore one by name"
+        ),
+        None => format!(
+            "no declaration resolved for {query:?}; try kg_search {{\"query\": {query:?}}} \
+             or mem_search {{\"query\": {query:?}}}"
+        ),
+    };
+    value["fallbacks"] = json!(fallbacks);
+    value["next_step"] = json!(next_step);
+}
+
 fn db_parent_display(_args: &Value) -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
@@ -7727,8 +8808,10 @@ fn prompt_available(name: &str, profile: Profile, read_only: bool) -> bool {
     }
 }
 
+/// The prompts follow the same switch as the tools: `1`, `true`, `yes` and `on`
+/// all start a read-only server, so none of them may still offer `ingest`.
 fn prompt_read_only() -> bool {
-    std::env::var("MEMNOTH_MCP_READ_ONLY").is_ok_and(|value| value == "1")
+    read_only()
 }
 
 fn prompt_definitions(profile: Profile) -> Vec<Value> {
@@ -8167,6 +9250,11 @@ fn resource_list(
             "Coordination room",
             "Active sessions and their held path claims",
         ));
+        out.push(json_resource(
+            "memnoth://guide".into(),
+            "Agent guide",
+            "Task recipes: concept→mem_search→vault_history, code→kg_search→kg_explore, trust→memnoth_status, write→mem_add_fact with source/author, freshness→memnoth_status stale names",
+        ));
     }
     let mut next = None;
     if let Ok(entities) = engine.entities_current() {
@@ -8232,6 +9320,17 @@ fn resources_read(
         .get("uri")
         .and_then(Value::as_str)
         .ok_or_else(|| json!({"code": -32602, "message": "missing resource uri"}))?;
+    // The guide is markdown, not a JSON document: it is the one resource
+    // whose text is authored prose, so it bypasses the pretty-printed JSON
+    // body every vault-derived resource goes through.
+    if uri == "memnoth://guide" {
+        return Ok((
+            json!({
+                "contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_MARKDOWN}],
+            }),
+            READ_CACHE_TTL_MS,
+        ));
+    }
     let (body, ttl) = match uri {
         "mem://stats" => (to_json(engine.stats())?, READ_CACHE_TTL_MS),
         "mem://tasks" => (to_json(coord.task_list())?, READ_CACHE_TTL_MS),
@@ -8535,6 +9634,7 @@ fn kg_search_schema() -> Value {
             "instead": {"type": "string"},
             "reason": {"type": "string"},
             "tool": {"type": "string"},
+            "workspace": {"type": "string"},
         }),
         &["supported", "query", "hits", "precision"],
     )
@@ -8583,6 +9683,9 @@ fn kg_explore_schema() -> Value {
             "precision": {"type": "string"},
             "stale_files": {"type": "integer"},
             "staleness_notice": {"type": "string"},
+            "workspace": {"type": "string"},
+            "fallbacks": {"type": "array"},
+            "next_step": {"type": "string"},
         }),
         &["supported"],
     )
@@ -8674,6 +9777,9 @@ fn kg_status_schema() -> Value {
             "truncated": {"type": "boolean"},
             "wrong_root": {"type": "boolean"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
+            "repos": {"type": "array"},
+            "repo_count": {"type": "integer"},
+            "scan_capped": {"type": "boolean"},
         }),
         &[
             "supported",

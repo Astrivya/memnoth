@@ -260,8 +260,13 @@ pub struct TestReport {
     pub tool_called: String,
     /// The call result or error.
     pub call_result: Value,
-    /// Endpoint tested.
+    /// The configured hosted endpoint. Kept for scripts that read it, but it
+    /// is NOT what this test reached: see `server`.
     pub url: String,
+    /// What the test actually talked to: the local `memnoth-mcp` binary over
+    /// stdio. Printed instead of `url`, which named the cloud endpoint while
+    /// the probe never left the machine.
+    pub server: String,
     /// Profile used.
     pub profile: String,
 }
@@ -1060,6 +1065,239 @@ pub fn probe_host_launches(ctx: &AppContext) -> Vec<HostLaunch> {
     probe_host_launches_impl(ctx)
 }
 
+/// How long one Connect-host verify handshake may take before it is a
+/// failure. Shorter than the doctor probe's budget: this answers a key
+/// press, and a server that needs longer is reported, not waited for.
+const HOST_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The outcome of one Connect-host verify: the exact written command,
+/// launched and handed an `initialize` + `tools/list`.
+#[derive(Debug, Clone)]
+pub struct HostVerify {
+    /// Client name.
+    pub client: String,
+    /// Whether the handshake answered and `tools/list` returned tools.
+    pub ok: bool,
+    /// Tools the server advertised, from the handshake itself.
+    pub tool_count: usize,
+    /// Wall-clock milliseconds the round trip took.
+    pub elapsed_ms: u64,
+    /// `serverInfo.version` from the initialize reply, when it answered.
+    pub server_version: Option<String>,
+    /// The verdict, or the first failure line.
+    pub detail: String,
+}
+
+/// What one set of JSON-RPC reply lines proves, before any wording.
+#[derive(Debug, Default)]
+struct VerifyParse {
+    initialized: bool,
+    server_version: Option<String>,
+    tool_count: usize,
+    tools_ok: bool,
+    first_error: Option<String>,
+}
+
+/// Read an initialize (id 1) and tools/list (id 2) out of captured reply
+/// lines. Pure so the canned-line tests pin the parser without spawning.
+fn parse_verify_replies(replies: &[Value]) -> VerifyParse {
+    let mut parsed = VerifyParse::default();
+    for reply in replies {
+        let id = reply.get("id").and_then(Value::as_i64);
+        if let Some(message) = reply
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            && parsed.first_error.is_none()
+        {
+            parsed.first_error = Some(
+                message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            );
+        }
+        match id {
+            Some(1) => {
+                if let Some(result) = reply.get("result")
+                    && result.pointer("/serverInfo/version").is_some()
+                {
+                    parsed.initialized = true;
+                    parsed.server_version = result
+                        .pointer("/serverInfo/version")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
+            Some(2) => {
+                if let Some(tools) = reply.pointer("/result/tools").and_then(Value::as_array) {
+                    parsed.tool_count = tools.len();
+                    parsed.tools_ok = !tools.is_empty();
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+/// Verify one host's registration by launching exactly what its config
+/// launches: the stored argv and env, an `initialize` naming this TUI, then
+/// `tools/list`, inside [`HOST_VERIFY_TIMEOUT`]. Infallible — every failure
+/// is the `detail` of a not-ok result, so a worker thread can send it
+/// straight back. A remote (http) entry has no process to launch and is
+/// reported as such rather than probed through a different door.
+pub fn verify_host(
+    ctx: &AppContext,
+    kind: ClientKind,
+    workspace: Option<&Path>,
+    home_override: Option<PathBuf>,
+) -> HostVerify {
+    let started = Instant::now();
+    let fail = |detail: String| HostVerify {
+        client: kind.name().to_string(),
+        ok: false,
+        tool_count: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        server_version: None,
+        detail,
+    };
+    let home = match home_override {
+        Some(home) => home,
+        None => match clients::home_dir() {
+            Some(home) => home,
+            None => return fail("no home directory to locate the host config".to_string()),
+        },
+    };
+    let Some(launch) = clients::registered_launch(kind, &home, workspace) else {
+        return if clients::registered_http(kind, &home, workspace).is_some() {
+            fail("registered over http; stdio verify does not apply".to_string())
+        } else {
+            fail("no memnoth entry in this host's config yet".to_string())
+        };
+    };
+    if launch.argv.is_empty() {
+        return fail("the registered entry names no command".to_string());
+    }
+    let cwd = clients::launch_cwd_for(&launch, &ctx.root);
+    let mut process = Command::new(&launch.argv[0]);
+    process
+        .args(&launch.argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &launch.env {
+        process.env(key, value);
+    }
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) => return fail(format!("cannot start `{}`: {error}", launch.argv[0])),
+    };
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        let _ = stdout_tx.send(buffer);
+    });
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        let _ = stderr_tx.send(buffer);
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        for request in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "memnoth-tui", "version": env!("CARGO_PKG_VERSION")}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        ] {
+            if serde_json::to_writer(&mut stdin, &request).is_err()
+                || stdin.write_all(b"\n").is_err()
+            {
+                break;
+            }
+        }
+        // stdin drops here: EOF ends the exchange, exactly as a host
+        // closing the server would.
+    }
+    let deadline = Instant::now() + HOST_VERIFY_TIMEOUT;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let replies: Vec<Value> = String::from_utf8_lossy(&stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let parsed = parse_verify_replies(&replies);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let ok = parsed.initialized && parsed.tools_ok;
+    let detail = if ok {
+        format!("initialize answered · {} tools", parsed.tool_count)
+    } else if let Some(error) = &parsed.first_error {
+        error.clone()
+    } else if parsed.initialized {
+        "initialize answered · tools/list did not answer".to_string()
+    } else if timed_out {
+        format!("did not answer within {}s", HOST_VERIFY_TIMEOUT.as_secs())
+    } else {
+        String::from_utf8_lossy(&stderr)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "started but did not answer initialize".to_string())
+    };
+    HostVerify {
+        client: kind.name().to_string(),
+        ok,
+        tool_count: parsed.tool_count,
+        elapsed_ms,
+        server_version: parsed.server_version,
+        detail,
+    }
+}
+
 /// The argv a host runs for a local registration.
 ///
 /// `--trust-folder` is not optional. A host launches this process with no
@@ -1511,6 +1749,164 @@ pub fn add_with_header_env(
     add_all(ctx, options, header_env)
 }
 
+/// The local stdio entry `mcp add --local` writes: this binary serving this
+/// vault, with the profile and read-only switch carried in its environment.
+///
+/// One builder for the CLI and the Connect-host tab, so a tab registration
+/// cannot drift from `mn mcp add --local` in argv, vault or env — only the
+/// profile the caller asks for (and the per-host adjustments in the writers)
+/// may differ. Returns `(entry, command, vault)`.
+pub(crate) fn build_local_entry(
+    ctx: &AppContext,
+    profile: Profile,
+    allow_writes: bool,
+    db: Option<std::path::PathBuf>,
+    team: Option<&str>,
+    dry_run: bool,
+) -> Result<(Entry, String, String)> {
+    let command = std::env::current_exe()
+        .context("cannot locate this `memnoth` binary; a local MCP registration needs its path")?;
+    // --team names a shared team vault: Claude Code, Cursor, and Codex all
+    // read the same vault file under that team's namespace. Without --team
+    // the registration is the personal vault.
+    let vault = match team {
+        Some(t) => {
+            // `--team` is chat/provider input in some callers. One safe
+            // component plus canonical containment keeps `../../etc` from
+            // becoming a "team vault" outside `<home>/teams`.
+            let safe = safe_server_component(t)
+                .map_err(|error| anyhow::anyhow!("invalid team name: {error}"))?;
+            let teams_root = std::path::absolute(ctx.home.join("teams"))
+                .with_context(|| "cannot resolve the teams directory")?;
+            let team_dir = teams_root.join(safe);
+            let contained = std::path::absolute(&team_dir)
+                .map(|dir| dir.starts_with(&teams_root))
+                .unwrap_or(false);
+            if !contained {
+                bail!("team name `{safe}` escapes the teams directory");
+            }
+            let vault_path = team_dir.join("vault.db");
+            // A dry run resolves the path but leaves the filesystem alone.
+            if !dry_run {
+                std::fs::create_dir_all(&team_dir).with_context(|| {
+                    format!("cannot create team vault dir {}", team_dir.display())
+                })?;
+            }
+            absolute_vault(vault_path)?
+        }
+        None => absolute_vault(db.unwrap_or_else(|| ctx.vault_path.clone()))?,
+    };
+    let command_str = command.to_string_lossy().to_string();
+    let vault_str = vault.to_string_lossy().to_string();
+    let mut server_env = std::collections::BTreeMap::new();
+    server_env.insert(
+        "MEMNOTH_MCP_PROFILE".to_string(),
+        profile.name().to_string(),
+    );
+    server_env.insert(
+        "MEMNOTH_MCP_READ_ONLY".to_string(),
+        if allow_writes { "0" } else { "1" }.to_string(),
+    );
+    let entry = Entry::stdio(
+        command_str.clone(),
+        local_server_args(&vault_str),
+        server_env,
+    );
+    Ok((entry, command_str, vault_str))
+}
+
+/// Write the local registration into exactly one host, at one scope.
+///
+/// The per-host dispatch mirrors `add_all` — Claude through its own CLI when
+/// installed, OpenCode through its CLI at project scope, Zed through the
+/// comment-preserving writer, Codex with its read-only deny list — because a
+/// second, simpler writer here would write entries the host reads
+/// differently from the ones `mn mcp add` writes. `workspace` is the
+/// project-scope root (`Some`) or `None` for the user/global file; hosts
+/// without project scope resolve their user path either way. Every writer
+/// backs the existing config up once to `<path>.bak` before writing.
+pub fn add_local_to_client(
+    ctx: &AppContext,
+    kind: ClientKind,
+    profile: Profile,
+    workspace: Option<&Path>,
+    allow_writes: bool,
+    home_override: Option<PathBuf>,
+) -> Result<ClientStatus> {
+    let home = match home_override {
+        Some(home) => home,
+        None => clients::home_dir().context(
+            "cannot find a home directory (set HOME or USERPROFILE); no client config can be written",
+        )?,
+    };
+    let (mut entry, _, _) = build_local_entry(ctx, profile, allow_writes, None, None, false)?;
+    // Project-scoped hosts pin the workspace the server must serve; a
+    // user-scoped entry gets no pin (see `add_all`).
+    if matches!(kind, ClientKind::VSCode | ClientKind::OpenCode)
+        && let Some(workspace) = workspace
+    {
+        entry.env.insert(
+            "MEMNOTH_MCP_WORKSPACE".to_string(),
+            workspace.display().to_string(),
+        );
+    }
+    if kind == ClientKind::Codex && !allow_writes {
+        entry.disabled_tools = read_only_disabled_tools(profile);
+    }
+    let empty_headers = BTreeMap::new();
+    if kind == ClientKind::Claude
+        && let Some(binary) = clients::find_binary(kind.binary())
+    {
+        return Ok(add_with_host_cli(&binary, &entry, &empty_headers, false));
+    }
+    if kind == ClientKind::OpenCode
+        && let Some(root) = workspace
+        && let Some(binary) = clients::find_binary(kind.binary())
+    {
+        return Ok(add_with_opencode_cli(
+            &binary,
+            root,
+            &home,
+            &entry,
+            &empty_headers,
+            false,
+        ));
+    }
+    if kind == ClientKind::Zed {
+        return add_zed_settings(&home, workspace.unwrap_or(&ctx.root), &entry, false);
+    }
+    clients::write_for_workspace(kind, &home, workspace, &entry, false)
+}
+
+/// Remove Memnoth's entry from exactly one host at one scope, through the
+/// same doors `mcp remove` uses: Claude's own CLI when installed, Zed's
+/// JSONC splice for a commented settings file, and the direct writers
+/// otherwise. Only the `memnoth` entry goes; peers survive.
+pub fn remove_from_client(
+    ctx: &AppContext,
+    kind: ClientKind,
+    workspace: Option<&Path>,
+    home_override: Option<PathBuf>,
+) -> Result<ClientStatus> {
+    let home = match home_override {
+        Some(home) => home,
+        None => clients::home_dir().context(
+            "cannot find a home directory (set HOME or USERPROFILE); no client config can be written",
+        )?,
+    };
+    Ok(match kind {
+        ClientKind::Claude => remove_claude(&home, &ctx.root, false),
+        ClientKind::Zed => remove_zed_jsonc(
+            &home,
+            workspace.unwrap_or(&ctx.root),
+            clients::SERVER_NAME,
+            false,
+        )
+        .unwrap_or_else(|| clients::remove_for_workspace(kind, &home, workspace, false)),
+        _ => clients::remove_for_workspace(kind, &home, workspace, false),
+    })
+}
+
 fn add_all(
     ctx: &AppContext,
     options: AddOptions<'_>,
@@ -1559,55 +1955,8 @@ fn add_all(
         if url.is_some() || token.is_some() {
             bail!("--url/--token are for the cloud endpoint; drop them with --local");
         }
-        let command = std::env::current_exe().context(
-            "cannot locate this `memnoth` binary; a local MCP registration needs its path",
-        )?;
-        // --team names a shared team vault: Claude Code, Cursor, and Codex all
-        // read the same vault file under that team's namespace. Without --team
-        // the registration is the personal vault.
-        let vault = match team {
-            Some(t) => {
-                // `--team` is chat/provider input in some callers. One safe
-                // component plus canonical containment keeps `../../etc` from
-                // becoming a "team vault" outside `<home>/teams`.
-                let safe = safe_server_component(t)
-                    .map_err(|error| anyhow::anyhow!("invalid team name: {error}"))?;
-                let teams_root = std::path::absolute(ctx.home.join("teams"))
-                    .with_context(|| "cannot resolve the teams directory")?;
-                let team_dir = teams_root.join(safe);
-                let contained = std::path::absolute(&team_dir)
-                    .map(|dir| dir.starts_with(&teams_root))
-                    .unwrap_or(false);
-                if !contained {
-                    bail!("team name `{safe}` escapes the teams directory");
-                }
-                let vault_path = team_dir.join("vault.db");
-                // A dry run resolves the path but leaves the filesystem alone.
-                if !dry_run {
-                    std::fs::create_dir_all(&team_dir).with_context(|| {
-                        format!("cannot create team vault dir {}", team_dir.display())
-                    })?;
-                }
-                absolute_vault(vault_path)?
-            }
-            None => absolute_vault(db.unwrap_or_else(|| ctx.vault_path.clone()))?,
-        };
-        let command_str = command.to_string_lossy().to_string();
-        let vault_str = vault.to_string_lossy().to_string();
-        let mut server_env = std::collections::BTreeMap::new();
-        server_env.insert(
-            "MEMNOTH_MCP_PROFILE".to_string(),
-            profile.name().to_string(),
-        );
-        server_env.insert(
-            "MEMNOTH_MCP_READ_ONLY".to_string(),
-            if allow_writes { "0" } else { "1" }.to_string(),
-        );
-        let entry = Entry::stdio(
-            command_str.clone(),
-            local_server_args(&vault_str),
-            server_env,
-        );
+        let (entry, command_str, vault_str) =
+            build_local_entry(ctx, profile, allow_writes, db, team, dry_run)?;
         (
             String::new(),
             None,
@@ -3568,9 +3917,12 @@ pub fn test(
                 "error": "no `memnoth-mcp` binary found; build `crates/memnoth-mcp` or set MEMNOTH_MCP_BIN"
             }),
             url,
+            server: "local stdio (no `memnoth-mcp` binary found)".to_string(),
             profile: profile.name().to_string(),
         });
     };
+
+    let tested_server = format!("local stdio · {}", binary.display());
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -3614,6 +3966,7 @@ pub fn test(
                     "error": format!("cannot start `{}`: {error:#}", binary.display())
                 }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -3634,6 +3987,7 @@ pub fn test(
                 // `error:#` already starts with `initialize failed`, so no prefix.
                 call_result: json!({ "error": format!("{error:#}") }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -3670,6 +4024,7 @@ pub fn test(
                 tool_called: requested.clone(),
                 call_result: json!({ "error": format!("tools/list failed: {error:#}") }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -3697,6 +4052,7 @@ pub fn test(
                 }
             }),
             url,
+            server: tested_server.clone(),
             profile: profile.name().to_string(),
         });
     };
@@ -3726,6 +4082,7 @@ pub fn test(
                     )
                 }),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             });
         }
@@ -3748,6 +4105,7 @@ pub fn test(
                 tool_called: tool_name.clone(),
                 call_result: decode_content(outcome.content, text),
                 url,
+                server: tested_server.clone(),
                 profile: profile.name().to_string(),
             })
         }
@@ -3762,6 +4120,7 @@ pub fn test(
             tool_called: tool_name.clone(),
             call_result: json!({ "error": format!("tools/call failed: {error:#}") }),
             url,
+            server: tested_server.clone(),
             profile: profile.name().to_string(),
         }),
     }
@@ -3971,6 +4330,15 @@ fn profile_source(ctx: &AppContext) -> String {
     }
 }
 
+/// The headers that authenticate one request to the hosted MCP endpoint: a
+/// bearer when a token is set, nothing otherwise.
+fn bearer_headers(token: Option<String>) -> BTreeMap<String, String> {
+    token
+        .map(|token| ("Authorization".to_string(), format!("Bearer {token}")))
+        .into_iter()
+        .collect()
+}
+
 /// `memnoth mcp logs`.
 /// `memnoth mcp logs` implementation.
 pub fn logs_impl(
@@ -3990,13 +4358,22 @@ pub fn logs_impl(
 
     // If URL is set (HTTP), we can connect and query
     if let Ok(http_url) = reqwest::Url::parse(&url) {
-        let transport = HttpTransport::new(
-            http_url.to_string(),
-            std::collections::BTreeMap::new(),
-            None,
-        )?;
+        // The hosted endpoint answers 401 to a request with no bearer, so the
+        // token `mcp list` reports as set has to travel with this request too.
+        let token = ctx.mcp_token();
+        let has_token = token.is_some();
+        let transport = HttpTransport::new(http_url.to_string(), bearer_headers(token), None)?;
         let mut client = Client::connect(Box::new(transport), CALL_TIMEOUT)
-            .context("failed to connect to MCP server")?;
+            .context("failed to connect to MCP server")
+            .map_err(|error| {
+                if has_token {
+                    error
+                } else {
+                    error.context(
+                        "no MCP token is set — mint one at https://memnoth.astrivya.ai/app/api-keys, then export MEMNOTH_MCP_TOKEN",
+                    )
+                }
+            })?;
 
         // Call the agent_events tool and read its single JSON payload.
         let args = if let Some(sess) = session {
@@ -4005,31 +4382,34 @@ pub fn logs_impl(
             json!({ "tail": tail })
         };
 
-        if let Ok(outcome) = client.call("agent_events", args) {
-            let text = outcome.text();
-            if let Ok(events_json) = serde_json::from_str::<Value>(&text)
-                && let Some(events) = events_json["events"].as_array()
-            {
-                let session_log = SessionLogEntry {
-                    session: events_json["session"]
-                        .as_str()
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    status: events_json["status"]
-                        .as_str()
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    events: events
-                        .iter()
-                        .map(|event| LogEvent {
-                            age_ms: event["age_ms"].as_u64().unwrap_or(0),
-                            kind: event["kind"].as_str().unwrap_or("unknown").to_string(),
-                            detail: event["detail"].as_str().map(String::from),
-                        })
-                        .collect(),
-                };
-                sessions_log.push(session_log);
-            }
+        // A failed call used to be dropped here, so a server error read as
+        // "no logs". Say what went wrong instead.
+        let outcome = client
+            .call("agent_events", args)
+            .context("the server did not return its logs (`agent_events`)")?;
+        let text = outcome.text();
+        if let Ok(events_json) = serde_json::from_str::<Value>(&text)
+            && let Some(events) = events_json["events"].as_array()
+        {
+            let session_log = SessionLogEntry {
+                session: events_json["session"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                status: events_json["status"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
+                events: events
+                    .iter()
+                    .map(|event| LogEvent {
+                        age_ms: event["age_ms"].as_u64().unwrap_or(0),
+                        kind: event["kind"].as_str().unwrap_or("unknown").to_string(),
+                        detail: event["detail"].as_str().map(String::from),
+                    })
+                    .collect(),
+            };
+            sessions_log.push(session_log);
         }
     }
 
@@ -4359,6 +4739,54 @@ pub fn restart_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accept one HTTP request on a local port, answer 401, and hand back the
+    /// request's `Authorization` header (or `None`).
+    fn record_authorization() -> (String, std::thread::JoinHandle<Option<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().ok()?;
+            let mut reader = BufReader::new(stream.try_clone().ok()?);
+            let mut authorization = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).ok()? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    authorization = Some(value.trim().to_string());
+                }
+            }
+            let mut stream = stream;
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
+            authorization
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn the_logs_request_carries_the_token_as_a_bearer() {
+        // `mcp logs` used to build its transport with no headers at all, so a
+        // set MEMNOTH_MCP_TOKEN never left the machine and every call got 401.
+        let (url, seen) = record_authorization();
+        let transport =
+            memnoth_mcp_client::HttpTransport::new(url, bearer_headers(Some("tok-1".into())), None)
+                .expect("transport");
+        assert!(Client::connect(Box::new(transport), CALL_TIMEOUT).is_err());
+        assert_eq!(
+            seen.join().expect("server"),
+            Some("Bearer tok-1".to_string())
+        );
+    }
+
+    #[test]
+    fn no_token_sends_no_authorization_header() {
+        assert!(bearer_headers(None).is_empty());
+    }
 
     #[test]
     fn an_ancient_ledger_is_compacted_on_read() {
@@ -4782,6 +5210,182 @@ mod tests {
             progress_tx: None,
             exe_path: std::path::PathBuf::from("memnoth"),
         }
+    }
+
+    #[test]
+    fn verify_parser_reads_a_canned_handshake_and_tool_list() {
+        let replies = vec![
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "serverInfo": {"name": "memnoth-mcp", "version": "0.2.8"}
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": {"tools": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}
+            }),
+        ];
+        let parsed = parse_verify_replies(&replies);
+        assert!(parsed.initialized);
+        assert_eq!(parsed.server_version.as_deref(), Some("0.2.8"));
+        assert_eq!(parsed.tool_count, 3);
+        assert!(parsed.tools_ok);
+        assert!(parsed.first_error.is_none());
+    }
+
+    #[test]
+    fn verify_parser_surfaces_the_first_error_line() {
+        let replies = vec![serde_json::json!({
+            "jsonrpc": "2.0", "id": 2,
+            "error": {"code": -32601, "message": "method not found\nsecond line"}
+        })];
+        let parsed = parse_verify_replies(&replies);
+        assert!(!parsed.initialized);
+        assert!(!parsed.tools_ok);
+        assert_eq!(parsed.first_error.as_deref(), Some("method not found"));
+    }
+
+    #[test]
+    fn tab_connect_entry_carries_the_code_profile_and_read_only_default() {
+        // The entry builder is shared with `mn mcp add --local`: the only
+        // tab difference is the profile it asks for.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let (entry, command, vault) =
+            build_local_entry(&ctx, Profile::Code, false, None, None, false).unwrap();
+        assert!(!command.is_empty(), "the registration launches this binary");
+        assert_eq!(entry.command.as_deref(), Some(command.as_str()));
+        assert_eq!(
+            entry.args,
+            local_server_args(&vault),
+            "argv is `mcp serve --db <vault> --trust-folder`, as the CLI writes"
+        );
+        assert_eq!(
+            entry.env.get("MEMNOTH_MCP_PROFILE").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            entry.env.get("MEMNOTH_MCP_READ_ONLY").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn scoped_add_writes_the_code_profile_preserves_peers_and_backs_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cursor_dir = home.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        let seeded = "{\"mcpServers\":{\"other\":{\"command\":\"other-bin\",\"args\":[]}}}\n";
+        std::fs::write(cursor_dir.join("mcp.json"), seeded).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let status = add_local_to_client(
+            &ctx,
+            ClientKind::Cursor,
+            Profile::Code,
+            Some(dir.path()),
+            false,
+            Some(home.clone()),
+        )
+        .unwrap();
+        assert!(status.ok && status.registered, "{status:?}");
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+                .unwrap();
+        let memnoth = &written["mcpServers"]["memnoth"];
+        assert!(memnoth.is_object(), "{written}");
+        assert_eq!(memnoth["env"]["MEMNOTH_MCP_PROFILE"], "code");
+        assert_eq!(
+            written["mcpServers"]["other"]["command"], "other-bin",
+            "a peer server entry survives the write"
+        );
+        let backup = clients::backup_path(&cursor_dir.join("mcp.json"));
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            seeded,
+            "the pre-write config is backed up once to <path>.bak"
+        );
+    }
+
+    #[test]
+    fn scoped_remove_removes_only_the_memnoth_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cursor_dir = home.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        std::fs::write(
+            cursor_dir.join("mcp.json"),
+            "{\"mcpServers\":{\"other\":{\"command\":\"other-bin\",\"args\":[]}}}\n",
+        )
+        .unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        add_local_to_client(
+            &ctx,
+            ClientKind::Cursor,
+            Profile::Code,
+            Some(dir.path()),
+            false,
+            Some(home.clone()),
+        )
+        .unwrap();
+        let status =
+            remove_from_client(&ctx, ClientKind::Cursor, Some(dir.path()), Some(home)).unwrap();
+        assert!(status.ok && !status.registered, "{status:?}");
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+                .unwrap();
+        assert!(written["mcpServers"]["memnoth"].is_null(), "{written}");
+        assert_eq!(written["mcpServers"]["other"]["command"], "other-bin");
+    }
+
+    #[test]
+    fn scoped_add_at_project_scope_writes_the_workspace_vscode_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ctx = upstream_header_ctx(&workspace, &home);
+        let status = add_local_to_client(
+            &ctx,
+            ClientKind::VSCode,
+            Profile::Code,
+            Some(&workspace),
+            false,
+            Some(home.clone()),
+        )
+        .unwrap();
+        assert!(status.ok && status.registered, "{status:?}");
+        let project = workspace.join(".vscode").join("mcp.json");
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        let memnoth = &written["servers"]["memnoth"];
+        assert!(memnoth.is_object(), "{written}");
+        assert_eq!(memnoth["env"]["MEMNOTH_MCP_PROFILE"], "code");
+        assert_eq!(
+            memnoth["env"]["MEMNOTH_MCP_WORKSPACE"],
+            workspace.display().to_string(),
+            "a project entry pins the workspace it serves"
+        );
+        // Global scope writes the user file instead, with no pin.
+        let status = add_local_to_client(
+            &ctx,
+            ClientKind::VSCode,
+            Profile::Code,
+            None,
+            false,
+            Some(home.clone()),
+        )
+        .unwrap();
+        assert!(status.ok && status.registered, "{status:?}");
+        let user_path = ClientKind::VSCode.config_path_for(&home, None);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&user_path).unwrap()).unwrap();
+        assert!(written["servers"]["memnoth"].is_object(), "{written}");
+        assert!(written["servers"]["memnoth"]["env"]["MEMNOTH_MCP_WORKSPACE"].is_null());
     }
 
     fn upstream_header_options<'a>(

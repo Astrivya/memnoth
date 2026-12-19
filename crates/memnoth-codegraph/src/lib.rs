@@ -549,7 +549,7 @@ pub fn codebases_under(root: &Path) -> Vec<String> {
 
 fn has_source_files(dir: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "rs", "py", "js", "ts", "go", "java", "cpp", "cc", "c", "h", "hpp",
+        "rs", "py", "js", "ts", "go", "java", "cpp", "cc", "c", "h", "hpp", "astro",
     ];
     for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
         if entry.file_type().is_file()
@@ -854,7 +854,8 @@ pub fn indexable_files(root: &Path) -> Vec<String> {
 /// Whether a file's extension is one the indexer extracts declarations from.
 ///
 /// `tsx`/`jsx` were missing, which is why a React app indexed as zero symbols
-/// per component file.
+/// per component file. `astro` was missing the same way: an Astro site's
+/// component files indexed as zero symbols while its `.ts` files worked.
 pub fn is_source_extension(ext: &str) -> bool {
     matches!(
         ext,
@@ -879,6 +880,7 @@ pub fn is_source_extension(ext: &str) -> bool {
             | "c"
             | "h"
             | "hpp"
+            | "astro"
     )
 }
 
@@ -993,6 +995,46 @@ fn extract_symbols(
     let mut symbols = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
 
+    // An `.astro` file declares what it declares in its frontmatter (and
+    // `<script>`), which the lexical shapes below cannot see: no line of an
+    // Astro component starts a declaration the way a Rust or Python file's
+    // does. The Astro grammar declares those ranges TypeScript injections,
+    // so read them through the tree-sitter extractor and shift nothing —
+    // its ranges already name rows of this file. Any failure falls through
+    // to the lexical scan, so a malformed `.astro` file still indexes (as
+    // a counted file with whatever the scan finds) instead of failing.
+    if file.to_ascii_lowercase().ends_with(".astro")
+        && let Ok(parser) = tree_sitter::TreeSitter::new()
+        && let Ok(found) = parser.symbols("astro", content.as_bytes())
+    {
+        for symbol in found {
+            let kind = match symbol.kind.as_str() {
+                "function_declaration" | "generator_function_declaration" | "method_definition" => {
+                    "function"
+                }
+                "class_declaration" => "class",
+                "interface_declaration" => "interface",
+                "variable_declarator" => "variable",
+                "enum_declaration" => "enum",
+                other => other,
+            }
+            .to_string();
+            let (start, end) = symbol.row_range;
+            // graph spans are line ranges a snippet can slice, so a name
+            // on one row occupies that row: `start..start + 1`.
+            let span_end = (end + 1).max(start + 1);
+            let signature = lines.get(start).map(|line| line.trim().to_string());
+            symbols.push((
+                format!("{}::{}", file, symbol.name),
+                kind,
+                start,
+                span_end,
+                signature,
+            ));
+        }
+        return symbols;
+    }
+
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
 
@@ -1096,6 +1138,7 @@ fn detect_language(path: &Path) -> Option<String> {
             "cpp" | "cc" | "cxx" => "cpp",
             "c" => "c",
             "h" | "hpp" => "cpp",
+            "astro" => "astro",
             _ => "unknown",
         })
         .map(String::from)
@@ -1872,6 +1915,57 @@ mod unified_collector_tests {
             .flatten()
             .collect();
         assert_eq!(files, vec!["src/a.rs".to_string()], "{files:?}");
+    }
+
+    #[test]
+    fn an_astro_file_indexes_its_frontmatter_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/pages")).unwrap();
+        std::fs::write(
+            root.join("src/pages/index.astro"),
+            "---\nexport interface Props {\n  title?: string;\n}\nexport const pageSize = 24;\nexport async function fetchTitle(): Promise<string> {\n  return \"hi\";\n}\n---\n<h1>{fetchTitle}</h1>\n",
+        )
+        .unwrap();
+        // Unclosed frontmatter: the file is still counted, not a failure.
+        std::fs::write(
+            root.join("src/pages/broken.astro"),
+            "---\nconst broken = 1;\n<div>never closed\n",
+        )
+        .unwrap();
+
+        assert!(is_source_extension("astro"));
+        assert_eq!(
+            detect_language(Path::new("index.astro")).as_deref(),
+            Some("astro")
+        );
+        assert!(
+            source_files(root)
+                .iter()
+                .any(|path| path == "src/pages/index.astro"),
+            "an .astro component is a source file now, not counted as other"
+        );
+
+        let mut store = open_store(&root.join("graph.db")).unwrap();
+        let report = index_full(&mut store, root).unwrap();
+        assert_eq!(report.files_processed, 2, "both .astro files are read");
+        assert!(report.symbols_extracted >= 3);
+        let names: Vec<String> = store
+            .conn
+            .prepare("SELECT qname FROM symbols ORDER BY qname")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        for expected in ["Props", "pageSize", "fetchTitle"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|qname| qname.ends_with(&format!("::{expected}"))),
+                "frontmatter declaration `{expected}` is indexed: {names:?}"
+            );
+        }
     }
 
     #[test]

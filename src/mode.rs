@@ -271,6 +271,16 @@ impl Autonomy {
         }
     }
 
+    /// The word the prompt uses for the permission level, kept apart from the
+    /// mode word that names what the turn must produce.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Autonomy::Ask => "ASK",
+            Autonomy::AcceptEdits => "ACCEPT-EDITS",
+            Autonomy::Auto => "AUTO",
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "ask" | "manual" | "prompt" => Ok(Autonomy::Ask),
@@ -294,29 +304,28 @@ impl Autonomy {
     pub fn directive(self) -> &'static str {
         match self {
             Autonomy::Ask => {
-                "Autonomy: ASK. In BUILD and DEBUG, local edit_file/create_dir/\
-                 vault_remember and Allow-classified run_command run receipted without a card; \
-                 a command the rules classify as Ask still shows its card in those modes; \
-                 REVIEW records nothing (vault_remember is refused there); \
-                 in ASK they are refused, and in PLAN only the plan-file edit reaches \
-                 approval. MCP, web and cloud/team calls still show an approval card."
+                "Autonomy level (not a chat mode): ASK. In BUILD and DEBUG modes, local \
+                 edit_file/create_dir/vault_remember and Allow-classified run_command run \
+                 receipted without a card; a command the rules classify as Ask still shows its \
+                 card in those modes; REVIEW mode records nothing (vault_remember is refused \
+                 there); in ASK mode they are refused, and in PLAN mode only the plan-file edit \
+                 reaches approval. MCP, web and cloud/team calls still show an approval card."
             }
             Autonomy::AcceptEdits => {
-                "Autonomy: ACCEPT-EDITS. In BUILD and DEBUG, local edits and \
-                 Allow-classified commands run receipted without a card (an Ask-classified \
-                 command still shows its card); REVIEW refuses \
-                 edits and recording; in ASK they are refused. In PLAN, a plan-file edit \
-                 is receipted without a card. MCP, web and \
-                 cloud/team calls still show an approval card."
+                "Autonomy level (not a chat mode): ACCEPT-EDITS. In BUILD and DEBUG modes, local \
+                 edits and Allow-classified commands run receipted without a card (an \
+                 Ask-classified command still shows its card); REVIEW mode refuses edits and \
+                 recording; in ASK mode they are refused. In PLAN mode, a plan-file edit is \
+                 receipted without a card. MCP, web and cloud/team calls still show an approval \
+                 card."
             }
             Autonomy::Auto => {
-                "Autonomy: AUTO. In BUILD and DEBUG, local edits and Allow-classified \
-                 commands run receipted without a card (an Ask-classified command still \
-                 shows its card); REVIEW refuses edits and recording; \
-                 in ASK they are refused. In PLAN, a \
-                 plan-file edit is receipted without a card. Web search/fetch also run without \
-                 a card; MCP and cloud/team calls still show a card, and a rules.txt deny \
-                 still blocks commands."
+                "Autonomy level (not a chat mode): AUTO. In BUILD and DEBUG modes, local edits \
+                 and Allow-classified commands run receipted without a card (an Ask-classified \
+                 command still shows its card); REVIEW mode refuses edits and recording; in ASK \
+                 mode they are refused. In PLAN mode, a plan-file edit is receipted without a \
+                 card. Web search/fetch also run without a card; MCP and cloud/team calls still \
+                 show a card, and a rules.txt deny still blocks commands."
             }
         }
     }
@@ -329,11 +338,23 @@ impl fmt::Display for Autonomy {
 }
 
 /// The full instruction prefix for a turn.
+///
+/// The first line states both settings by name before the long contracts. Mode
+/// and autonomy are separate axes, and `ASK` is a word for both, so a question
+/// like "which mode am I in?" needs the answer in one place instead of a
+/// reading of the permission matrix.
 pub fn directive(mode: Mode, autonomy: Autonomy) -> String {
     format!(
-        "{}\n\n{}\n\nThis turn's mode supersedes any mode or answer format from earlier turns.",
+        "Active chat mode: {mode}. Autonomy level: {autonomy} (a permission setting, not a \
+         chat mode).\n\
+         If asked which mode is active, answer \"{mode} mode with {autonomy} autonomy\": the \
+         autonomy level is not a chat mode.\n\n\
+         {}\n\n{}\n\n\
+         This turn's mode supersedes any mode or answer format from earlier turns.",
         mode.directive(),
-        autonomy.directive()
+        autonomy.directive(),
+        mode = mode.heading(),
+        autonomy = autonomy.heading()
     )
 }
 
@@ -379,6 +400,28 @@ mod tests {
         assert!(
             !Autonomy::Ask.directive().contains("every change is shown"),
             "stale autonomy text"
+        );
+    }
+
+    #[test]
+    fn the_turn_states_the_chat_mode_and_autonomy_separately() {
+        let composed = directive(Mode::Build, Autonomy::Ask);
+        assert!(composed.contains("Active chat mode: BUILD."), "{composed}");
+        assert!(
+            composed.contains("Autonomy level: ASK (a permission setting, not a chat mode)."),
+            "{composed}"
+        );
+        assert!(
+            composed.contains("BUILD mode with ASK autonomy"),
+            "{composed}"
+        );
+        assert!(
+            !composed.contains("Autonomy: ASK"),
+            "the old ambiguous heading must not return: {composed}"
+        );
+        assert!(
+            composed.find("Active chat mode").unwrap() < composed.find("Mode: BUILD").unwrap(),
+            "the state line comes before the long contract: {composed}"
         );
     }
 

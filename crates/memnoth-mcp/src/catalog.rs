@@ -35,6 +35,26 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "integer",
                     "Characters of matched fact text to include per hit, taken from the observations that best match this query (default 1200; 0 returns names and scores only, which is much cheaper)",
                 ),
+                opt(
+                    "after",
+                    "string",
+                    "Keep only entities whose valid_from is at/after this instant (epoch ms, YYYY-MM-DD, or RFC3339). Bounded post-filter over the fetched candidate pool, not index-side filtering",
+                ),
+                opt(
+                    "before",
+                    "string",
+                    "Keep only entities whose valid_from is at/before this instant (epoch ms, YYYY-MM-DD, or RFC3339). Bounded post-filter over the fetched candidate pool",
+                ),
+                opt(
+                    "kind",
+                    "string",
+                    "Keep only entities of this kind (case-insensitive). Bounded post-filter over the fetched candidate pool",
+                ),
+                opt(
+                    "entity",
+                    "string",
+                    "Keep only entities whose name contains this substring (case-insensitive). Bounded post-filter over the fetched candidate pool",
+                ),
                 one_of(
                     "rerank",
                     "string",
@@ -79,6 +99,21 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "kind",
                     "string",
                     "Observation kind label, e.g. \"fact\", \"decision\", \"gotcha\" (default \"fact\")",
+                ),
+                opt(
+                    "author",
+                    "string",
+                    "Who recorded this fact; omit and it is filled from your handshake client identity (then the environment identity)",
+                ),
+                opt(
+                    "source",
+                    "string",
+                    "Where this fact came from (e.g. a file path or URL); omit and it defaults to `mcp:<client>` (or `path`/`file` when sent)",
+                ),
+                opt(
+                    "path",
+                    "string",
+                    "Alternate source naming: a client-provided path stored as the fact's source when `source` is omitted",
                 ),
             ],
             WRITE,
@@ -144,6 +179,33 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             READ_ONLY,
         ),
         tool(
+            "memnoth_status",
+            "One-call composite status, read-only: the served workspace (canonical, verbatim-prefix stripped), vault path, active profile and advertised tool count, indexed codebases (counts, indexed age, stale file count and up to 10 stale names each), vault counters, unattributed-fact count and percent, duplicate-group count and contradiction count. Call this first to orient — which workspace am I talking to, is the graph fresh, can I trust the vault — instead of spending several calls per source. A missing graph or vault section degrades to explicit zeros/absent markers; one failing section never errors the whole call.",
+            &[],
+            READ_ONLY,
+        ),
+        tool(
+            "search_all",
+            "Search every source in ONE call: memory entities (mem_search core), atomic facts (mem_find_facts core), code symbols (kg_search FTS core) and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
+            &[
+                req(
+                    "query",
+                    "string",
+                    "Search text matched against memory, facts, code symbols and file names",
+                ),
+                opt_list(
+                    "kinds",
+                    "Limit sections: any of \"memory\", \"facts\", \"code\", \"files\" (default: all four)",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Per-kind hit cap (default 5, clamped to 20)",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
             "mem_duplicates",
             "Vault hygiene: groups of *current* entities that are the same name in different dresses (case, separators, word order) and facts recorded more than once. Each group carries every member's id, kind, fact count and access count, so the keeper is chosen from evidence instead of guessing. Deterministic and model-free; explicitly not fuzzy (\"AuthService\" and \"AuthSvc\" are not grouped) — a wrong merge is worse than a missed one.",
             &[
@@ -189,12 +251,24 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "mem_ingest",
-            "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts",
-            &[req(
-                "path",
-                "string",
-                "Filesystem path of the directory to ingest",
-            )],
+            "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts. Text chunks carry provenance by default (author from your client identity, source `mcp:<client>`), overridable with `author`/`source`; the response names what was used in `provenance_used`",
+            &[
+                req(
+                    "path",
+                    "string",
+                    "Filesystem path of the directory to ingest",
+                ),
+                opt(
+                    "author",
+                    "string",
+                    "Who recorded the ingested text; omit and it is filled from your handshake client identity",
+                ),
+                opt(
+                    "source",
+                    "string",
+                    "Where the ingested text came from; omit and it defaults to `mcp:<client>`",
+                ),
+            ],
             Annotations {
                 read_only: false,
                 destructive: true,
