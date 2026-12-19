@@ -16,7 +16,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use memnoth::lsp_diag::after_write_with;
+use memnoth::lsp_diag::{after_write_with, diagnose_with};
 use memnoth_codegraph::lsp::{AutoStartPolicy, ServerSpec};
 use memnoth_lsp::{decode_frame, encode_frame};
 use serde_json::{Value, json};
@@ -249,4 +249,94 @@ fn no_server_is_reported_as_not_available() {
         !summary.contains("diagnostics after this edit"),
         "a failed start is not a clean file: {summary}"
     );
+}
+
+#[test]
+fn diagnose_returns_structured_lsp_errors_and_clean_files() {
+    let dir = root();
+    let spec = fake_server_spec();
+    let diagnostics = vec![
+        json!({
+            "code": "E0308",
+            "severity": 1,
+            "message": "mismatched types: expected i32, found &str",
+            "range": {
+                "start": { "line": 0, "character": 4 },
+                "end": { "line": 0, "character": 8 }
+            }
+        }),
+        json!({
+            "code": "unused_variables",
+            "severity": 2,
+            "message": "unused variable: x",
+            "range": {
+                "start": { "line": 1, "character": 8 },
+                "end": { "line": 1, "character": 9 }
+            }
+        }),
+    ];
+    std::fs::write(
+        dir.path().join("diagnostics.json"),
+        serde_json::to_vec(&diagnostics).unwrap(),
+    )
+    .unwrap();
+    let valid = "fn main() {\n    let x: i32 = \"oops\";\n}\n";
+    let report = diagnose_with(
+        dir.path(),
+        &edited_path(dir.path()),
+        "src/lib.rs",
+        valid,
+        Some(&spec),
+        &policy(),
+        WAIT,
+    );
+    assert_eq!(report.lsp, "used");
+    assert!(!report.clean, "the type error is reported");
+    assert_eq!(report.errors, 1);
+    assert_eq!(report.warnings, 1);
+    assert_eq!(report.diagnostics.len(), 2);
+    let error = &report.diagnostics[0];
+    assert_eq!(error.file, "src/lib.rs");
+    assert_eq!(error.line, 1);
+    assert_eq!(error.column, 5);
+    assert_eq!(error.severity, "error");
+    assert_eq!(error.code.as_deref(), Some("E0308"));
+    assert!(error.message.contains("mismatched types"), "{error:?}");
+    assert_eq!(error.source, "lsp");
+
+    std::fs::write(dir.path().join("diagnostics.json"), b"[]").unwrap();
+    let clean = diagnose_with(
+        dir.path(),
+        &edited_path(dir.path()),
+        "src/lib.rs",
+        valid,
+        Some(&spec),
+        &policy(),
+        WAIT,
+    );
+    assert!(clean.clean, "a clean file has no diagnostics: {clean:?}");
+    assert_eq!(clean.errors, 0);
+    assert!(clean.diagnostics.is_empty(), "{clean:?}");
+}
+
+#[test]
+fn diagnose_uses_syntax_diagnostics_when_no_language_server_runs() {
+    let dir = root();
+    let report = diagnose_with(
+        dir.path(),
+        &edited_path(dir.path()),
+        "src/lib.rs",
+        "fn main( {\n    let x = ;\n}\n",
+        None,
+        &AutoStartPolicy::default(),
+        WAIT,
+    );
+    assert!(!report.clean);
+    assert!(report.errors >= 1, "{report:?}");
+    let first = &report.diagnostics[0];
+    assert_eq!(first.source, "tree-sitter");
+    assert_eq!(first.severity, "error");
+    assert!(first.line >= 1, "{first:?}");
+    assert!(first.column >= 1, "{first:?}");
+    assert!(!first.message.is_empty(), "{first:?}");
 }
