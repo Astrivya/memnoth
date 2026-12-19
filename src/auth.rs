@@ -676,9 +676,12 @@ fn cache_whoami_direct(whoami: &StoredWhoami) -> Result<()> {
     Ok(())
 }
 
+/// The credential entries `mn auth login` writes. Logout removes every one of
+/// them, and any one of them still present means someone was signed in.
+const LOGIN_ENTRIES: [&str; 3] = ["api_key", "token_metadata", "whoami"];
+
 /// Run the `mn auth logout` command.
-pub fn logout(ctx: &AppContext, _args: &AuthLogoutArgs) -> Result<Outcome> {
-    // Get stored token
+pub fn logout(_ctx: &AppContext, _args: &AuthLogoutArgs) -> Result<Outcome> {
     let store = create_credential_store()?;
 
     if let Some(token) = store.get_sync("api_key")? {
@@ -688,21 +691,35 @@ pub fn logout(ctx: &AppContext, _args: &AuthLogoutArgs) -> Result<Outcome> {
         let _ = client.revoke_current_key(); // Best effort
     }
 
-    // Clear local credentials
-    let store = create_credential_store()?;
-    store.delete_sync("api_key")?;
-    store.delete_sync("token_metadata")?;
-    store.delete_sync("whoami")?;
-
-    if !ctx.json {
-        println!("Logged out successfully");
-    }
+    let was_logged_in = clear_login(&store)?;
+    // The text goes through the outcome rather than `println!`: the TUI runs this
+    // same verb, and a direct print would land on top of its screen.
+    let text = if was_logged_in {
+        "Logged out successfully"
+    } else {
+        "Not logged in — nothing to log out"
+    };
 
     Ok(Outcome::new(
         "auth.logout",
-        String::new(),
-        serde_json::json!({}),
+        text,
+        serde_json::json!({ "was_logged_in": was_logged_in }),
     ))
+}
+
+/// Delete every login entry and say whether any of them was there.
+///
+/// `auth status` reads `whoami` and logout used to look only at `api_key`, so a
+/// half-finished login could make the two disagree. Checking all three keeps
+/// "was signed in" true whenever status could have said so, and every entry is
+/// still deleted so a partial login is cleaned up either way.
+fn clear_login(store: &MultiCredentialStore) -> Result<bool> {
+    let mut found = false;
+    for key in LOGIN_ENTRIES {
+        found |= store.get_sync(key)?.is_some();
+        store.delete_sync(key)?;
+    }
+    Ok(found)
 }
 
 /// Run the `mn auth status` command.
@@ -1277,5 +1294,53 @@ mod tests {
         let (_, expired) = expiry_state(Some(&stored(Some(future))));
         assert!(!expired);
         assert!(!expiry_text(Some(&stored(Some(future)))).contains("expired"));
+    }
+
+    /// A store backed only by a file in a temp folder, so the tests never read
+    /// or write the real keychain.
+    fn file_store(dir: &tempfile::TempDir) -> MultiCredentialStore {
+        let path = dir.path().join("credentials.json");
+        let file = Runtime::new()
+            .expect("runtime")
+            .block_on(FileCredentialStore::at_path(path))
+            .expect("file store");
+        MultiCredentialStore::new(vec![CredentialStore::File(file)])
+    }
+
+    #[test]
+    fn logging_out_with_nothing_stored_says_no_one_was_signed_in() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = file_store(&dir);
+        assert!(!clear_login(&store).expect("clear"));
+    }
+
+    #[test]
+    fn logging_out_removes_every_login_entry_and_reports_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = file_store(&dir);
+        for key in LOGIN_ENTRIES {
+            store.set_sync(key, "x".into()).expect("seed");
+        }
+        assert!(clear_login(&store).expect("clear"));
+        for key in LOGIN_ENTRIES {
+            assert_eq!(
+                store.get_sync(key).expect("read"),
+                None,
+                "{key} left behind"
+            );
+        }
+        // A second logout has nothing left to remove.
+        assert!(!clear_login(&store).expect("clear again"));
+    }
+
+    #[test]
+    fn a_half_finished_login_still_counts_as_signed_in() {
+        // `auth status` reads only `whoami`. A login that stored the profile but
+        // not the key must not make logout say no one was signed in.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = file_store(&dir);
+        store.set_sync("whoami", "{}".into()).expect("seed");
+        assert!(clear_login(&store).expect("clear"));
+        assert_eq!(store.get_sync("whoami").expect("read"), None);
     }
 }

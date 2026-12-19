@@ -1,4 +1,4 @@
-﻿//! The model transport, exercised against a socket that answers on purpose.
+//! The model transport, exercised against a socket that answers on purpose.
 //!
 //! A unit test can prove that a reply *parses*. It cannot prove that a turn
 //! sends the request the provider expects, reads the tool call out of it, runs
@@ -830,6 +830,44 @@ fn the_system_prompt_names_the_platform_shell_for_run_command() {
             .iter()
             .any(|piece| piece.slot == "identity"),
         "the identity slot must survive its budget so the shell line ships"
+    );
+}
+
+/// Regression coverage for issue #36: the prompt must separate an attempt from
+/// a confirmed result, require a fresh check before claiming workspace state,
+/// and mark truncated or evicted output as unverified.
+#[test]
+fn the_prompt_separates_attempts_from_confirmed_state() {
+    let assembly = assemble_system_prompt(Path::new("/ws"));
+    let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+    for phrase in [
+        "A tool call is an attempt, not proof of success",
+        "exit 0 for `run_command`",
+        "non-zero exit means it failed",
+        "re-check the current workspace",
+        "Treat evicted, truncated, or unavailable",
+        "which one you confirmed",
+    ] {
+        assert!(prompt.contains(phrase), "missing {phrase:?}: {prompt}");
+    }
+    assert!(
+        assembly
+            .receipt
+            .pieces
+            .iter()
+            .any(|piece| piece.slot == "identity"),
+        "the identity slot must survive its budget so the state rules ship"
+    );
+    let descriptions = memnoth::provider::tool_descriptions();
+    let run_command = descriptions
+        .iter()
+        .find(|(name, _)| *name == "run_command")
+        .map(|(_, description)| *description)
+        .expect("run_command description");
+    assert!(
+        run_command.contains("Exit 0 confirms success")
+            && run_command.contains("attempted and failed"),
+        "{run_command}"
     );
 }
 
