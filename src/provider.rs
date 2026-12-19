@@ -4326,13 +4326,13 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          `mcp_add` connects a new MCP server and `mcp_call` runs a tool on one. Indexing is \
          derived data, so call `kg_index` yourself whenever the graph is missing or `kg_status` \
          says it is stale - never ask the person to run `memnoth kg index` for you. The mode \
-         directive in the current user message overrides this paragraph for this turn: in ASK, \
-         PLAN and REVIEW do not perform direct local actions even when asked - say in one \
-         sentence that the mode refuses it and continue read-only. In BUILD/DEBUG/REVIEW, local \
-         `edit_file`/`create_dir`/`vault_remember` and Allow-classified `run_command` are \
-         applied and receipted without a card (an Ask-classified command still shows its \
-         card). In ASK they are refused with the mode's reason. \
-         In PLAN only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
+         directive in the current user message overrides this paragraph for this turn: in the \
+         ASK, PLAN and REVIEW modes do not perform direct local actions even when asked - say in \
+         one sentence that the mode refuses it and continue read-only. In BUILD, DEBUG and REVIEW \
+         modes, local `edit_file`/`create_dir`/`vault_remember` and Allow-classified \
+         `run_command` are applied and receipted without a card (an Ask-classified command still \
+         shows its card). In ASK mode they are refused with the mode's reason. \
+         In PLAN mode only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
          its card; AcceptEdits/Auto receipt it). `mcp_add`/`mcp_call` always show a card; \
          `web_search`/`web_fetch` show a card unless autonomy is auto; cloud/team/admin calls \
          keep their card. With no approver (headless), gated tools are refused. If the person \
