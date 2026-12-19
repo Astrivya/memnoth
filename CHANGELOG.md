@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Up and Down move through multiline prompts and prompt history in the TUI.** While editing a multiline prompt, Up moves the caret to the previous line at the same column, and Down moves it to the next line, clamping to a shorter line. Up on the first line recalls the previous prompt; Down moves forward through history and back to the draft. The arrows never edit or submit the prompt.
 - **Full-file writes and structured diagnostics.** The agent can now call `write_file` to create or replace a complete UTF-8 file inside the workspace with the same mode/approval matrix, workspace confinement, 256 KiB cap, and write receipts as `edit_file`. It can also call `get_diagnostics` to get structured file, line, column, severity, code, and message details from tree-sitter syntax checks and optional language-server type/lint diagnostics, with clean files reported as `clean: true`. Existing `edit_file`, `read_file`, and `run_command` are unchanged.
 - **Bun as an install path.** The package can be installed with `bun add -g @astrivya/memnoth` as well as npm, and the website's install bar offers both beside the curl installer. Bun's default global layout is detected as a package install, and the `/update` package hint now names both `npm install -g @astrivya/memnoth@latest` and `bun add -g @astrivya/memnoth@latest`.
 
@@ -72,14 +73,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`/cd` and `/pwd`.** Move the session to another workspace without touching the process cwd. Absolute, relative, `~` and `-` paths; canonicalization with symlink-hop boundary checks; idle-only atomic moves; untrusted destinations show what would activate and offer *move & trust*, *move restricted* or *cancel*. The graph, sandbox config, MCP spawn, jobs, completions and mentions all follow the session root. Both verbs are user-only — never model tools.
+- **`/cd` and `/pwd`.** Move the session to another workspace without touching the process cwd. Absolute, relative, `~` and `-` paths; canonicalization with symlink-hop boundary checks; idle-only atomic moves; untrusted destinations show what would activate and offer *move & trust*, *move restricted* or *cancel*. The graph, sandbox config, MCP spawn, jobs, completions and mentions all follow the session root. Both verbs are user-only ΓÇö never model tools.
 - **Compact question cards.** The agent's choice card is sized to its content, keeps every option numbered, and no longer fills the terminal with empty rows.
 
 ### Changed
 
-- **A calmer transcript with room to breathe.** A user turn is one ash-toned card in white text: a single `❯` on the first row, a blank aligned gutter on wrapped rows, padded top/bottom rows and an unbanded gap before the next entry. The answer gets a blank row before its pace line. Reasoning in the default view no longer streams raw tails and repeated equal-duration headers collapse. A failed stream settles its thinking row and shows a two-line, host-only error with the next action.
+- **A calmer transcript with room to breathe.** A user turn is one ash-toned card in white text: a single `Γ¥»` on the first row, a blank aligned gutter on wrapped rows, padded top/bottom rows and an unbanded gap before the next entry. The answer gets a blank row before its pace line. Reasoning in the default view no longer streams raw tails and repeated equal-duration headers collapse. A failed stream settles its thinking row and shows a two-line, host-only error with the next action.
 - **Robust scrolling.** Page/Home/End and the wheel use exact cached visual-line counts (including the new padding rows); a reader scrolled up keeps their place while new agent work lands, and only their own turn snaps to the bottom. Resize, `/clear`, session switches and `/cd` clamp and reset selection; the scrollbar thumb is proportional to the real content. Idle frames reuse wrapped rows through a revision-keyed cache.
-- **Flexible `/models` search.** Partial words, out-of-order tokens, provider names and single-character typos find models now; results are ranked exact → prefix → substring → subsequence → typo so a person who does not know a model's full name can still find it.
+- **Flexible `/models` search.** Partial words, out-of-order tokens, provider names and single-character typos find models now; results are ranked exact ΓåÆ prefix ΓåÆ substring ΓåÆ subsequence ΓåÆ typo so a person who does not know a model's full name can still find it.
 - **Less agent overthinking.** Local writes are described as applied and receipted in Build/Debug with the approval card as the single confirmation in Ask; a direct request is consent, so the model no longer spends an `ask_user` card re-asking permission. Repository checks are required only for code changes, not for making a folder. Delegates no longer get "roughly 18 rounds" narration prompts.
 - **Truthful graph answers.** MCP graph tools stamp `lexical`, `kg_status` reports real stale counts and truncation/wrong-root, a single gitignore-aware walker drives indexing and staleness, `callees` are scoped to the declaration's container, and CLI explore/snippet output is bounded before the 4,000-character tool clip.
 - **Honest MCP compatibility.** The agent speaks standard `initialize`/`tools/list` to third-party servers as well as memnoth's fast `server/discover`, sends hosted bearer tokens and the CSRF proof, validates chat-supplied URLs before any config write, refreshes tool caches, and scopes `mcp restart` to recorded PIDs.
@@ -89,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Vault decisions stay attributable and bi-temporal.** CLI history uses the engine's overlap-windowed facts; supersede copies keep provenance and recorded time and close+reopen edges instead of rewriting history; belief events are written in the same transaction; export/import preserves valid/recorded time; audit records the actor and verifies the chain on resume; both CLI and MCP `vault asof` walk the same lineage.
 - **MCP ledger and privacy.** Calls to external servers now appear in `mn mcp activity --json` with the `memnoth` caller and no arguments/results; team vault names are confined under `<home>/teams`; the ledger compacts by age.
 - **Graph correctness.** `kg_status` no longer reports zero stale files; wrong-root and truncated indexes are named in status, doctor and the TUI; an unindexed workspace returns `call kg_index` instead of an empty answer that reads as absence.
-- **Oversized project policy is no longer silently dropped** — it is bounded and marked with a truncation note.
+- **Oversized project policy is no longer silently dropped** ΓÇö it is bounded and marked with a truncation note.
 
 ## [0.2.5] - 2026-12-10
 
@@ -107,7 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Windows self-update into an npm package no longer fails at the final move.** The new binary is staged beside the destination before the rename (so a different-volume `%TEMP%` cannot break it), a short retry absorbs transient antivirus or npm file locks, and a failed move restores the previous binary instead of leaving only `memnoth.exe.old`. The MCP server uses the same staged path.
-- **Install logs no longer disappear.** The PowerShell installer no longer calls `exit` under `irm … | iex`, which terminated the host shell and scrolled every line away; progress is now plain newline-terminated milestones on both platforms, and the final line gives the exact `mn --version` check.
+- **Install logs no longer disappear.** The PowerShell installer no longer calls `exit` under `irm ΓÇª | iex`, which terminated the host shell and scrolled every line away; progress is now plain newline-terminated milestones on both platforms, and the final line gives the exact `mn --version` check.
 - **`mn` is reachable after a one-line install** on POSIX too: a single idempotent PATH export is written only when no existing PATH directory was usable.
 - **`/uninstall` no longer fails with `Access is denied`.** On Windows any binary a live process still holds (the MCP server, an `.old` copy, or the running CLI) is scheduled for deletion after this process exits, with retries, instead of failing the whole uninstall.
 - **`mn privacy show-data` matches the published inventory.** Local MCP call counts and opt-in web research are now enumerated in `OUTBOUND_PATHS`, and the guard requires both names.
@@ -170,12 +171,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`mn update --check` and the update receipt name their components.** The check shows the current and target versions for the CLI/graph/vault binary and for the bundled server; the receipt says exactly which components moved.
 - **Windows rollback waits for the swap to land** before it reports success, instead of handing a deferred shell command a couple of seconds to finish.
-- **The selected row in `/models` is no longer underlined**; the `▸` glyph and bold ink carry the selection.
+- **The selected row in `/models` is no longer underlined**; the `Γû╕` glyph and bold ink carry the selection.
 
 ### Fixed
 
 - **The update rehearsal and local-release test cover the server.** Both stage an archive with `memnoth-mcp` and assert its `.old` slot after the swap and its absence after a rollback; the old rehearsal only shipped the CLI and could not catch a stale server.
-- **Effort levels set in config are honoured by the model browser.** A model whose endpoint declares no levels can still be given `provider.reasoning_efforts`; the arrows and detail strip now read that override instead of reporting "no effort". A gateway-routed Claude model still reports no effort by design — sending `reasoning_effort` through an OpenAI-compatible gateway answers 400.
+- **Effort levels set in config are honoured by the model browser.** A model whose endpoint declares no levels can still be given `provider.reasoning_efforts`; the arrows and detail strip now read that override instead of reporting "no effort". A gateway-routed Claude model still reports no effort by design ΓÇö sending `reasoning_effort` through an OpenAI-compatible gateway answers 400.
 
 ## [0.2.1] - 2026-12-08
 
@@ -221,7 +222,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The home screen offers the new release.** When the background check finds one, the masthead shows `v0.1.7 → v0.1.8  /update` beside the running version, so updating is a visible next step instead of something to remember.
+- **The home screen offers the new release.** When the background check finds one, the masthead shows `v0.1.7 ΓåÆ v0.1.8  /update` beside the running version, so updating is a visible next step instead of something to remember.
 - **Every new Cloud account gets its own project.** Onboarding creates the personal org and its first project together, named after the person who created the account. Enabling multi-org on the hosted plane stops a shared deployment org from naming everyone's first project after whichever account opened the console first.
 - **`/mcps` can install from the catalog.** `Enter` writes the selected server's verified HTTP endpoint or stdio command into every detected host, beside the entries already there. `Space` turns a registered server on or off, and on a suggested row it installs and enables it. Vendors' interactive setup scripts are never executed.
 - **The vault is ready when the session starts.** Launching the TUI creates a missing vault and applies schema migrations to an existing one, just as launch keeps the code graph current, so the first vault command no longer starts with `vault init`.
@@ -250,7 +251,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Directory operations are on the page.** The Projects, Teams and Organization tabs expose their commands in a visible controls strip with Alt shortcuts and click targets, instead of hiding them behind a palette or a remembered verb. The footer keeps `Esc chat` visible at 80 columns.
 - **The CLI is BYOK-only.** Managed inference is no longer offered as a provider kind; `provider.kind = "memnoth"` is refused with the supported local options. Your model provider key is the only path, and its bill stays yours.
-- **Two npm packages with clear jobs.** `@astrivya/memnoth` now ships the whole product — `memnoth`, `mn`, and the matching `memnoth-mcp` beside them — while `@astrivya/memnoth-mcp` ships only the standalone server. Both are published from the same release archives and verified after publish; the old `@astrivya/mcp` name is no longer updated.
+- **Two npm packages with clear jobs.** `@astrivya/memnoth` now ships the whole product ΓÇö `memnoth`, `mn`, and the matching `memnoth-mcp` beside them ΓÇö while `@astrivya/memnoth-mcp` ships only the standalone server. Both are published from the same release archives and verified after publish; the old `@astrivya/mcp` name is no longer updated.
 
 ### Added
 
@@ -269,7 +270,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`/issue` no longer fails with a 400 after changing category.** Opening the public tracker and then cycling to a private-only category used to submit `intent: note` with `visibility: public`, which the control plane correctly refused. Category cycling now stays on Bug/Feature while the destination is public.
-- **Token-limit notices stay out of the answer.** A reply that reached the provider budget no longer ends with a bracketed `[stopped at max_tokens …]` paragraph. The turn is marked as truncated and the TUI reports it quietly beside the usage stats; `ask --json` carries `truncated: true`.
+- **Token-limit notices stay out of the answer.** A reply that reached the provider budget no longer ends with a bracketed `[stopped at max_tokens ΓÇª]` paragraph. The turn is marked as truncated and the TUI reports it quietly beside the usage stats; `ask --json` carries `truncated: true`.
 - **A larger default reply budget.** `provider.max_tokens` now defaults to 4096 instead of 1600, so reasoning tokens on a normal turn are less likely to consume the whole answer.
 
 ## [0.1.3] - 2026-12-01
@@ -277,7 +278,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Cloud team activity in the home brief.** The team section merges the org's recent activity from `GET /api/v1/updates` with the local coordination board, newest first, so work on another machine appears beside local messages. The fetch is backgrounded and runs at most once a minute.
-- **One-command install setup (opt-in).** `curl … | bash -s -- --setup` (and the Windows one-liner with `--setup`) installs the release and then runs `mn setup --yes` once. Without the flag the installer behaves exactly as before. The installers also retry the same release path once against the canonical GitHub release host when the configured source fails; the switch is announced and the archive is still checksum-verified.
+- **One-command install setup (opt-in).** `curl ΓÇª | bash -s -- --setup` (and the Windows one-liner with `--setup`) installs the release and then runs `mn setup --yes` once. Without the flag the installer behaves exactly as before. The installers also retry the same release path once against the canonical GitHub release host when the configured source fails; the switch is announced and the archive is still checksum-verified.
 - **Honest setup report.** `mn setup` installs shell completions through the same public code path `mn completion install` uses, and reports `ready`, `not_ready` and an overall verdict with a reason for every step it could not complete. `--yes` accepts the safe defaults and never signs in or claims a skipped step was done.
 - **Per-package CI splitting.** Windows test archives and jobs are split into small per-package scopes, release verification and npm publishing run as short separate jobs, and fuzzing runs as a parallel per-target matrix instead of one long job.
 - **Install-surface automation gates.** CI verifies the published install surface after a release, and the post-publish check requires a signature on the artifacts.
@@ -308,14 +309,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The first minisign-signed release: `SHA256SUMS` is signed with the repository's
 minisign key and the signature is embedded in `manifest.json`, so `mn update`
 verifies an update before it installs it. OS-level signing remains conditional
-on credentials (D4, known-issues §9): macOS/Windows artifacts are unsigned in
+on credentials (D4, known-issues ┬º9): macOS/Windows artifacts are unsigned in
 this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 ### Added
 
 - Read-only `mn vault invariants` gate and MCP `vault_invariants` over the ten memory invariants; violations and un-runnable proofs fail closed.
 - Two-clock `vault asof --knew <when>` / MCP `known_ms`: recorded time is independent of validity time, and unrecorded facts are excluded, not guessed.
-- Hidden `/evidence` TUI verb and five-page overlay composing belief → author → approval → commit → impact with an honest measured/partial/not_recorded/stale vocabulary.
+- Hidden `/evidence` TUI verb and five-page overlay composing belief ΓåÆ author ΓåÆ approval ΓåÆ commit ΓåÆ impact with an honest measured/partial/not_recorded/stale vocabulary.
 - Six deterministic, model-free benchmark verifiers (`mn bench trs-verify`, `kg-verify`, `handoff-verify`, `repoqa-verify`, `lme-verify`, `proof`); all are labelled diagnostics, not official scores.
 - Additive vault schema v5 (predicate/object/trust/episode_id/idem_key) and a hash-chained belief-events ledger.
 
@@ -328,7 +329,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 ### Added - Vault invariants
 
-- `mn vault invariants [--json]` proves the ten memory rules (MI-1 … MI-10) as read-only checks against the vault. Each row is a `pass`, a `violation` with an affected-row count, or `not_modelled` — a rule the schema or write path cannot express is never counted as compliant. A clean vault exits zero; a seeded violation exits non-zero. The MCP surface exposes the same check as `vault_invariants`, so an agent and the CLI read the same ten rows.
+- `mn vault invariants [--json]` proves the ten memory rules (MI-1 ΓÇª MI-10) as read-only checks against the vault. Each row is a `pass`, a `violation` with an affected-row count, or `not_modelled` ΓÇö a rule the schema or write path cannot express is never counted as compliant. A clean vault exits zero; a seeded violation exits non-zero. The MCP surface exposes the same check as `vault_invariants`, so an agent and the CLI read the same ten rows.
 
 ### Added - Two-clock as-of
 
@@ -336,7 +337,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 ### Added - Deterministic TRS lane
 
-- `mn bench trs-verify [--json] [--cases <file>]` runs a committed, fixture-based temporal-recall suite against the engine itself — no model, network or API key — and exits non-zero on a wrong answer. The committed `ci/trs-cases.json` passes; a seeded bad expectation fails the gate.
+- `mn bench trs-verify [--json] [--cases <file>]` runs a committed, fixture-based temporal-recall suite against the engine itself ΓÇö no model, network or API key ΓÇö and exits non-zero on a wrong answer. The committed `ci/trs-cases.json` passes; a seeded bad expectation fails the gate.
 
 ### Changed - Vault schema v5
 
@@ -346,7 +347,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 - This is a source-side entry, not a signed release: no release was cut, no manifest was republished, and the published 0.1.1 artifacts remain unsigned.
 - Not D33 / backups: backups stay disabled; no scheduled capture, key custody or live rehearsal.
-- Not paired restore: the production graph upload → purge → restore round trip is still unverified.
+- Not paired restore: the production graph upload ΓåÆ purge ΓåÆ restore round trip is still unverified.
 - Not team memory: no team or cloud memory surface shipped here.
 - Not PMF: no product-market-fit claim, reproducible scoreboard, or "#1" result.
 
@@ -480,7 +481,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 ### Added - Code graph
 
 - `kg_index` is a tool the agent may call itself, and a graph question in a
-  workspace that has never been indexed builds the graph before answering —
+  workspace that has never been indexed builds the graph before answering ΓÇö
   derived data, so it is not a change a person has to approve, and the answer
   says it was indexed just now rather than reporting it as if it had been there.
 
@@ -493,7 +494,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 ### Added - MCP
 
-- `kg_callees`, `kg_def` and `kg_refs` — direct callees of a symbol, the one
+- `kg_callees`, `kg_def` and `kg_refs` ΓÇö direct callees of a symbol, the one
   definition it binds to, and every reference to it. A code question that used
   to start with a scan now starts with an answer, so the `code` profile is 26
   tools and `full` is 51 (both counts derived from `TOOL_PROFILES`, not typed
@@ -505,8 +506,8 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
   reads, per-turn cost and the hours worked are local facts, so a signed-out or
   offline machine gets a report instead of a sign-in error. The cloud row is
   still the authority for org-wide spend and both are compared on one line.
-- The transcript renders the markdown the model writes — headings, bullets that
-  keep their indent when wrapped, fenced code and inline emphasis — instead of
+- The transcript renders the markdown the model writes ΓÇö headings, bullets that
+  keep their indent when wrapped, fenced code and inline emphasis ΓÇö instead of
   showing the asterisks.
 - The home screen lays itself out for the window it was given: a wide short
   terminal gets a strip, a tall narrow one stacked facts, and a value wraps
@@ -539,17 +540,17 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
   directly above the prompt, for as long as the wait lasts: the transcript's
   copy could be cleared or scrolled past, leaving a wait with nothing to act on.
   `ctrl-o` opens the link, esc cancels where the prompt is empty, and `/login`
-  again cancels from any state — so a code nobody approves stops being
+  again cancels from any state ΓÇö so a code nobody approves stops being
   indistinguishable from a hang.
 
 ### Fixed
 
 - `kg dead` reported nothing for a Rust repository: the filter accepted only a
   `function` kind and the extractor stores Rust functions as `fn`. Methods are
-  no longer counted as unreferenced exports either — a method is reached
+  no longer counted as unreferenced exports either ΓÇö a method is reached
   through its type, which turned the report into 737 rows of noise.
 - `kg cycles` counted a mention as an import, and counted it backwards: the
-  edge is now caller → callee, and a name declared in more than one file is not
+  edge is now caller ΓåÆ callee, and a name declared in more than one file is not
   an edge at all. The report used to open with 2,156 one-symbol cycles.
 - A reference report listed the same line twice when one line mentioned a name
   twice (`add(add(a, b), b)`); one row per place, not per mention.
@@ -569,7 +570,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 ### Added - Core Product
 
 **Terminal Agent (`memnoth` / `mn`)**
-- One binary for session, bi-temporal vault, and code graph — local SQLite, no daemon
+- One binary for session, bi-temporal vault, and code graph ΓÇö local SQLite, no daemon
 - Same brain over MCP for Cursor, Claude Code, Codex, and Zed
 - Interactive TUI session with slash commands
 - Session resume by name: `memnoth --resume <name>`
@@ -582,58 +583,58 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 ### Added - Bi-Temporal Vault
 
 **Core Vault Operations**
-- `memnoth vault init` — create vault (idempotent, once per machine)
-- `memnoth vault status` — path, size, namespace, counts
-- `memnoth vault remember <name> -- <fact>` — record fact, decision, lesson, gotcha, or correction (confidence defaults to 0.9)
-- `memnoth vault recall <query>` — hybrid FTS + graph search across temporal windows
-- `memnoth vault asof --at <when>` — reconstruct beliefs at any instant (RFC 3339, date, or epoch ms)
-- `memnoth vault history <name>` — every version of one belief with close reasons
-- `memnoth vault contradictions` — explicitly revoked beliefs, both sides kept
+- `memnoth vault init` ΓÇö create vault (idempotent, once per machine)
+- `memnoth vault status` ΓÇö path, size, namespace, counts
+- `memnoth vault remember <name> -- <fact>` ΓÇö record fact, decision, lesson, gotcha, or correction (confidence defaults to 0.9)
+- `memnoth vault recall <query>` ΓÇö hybrid FTS + graph search across temporal windows
+- `memnoth vault asof --at <when>` ΓÇö reconstruct beliefs at any instant (RFC 3339, date, or epoch ms)
+- `memnoth vault history <name>` ΓÇö every version of one belief with close reasons
+- `memnoth vault contradictions` ΓÇö explicitly revoked beliefs, both sides kept
 
 **Temporal Semantics**
 - Entities and relations carry `valid_from` / `valid_to`
 - Observations carry the date they became true
-- Correcting a belief closes old window and opens new one — nothing overwritten
-- Repeating same fact on same day is idempotent — no duplicate corroboration
+- Correcting a belief closes old window and opens new one ΓÇö nothing overwritten
+- Repeating same fact on same day is idempotent ΓÇö no duplicate corroboration
 - Unknown fact kinds are refused rather than stored
 
 ### Added - Code Graph (Knowledge Graph)
 
 **Indexing & Status**
-- `memnoth kg index` — incremental build/update from workspace (by file size + mtime)
-- `memnoth kg status` — what was built, when, staleness info
+- `memnoth kg index` ΓÇö incremental build/update from workspace (by file size + mtime)
+- `memnoth kg status` ΓÇö what was built, when, staleness info
 - Derived artifact: deleting `.memnoth/graph.db` is always safe
 
 **Query & Impact**
-- `memnoth kg impact <symbol>` — definitions, references, tests, blast radius (1-hop)
-- `memnoth kg search <query>` — symbols by name (lexical)
+- `memnoth kg impact <symbol>` ΓÇö definitions, references, tests, blast radius (1-hop)
+- `memnoth kg search <query>` ΓÇö symbols by name (lexical)
 - Structural index: line/regex extraction, lexical search, textual references
 - Incremental indexing for fast subsequent runs
 
 ### Added - MCP Server
 
 **Server & Profiles**
-- `memnoth mcp serve` — serve vault and graph over MCP (stdio; `--http` for loopback HTTP)
-- `memnoth mcp doctor` — registered clients, profiles, binary paths, selftest
-- `memnoth mcp add --clients cursor,codex` — write client MCP config (preserves existing)
-- `memnoth mcp call <tool> --args '{...}'` — single tool through dispatcher
-- `memnoth mcp selftest` — server's own initialize/tools/list probe
+- `memnoth mcp serve` ΓÇö serve vault and graph over MCP (stdio; `--http` for loopback HTTP)
+- `memnoth mcp doctor` ΓÇö registered clients, profiles, binary paths, selftest
+- `memnoth mcp add --clients cursor,codex` ΓÇö write client MCP config (preserves existing)
+- `memnoth mcp call <tool> --args '{...}'` ΓÇö single tool through dispatcher
+- `memnoth mcp selftest` ΓÇö server's own initialize/tools/list probe
 
 **Profiles (tool subsets)**
-- `micro` (4 tools) — smallest useful set
-- `memory` (21 tools) — vault including temporal quartet
-- `code` (23 tools) — code graph + filesystem/git toolbox
-- `coord` (11 tools) — multi-agent claims, tasks, messaging
-- `full` (48 tools) — everything
-- `agent` (6 tools) — agent session management, HTTP transport only
+- `micro` (4 tools) ΓÇö smallest useful set
+- `memory` (21 tools) ΓÇö vault including temporal quartet
+- `code` (23 tools) ΓÇö code graph + filesystem/git toolbox
+- `coord` (11 tools) ΓÇö multi-agent claims, tasks, messaging
+- `full` (48 tools) ΓÇö everything
+- `agent` (6 tools) ΓÇö agent session management, HTTP transport only
 
 **NPM Package**: `@astrivya/mcp@0.3.0` (published with `--tag beta`)
 - Bundles the server binary via npx launcher
-- `npx -y @astrivya/mcp` — fastest way to get MCP server
+- `npx -y @astrivya/mcp` ΓÇö fastest way to get MCP server
 
 ### Added - Diagnostics
 
-- `memnoth doctor` — complete system report: paths, stores, model, server, instructions, sandbox policy
+- `memnoth doctor` ΓÇö complete system report: paths, stores, model, server, instructions, sandbox policy
 - Prints actual paths (not names) so moved binaries show as missing paths
 
 ### Added - Architecture & Infrastructure
@@ -646,12 +647,12 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 - `MEMNOTH_INSTALL_BASE`, `MEMNOTH_VERSION`, `MEMNOTH_INSTALL_DIR` overrides
 
 **Telemetry (ON by default)**
-- `memnoth privacy` — toggle telemetry on/off
+- `memnoth privacy` ΓÇö toggle telemetry on/off
 - Default ON for product improvement
 - Transparent about what is collected
 
 **Configuration**
-- `~/.memnoth/config.toml` — provider, model, endpoints, cost estimates
+- `~/.memnoth/config.toml` ΓÇö provider, model, endpoints, cost estimates
 - Environment overrides: `MEMNOTH_API_KEY`, `MEMNOTH_PROVIDER`, `MEMNOTH_MODEL`, `MEMNOTH_PROVIDER_BASE_URL`, `MEMNOTH_MCP_TOKEN`
 - Per-machine vault (`~/.memnoth/vault.db`), per-workspace graph (`<workspace>/.memnoth/graph.db`)
 - Sessions at `~/.memnoth/sessions/*.jsonl` (append-only)
@@ -664,17 +665,17 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 ### Added - Library Crates (11 published)
 
-- `memnoth-engine` — temporal graph + hybrid search
-- `memnoth-session` — JSONL turn log
-- `memnoth-search` — lexical code search
-- `memnoth-coord` — multi-agent claims and tasks
-- `memnoth-context` — instructions, budgets, compaction
-- `memnoth-capability` — one tool registry for every surface
-- `memnoth-sandbox` — deny-globs and policy plans
-- `memnoth-mcp-auth` — static bearer / HS256 / RS256
-- `memnoth-mcp-client` — MCP client (stdio + HTTP)
-- `memnoth-protocol-v2` — length-prefixed framing
-- `memnoth-embedding-wasm` — ONNX inference for WASM
+- `memnoth-engine` ΓÇö temporal graph + hybrid search
+- `memnoth-session` ΓÇö JSONL turn log
+- `memnoth-search` ΓÇö lexical code search
+- `memnoth-coord` ΓÇö multi-agent claims and tasks
+- `memnoth-context` ΓÇö instructions, budgets, compaction
+- `memnoth-capability` ΓÇö one tool registry for every surface
+- `memnoth-sandbox` ΓÇö deny-globs and policy plans
+- `memnoth-mcp-auth` ΓÇö static bearer / HS256 / RS256
+- `memnoth-mcp-client` ΓÇö MCP client (stdio + HTTP)
+- `memnoth-protocol-v2` ΓÇö length-prefixed framing
+- `memnoth-embedding-wasm` ΓÇö ONNX inference for WASM
 
 ### Changed
 
@@ -686,7 +687,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 ### Infrastructure
 
 - GitHub Actions CI on Linux, macOS, Windows
-- Release workflow: builds 5 targets → dist.sh bundles → GitHub Release
+- Release workflow: builds 5 targets ΓåÆ dist.sh bundles ΓåÆ GitHub Release
 - dist.sh produces: `dist/install.sh`, versioned archives + checksums, `latest/` copy, `SHA256SUMS`
 - Website serves bundle at `https://memnoth.astrivya.ai/dist`
 

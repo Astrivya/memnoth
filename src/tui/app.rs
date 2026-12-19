@@ -4241,6 +4241,65 @@ impl App {
         self.cursor = self.input.chars().count();
     }
 
+    /// Move the cursor to the same column on the previous input line.
+    ///
+    /// Columns are characters from the line start, so the caret stays where
+    /// the eye expects it across a newline; a shorter target line puts it at
+    /// its end. Returns false on the first line, where the caller hands Up to
+    /// prompt history. Never edits the text and never submits it.
+    pub fn move_line_up(&mut self) -> bool {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let line_start = chars[..cursor]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        if line_start == 0 {
+            return false;
+        }
+        let prev_end = line_start - 1;
+        let prev_start = chars[..prev_end]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let column = cursor - line_start;
+        let prev_len = prev_end - prev_start;
+        self.cursor = prev_start + column.min(prev_len);
+        true
+    }
+
+    /// Move the cursor to the same column on the next input line.
+    ///
+    /// Returns false on the last line, where the caller hands Down to prompt
+    /// history (forward through it, or back to the draft being edited). Never
+    /// edits the text and never submits it.
+    pub fn move_line_down(&mut self) -> bool {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let line_start = chars[..cursor]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let Some(newline) = chars[cursor..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map(|index| cursor + index)
+        else {
+            return false;
+        };
+        let next_start = newline + 1;
+        let next_len = chars[next_start..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .unwrap_or(chars.len() - next_start);
+        let column = cursor - line_start;
+        self.cursor = next_start + column.min(next_len);
+        true
+    }
+
     /// Scroll up one page and stop following.
     pub fn page_up(&mut self) {
         self.follow = false;

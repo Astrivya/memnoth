@@ -3641,11 +3641,20 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::End => app.to_bottom(),
         KeyCode::Up => {
             app.cancel_completion();
-            app.history_prev();
+            // While the mention picker is open Up walks its rows. Otherwise a
+            // cursor with a line above it climbs the draft, and only the first
+            // line hands Up to prompt history.
+            if app.mentions.is_open() || !app.move_line_up() {
+                app.history_prev();
+            }
         }
         KeyCode::Down => {
             app.cancel_completion();
-            app.history_next();
+            // Mirror of Up: move down inside the draft while a line follows,
+            // else walk history forward or return to the stashed draft.
+            if app.mentions.is_open() || !app.move_line_down() {
+                app.history_next();
+            }
         }
         KeyCode::PageUp => app.page_up(),
         KeyCode::PageDown => app.page_down(),
@@ -9628,6 +9637,113 @@ mod tests {
         );
         assert_eq!(app.input, "first line\n");
         assert!(!app.pending_submit, "shift-enter is an edit, not a send");
+    }
+
+    #[test]
+    fn up_and_down_move_between_prompt_lines_and_keep_the_column() {
+        let mut app = App::new("s", false);
+        app.remember_history("old prompt");
+        app.input = "alpha\nbeta gamma\nzeta".to_string();
+        // Column 3 of the second line ("beta gamma").
+        app.cursor = 6 + 3;
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(
+            app.input, "alpha\nbeta gamma\nzeta",
+            "the text is untouched"
+        );
+        assert_eq!(app.cursor, 3, "same column on the first line");
+        assert_eq!(app.history_pos, None, "climbing lines is not history");
+        assert!(!app.pending_submit, "moving the caret never sends");
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.cursor, 6 + 3, "down comes back to the same column");
+        assert_eq!(app.history_pos, None);
+        assert!(!app.pending_submit);
+
+        // A column past the end of a shorter line clamps to that line's end.
+        app.input = "short\na much longer line".to_string();
+        app.cursor = app.input.chars().count();
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 5, "the end of the shorter first line");
+        assert_eq!(app.input, "short\na much longer line");
+    }
+
+    #[test]
+    fn up_on_the_first_line_recalls_history_and_down_returns_to_the_draft() {
+        let mut app = App::new("s", false);
+        app.remember_history("first prompt");
+        app.remember_history("second prompt");
+        app.input = "draft line one\ndraft line two".to_string();
+        app.cursor = 5;
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "second prompt", "up on line one recalls history");
+        assert_eq!(app.cursor, "second prompt".chars().count());
+        assert!(!app.pending_submit, "recall never sends");
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "first prompt");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "first prompt", "the oldest prompt is the stop");
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "second prompt");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.input, "draft line one\ndraft line two",
+            "the draft returns"
+        );
+        assert_eq!(app.history_pos, None);
+        assert!(!app.pending_submit, "walking history never sends");
+    }
+
+    #[test]
+    fn down_from_the_first_line_moves_into_the_next_line_not_history() {
+        let mut app = App::new("s", false);
+        app.remember_history("old prompt");
+        app.input = "one\ntwo".to_string();
+        app.cursor = 1;
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "one\ntwo", "down inside the draft edits nothing");
+        assert_eq!(app.cursor, 5, "column 1 of the second line");
+        assert_eq!(
+            app.history_pos, None,
+            "down inside the draft is not history"
+        );
+        assert!(!app.pending_submit);
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 1, "up returns to column 1 of the first line");
+        assert_eq!(app.input, "one\ntwo");
+        assert_eq!(app.history_pos, None);
+    }
+
+    #[test]
+    fn a_recalled_multiline_prompt_can_be_edited_with_the_arrows() {
+        let mut app = App::new("s", false);
+        app.remember_history("old\nlines");
+        app.input.clear();
+        app.cursor = 0;
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "old\nlines");
+        assert_eq!(app.cursor, 9, "recall puts the caret at the end");
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 3, "up climbs to the end of the shorter line");
+        assert_eq!(app.input, "old\nlines", "the recalled prompt stays put");
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.cursor, 7, "down keeps column 3 on the second line");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.input, "",
+            "down past the newest prompt restores the draft"
+        );
+        assert_eq!(app.history_pos, None);
+        assert!(!app.pending_submit, "arrow keys never submit");
     }
 
     #[test]
