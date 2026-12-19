@@ -1,8 +1,8 @@
-//! The model transport, exercised against a socket that answers on purpose.
+﻿//! The model transport, exercised against a socket that answers on purpose.
 //!
 //! A unit test can prove that a reply *parses*. It cannot prove that a turn
 //! sends the request the provider expects, reads the tool call out of it, runs
-//! the tool, and sends the result back in the shape that provider demands — and
+//! the tool, and sends the result back in the shape that provider demands ΓÇö and
 //! that round trip is the whole feature. So this file runs a real blocking HTTP
 //! client against a tiny server on loopback, one canned response per request,
 //! and asserts both the bytes that went out and the answer that came back.
@@ -252,7 +252,7 @@ fn an_anthropic_turn_uses_the_messages_api_and_echoes_tool_blocks() {
     ]);
     let settings = settings(Kind::Anthropic, &mock.base_url);
     let mut tools = FakeTools {
-        answer: "auth · decision · use httpOnly cookies".into(),
+        answer: "auth ┬╖ decision ┬╖ use httpOnly cookies".into(),
         calls: Vec::new(),
     };
 
@@ -808,6 +808,29 @@ fn a_turn_with_no_tools_offered_omits_tools_from_the_wire() {
         "tool_choice follows tools off the wire: {body}"
     );
     mock.finish().join().expect("mock server");
+}
+
+/// Regression coverage for issue #34: the prompt names the shell that
+/// `run_command` actually uses, so the model does not send Unix commands to
+/// `cmd.exe` on Windows.
+#[test]
+fn the_system_prompt_names_the_platform_shell_for_run_command() {
+    let assembly = assemble_system_prompt(Path::new("/ws"));
+    let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+    let shell = if cfg!(windows) { "cmd.exe" } else { "sh -c" };
+    assert!(
+        prompt.contains(shell),
+        "the prompt must name the real platform shell: {prompt}"
+    );
+    assert!(prompt.contains("retry once"), "{prompt}");
+    assert!(
+        assembly
+            .receipt
+            .pieces
+            .iter()
+            .any(|piece| piece.slot == "identity"),
+        "the identity slot must survive its budget so the shell line ships"
+    );
 }
 
 /// Regression coverage for issue #35: a shell command with a non-zero exit is

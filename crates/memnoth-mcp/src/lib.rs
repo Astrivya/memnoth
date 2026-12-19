@@ -3133,6 +3133,37 @@ fn read_only_refusal(tool: &str, read_only: bool) -> Option<String> {
     }
 }
 
+/// The read-only projection of an advertised tool list.
+///
+/// A read-only server refuses every mutating tool at dispatch, so advertising
+/// one only invites a call that is certain to fail: those are removed. What
+/// remains writes nothing to the vault here — even the lookups that record an
+/// access counter on a writable server skip it (`note_access`) — so each is
+/// labelled `readOnlyHint: true`. The exempt cache writers (`kg_index`) keep
+/// their own annotations, since they do write a derived file. Pure, so the
+/// rule is tested without touching the process environment.
+pub(crate) fn read_only_surface(tools: &mut Vec<Value>, read_only: bool) {
+    if !read_only {
+        return;
+    }
+    tools.retain(|tool| {
+        tool["name"]
+            .as_str()
+            .is_none_or(|name| read_only_refusal(name, true).is_none())
+    });
+    for tool in tools.iter_mut() {
+        let exempt = tool["name"]
+            .as_str()
+            .is_some_and(|name| READ_ONLY_EXEMPT_TOOLS.contains(&name));
+        if exempt {
+            continue;
+        }
+        if let Some(hints) = tool.get_mut("annotations").and_then(Value::as_object_mut) {
+            hints.insert("readOnlyHint".to_string(), Value::Bool(true));
+        }
+    }
+}
+
 fn mcp_registry() -> Registry {
     let mut registry = Registry::empty();
 
@@ -8777,8 +8808,10 @@ fn prompt_available(name: &str, profile: Profile, read_only: bool) -> bool {
     }
 }
 
+/// The prompts follow the same switch as the tools: `1`, `true`, `yes` and `on`
+/// all start a read-only server, so none of them may still offer `ingest`.
 fn prompt_read_only() -> bool {
-    std::env::var("MEMNOTH_MCP_READ_ONLY").is_ok_and(|value| value == "1")
+    read_only()
 }
 
 fn prompt_definitions(profile: Profile) -> Vec<Value> {
