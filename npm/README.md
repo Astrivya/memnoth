@@ -5,13 +5,16 @@ short `mn` name, and the matching `memnoth-mcp` server bundled beside it.
 
 ```bash
 npx -y @astrivya/memnoth --help
-npm install --global @astrivya/memnoth
+npm install --global @astrivya/memnoth    # or: bun add -g @astrivya/memnoth
 memnoth --version
 ```
 
 The package carries a native binary for Linux x64/arm64, macOS x64/arm64 and
 Windows x64. The postinstall is a plain launcher, not a downloader, so installs
-work offline once the package is in the npm cache.
+work offline once the package is in the npm cache. Bun installs the same
+package; its global shims run the launcher directly on Windows, while on macOS
+and Linux the launcher starts with `#!/usr/bin/env node`, so Node.js 18 or newer
+must be on `PATH`.
 
 ## Versions, PATH and updates
 
@@ -24,11 +27,13 @@ shim on Windows. Check with `where memnoth` (Windows) or `which memnoth`
 launcher itself never falls back to a binary on `PATH`.
 
 `/update` reads the same signed manifest as the one-line installer. When the
-release host has not published a newer build, it says so and points you at npm;
-it never claims no update exists when a newer npm package is available:
+release host has not published a newer build, it says so and points you at the
+package commands; it never claims no update exists when a newer npm package is
+available:
 
 ```bash
 npm install -g @astrivya/memnoth@latest
+bun add -g @astrivya/memnoth@latest
 ```
 
 You can also install the signed release directly with the one-line command at
