@@ -4236,7 +4236,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "run_command",
-            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
+            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Exit 0 confirms success; a non-zero exit means the command failed, so report it as attempted and failed, not completed. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4400,8 +4400,13 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          have changed. A direct request is consent for the local action it names: do not spend \
          an `ask_user` card asking permission for it again. Never claim a change a tool did not \
          make, and never claim to have run a command - those tools are the only actions you \
-         have. Turn limits: 24 tool rounds max; each tool result is clipped to 4,000 characters \
-         and expires after 5 minutes - re-call if needed.\n\n\
+         have. A tool call is an attempt, not proof of success: report an action as done only \
+         when its result confirms it (exit 0 for `run_command`); a non-zero exit means it failed. \
+         Before saying a path exists, is empty, or is missing, re-check the current workspace \
+         with a tool; do not answer from memory. Treat evicted, truncated, or unavailable \
+         results as unverified, and when history and current state conflict, re-check and say \
+         which one you confirmed. Turn limits: 24 tool rounds max; each tool result is clipped to \
+         4,000 characters and expires after 5 minutes - re-call to verify.\n\n\
          {shell_para}\
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
@@ -4436,7 +4441,11 @@ const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
   regex. Prefer the graph before whole files.\n\
 - Shell: run_command runs through the platform shell (`cmd.exe` on Windows, `sh` \
   elsewhere); use commands it supports, explain a shell failure briefly and retry once with a \
-  compatible form; it verifies a check with a timeout, never for open-ended browsing.\n\
+  compatible form; it verifies a check with a timeout, never for open-ended browsing. Exit 0 \
+  confirms success; a non-zero exit is a failed attempt.\n\
+- Evidence: a tool call is an attempt, not proof of success; report success only from its result, \
+  re-check current paths before saying they exist or are missing, and mark truncated or \
+  unavailable evidence unverified.\n\
 - Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and may need approval; never use \
   them for private or loopback URLs. If web research is off, say so from local evidence only.\n\
 - If a query turns into a broad sweep, stop and report what you found instead of calling more \
@@ -5553,6 +5562,90 @@ fn finish_out_of_rounds(
     }
 }
 
+/// The command and exit code from a `run_command` result header, when the
+/// output has that shape. Used by both the fallback summary and the evicted
+/// result summary so a failed command stays visible as failed.
+fn command_header(output: &str) -> Option<(String, i32)> {
+    let header = output.split("\n--stdout--").next().unwrap_or(output);
+    let header = header.split("\n--stderr--").next().unwrap_or(header);
+    let (_, tail) = header.rsplit_once("\nexit ")?;
+    let code: i32 = tail.lines().next()?.trim().parse().ok()?;
+    let command = output.lines().next()?.strip_prefix("$ ")?.to_string();
+    Some((command, code))
+}
+
+/// Whether a tool output looks like a failed call rather than a successful
+/// result: an `Err` from the tool, a refused call, or a non-zero shell exit.
+fn output_failed(output: &str) -> bool {
+    command_header(output).is_some_and(|(_, code)| code != 0)
+        || output.starts_with("tool error:")
+        || output.contains("was not run:")
+        || output.contains("is not available this turn")
+        || output.contains("is no longer offered this turn")
+}
+
+/// A short, status-bearing stand-in for a tool result evicted by age.
+///
+/// The full body is gone after `TOOL_RESULT_MAX_AGE_MS`, but the model still
+/// has to know whether the call succeeded or failed and what command or path
+/// it was about. Without this, a later report can say an action never ran or
+/// a path did not exist. Keep only the status and the header, and mark the
+/// details unverified until the tool is called again.
+fn evicted_result_summary(name: &str, content: &str) -> String {
+    let mut summary = if let Some((command, code)) = command_header(content) {
+        let outcome = if code == 0 { "succeeded" } else { "failed" };
+        format!(
+            "attempted `{}`; exit {code} ({outcome})",
+            clip(&command.replace('\n', " "), 140)
+        )
+    } else if let Some(rest) = content.strip_prefix("tool error: ") {
+        format!(
+            "failed: {}",
+            clip(rest.lines().next().unwrap_or("tool error").trim(), 160)
+        )
+    } else if output_failed(content) {
+        let first = content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("failed");
+        format!("failed: {}", clip(first, 160))
+    } else {
+        let first = content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("no output");
+        format!("succeeded: {}", clip(first, 160))
+    };
+    if content.contains("… truncated;") {
+        summary.push_str("; output was truncated");
+    }
+    format!(
+        "[tool result for `{name}` evicted by age — {summary}; full details unavailable and \
+         unverified, re-call `{name}` to verify]"
+    )
+}
+
+/// The status label shown beside one evidence row in the fallback summary.
+fn evidence_status(output: &str) -> String {
+    let mut status = if let Some((_, code)) = command_header(output) {
+        if code == 0 {
+            "exit 0, succeeded".to_string()
+        } else {
+            format!("exit {code}, failed")
+        }
+    } else if output_failed(output) {
+        "failed".to_string()
+    } else {
+        "returned".to_string()
+    };
+    if output.contains("… truncated;") {
+        status.push_str(", truncated output — unverified");
+    }
+    status
+}
+
 /// The most informative line of one tool result, clipped to one row.
 ///
 /// Shell output starts with the command and its exit code, and graph tools
@@ -5587,7 +5680,9 @@ fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)]) -> String 
         "Stopped after {MAX_ROUNDS} tool rounds. Here is what the tools returned so far:\n"
     ));
     out.push_str(
-        "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it.\n\n",
+        "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it. \
+         A tool call is an attempt; only a successful result confirms it, and truncated or \
+         unavailable output is unverified.\n\n",
     );
     let mut used = out.chars().count();
     let mut shown = 0usize;
@@ -5597,9 +5692,10 @@ fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)]) -> String 
         }
         let short_label: String = label.chars().take(90).collect();
         let item = format!(
-            "{}. {} — {}\n",
+            "{}. {} — [{}] {}\n",
             index + 1,
             short_label,
+            evidence_status(output),
             evidence_line(output)
         );
         if used + item.chars().count() > FALLBACK_MAX_CHARS {
@@ -6696,8 +6792,9 @@ impl<'a> Conversation<'a> {
     }
 
     /// Replace the body of any tool result older than
-    /// [`TOOL_RESULT_MAX_AGE_MS`] with a re-call hint, keeping the call id
-    /// and name on the record.
+    /// [`TOOL_RESULT_MAX_AGE_MS`] with a compact status summary, keeping the
+    /// call id and name on the record so the model still knows whether the
+    /// call succeeded or failed.
     fn evict_stale(&mut self, now: i64) {
         // Collect first: the hint for one result mutates `messages`, and a
         // mutable borrow of `tool_results` held across that call is two mutable
@@ -6713,7 +6810,7 @@ impl<'a> Conversation<'a> {
                     && now - result.at_ms > TOOL_RESULT_MAX_AGE_MS
                     && !matches!(result.name.as_str(), "ask_user" | "delegate")
             })
-            .map(|(index, result)| (index, Self::re_call_hint(&result.name)))
+            .map(|(index, result)| (index, evicted_result_summary(&result.name, &result.content)))
             .collect();
         for (index, hint) in stale {
             let id = self.tool_results[index].id.clone();
@@ -6769,12 +6866,6 @@ impl<'a> Conversation<'a> {
                 }
             }
         }
-    }
-
-    /// A short hint standing in for an evicted tool result, naming the tool
-    /// so the model knows exactly what to re-call.
-    fn re_call_hint(name: &str) -> String {
-        format!("[tool result for `{name}` evicted by age — re-call `{name}` to see it again]")
     }
 }
 
@@ -9302,6 +9393,55 @@ mod tests {
         );
         assert!(text.contains("more tool calls omitted"), "{text}");
         assert!(out_of_rounds_summary("", &[]).contains("no tool results were recorded"));
+    }
+
+    #[test]
+    fn evicted_results_keep_status_and_mark_details_unverified() {
+        let ok = evicted_result_summary(
+            "run_command",
+            "$ npm install\nexit 0\n--stdout--\nadded 1 package\n",
+        );
+        assert!(ok.contains("attempted `npm install`"), "{ok}");
+        assert!(ok.contains("exit 0 (succeeded)"), "{ok}");
+        assert!(ok.contains("unverified"), "{ok}");
+
+        let failed = evicted_result_summary("run_command", "$ ls\nexit 1\n--stderr--\nnot found\n");
+        assert!(failed.contains("exit 1 (failed)"), "{failed}");
+        assert!(
+            failed.contains("re-call `run_command` to verify"),
+            "{failed}"
+        );
+
+        let created = evicted_result_summary("create_dir", "created src/data\n");
+        assert!(created.contains("succeeded: created src/data"), "{created}");
+
+        let error = evicted_result_summary("read_file", "tool error: path is not a file");
+        assert!(error.contains("failed: path is not a file"), "{error}");
+
+        let truncated = evicted_result_summary(
+            "search_text",
+            "src/a.rs:1: hit\n… truncated; re-call with a narrower request",
+        );
+        assert!(truncated.contains("output was truncated"), "{truncated}");
+    }
+
+    #[test]
+    fn the_fallback_summary_marks_failed_and_truncated_evidence() {
+        let evidence = vec![
+            (
+                "run_command — npm install".into(),
+                "$ npm install\nexit 1\n--stderr--\nEACCES permission denied\n".into(),
+            ),
+            (
+                "search_text — icon".into(),
+                "src/ui.rs:12: use_icon()\n… truncated; re-call with a narrower request".into(),
+            ),
+        ];
+        let text = out_of_rounds_summary("", &evidence);
+        assert!(text.contains("A tool call is an attempt"), "{text}");
+        assert!(text.contains("[exit 1, failed]"), "{text}");
+        assert!(text.contains("EACCES permission denied"), "{text}");
+        assert!(text.contains("truncated output — unverified"), "{text}");
     }
 
     #[test]
