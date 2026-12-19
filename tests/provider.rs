@@ -18,8 +18,8 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 
 use memnoth::provider::{
-    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, run_turn,
-    run_turn_attached_with_cancel, run_turn_scoped,
+    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, assemble_system_prompt,
+    run_turn, run_turn_attached_with_cancel, run_turn_scoped,
 };
 
 /// A server that answers `responses` in order, on loopback, then stops.
@@ -808,4 +808,27 @@ fn a_turn_with_no_tools_offered_omits_tools_from_the_wire() {
         "tool_choice follows tools off the wire: {body}"
     );
     mock.finish().join().expect("mock server");
+}
+
+/// Regression coverage for issue #34: the prompt names the shell that
+/// `run_command` actually uses, so the model does not send Unix commands to
+/// `cmd.exe` on Windows.
+#[test]
+fn the_system_prompt_names_the_platform_shell_for_run_command() {
+    let assembly = assemble_system_prompt(Path::new("/ws"));
+    let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+    let shell = if cfg!(windows) { "cmd.exe" } else { "sh -c" };
+    assert!(
+        prompt.contains(shell),
+        "the prompt must name the real platform shell: {prompt}"
+    );
+    assert!(prompt.contains("retry once"), "{prompt}");
+    assert!(
+        assembly
+            .receipt
+            .pieces
+            .iter()
+            .any(|piece| piece.slot == "identity"),
+        "the identity slot must survive its budget so the shell line ships"
+    );
 }
