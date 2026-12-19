@@ -13,8 +13,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use memnoth_codegraph::lsp::{AutoStartPolicy, ServerSpec, server_for_extension};
 use memnoth_lsp::{LspClient, LspClientHandle};
+use serde::Serialize;
 
 /// How long a server may take to publish before the answer says "not available".
 /// Test code shortens this through [`after_write_with`] and a fake server.
@@ -62,12 +64,27 @@ pub fn after_write_with(
     if !policy.allows(spec.language) {
         return None;
     }
+    match collect_lsp_diagnostics(root, path, text, spec, policy, wait) {
+        Ok(list) => summarize(path, &list),
+        Err(reason) => Some(format!("diagnostics: not available ({reason})")),
+    }
+}
+
+fn collect_lsp_diagnostics(
+    root: &Path,
+    path: &Path,
+    text: &str,
+    spec: &ServerSpec,
+    policy: &AutoStartPolicy,
+    wait: Duration,
+) -> std::result::Result<Vec<serde_json::Value>, String> {
+    if !policy.allows(spec.language) {
+        return Err("language server was not started".to_string());
+    }
     let client = match LspClient::start(spec, root, policy) {
         Ok(Some(client)) => client,
-        Ok(None) => {
-            return Some("diagnostics: not available (language server was not started)".into());
-        }
-        Err(err) => return Some(format!("diagnostics: not available ({err})")),
+        Ok(None) => return Err("language server was not started".to_string()),
+        Err(err) => return Err(err.to_string()),
     };
     let uri = uri_for(path);
     let handle = LspClientHandle::new(client.clone());
@@ -84,9 +101,175 @@ pub fn after_write_with(
         });
     let _ = handle.did_close(&uri);
     client.kill();
-    match answer {
-        Ok(list) => summarize(path, &list),
-        Err(reason) => Some(format!("diagnostics: not available ({reason})")),
+    answer
+}
+
+/// One structured diagnostic row returned by `get_diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileDiagnostic {
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub column: usize,
+    pub severity: String,
+    pub code: Option<String>,
+    pub message: String,
+    pub source: String,
+}
+
+/// The full `get_diagnostics` answer for one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiagnosticsReport {
+    pub file: String,
+    pub language: Option<String>,
+    pub clean: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    pub diagnostics: Vec<FileDiagnostic>,
+    /// Whether language-server diagnostics ran, were disabled, or were unavailable.
+    pub lsp: String,
+}
+
+/// Diagnose one workspace file as structured JSON-ready data.
+///
+/// Tree-sitter syntax diagnostics always run for a supported language. When
+/// language-server diagnostics are enabled and available, their type and lint
+/// findings are added with source `lsp`. A file with no findings is `clean`.
+pub fn diagnose(root: &Path, path: &Path, display: &str) -> Result<DiagnosticsReport> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {display} for diagnostics"))?;
+    let spec = server_for_extension(extension);
+    let policy = policy_from_env();
+    Ok(diagnose_with(
+        root,
+        path,
+        display,
+        &text,
+        spec,
+        &policy,
+        DIAGNOSTIC_WAIT,
+    ))
+}
+
+/// The same diagnosis with the language and server policy injected, so tests
+/// can drive a fake language server without touching the process environment.
+#[doc(hidden)]
+pub fn diagnose_with(
+    root: &Path,
+    path: &Path,
+    display: &str,
+    text: &str,
+    spec: Option<&ServerSpec>,
+    policy: &AutoStartPolicy,
+    wait: Duration,
+) -> DiagnosticsReport {
+    let language = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(language_for_extension);
+    let mut diagnostics = Vec::new();
+    if let Some(language) = language
+        && let Ok(issues) = memnoth_codegraph::tree_sitter::syntax_issues(language, text.as_bytes())
+    {
+        for issue in issues {
+            diagnostics.push(FileDiagnostic {
+                file: display.to_string(),
+                line: issue.line,
+                column: issue.column,
+                severity: "error".to_string(),
+                code: Some("syntax".to_string()),
+                message: issue.message,
+                source: "tree-sitter".to_string(),
+            });
+        }
+    }
+    let lsp = match spec {
+        None => "not available (no language server for this file type)".to_string(),
+        Some(spec) if !policy.allows(spec.language) => {
+            "disabled (set MEMNOTH_AUTO_LSP=1 and allow the language to enable type and lint diagnostics)"
+                .to_string()
+        }
+        Some(spec) => match collect_lsp_diagnostics(root, path, text, spec, policy, wait) {
+            Ok(list) => {
+                for item in &list {
+                    diagnostics.push(lsp_diagnostic(display, item));
+                }
+                "used".to_string()
+            }
+            Err(reason) => format!("not available ({reason})"),
+        },
+    };
+    let errors = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == "error")
+        .count();
+    let warnings = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == "warning")
+        .count();
+    DiagnosticsReport {
+        file: display.to_string(),
+        language: language.map(str::to_string),
+        clean: diagnostics.is_empty(),
+        errors,
+        warnings,
+        diagnostics,
+        lsp,
+    }
+}
+
+fn lsp_diagnostic(display: &str, item: &serde_json::Value) -> FileDiagnostic {
+    let severity = match item["severity"].as_u64().unwrap_or(1) {
+        2 => "warning",
+        3 => "info",
+        4 => "hint",
+        _ => "error",
+    };
+    let line = item["range"]["start"]["line"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(1) as usize;
+    let column = item["range"]["start"]["character"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(1) as usize;
+    let code = match &item["code"] {
+        serde_json::Value::String(code) => Some(code.clone()),
+        serde_json::Value::Number(code) => Some(code.to_string()),
+        _ => None,
+    };
+    FileDiagnostic {
+        file: display.to_string(),
+        line,
+        column,
+        severity: severity.to_string(),
+        code,
+        message: item["message"].as_str().unwrap_or("?").to_string(),
+        source: "lsp".to_string(),
+    }
+}
+
+fn language_for_extension(extension: &str) -> Option<&'static str> {
+    match extension
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "go" => Some("go"),
+        "java" => Some("java"),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => Some("cpp"),
+        "rb" => Some("ruby"),
+        "astro" => Some("astro"),
+        _ => None,
     }
 }
 
