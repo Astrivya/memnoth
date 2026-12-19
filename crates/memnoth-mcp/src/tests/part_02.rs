@@ -8,6 +8,101 @@ fn read_only_refuses_writes_but_not_reads() {
     assert!(refusal.contains("read-only"), "{refusal}");
     assert!(refusal.contains("--allow-writes"), "{refusal}");
     assert!(read_only_refusal("mem_add_fact", false).is_none());
+    // Index builds write only the derived graph cache, never a belief, so a
+    // read-only server may still build one (see READ_ONLY_EXEMPT_TOOLS).
+    assert!(read_only_refusal("kg_index", true).is_none());
+    assert!(read_only_refusal("mem_ingest", true).is_some());
+}
+
+/// A read-only server advertises only what it will run, and labels it as
+/// what it is there. Before, `tools/list` still offered every write it was
+/// certain to refuse, and labelled `mem_search` / `mem_find_facts` as writes
+/// although a read-only server skips their access-counter write.
+#[test]
+fn a_read_only_surface_hides_refused_tools_and_labels_reads_as_reads() {
+    let full = visible_tools(Profile::Full);
+    let names = |tools: &[Value]| -> Vec<String> {
+        tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect()
+    };
+    let hint = |tools: &[Value], name: &str| -> Option<bool> {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["annotations"]["readOnlyHint"].as_bool())
+    };
+
+    // A writable launch is untouched: same tools, same annotations.
+    let mut writable = full.clone();
+    read_only_surface(&mut writable, false);
+    assert_eq!(writable, full);
+    assert_eq!(hint(&writable, "mem_search"), Some(false));
+
+    let mut read_only = full.clone();
+    read_only_surface(&mut read_only, true);
+    let kept = names(&read_only);
+
+    // Nothing that would be refused is advertised, and every write is gone.
+    for name in &kept {
+        assert!(
+            read_only_refusal(name, true).is_none(),
+            "{name} is advertised but a read-only server refuses it"
+        );
+    }
+    for write in ["mem_add_fact", "mem_forget", "mem_merge", "coord_claim"] {
+        assert!(!kept.contains(&write.to_string()), "{write} must be hidden");
+    }
+    // Reads are still there, now labelled read-only.
+    for read in ["mem_search", "mem_find_facts", "vault_asof"] {
+        assert!(kept.contains(&read.to_string()), "{read} must stay");
+        assert_eq!(hint(&read_only, read), Some(true), "{read}");
+    }
+    // The exempt cache writer stays advertised with its own label: it does
+    // write a derived file.
+    assert!(kept.contains(&"kg_index".to_string()));
+    assert_eq!(hint(&read_only, "kg_index"), Some(false));
+}
+
+/// The routine behind the exemption actually builds a graph with symbols on a
+/// never-indexed workspace, so the refusal exemption above is not a hollow
+/// pass: the delegated CLI graph (`.memnoth/graph.db`) when a CLI binary is
+/// beside the test exe, else the bundled legacy store (`.memnoth/kg.db`).
+#[test]
+fn read_only_exempt_kg_index_builds_a_graph_with_symbols() {
+    let root = shared_workspace_root().join(format!(
+        "readonly-index-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "fn alpha_probe() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/b.rs"),
+        "fn beta_probe() { alpha_probe(); }\n",
+    )
+    .unwrap();
+    let workspace = root.display().to_string();
+    let answer = crate::kg_index::run_kg_index(&json!({
+        "workspace": workspace, "embed": false,
+    }))
+    .expect("kg_index must build on a fresh workspace");
+    assert_eq!(answer["supported"], json!(true), "{answer}");
+
+    let symbols = if root.join(".memnoth/graph.db").is_file() {
+        crate::cli_graph::CliGraph::open(&root)
+            .expect("the CLI graph just written must open")
+            .status()["symbols"]
+            .as_i64()
+            .unwrap_or(0)
+    } else {
+        let store = memnoth_codegraph::open_store(&root.join(".memnoth/kg.db"))
+            .expect("the bundled graph just written must open");
+        store.symbol_count().unwrap_or(0) as i64
+    };
+    assert!(symbols > 0, "the built graph must hold symbols: {answer}");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Every arm added for the optimisation waves must be **nameable and

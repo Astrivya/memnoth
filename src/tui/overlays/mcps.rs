@@ -7,6 +7,9 @@
 //!   `Enter` writes the entry the vendor documents into every detected host:
 //!   an HTTP endpoint or a stdio command. It never executes a vendor setup
 //!   binary, so an entry cannot change anything outside the host configs.
+//!   The Connect-host tab is per-host instead: `Enter` connects or repairs
+//!   only the selected host (profile `code`), `x` removes only Memnoth's
+//!   entry there, and `v` proves the written command with a handshake.
 //! * **Wired rows are read from the host's config.** The state comes from
 //!   `mcp::list`, not from a toggle this process cannot honour. `Space` writes
 //!   only the host's documented enable field; a host-owned server cannot be
@@ -33,6 +36,7 @@ use crate::mcp::clients::{
     ClientKind, DiscoveredServer, Registration, Transport as ClientTransport,
 };
 use crate::tui::app::{App, ScreenReaderMode};
+use crate::tui::overlays::live::{self, LiveState};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 
@@ -392,7 +396,11 @@ fn catalog_keywords(name: &str) -> &'static [&'static str] {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
+    /// The live journal tail. First because `/mcps` is where a person goes
+    /// to answer "what is my agent doing right now", and the default open
+    /// tab for the same reason.
     #[default]
+    Live,
     Catalog,
     Wired,
     Hosts,
@@ -400,15 +408,16 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Catalog, Tab::Wired, Tab::Hosts, Tab::Agent];
+    const ALL: [Tab; 5] = [Tab::Live, Tab::Catalog, Tab::Wired, Tab::Hosts, Tab::Agent];
 
     fn next(self, delta: isize) -> Self {
         let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
-        Self::ALL[(i + delta).rem_euclid(4) as usize]
+        Self::ALL[(i + delta).rem_euclid(5) as usize]
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Live => "Live",
             Self::Catalog => "Catalog",
             Self::Wired => "Wired in",
             Self::Hosts => "Connect host",
@@ -529,6 +538,111 @@ enum ListEntry {
     Row(usize),
 }
 
+/// The hosted endpoint's token, as this screen knows it. `Ready` from the
+/// environment carries no expiry (the mint that issued it is not this
+/// process's to read); `Ready` from a mint here carries the expiry it
+/// answered with. A minted token is session state only: the cloud client
+/// keeps no MCP token store, and the bearer lives about an hour.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum TokenState {
+    #[default]
+    Missing,
+    Minting,
+    Ready {
+        expires_hhmm: String,
+        token: String,
+        endpoint: String,
+    },
+    Failed(String),
+}
+
+impl TokenState {
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// A state the `g` key (and its click twin) can act on.
+    fn wants_token(&self) -> bool {
+        matches!(self, Self::Missing | Self::Failed(_))
+    }
+
+    /// Fold the environment token read (`mcp::list` reports only whether
+    /// `MEMNOTH_MCP_TOKEN` is set) into the state. A mint in flight, a mint
+    /// already held, and a failure all survive a reload: re-reading host
+    /// configs must not unmint a token or resurrect one that went away.
+    /// Pure and field-free so `reload` can call it while its `ctx` borrow
+    /// of `self.ctx` is still live.
+    fn synced(self, present: bool, env_token: Option<String>, endpoint: &str) -> Self {
+        if present {
+            if matches!(self, Self::Missing) {
+                return Self::Ready {
+                    expires_hhmm: String::new(),
+                    token: env_token.unwrap_or_default(),
+                    endpoint: endpoint.to_string(),
+                };
+            }
+        } else if matches!(&self, Self::Ready { expires_hhmm, .. } if expires_hhmm.is_empty()) {
+            // An environment ready has no expiry; a minted one always
+            // carries the `HH:MM` (or its `--:--` fallback), so this arm
+            // only ever drops the environment copy.
+            return Self::Missing;
+        }
+        self
+    }
+}
+
+/// One host's connection state at the scope that was read: entry present and
+/// its binary resolves (`connected`), entry present but the binary is gone
+/// (`broken`), no entry (`absent`), or a config that could not be read
+/// (`unreadable`). Pure so the row wording is pinned without a filesystem.
+fn connect_state_of(
+    status: &crate::mcp::clients::ClientStatus,
+    registration: Option<&Registration>,
+) -> &'static str {
+    if !status.ok || status.detail.starts_with("unreadable") {
+        "unreadable"
+    } else if !status.registered {
+        "absent"
+    } else if registration
+        .is_some_and(|reg| reg.transport == ClientTransport::Stdio && !reg.command_exists)
+    {
+        "broken"
+    } else {
+        "connected"
+    }
+}
+
+/// The one-line verdict of a verify handshake, as the row and the detail
+/// pane show it. The count and timing come from the handshake that ran —
+/// never from catalog math — and a server version that is not this CLI's
+/// version is named as skew instead of being spelled over.
+fn verify_status_text(verify: &crate::mcp::HostVerify, cli_version: &str) -> String {
+    if !verify.ok {
+        let line = verify
+            .detail
+            .lines()
+            .next()
+            .unwrap_or("verify failed")
+            .trim();
+        return format!("✗ {line}");
+    }
+    let server = verify.server_version.as_deref();
+    match server {
+        Some(version) if version != cli_version => format!(
+            "✓ {} tools · {}ms · version skew: server {} vs cli {}",
+            verify.tool_count, verify.elapsed_ms, version, cli_version
+        ),
+        Some(version) => format!(
+            "✓ {} tools · {}ms · server {}",
+            verify.tool_count, verify.elapsed_ms, version
+        ),
+        None => format!(
+            "✓ {} tools · {}ms · server —",
+            verify.tool_count, verify.elapsed_ms
+        ),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct McpsOverlay {
     visible: bool,
@@ -559,10 +673,10 @@ pub struct McpsOverlay {
     /// block; cleared with the note so it never describes a stale row.
     receipt_status: Option<ReceiptChainStatus>,
     show_help: bool,
-    /// Endpoint Memnoth registers, and whether a token was available when the
-    /// configs were last read.
+    /// Endpoint Memnoth registers, and the hosted token state last read or
+    /// minted on this screen.
     endpoint: String,
-    token_present: bool,
+    token_state: TokenState,
     /// Typed wiring per client, straight from `mcp::list`.
     registrations: BTreeMap<String, Registration>,
     /// Last live probe of each registered stdio entry, keyed by host name.
@@ -570,6 +684,21 @@ pub struct McpsOverlay {
     probes: BTreeMap<String, HostLaunch>,
     /// A probe runs off the UI thread because it launches real processes.
     probe_rx: Option<Receiver<Vec<HostLaunch>>>,
+    /// Per-host scope preference for the Connect-host tab: `true` = project
+    /// scope. Only hosts with a project config file consult it; the default
+    /// (absent) is project, matching what `mn mcp add` writes today.
+    host_project_scope: BTreeMap<String, bool>,
+    /// Connection state per host at its preferred scope, recomputed on every
+    /// reload: `connected`, `broken`, `absent` or `unreadable`.
+    connect_states: BTreeMap<String, &'static str>,
+    /// The last single-host verify handshake per host, keyed by host name.
+    verifies: BTreeMap<String, crate::mcp::HostVerify>,
+    /// A verify in flight, on a worker thread (it launches a process).
+    verify_rx: Option<Receiver<crate::mcp::HostVerify>>,
+    /// A workspace index in flight (`i`), on a worker thread.
+    index_rx: Option<Receiver<Result<(usize, usize), String>>>,
+    /// The workspace graph state line, read on reload (`i` refreshes it).
+    graph_line: Option<String>,
     /// The help page's own scroll offset.
     help_scroll: u16,
     help_max_scroll: u16,
@@ -581,11 +710,32 @@ pub struct McpsOverlay {
     toggle_zone: Option<(u16, u16)>,
     /// Screen columns each tab occupies, in draw order.
     tab_zones: Vec<(u16, u16, Tab)>,
+    /// The Live tab's journal reader and follow state: retained events,
+    /// client filter, selection, and value visibility. Survives tab
+    /// switches within one open of this screen, so returning to Live does
+    /// not re-read the journal.
+    live: LiveState,
+    /// `(y, x_start, x_end, filter)` for each client chip in the last Live
+    /// frame, so a click can set the filter.
+    chip_zones: Vec<(u16, u16, u16, Option<String>)>,
+    /// `(y, x_start, x_end)` of the `[get token]` span in the last frame, so
+    /// a click on it mints exactly as `g` does.
+    token_zone: Option<(u16, u16, u16)>,
 }
 
 impl McpsOverlay {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The screen preset to the Live traffic tab, for `/live`. `/mcps`
+    /// opens the same tab by default now; this constructor keeps the alias
+    /// honest if the default ever moves.
+    pub fn with_live() -> Self {
+        Self {
+            tab: Tab::Live,
+            ..Self::default()
+        }
     }
 
     fn rows_for(&self, tab: Tab) -> Vec<String> {
@@ -655,26 +805,36 @@ impl McpsOverlay {
                 });
                 rows
             }
+            // Every supported host gets a row, detected or not: an
+            // undetected host stays visible (greyed) with its paste-in
+            // snippet in the detail pane, because "install the host first"
+            // is exactly when a person needs the exact config to write.
             Tab::Hosts => ClientKind::ALL
                 .iter()
                 .filter(|kind| {
                     let name = kind.name();
-                    if let Some(detected) = &self.detected
-                        && !detected.iter().any(|candidate| candidate == name)
-                    {
-                        return false;
-                    }
                     // A host row is searchable by every word it shows, so
-                    // "not linked" and "project" find rows the same way they
+                    // "broken" and "project" find rows the same way they
                     // do on the Wired tab.
                     hit(&[
                         name,
                         self.host_state(name),
-                        self.host_scope_text(name),
+                        self.host_connect_state(name),
+                        self.host_scope_label(name),
                         self.host_path(name).unwrap_or(""),
                     ])
                 })
                 .map(|kind| kind.name().to_string())
+                .collect(),
+            // One string per shown event, so row counts, mouse mapping, and
+            // the tab badge all read the filtered view the Live tab draws.
+            // The events themselves live in `live`; these labels are only
+            // the index the shared selection machinery walks.
+            Tab::Live => self
+                .live
+                .filtered()
+                .iter()
+                .map(|event| format!("{} {}", live::client_label(event), event.tool))
                 .collect(),
             Tab::Agent => self
                 .agent_servers
@@ -769,7 +929,13 @@ impl McpsOverlay {
         match crate::mcp::list(ctx) {
             Ok(report) => {
                 self.endpoint = report.url.clone();
-                self.token_present = report.token_present;
+                let env_token = ctx.mcp_token();
+                let endpoint = self.endpoint.clone();
+                self.token_state = std::mem::take(&mut self.token_state).synced(
+                    report.token_present,
+                    env_token,
+                    &endpoint,
+                );
                 self.registrations = report.registrations;
                 let registrations = self.registrations.clone();
                 self.hosts = report
@@ -814,7 +980,11 @@ impl McpsOverlay {
                 self.hosts.clear();
                 self.registrations.clear();
                 self.endpoint = ctx.mcp_url();
-                self.token_present = ctx.mcp_token().is_some();
+                let env_token = ctx.mcp_token();
+                let present = env_token.is_some();
+                let endpoint = self.endpoint.clone();
+                self.token_state =
+                    std::mem::take(&mut self.token_state).synced(present, env_token, &endpoint);
             }
         }
         self.detected = crate::mcp::clients::home_dir().map(|home| {
@@ -841,7 +1011,48 @@ impl McpsOverlay {
             },
             None => Vec::new(),
         };
-        self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        // Connect-host truth, recomputed per reload at each host's preferred
+        // scope: a verify result describes the config as it was, so it does
+        // not survive a re-read either.
+        self.verifies.clear();
+        self.connect_states.clear();
+        if let Some(ctx) = self.ctx.clone() {
+            if let Some(home) = crate::mcp::clients::home_dir() {
+                let mut states = BTreeMap::new();
+                for kind in ClientKind::ALL {
+                    let workspace = self.host_scope_workspace(&ctx, kind.name());
+                    let (status, registration) = crate::mcp::clients::status_with_registration(
+                        kind,
+                        &home,
+                        workspace.as_deref(),
+                        "",
+                    );
+                    states.insert(
+                        kind.name().to_string(),
+                        connect_state_of(&status, registration.as_ref()),
+                    );
+                }
+                self.connect_states = states;
+            }
+            self.graph_line = Some(match crate::kg::status(&ctx) {
+                Ok(status) if status.indexed => {
+                    format!(
+                        "indexed {} files · {} symbols",
+                        status.files, status.symbols
+                    )
+                }
+                _ if ctx.graph_path.exists() => "indexed".to_string(),
+                _ => "missing — press i to index".to_string(),
+            });
+        }
+        if self.tab == Tab::Live {
+            // The Live selection indexes the filtered journal view and is
+            // clamped by `LiveState::poll`; the shared index is not its
+            // to move. A reload is also a fresh chance to tail the journal.
+            self.live.poll();
+        } else {
+            self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        }
         self.note.is_none()
     }
 
@@ -1108,6 +1319,187 @@ impl McpsOverlay {
         self.host_row(client).and_then(|row| row.scope)
     }
 
+    /// Whether this host connects at project scope. The default (no entry in
+    /// the map) is project for hosts that support it — what `mn mcp add`
+    /// writes today — and the toggle only ever flips for those hosts.
+    fn host_project_pref(&self, client: &str) -> bool {
+        self.host_project_scope.get(client).copied().unwrap_or(true)
+    }
+
+    /// The workspace a connect/read for this host scopes to: the session
+    /// root at project scope, `None` at user scope. Hosts without a project
+    /// config resolve their user path either way; passing the root still
+    /// matters for the one whose writer pins its launch directory from it.
+    fn host_scope_workspace(&self, ctx: &AppContext, client: &str) -> Option<std::path::PathBuf> {
+        let kind = ClientKind::from_name(client)?;
+        if kind.supports_project_scope() && !self.host_project_pref(client) {
+            None
+        } else {
+            Some(ctx.root.clone())
+        }
+    }
+
+    /// The scope this host will write at, as a word: the toggle's answer for
+    /// hosts that support both, `user` for the rest (their only file).
+    fn host_scope_label(&self, client: &str) -> &'static str {
+        match ClientKind::from_name(client) {
+            Some(kind) if kind.supports_project_scope() && self.host_project_pref(client) => {
+                "project"
+            }
+            _ => "user",
+        }
+    }
+
+    /// Detection as known here: `Some(true)`/`Some(false)` only when a home
+    /// directory made detection possible at all.
+    fn host_detected(&self, client: &str) -> Option<bool> {
+        self.detected
+            .as_ref()
+            .map(|detected| detected.iter().any(|name| name == client))
+    }
+
+    /// The connection state at this host's preferred scope (see
+    /// `connect_state_of`), falling back to the `mcp::list` row when no
+    /// scoped re-read has run (a hand-built overlay in a test).
+    fn host_connect_state(&self, client: &str) -> &'static str {
+        if let Some(state) = self.connect_states.get(client) {
+            return state;
+        }
+        match self.host_row(client) {
+            Some(row) if Self::unreadable(row) => "unreadable",
+            Some(row) if row.registered => {
+                let broken = self.registrations.get(client).is_some_and(|reg| {
+                    reg.transport == ClientTransport::Stdio && !reg.command_exists
+                });
+                if broken { "broken" } else { "connected" }
+            }
+            _ => "absent",
+        }
+    }
+
+    /// The glyph for a connect state. Words carry the fact for a screen
+    /// reader and a test; the glyph only echoes the existing row pattern.
+    fn host_connect_glyph(state: &str) -> &'static str {
+        match state {
+            "connected" => "●",
+            "broken" | "unreadable" => "!",
+            "absent" => "○",
+            _ => "·",
+        }
+    }
+
+    /// The profile the registered entry actually asks for, read from its
+    /// stored env; the tab profile before anything is registered.
+    fn host_profile_text(&self, client: &str) -> String {
+        let registered = self.host_connect_state(client) != "absent";
+        if registered
+            && let (Some(ctx), Some(home), Some(kind)) = (
+                &self.ctx,
+                crate::mcp::clients::home_dir(),
+                ClientKind::from_name(client),
+            )
+        {
+            let workspace = self.host_scope_workspace(ctx, client);
+            if let Some(launch) =
+                crate::mcp::clients::registered_launch(kind, &home, workspace.as_deref())
+                && let Some(profile) = launch.env.get("MEMNOTH_MCP_PROFILE")
+            {
+                return profile.clone();
+            }
+            return "—".to_string();
+        }
+        "code (on connect)".to_string()
+    }
+
+    /// The config path at the preferred scope when a home is known, else the
+    /// path `mcp::list` read.
+    fn host_config_path_active(&self, client: &str) -> String {
+        if let (Some(ctx), Some(home), Some(kind)) = (
+            &self.ctx,
+            crate::mcp::clients::home_dir(),
+            ClientKind::from_name(client),
+        ) {
+            let workspace = self.host_scope_workspace(ctx, client);
+            return kind
+                .config_path_for(&home, workspace.as_deref())
+                .display()
+                .to_string();
+        }
+        self.host_path(client).unwrap_or("").to_string()
+    }
+
+    /// The `.bak` a writer left beside the active config, when one exists.
+    fn host_backup_text(&self, client: &str) -> Option<String> {
+        let path = self.host_config_path_active(client);
+        if path.is_empty() {
+            return None;
+        }
+        let backup = crate::mcp::clients::backup_path(std::path::Path::new(&path));
+        backup.exists().then(|| backup.display().to_string())
+    }
+
+    /// The verify verdict for this host, as one detail row.
+    fn verify_field(&self, client: &str) -> Option<(&'static str, String)> {
+        self.verifies.get(client).map(|verify| {
+            (
+                "Verify",
+                verify_status_text(verify, env!("CARGO_PKG_VERSION")),
+            )
+        })
+    }
+
+    /// The transport this host's entry uses, from the typed registration;
+    /// `stdio` before anything is registered, because that is what this tab
+    /// connects.
+    fn host_transport_active(&self, client: &str) -> String {
+        match self.registrations.get(client) {
+            Some(registration) => match registration.transport {
+                ClientTransport::Stdio => "stdio",
+                ClientTransport::Http => "http",
+            }
+            .to_string(),
+            None => "stdio".to_string(),
+        }
+    }
+
+    /// The paste-in snippet for an undetected host, from the same entry a
+    /// tab connect writes (`clients::snippet`, verbatim).
+    fn host_snippet(&self, client: &str) -> String {
+        let Some(kind) = ClientKind::from_name(client) else {
+            return String::new();
+        };
+        let entry = match &self.ctx {
+            Some(ctx) => crate::mcp::build_local_entry(
+                ctx,
+                memnoth_capability::Profile::Code,
+                false,
+                None,
+                None,
+                true,
+            )
+            .map(|(entry, _, _)| entry)
+            .ok(),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            crate::mcp::clients::Entry::stdio(
+                "memnoth",
+                vec![
+                    "mcp".to_string(),
+                    "serve".to_string(),
+                    "--db".to_string(),
+                    "vault.db".to_string(),
+                    "--trust-folder".to_string(),
+                ],
+                BTreeMap::from([
+                    ("MEMNOTH_MCP_PROFILE".to_string(), "code".to_string()),
+                    ("MEMNOTH_MCP_READ_ONLY".to_string(), "1".to_string()),
+                ]),
+            )
+        });
+        crate::mcp::clients::snippet(kind, &entry)
+    }
+
     /// The sentence an empty Hosts tab earns. "None detected" and "could not
     /// detect" are different facts and must not share a line.
     fn hosts_empty_line(&self) -> &'static str {
@@ -1124,6 +1516,27 @@ impl McpsOverlay {
     }
 
     fn detail_view(&self) -> Option<DetailView> {
+        if self.tab == Tab::Live {
+            let event = self.live.selected_event()?;
+            return Some(DetailView {
+                title: event.tool.clone(),
+                subtitle: format!(
+                    "{} · {} · {}ms",
+                    live::client_label(event),
+                    event.status.as_str(),
+                    event.latency_ms
+                ),
+                summary: match event.status {
+                    live::LiveStatus::Ok => "The call finished without an error.".to_string(),
+                    live::LiveStatus::Error => event
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "The call failed.".to_string()),
+                },
+                fields: live::detail_fields(event, self.live.values_visible()),
+                note: String::new(),
+            });
+        }
         let name = self.rows().get(self.selected)?.clone();
         match self.tab {
             Tab::Catalog => {
@@ -1193,6 +1606,15 @@ impl McpsOverlay {
                     ),
                     ("Endpoint", self.endpoint_line()),
                 ];
+                // The minted bearer's own line, on the user's own screen.
+                // `detail_lines` truncates the value to the panel width, so
+                // a long token is clipped here rather than wrapping the row.
+                if self.token_present()
+                    && let TokenState::Ready { token, .. } = &self.token_state
+                    && !token.is_empty()
+                {
+                    fields.push(("Authorization", format!("Bearer {token}")));
+                }
                 if let Some(field) = self.probe_field(&name) {
                     fields.push(field);
                 }
@@ -1216,21 +1638,49 @@ impl McpsOverlay {
                 })
             }
             Tab::Hosts => {
-                let state = self.host_state(&name);
+                let state = self.host_connect_state(&name);
+                let detected = self.host_detected(&name);
                 let summary = match state {
-                    "linked" => "Memnoth's server is registered in this host's config.",
-                    "unreadable" => "The host config exists but could not be read.",
-                    "not linked" => "No Memnoth entry in this host's config yet.",
-                    _ => "No host config was found on this machine.",
+                    "connected" => "Memnoth's server is registered in this host's config.".to_string(),
+                    "broken" => {
+                        "Memnoth is registered here, but the binary its entry launches is not found — Enter repairs it by re-registering.".to_string()
+                    }
+                    "unreadable" => "The host config exists but could not be read.".to_string(),
+                    _ if detected == Some(false) => {
+                        let snippet = self.host_snippet(&name);
+                        format!("Not detected on this machine. Paste this into its config:\n{snippet}")
+                    }
+                    _ => "No Memnoth entry in this host's config yet.".to_string(),
                 };
-                let scope = self.host_scope_text(&name);
-                let mut fields = vec![("Scope", scope.to_string()), ("State", state.to_string())];
+                let scope = self.host_scope_label(&name);
+                let mut fields = vec![
+                    ("State", state.to_string()),
+                    ("Scope", scope.to_string()),
+                    ("Transport", self.host_transport_active(&name)),
+                    ("Profile", self.host_profile_text(&name)),
+                ];
+                if let Some(detected) = detected {
+                    fields.push(("Detected", if detected { "yes" } else { "no" }.to_string()));
+                }
                 fields.push(("Enabled", self.enabled_cell(&name, true)));
-                if let Some(path) = self.host_path(&name).filter(|path| !path.is_empty()) {
-                    fields.push(("Config", path.to_string()));
+                let config_path = self.host_config_path_active(&name);
+                if !config_path.is_empty() {
+                    fields.push(("Config", config_path));
+                }
+                if let Some(backup) = self.host_backup_text(&name) {
+                    fields.push(("Backup", backup));
                 }
                 fields.push(("Switch", self.switch_hint(&name)));
-                fields.push(("Command", format!("mn mcp add --local --clients {name}")));
+                fields.push((
+                    "Command",
+                    format!("mn mcp add --local --profile code --clients {name}"),
+                ));
+                if let Some(kind) = ClientKind::from_name(&name) {
+                    fields.push(("Restart", kind.restart_hint().to_string()));
+                }
+                if let Some(graph) = &self.graph_line {
+                    fields.push(("Graph", graph.clone()));
+                }
                 if let Some(registration) = self.registrations.get(&name)
                     && registration.transport == ClientTransport::Stdio
                     && !registration.command_exists
@@ -1239,11 +1689,13 @@ impl McpsOverlay {
                     fields.push((
                         "Stale",
                         format!(
-                            "`{command}` not found — re-run `mn mcp add --local --clients {name}`"
+                            "`{command}` not found — press enter to re-register, or run `mn mcp add --local --profile code --clients {name}`"
                         ),
                     ));
                 }
-                if let Some(field) = self.probe_field(&name) {
+                if let Some(field) = self.verify_field(&name) {
+                    fields.push(field);
+                } else if let Some(field) = self.probe_field(&name) {
                     fields.push(field);
                 }
                 let collisions = self.collisions(&name);
@@ -1252,15 +1704,15 @@ impl McpsOverlay {
                 }
                 Some(DetailView {
                     title: name,
-                    subtitle: match scope {
-                        "—" => "host app · no config found".to_string(),
-                        scope => format!("host app · {scope} scope"),
-                    },
-                    summary: summary.to_string(),
+                    subtitle: format!("host app · {scope} scope · {state}"),
+                    summary,
                     fields,
-                    note: "Enter registers Memnoth locally (no account, no key, nothing uploaded). space switches a registered host where the host keeps that in its config. X unregisters.".to_string(),
+                    note: "Enter connects or repairs at profile code. x disconnects (only the memnoth entry). s toggles scope where the host supports it. v verifies the handshake. i indexes this workspace.".to_string(),
                 })
             }
+            // Handled by the Live pre-branch above; the compiler cannot see
+            // that, so the arm stays honest rather than unreachable code.
+            Tab::Live => None,
             Tab::Agent => {
                 let server = self.agent_server(&name)?;
                 let endpoint = server
@@ -1319,6 +1771,9 @@ impl McpsOverlay {
                 Tab::Wired => "No hosts are wired in yet. Connect host to link one.".into(),
                 Tab::Hosts => self.hosts_empty_line().into(),
                 Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.".into(),
+                Tab::Live => self.live.empty_message().unwrap_or_else(|| {
+                    "No MCP traffic yet — connect a host in the Connect host tab.".to_string()
+                }),
             };
         };
         let mut out = format!("{} · {}\n{}", view.title, view.subtitle, view.summary);
@@ -1344,6 +1799,7 @@ impl McpsOverlay {
             Tab::Wired => out.push_str("\nEnter copies the config path."),
             Tab::Hosts => {}
             Tab::Agent => out.push_str("\nspace toggles · enter copies the endpoint."),
+            Tab::Live => out.push_str("\nenter toggles detail · v toggles values."),
         }
         out
     }
@@ -1381,19 +1837,54 @@ impl McpsOverlay {
                 self.host_scope_text(name).to_string(),
                 self.server_cell(name, plain),
             ],
-            Tab::Hosts => vec![
-                name.to_string(),
-                self.host_scope_text(name).to_string(),
-                self.server_cell(name, plain),
-                // The Enabled column on this tab is the *host's* switch —
-                // the agent's own list lives on the Agent tab. Showing the
-                // agent switch here made a linked host read as off.
-                self.enabled_cell(name, plain),
-                self.host_path(name)
-                    .filter(|path| !path.is_empty())
-                    .unwrap_or("—")
-                    .to_string(),
-            ],
+            Tab::Hosts => {
+                let state = self.host_connect_state(name);
+                vec![
+                    name.to_string(),
+                    if plain {
+                        state.to_string()
+                    } else {
+                        format!("{} {state}", Self::host_connect_glyph(state))
+                    },
+                    self.host_scope_label(name).to_string(),
+                    self.host_transport_active(name),
+                    // The Enabled column on this tab is the *host's* switch —
+                    // the agent's own list lives on the Agent tab. Showing the
+                    // agent switch here made a linked host read as off.
+                    self.enabled_cell(name, plain),
+                    {
+                        let path = self.host_config_path_active(name);
+                        if path.is_empty() {
+                            "—".to_string()
+                        } else {
+                            path
+                        }
+                    },
+                ]
+            }
+            // Rows on this tab are `client tool` labels (see `rows_for`); the
+            // Live renderer draws the journal events directly and never
+            // reaches this table. Rebuild the cells of the first shown event
+            // carrying the label, for tests that walk the shared machinery.
+            Tab::Live => match self
+                .live
+                .filtered()
+                .iter()
+                .find(|event| format!("{} {}", live::client_label(event), event.tool) == name)
+            {
+                Some(event) => vec![
+                    live::format_hms(event.ts_ms, 0),
+                    live::client_label(event).to_string(),
+                    event.tool.clone(),
+                    format!("{}ms", event.latency_ms),
+                    if event.status.is_ok() {
+                        "ok".to_string()
+                    } else {
+                        "error".to_string()
+                    },
+                ],
+                None => vec![name.to_string()],
+            },
             Tab::Agent => {
                 let server = self.agent_server(name);
                 vec![
@@ -1585,6 +2076,7 @@ impl McpsOverlay {
                 Tab::Wired => "No hosts are wired in yet. Connect host to link one.",
                 Tab::Hosts => self.hosts_empty_line(),
                 Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.",
+                Tab::Live => "No MCP traffic yet — connect a host in the Connect host tab.",
             };
             return vec![Line::from(Span::styled(
                 message,
@@ -1795,6 +2287,9 @@ impl McpsOverlay {
                     format!("Endpoint copied for {name}."),
                 ))
             }
+            // Enter toggles the detail block here; there is no path or URL
+            // behind a journal line for the clipboard to carry.
+            Tab::Live => None,
         }
     }
 
@@ -1820,56 +2315,313 @@ impl McpsOverlay {
         ctx: &AppContext,
         home_override: Option<std::path::PathBuf>,
     ) {
-        let outcome = crate::mcp::add(
+        let Some(kind) = ClientKind::from_name(name) else {
+            self.note = Some(format!("{name} is not a host this build can write."));
+            return;
+        };
+        let workspace = self.host_scope_workspace(ctx, name);
+        let outcome = crate::mcp::add_local_to_client(
             ctx,
-            crate::mcp::AddOptions {
-                client_names: &[name.to_string()],
-                profile: None,
-                url: None,
-                token: None,
-                token_env: None,
-                local: true,
-                db: None,
-                team: None,
-                allow_writes: false,
-                dry_run: false,
-                home: home_override,
-            },
+            kind,
+            memnoth_capability::Profile::Code,
+            workspace.as_deref(),
+            false,
+            home_override.clone(),
         );
         self.reload();
         self.reselect(name);
         match outcome {
-            Ok(report) => {
-                let registered = report.results.iter().any(|row| row.registered);
-                let verified = report
-                    .verification
-                    .as_ref()
-                    .is_some_and(|verification| verification.ok);
-                let mut oc = if registered && verified {
-                    Outcome::done(format!("{name} connected locally"))
-                } else if registered {
-                    Outcome::warn(format!("{name} registered but verification did not pass"))
-                } else {
-                    Outcome::warn(format!("{name} was not connected"))
-                };
-                for row in &report.results {
-                    if row.ok && row.registered {
-                        oc = oc.wrote(format!("{} ({})", row.client, short_path(&row.path)));
-                    } else {
-                        oc = oc.failed(format!("{}: {}", row.client, row.detail));
-                    }
-                }
-                if let Some(verification) = &report.verification
-                    && !verification.ok
-                {
-                    oc = oc.failed(format!("verification: {}", verification.detail));
+            Ok(status) if status.ok && status.registered => {
+                let scope = self.host_scope_label(name);
+                let mut oc =
+                    Outcome::done(format!("{name} connected · profile code · {scope} scope"))
+                        .wrote(format!("{} ({})", status.client, short_path(&status.path)));
+                if let Some(hint) = ClientKind::from_name(name).map(|kind| kind.restart_hint()) {
+                    oc = oc.skipped(format!("{hint} to load it"));
                 }
                 self.outcome = Some(oc);
+                // A written entry is a claim, not a connection: verify it on
+                // a worker thread, exactly as `v` does.
+                if home_override.is_none() {
+                    self.spawn_verify(name, ctx, None, true);
+                }
+            }
+            Ok(status) => {
+                self.outcome = Some(
+                    Outcome::warn(format!("{name} was not connected"))
+                        .failed(format!("{}: {}", status.client, status.detail)),
+                );
             }
             Err(error) => {
                 self.note = Some(format!("Could not connect {name}: {error:#}"));
             }
         }
+    }
+
+    /// Launch one host's verify handshake on a worker thread and park the
+    /// receiver for the render drain, the same shape as the `d` probe.
+    /// `quiet` keeps a just-written connect outcome on screen.
+    fn spawn_verify(
+        &mut self,
+        name: &str,
+        ctx: &AppContext,
+        home_override: Option<std::path::PathBuf>,
+        quiet: bool,
+    ) {
+        if self.verify_rx.is_some() {
+            if !quiet {
+                self.note = Some("A verify is already running.".into());
+            }
+            return;
+        }
+        let Some(kind) = ClientKind::from_name(name) else {
+            return;
+        };
+        let workspace = self.host_scope_workspace(ctx, name);
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.verify_rx = Some(rx);
+        self.verifies.remove(name);
+        if !quiet {
+            self.note = Some(format!("Verifying {name}…"));
+        }
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::mcp::verify_host(
+                &ctx,
+                kind,
+                workspace.as_deref(),
+                home_override,
+            ));
+        });
+    }
+
+    /// `v` on the Connect-host tab: verify the selected host's written
+    /// command answers an initialize and lists its tools.
+    fn verify_host_selected(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to verify; this section is empty.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so no host can be verified.".into());
+            return;
+        };
+        self.spawn_verify(&name, &ctx, None, false);
+    }
+
+    /// `x` on the Connect-host tab: remove only Memnoth's entry from this
+    /// host (at the preferred scope, and at the other scope for a host that
+    /// supports both, so a moved registration never strands a copy).
+    fn disconnect_host_selected(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to disconnect; this section is empty.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so no host can be disconnected.".into());
+            return;
+        };
+        self.disconnect_host(&name, &ctx, None);
+    }
+
+    fn disconnect_host(
+        &mut self,
+        name: &str,
+        ctx: &AppContext,
+        home_override: Option<std::path::PathBuf>,
+    ) {
+        let Some(kind) = ClientKind::from_name(name) else {
+            self.note = Some(format!("{name} is not a host this build can write."));
+            return;
+        };
+        let home = home_override.clone().or_else(crate::mcp::clients::home_dir);
+        // Every scope that actually holds the entry gets a removal; a scope
+        // with no entry is not reported as a second, empty success.
+        let mut scopes: Vec<Option<std::path::PathBuf>> =
+            vec![self.host_scope_workspace(ctx, name)];
+        if kind.supports_project_scope() {
+            let other = if scopes[0].is_some() {
+                None
+            } else {
+                Some(ctx.root.clone())
+            };
+            scopes.push(other);
+        }
+        let mut lines: Vec<(OutcomeMark, String)> = Vec::new();
+        let mut removed_any = false;
+        for workspace in scopes {
+            let present = match &home {
+                Some(home) => {
+                    crate::mcp::clients::status_for_workspace(kind, home, workspace.as_deref(), "")
+                        .registered
+                }
+                None => true,
+            };
+            if !present {
+                continue;
+            }
+            match crate::mcp::remove_from_client(
+                ctx,
+                kind,
+                workspace.as_deref(),
+                home_override.clone(),
+            ) {
+                Ok(status) if status.ok && !status.registered => {
+                    removed_any = true;
+                    lines.push((
+                        OutcomeMark::Wrote,
+                        format!("{}: {}", status.client, status.detail),
+                    ));
+                }
+                Ok(status) => lines.push((
+                    OutcomeMark::Failed,
+                    format!("{}: {}", status.client, status.detail),
+                )),
+                Err(error) => lines.push((OutcomeMark::Failed, format!("{name}: {error:#}"))),
+            }
+        }
+        self.verifies.remove(name);
+        self.reload();
+        self.reselect(name);
+        let restart = kind.restart_hint();
+        let mut oc = if removed_any {
+            Outcome::done(format!(
+                "{name} disconnected — only its memnoth entry was removed"
+            ))
+            .skipped(format!("{restart} to unload it"))
+        } else if lines.iter().any(|(mark, _)| *mark == OutcomeMark::Failed) {
+            Outcome::warn(format!("{name} was not fully disconnected"))
+        } else {
+            Outcome::done(format!("{name} was not registered anywhere"))
+        };
+        for (mark, text) in lines {
+            oc = match mark {
+                OutcomeMark::Wrote => oc.wrote(text),
+                OutcomeMark::Skipped => oc.skipped(text),
+                OutcomeMark::Failed => oc.failed(text),
+            };
+        }
+        self.outcome = Some(oc);
+    }
+
+    /// `s` on the Connect-host tab: move this host between project and user
+    /// scope. Hosts with no project config file say so instead of toggling
+    /// a label that changes nothing.
+    fn toggle_host_scope_selected(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to rescope; this section is empty.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so scope cannot be changed.".into());
+            return;
+        };
+        self.toggle_host_scope(&name, &ctx, None);
+    }
+
+    fn toggle_host_scope(
+        &mut self,
+        name: &str,
+        ctx: &AppContext,
+        home_override: Option<std::path::PathBuf>,
+    ) {
+        let Some(kind) = ClientKind::from_name(name) else {
+            return;
+        };
+        if !kind.supports_project_scope() {
+            self.note = Some(format!("global only for {name}"));
+            return;
+        }
+        let was_project = self.host_project_pref(name);
+        let home = home_override.clone().or_else(crate::mcp::clients::home_dir);
+        let was_workspace: Option<std::path::PathBuf> = if was_project {
+            Some(ctx.root.clone())
+        } else {
+            None
+        };
+        let registered_there = match &home {
+            Some(home) => {
+                crate::mcp::clients::status_for_workspace(kind, home, was_workspace.as_deref(), "")
+                    .registered
+            }
+            None => false,
+        };
+        self.host_project_scope
+            .insert(name.to_string(), !was_project);
+        let now = self.host_scope_label(name);
+        if !registered_there {
+            self.reload();
+            self.reselect(name);
+            self.note = Some(format!(
+                "{name} will connect at {now} scope — press enter to write it there"
+            ));
+            return;
+        }
+        // Registered at the old scope: move it — remove there, write here —
+        // rather than flipping a preference the file on disk disagrees with.
+        let removed = crate::mcp::remove_from_client(
+            ctx,
+            kind,
+            was_workspace.as_deref(),
+            home_override.clone(),
+        );
+        let now_workspace = self.host_scope_workspace(ctx, name);
+        let written = crate::mcp::add_local_to_client(
+            ctx,
+            kind,
+            memnoth_capability::Profile::Code,
+            now_workspace.as_deref(),
+            false,
+            home_override.clone(),
+        );
+        self.verifies.remove(name);
+        self.reload();
+        self.reselect(name);
+        let mut oc = match (&removed, &written) {
+            (Ok(r), Ok(w)) if r.ok && w.ok && w.registered => {
+                Outcome::done(format!("{name} moved to {now} scope · profile code"))
+            }
+            _ => Outcome::warn(format!("{name} did not fully move to {now} scope")),
+        };
+        if let Ok(status) = &removed {
+            oc = oc.wrote(format!("removed: {}", short_path(&status.path)));
+        }
+        if let Ok(status) = &written {
+            oc = if status.registered {
+                oc.wrote(format!("wrote: {}", short_path(&status.path)))
+            } else {
+                oc.failed(format!("write: {}", status.detail))
+            };
+        }
+        if let Err(error) = &written {
+            oc = oc.failed(format!("write: {error:#}"));
+        }
+        self.outcome = Some(oc);
+        if home_override.is_none() && written.is_ok_and(|status| status.ok && status.registered) {
+            self.spawn_verify(name, ctx, None, true);
+        }
+    }
+
+    /// `i` on the Connect-host tab: index this workspace in-process, on a
+    /// worker thread, through the same `kg::index` the CLI verb calls.
+    fn index_workspace_selected(&mut self) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so nothing can be indexed.".into());
+            return;
+        };
+        if self.index_rx.is_some() {
+            self.note = Some("An index is already running.".into());
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.index_rx = Some(rx);
+        self.note = Some("Indexing this workspace…".into());
+        std::thread::spawn(move || {
+            let result = crate::kg::index(&ctx, false, true, &mut |_| {})
+                .map(|report| (report.files, report.symbols))
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
     }
 
     /// `X` on a Wired/Hosts row: unregister after reload-reporting, so a
@@ -1998,6 +2750,8 @@ impl McpsOverlay {
     /// its owner, and the note says what was written so the claim is checkable.
     fn space(&mut self) {
         match self.tab {
+            // On Live, space is the follow toggle the footer promises.
+            Tab::Live => self.live.toggle_pause(),
             Tab::Agent => self.toggle_agent(),
             Tab::Hosts => self.toggle_enabled(),
             Tab::Catalog => {
@@ -2061,6 +2815,14 @@ impl McpsOverlay {
     /// Move the selection by `delta` rows, wrapping, and drop the note that
     /// described the row it was on.
     fn step(&mut self, delta: isize) {
+        // The Live stream does not wrap and scrolling up pauses following;
+        // both facts live in `LiveState`, so the shared wrap-around walk
+        // steps aside for this tab.
+        if self.tab == Tab::Live {
+            self.clear_note();
+            self.live.move_by(delta);
+            return;
+        }
         let len = self.rows().len();
         self.clear_note();
         self.selected = if len == 0 {
@@ -2076,6 +2838,93 @@ impl McpsOverlay {
         self.help_scroll = (self.help_scroll as isize + delta).clamp(0, max) as u16;
     }
 
+    /// Whether a token is available, derived from the state rather than
+    /// stored beside it: the environment read and a mint here are two doors
+    /// to the same fact, and a second bool is how they drifted apart.
+    fn token_present(&self) -> bool {
+        self.token_state.is_present()
+    }
+
+    /// Apply one finished mint. Pure: the worker, the channel and the login
+    /// chaining all live elsewhere, so the three answers (minted, no
+    /// credits, anything else) can be asserted without a network.
+    fn apply_mint_result(
+        &mut self,
+        result: Result<memnoth_cloud_client::McpTokenResponse, memnoth_cloud_client::CloudError>,
+    ) {
+        match result {
+            Ok(response) => {
+                if !response.endpoint.is_empty() {
+                    self.endpoint = response.endpoint.clone();
+                }
+                self.token_state = TokenState::Ready {
+                    expires_hhmm: expiry_hhmm(&response.expires_at),
+                    token: response.token,
+                    endpoint: response.endpoint,
+                };
+            }
+            Err(memnoth_cloud_client::CloudError::CreditsExhausted(_)) => {
+                self.token_state = TokenState::Failed(format!(
+                    "no credits — top up at {}",
+                    credits_topup_url(&self.endpoint)
+                ));
+            }
+            Err(error) => {
+                let first = error
+                    .to_string()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let first = if first.is_empty() {
+                    "mint failed".to_string()
+                } else {
+                    first
+                };
+                self.token_state =
+                    TokenState::Failed(format!("{} · press g to retry", truncate(&first, 56)));
+            }
+        }
+    }
+
+    /// Ask for a hosted token: mint it now when signed in, or start the
+    /// device sign-in and let its success site start the mint. `g` is the
+    /// key (`t` already switches host configs on the Catalog tab); the
+    /// `[get token]` span is the same ask for a mouse.
+    fn request_token(&mut self, app: &mut App) {
+        match &self.token_state {
+            TokenState::Ready { .. } => {
+                self.note = Some("A hosted MCP token is already set on this screen.".into());
+                return;
+            }
+            TokenState::Minting => {
+                self.note = Some("Minting a hosted MCP token…".into());
+                return;
+            }
+            TokenState::Missing | TokenState::Failed(_) => {}
+        }
+        self.token_state = TokenState::Minting;
+        if app.signed_in() {
+            if app.start_mcp_token_mint() || app.mcp_token_inflight {
+                self.note = Some("Minting a hosted MCP token…".into());
+            } else {
+                self.token_state =
+                    TokenState::Failed("could not start mint · press g to retry".into());
+            }
+            return;
+        }
+        app.mint_token_after_login = true;
+        if app.login_busy {
+            self.note = Some("Sign-in already in progress — the token follows it.".into());
+        } else if let Some(ctx) = self.ctx.clone().or_else(|| app.ctx.clone()) {
+            crate::tui::start_login(app, &ctx);
+            self.note = Some("Sign in to mint a hosted MCP token…".into());
+        } else {
+            self.note = Some("Press g again after signing in with /login.".into());
+        }
+    }
+
     /// The endpoint and token state in one sentence, for the header and the
     /// Wired detail block.
     fn endpoint_line(&self) -> String {
@@ -2084,12 +2933,27 @@ impl McpsOverlay {
         } else {
             self.endpoint.as_str()
         };
-        let token = if self.token_present {
-            "token set"
-        } else {
-            "no token"
+        let token = match &self.token_state {
+            TokenState::Ready { expires_hhmm, .. } if !expires_hhmm.is_empty() => {
+                format!("token set · expires {expires_hhmm}")
+            }
+            TokenState::Ready { .. } => "token set".to_string(),
+            TokenState::Minting => "minting…".to_string(),
+            TokenState::Failed(message) => message.clone(),
+            TokenState::Missing => "no token".to_string(),
         };
         format!("{endpoint} · {token}")
+    }
+
+    /// Point the Live reader at the journal the MCP server writes. Called
+    /// on open, before the first poll; a state that already tails a
+    /// directory keeps its retained window and offsets.
+    fn ensure_live_dir(&mut self) {
+        if self.live.dir().is_none()
+            && let Some(dir) = live_journal_dir()
+        {
+            self.live = LiveState::new(dir);
+        }
     }
 
     fn copy(&mut self, app: &mut App) {
@@ -2105,6 +2969,268 @@ impl McpsOverlay {
             Err(error) => self.note = Some(format!("{text}\nClipboard unavailable: {error}")),
         }
     }
+
+    /// The Live tab body: statistics strip, client chips, the tail-ordered
+    /// stream (oldest at top, newest at the bottom), the detail block, and
+    /// the keys this tab actually answers. Statistics are computed over the
+    /// retained window, not the filtered view, so filtering to one client
+    /// never makes the totals pretend the other traffic vanished.
+    #[allow(clippy::too_many_arguments)]
+    fn render_live(
+        &mut self,
+        frame: &mut Frame,
+        stats_area: Rect,
+        chips_area: Rect,
+        list_chunk: Rect,
+        rule_area: Rect,
+        detail_area: Rect,
+        footer_area: Rect,
+        plain: bool,
+    ) {
+        let t = tokens();
+        self.toggle_zone = None;
+        self.chip_zones.clear();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        let offset_secs = chrono::Local::now().offset().local_minus_utc();
+
+        // Statistics strip, over the retained window.
+        let (spark, requests, hosts, errors, avg_ms, paused) = {
+            let events = self.live.events();
+            (
+                live::sparkline(events, now_ms),
+                live::requests_per_minute(events, now_ms),
+                live::host_count(events),
+                live::error_count(events),
+                live::avg_latency_ms(events).round() as u64,
+                !self.live.is_following(),
+            )
+        };
+        let mut stats = format!(
+            "{spark}  req/min {requests} · hosts {hosts} · errors {errors} · avg {avg_ms}ms"
+        );
+        if paused {
+            stats.push_str(" · paused");
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&stats, stats_area.width as usize),
+                Style::default().fg(t.text),
+            ))),
+            stats_area,
+        );
+
+        // Client chips: All first, then one per named client. The selected
+        // chip is marked in ink and, in plain mode, by a `>` — colour alone
+        // is not a selection a screen reader can use.
+        let active_filter = self.live.filter().map(str::to_string);
+        let mut chip_spans = vec![Span::raw(" ")];
+        let mut used: u16 = 1;
+        for (filter, count) in self.live.chips() {
+            let selected = filter == active_filter;
+            let label = format!("[{} {}]", filter.as_deref().unwrap_or("All"), count);
+            let marker_width = if plain && selected { 2 } else { 0 };
+            let width = label.chars().count() as u16 + marker_width;
+            if used + width > chips_area.width {
+                break;
+            }
+            self.chip_zones.push((
+                chips_area.y,
+                chips_area.x + used,
+                chips_area.x + used + width,
+                filter.clone(),
+            ));
+            if plain && selected {
+                chip_spans.push(Span::styled("> ", Style::default().fg(t.accent)));
+            }
+            let style = if selected {
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            chip_spans.push(Span::styled(label, style));
+            chip_spans.push(Span::raw(" "));
+            used += width + 1;
+        }
+        frame.render_widget(Paragraph::new(Line::from(chip_spans)), chips_area);
+
+        // The stream, newest at the bottom. Rows are materialised as owned
+        // text first so the scroll bookkeeping can borrow freely below.
+        let list_area = Rect::new(
+            list_chunk.x,
+            list_chunk.y,
+            list_chunk.width.saturating_sub(1),
+            list_chunk.height,
+        );
+        let scroll_area = Rect::new(
+            list_chunk.x + list_chunk.width.saturating_sub(1),
+            list_chunk.y,
+            1,
+            list_chunk.height,
+        );
+        let selected = self.live.selected();
+        let rows: Vec<(String, bool, bool)> = self
+            .live
+            .filtered()
+            .iter()
+            .enumerate()
+            .map(|(index, event)| {
+                (
+                    live::row_text(event, offset_secs),
+                    index == selected,
+                    !event.status.is_ok(),
+                )
+            })
+            .collect();
+        let mut lines = Vec::new();
+        if rows.is_empty() {
+            let message = self.live.empty_message().unwrap_or_else(|| {
+                "No MCP traffic yet — connect a host in the Connect host tab.".to_string()
+            });
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    truncate(&message, (list_area.width as usize).saturating_sub(2))
+                ),
+                Style::default().fg(t.muted),
+            )));
+        }
+        for (text, is_selected, is_error) in &rows {
+            let marker = if *is_selected {
+                if plain { "> " } else { "▸ " }
+            } else {
+                "  "
+            };
+            let style = if *is_selected {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else if *is_error {
+                Style::default().fg(t.error)
+            } else {
+                Style::default().fg(t.text)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(if *is_selected { t.accent } else { t.muted })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate(text, (list_area.width as usize).saturating_sub(2)),
+                    style,
+                ),
+            ]));
+        }
+        let view_height = list_area.height as usize;
+        let offset = if rows.len() <= view_height {
+            0
+        } else {
+            selected
+                .saturating_sub(view_height.saturating_sub(1))
+                .min(rows.len() - view_height)
+        };
+        self.list_offset = offset as u16;
+        if lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), list_area);
+        if view_height > 0 && rows.len() > view_height {
+            let mut state = ScrollbarState::new(rows.len())
+                .position(offset)
+                .viewport_content_length(view_height);
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("▲"))
+                .end_symbol(Some("▼"))
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::default().fg(t.accent))
+                .track_style(Style::default().fg(t.border))
+                .begin_style(Style::default().fg(t.muted))
+                .end_style(Style::default().fg(t.muted));
+            frame.render_stateful_widget(scrollbar, scroll_area, &mut state);
+        }
+
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(rule_area.width as usize),
+                Style::default().fg(t.border),
+            ))),
+            rule_area,
+        );
+
+        // Detail block, only when Enter opened it. Values ride along only
+        // after `v`; a null preview then reads `values hidden by server`.
+        let detail_lines: Vec<Line<'static>> = if self.live.detail_open() {
+            match self.live.selected_event() {
+                Some(event) => {
+                    let fields = live::detail_fields(event, self.live.values_visible());
+                    let label_width = fields
+                        .iter()
+                        .map(|(label, _)| label.chars().count())
+                        .max()
+                        .unwrap_or(8)
+                        .max(8);
+                    fields
+                        .into_iter()
+                        .map(|(label, value)| {
+                            let value_width =
+                                (detail_area.width as usize).saturating_sub(label_width + 2);
+                            Line::from(vec![
+                                Span::styled(
+                                    format!("{label:<label_width$}"),
+                                    Style::default().fg(t.muted),
+                                ),
+                                Span::raw("  "),
+                                Span::styled(
+                                    truncate(&value, value_width),
+                                    Style::default().fg(t.text),
+                                ),
+                            ])
+                        })
+                        .collect()
+                }
+                None => vec![Line::from(Span::styled(
+                    self.live.empty_message().unwrap_or_else(|| {
+                        "No MCP traffic yet — connect a host in the Connect host tab.".to_string()
+                    }),
+                    Style::default().fg(t.muted),
+                ))],
+            }
+        } else {
+            vec![Line::from(Span::styled(
+                "enter detail · v values",
+                Style::default().fg(t.muted),
+            ))]
+        };
+        frame.render_widget(Paragraph::new(detail_lines), detail_area);
+
+        let get_hint =
+            if self.token_state.wants_token() || matches!(self.token_state, TokenState::Minting) {
+                " · g get token"
+            } else {
+                ""
+            };
+        let footer = if plain {
+            format!(
+                "up/down select · end follow · space pause · enter detail · v values{get_hint} · esc close"
+            )
+        } else {
+            format!(
+                "↑↓ select · end follow · space pause · enter detail · v values{get_hint} · esc close"
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(footer)
+                .style(Style::default().fg(t.muted))
+                .alignment(Alignment::Center),
+            footer_area,
+        );
+    }
 }
 
 impl Overlay for McpsOverlay {
@@ -2119,16 +3245,43 @@ impl Overlay for McpsOverlay {
     fn show(&mut self) {
         self.visible = true;
         self.selected = 0;
-        self.tab = Tab::Catalog;
+        self.tab = Tab::Live;
         self.query.clear();
         self.searching = false;
         self.clear_note();
         self.show_help = false;
+        self.live.reset_view();
     }
 
     fn on_open(&mut self, app: &mut App) {
         self.ctx = app.ctx.clone();
+        self.ensure_live_dir();
         self.reload();
+        // A mint that finished while this screen was closed was parked on
+        // the app; opening is where it lands, after the reload above has
+        // had its say about the environment token.
+        if let Some(minted) = app.pending_mcp_token.take() {
+            self.apply_mint_result(minted.result);
+        }
+        if self.tab == Tab::Live {
+            self.live.poll();
+        }
+    }
+
+    fn on_tick(&mut self, app: &mut App) {
+        // The run loop ticks open overlays every poll pass (the keyboard
+        // poll times out at 150ms idle / 80ms animating, see `tui::run`),
+        // so the journal tail refreshes without anyone pressing a key.
+        // `handle_key` polls as well, which keeps the stream current on
+        // the very keypress that acts on it.
+        if self.tab == Tab::Live {
+            self.live.poll();
+        }
+        // A finished mint parks on the app (the run loop drained it there);
+        // an open screen collects it here, a closed one on its next open.
+        if let Some(minted) = app.pending_mcp_token.take() {
+            self.apply_mint_result(minted.result);
+        }
     }
 
     fn hide(&mut self) {
@@ -2138,6 +3291,11 @@ impl Overlay for McpsOverlay {
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
+        }
+        if self.tab == Tab::Live {
+            // Every key first tails the journal, so an arrow acts on the
+            // newest stream rather than the one from the last frame.
+            self.live.poll();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -2161,6 +3319,10 @@ impl Overlay for McpsOverlay {
                     self.searching = false;
                     self.query.clear();
                     self.selected = 0;
+                } else if self.tab == Tab::Live && self.live.detail_open() {
+                    // Esc folds the detail block first; the next press
+                    // closes the screen, as the footer says.
+                    self.live.close_detail();
                 } else {
                     return OverlayAction::Close;
                 }
@@ -2170,12 +3332,18 @@ impl Overlay for McpsOverlay {
                 self.tab = self.tab.next(1);
                 self.selected = 0;
                 self.clear_note();
+                if self.tab == Tab::Live {
+                    self.live.poll();
+                }
                 OverlayAction::None
             }
             KeyCode::BackTab | KeyCode::Left if !self.searching => {
                 self.tab = self.tab.next(-1);
                 self.selected = 0;
                 self.clear_note();
+                if self.tab == Tab::Live {
+                    self.live.poll();
+                }
                 OverlayAction::None
             }
             KeyCode::Char(' ') if !ctrl && !self.searching => {
@@ -2209,7 +3377,9 @@ impl Overlay for McpsOverlay {
                 // Connect-host registers for real; a suggested catalog row
                 // installs; every other row keeps the copy affordance its
                 // detail panel describes.
-                if self.tab == Tab::Hosts {
+                if self.tab == Tab::Live {
+                    self.live.toggle_detail();
+                } else if self.tab == Tab::Hosts {
                     self.connect_host_selected();
                 } else if !(self.tab == Tab::Catalog && self.install_selected()) {
                     self.copy(app);
@@ -2255,6 +3425,12 @@ impl Overlay for McpsOverlay {
                 } else {
                     self.note = Some("t switches host configs on the Catalog tab.".into());
                 }
+                OverlayAction::None
+            }
+            KeyCode::Char('g') if !ctrl && !self.searching => {
+                // `t` already means the host switch above, so the hosted
+                // token's key is the other half of its own name: get token.
+                self.request_token(app);
                 OverlayAction::None
             }
             KeyCode::Char('p') if !ctrl && !self.searching => {
@@ -2308,6 +3484,9 @@ impl Overlay for McpsOverlay {
             KeyCode::Home => {
                 if self.show_help {
                     self.help_scroll = 0;
+                } else if self.tab == Tab::Live {
+                    self.clear_note();
+                    self.live.jump_home();
                 } else {
                     self.clear_note();
                     self.selected = 0;
@@ -2317,6 +3496,9 @@ impl Overlay for McpsOverlay {
             KeyCode::End => {
                 if self.show_help {
                     self.help_scroll = self.help_max_scroll;
+                } else if self.tab == Tab::Live {
+                    self.clear_note();
+                    self.live.jump_end();
                 } else {
                     self.clear_note();
                     self.selected = self.rows().len().saturating_sub(1);
@@ -2337,17 +3519,61 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Char('v') if !ctrl && !self.searching => {
-                self.check_receipt_chain();
+                // On Live, v is the footer’s values toggle; on Connect host
+                // it verifies the selected host's handshake; everywhere else
+                // it keeps its receipt-chain meaning.
+                if self.tab == Tab::Live {
+                    self.live.toggle_values();
+                } else if self.tab == Tab::Hosts {
+                    self.verify_host_selected();
+                } else {
+                    self.check_receipt_chain();
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('x') if !ctrl && !self.searching => {
+                match self.tab {
+                    Tab::Agent => self.remove_agent_selected(),
+                    Tab::Hosts => self.disconnect_host_selected(),
+                    Tab::Wired => self.remove_host_selected(),
+                    Tab::Catalog => {
+                        self.note =
+                            Some("Select a Wired in, Connect host or Agent MCPs row first.".into())
+                    }
+                    Tab::Live => {}
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('s') if !ctrl && !self.searching => {
+                if self.tab == Tab::Hosts {
+                    self.toggle_host_scope_selected();
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('i') if !ctrl && !self.searching => {
+                if self.tab == Tab::Hosts {
+                    self.index_workspace_selected();
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('c') if !ctrl && !self.searching => {
+                // The Live tab’s filter cycle (the chips are also clickable).
+                if self.tab == Tab::Live {
+                    self.live.cycle_filter();
+                }
                 OverlayAction::None
             }
             KeyCode::Char('X') if !ctrl && !self.searching => {
                 match self.tab {
                     Tab::Agent => self.remove_agent_selected(),
-                    Tab::Wired | Tab::Hosts => self.remove_host_selected(),
+                    Tab::Hosts => self.disconnect_host_selected(),
+                    Tab::Wired => self.remove_host_selected(),
                     Tab::Catalog => {
                         self.note =
                             Some("Select a Wired in, Connect host or Agent MCPs row first.".into())
                     }
+                    // A journal line is a record, not a registration.
+                    Tab::Live => {}
                 }
                 OverlayAction::None
             }
@@ -2363,7 +3589,7 @@ impl Overlay for McpsOverlay {
 
     /// The same work the keys do: the wheel moves the selection, a click on a
     /// tab switches section, and a click on a row selects it.
-    fn handle_mouse(&mut self, mouse: MouseEvent, _app: &mut App) -> OverlayAction {
+    fn handle_mouse(&mut self, mouse: MouseEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
         }
@@ -2383,6 +3609,12 @@ impl Overlay for McpsOverlay {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.token_zone.is_some_and(|(y, start, end)| {
+                    mouse.row == y && mouse.column >= start && mouse.column < end
+                }) {
+                    self.request_token(app);
+                    return OverlayAction::None;
+                }
                 if mouse.row == self.tabs_area.y
                     && let Some((_, _, tab)) = self
                         .tab_zones
@@ -2394,6 +3626,21 @@ impl Overlay for McpsOverlay {
                     self.selected = 0;
                     self.clear_note();
                     self.show_help = false;
+                    if self.tab == Tab::Live {
+                        self.live.poll();
+                    }
+                    return OverlayAction::None;
+                }
+                if self.tab == Tab::Live
+                    && let Some((_, _, _, filter)) = self
+                        .chip_zones
+                        .iter()
+                        .find(|(y, start, end, _)| {
+                            mouse.row == *y && mouse.column >= *start && mouse.column < *end
+                        })
+                        .cloned()
+                {
+                    self.live.set_filter(filter);
                     return OverlayAction::None;
                 }
                 if mouse.row >= self.rows_area.y
@@ -2409,6 +3656,11 @@ impl Overlay for McpsOverlay {
                         _ => None,
                     };
                     if let Some(index) = index {
+                        if self.tab == Tab::Live {
+                            self.live.select(index);
+                            self.clear_note();
+                            return OverlayAction::None;
+                        }
                         let on_switch = self.toggle_zone.is_some_and(|(start, end)| {
                             mouse.column >= start && mouse.column < end
                         });
@@ -2447,6 +3699,40 @@ impl Overlay for McpsOverlay {
                 }
             }
         }
+        if let Some(rx) = self.verify_rx.take() {
+            match rx.try_recv() {
+                Ok(verify) => {
+                    let text = verify_status_text(&verify, env!("CARGO_PKG_VERSION"));
+                    self.note = Some(format!("{}: {text}", verify.client));
+                    self.verifies.insert(verify.client.clone(), verify);
+                }
+                Err(TryRecvError::Empty) => self.verify_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.note = Some("Host verify ended without a result.".into());
+                }
+            }
+        }
+        if let Some(rx) = self.index_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok((files, symbols))) => {
+                    let line = format!("indexed {files} files · {symbols} symbols");
+                    self.graph_line = Some(line.clone());
+                    self.note = Some(line);
+                }
+                Ok(Err(error)) => {
+                    let first = error.lines().next().unwrap_or("index failed").trim();
+                    let clipped: String = first.chars().take(120).collect();
+                    self.note = Some(format!("index failed: {clipped}"));
+                }
+                Err(TryRecvError::Empty) => self.index_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.note = Some("Index ended without a result.".into());
+                }
+            }
+        }
+        // Rebuilt by the endpoint row below; clearing here keeps the help
+        // page and the too-small notice from honouring a stale click span.
+        self.token_zone = None;
         if area.width < 60 || area.height < 20 {
             let message = vec![
                 Line::from("Terminal too small for /mcps."),
@@ -2587,7 +3873,16 @@ impl Overlay for McpsOverlay {
         // mode it also gets an ASCII marker, because colour is not a signal a
         // screen reader can use.
         let rows = self.rows();
-        let position = if rows.is_empty() {
+        let position = if self.tab == Tab::Live {
+            // The Live selection lives in `LiveState`, indexed into the
+            // filtered view; the shared index belongs to the other tabs.
+            let shown = self.live.filtered_len();
+            if shown == 0 {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", self.live.selected() + 1, shown)
+            }
+        } else if rows.is_empty() {
             "0/0".to_string()
         } else {
             format!("{}/{}", self.selected + 1, rows.len())
@@ -2640,30 +3935,73 @@ impl Overlay for McpsOverlay {
         );
 
         // The endpoint the rows are compared against, and whether this machine
-        // has a token for it. Both come from the same `mcp list` read.
+        // has a token for it. Both come from the same `mcp list` read. With
+        // no token the row carries the ask itself: a warning `no token` and
+        // an accent `[get token]` whose span is the click zone for `g`.
+        let endpoint_text = if self.endpoint.is_empty() {
+            "—".to_string()
+        } else {
+            self.endpoint.clone()
+        };
+        let mut used = "endpoint  ".chars().count() as u16
+            + endpoint_text.chars().count() as u16
+            + "   ·   ".chars().count() as u16;
         let mut endpoint = vec![Span::styled("endpoint  ", Style::default().fg(t.muted))];
-        endpoint.push(Span::styled(
-            if self.endpoint.is_empty() {
-                "—".to_string()
-            } else {
-                self.endpoint.clone()
-            },
-            Style::default().fg(t.text),
-        ));
+        endpoint.push(Span::styled(endpoint_text, Style::default().fg(t.text)));
         endpoint.push(Span::styled("   ·   ", Style::default().fg(t.border)));
-        endpoint.push(Span::styled(
-            if self.token_present {
-                "token set"
-            } else {
-                "no token"
-            },
-            Style::default().fg(if self.token_present {
-                t.accent
-            } else {
-                t.warning
-            }),
-        ));
+        match &self.token_state {
+            TokenState::Ready { expires_hhmm, .. } => {
+                let text = if expires_hhmm.is_empty() {
+                    "token set".to_string()
+                } else {
+                    format!("token set · expires {expires_hhmm}")
+                };
+                endpoint.push(Span::styled(text, Style::default().fg(t.accent)));
+            }
+            TokenState::Minting => {
+                endpoint.push(Span::styled("minting…", Style::default().fg(t.accent)));
+            }
+            TokenState::Missing => {
+                endpoint.push(Span::styled("no token", Style::default().fg(t.warning)));
+                used += "no token".chars().count() as u16;
+                self.token_zone = Some((
+                    endpoint_area.y,
+                    endpoint_area.x + used,
+                    endpoint_area.x + used + " [get token]".chars().count() as u16,
+                ));
+                endpoint.push(Span::styled(" [get token]", Style::default().fg(t.accent)));
+            }
+            TokenState::Failed(message) => {
+                endpoint.push(Span::styled(
+                    message.clone(),
+                    Style::default().fg(t.warning),
+                ));
+                used += message.chars().count() as u16;
+                self.token_zone = Some((
+                    endpoint_area.y,
+                    endpoint_area.x + used,
+                    endpoint_area.x + used + " [get token]".chars().count() as u16,
+                ));
+                endpoint.push(Span::styled(" [get token]", Style::default().fg(t.accent)));
+            }
+        }
         frame.render_widget(Paragraph::new(Line::from(endpoint)), endpoint_area);
+
+        // The Live tab keeps the shared chrome above (tabs, endpoint) and
+        // draws its own body below: statistics, client chips, the stream.
+        if self.tab == Tab::Live {
+            self.render_live(
+                frame,
+                context_area,
+                headings_area,
+                list_chunk,
+                rule_area,
+                detail_area,
+                footer_area,
+                plain,
+            );
+            return;
+        }
 
         // One line answers "what am I looking at?" — the section's boundary,
         // the live filter, or the query — with the row position on the right.
@@ -2683,6 +4021,8 @@ impl Overlay for McpsOverlay {
                 Tab::Wired => "read from host configs · r re-reads".to_string(),
                 Tab::Hosts => "hosts detected on this machine".to_string(),
                 Tab::Agent => "servers the agent itself can call · space toggles".to_string(),
+                // Drawn by `render_live`; this line is never reached on Live.
+                Tab::Live => String::new(),
             }
         };
         frame.render_widget(
@@ -2706,8 +4046,9 @@ impl Overlay for McpsOverlay {
         let headers: &[&str] = match self.tab {
             Tab::Catalog => &["Name", "Kind", "Where", "Enabled", "State"],
             Tab::Wired => &["Host", "Transport", "Scope", "State"],
-            Tab::Hosts => &["Host", "Scope", "Server", "Enabled", "Config"],
+            Tab::Hosts => &["Host", "State", "Scope", "Transport", "Enabled", "Config"],
             Tab::Agent => &["Server", "Transport", "Enabled", "Endpoint"],
+            Tab::Live => &[],
         };
         let longest_name = rows
             .iter()
@@ -2733,8 +4074,9 @@ impl Overlay for McpsOverlay {
         let fixed = match self.tab {
             Tab::Catalog => 13 + 9 + 9 + 13 + 8,
             Tab::Wired => 9 + 8 + 12 + 6,
-            Tab::Hosts => 8 + 14 + 8 + 9,
+            Tab::Hosts => 13 + 9 + 8 + 9,
             Tab::Agent => 10 + 8 + 9,
+            Tab::Live => 0,
         };
         let name_width = longest_name
             .clamp(8, 18)
@@ -2743,12 +4085,13 @@ impl Overlay for McpsOverlay {
             Tab::Catalog => vec![name_width, 13, 9, 9, 13],
             Tab::Wired => vec![name_width, 9, 8, 12],
             Tab::Hosts => {
-                let used = name_width + 2 + 8 + 2 + 14 + 2 + 8 + 2;
+                let used = name_width + 2 + 13 + 2 + 9 + 2 + 8 + 2 + 9 + 2;
                 vec![
                     name_width,
+                    13,
+                    9,
                     8,
-                    14,
-                    8,
+                    9,
                     (list_area.width as usize).saturating_sub(used).max(6),
                 ]
             }
@@ -2761,12 +4104,14 @@ impl Overlay for McpsOverlay {
                     (list_area.width as usize).saturating_sub(used).max(6),
                 ]
             }
+            Tab::Live => vec![],
         };
         // The Enabled cell is the only click target that changes something.
         // Its span is recorded from the same widths the rows use, so a click
         // cannot drift onto the neighbouring column when a name grows.
         let toggle_column = match self.tab {
             Tab::Agent => 2,
+            Tab::Hosts => 4,
             _ => 3,
         };
         let toggle_start = list_area.x
@@ -2832,8 +4177,14 @@ impl Overlay for McpsOverlay {
                 spans.push(Span::styled(
                     fit(cell, widths[column]),
                     if column == 0 {
+                        // An undetected host stays listed but greyed: it is
+                        // here for its snippet, not as a live connection.
+                        let undetected =
+                            self.tab == Tab::Hosts && self.host_detected(name) == Some(false);
                         if selected {
                             Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                        } else if undetected {
+                            Style::default().fg(t.muted)
                         } else {
                             Style::default().fg(t.text)
                         }
@@ -2853,6 +4204,7 @@ impl Overlay for McpsOverlay {
                         Tab::Wired => "No hosts are wired in yet.",
                         Tab::Hosts => self.hosts_empty_line(),
                         Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.",
+                        Tab::Live => "No MCP traffic yet — connect a host in the Connect host tab.",
                     }
                 ),
                 Style::default().fg(t.muted),
@@ -2903,10 +4255,26 @@ impl Overlay for McpsOverlay {
             detail_area,
         );
 
-        let footer = if plain {
-            "up/down move   space toggle   t host switch   enter install/copy   v receipts   ? keys"
+        let get_hint =
+            if self.token_state.wants_token() || matches!(self.token_state, TokenState::Minting) {
+                "   g get token"
+            } else {
+                ""
+            };
+        let footer = if self.tab == Tab::Hosts {
+            if plain {
+                "up/down move   enter connect/repair   x disconnect   s scope   v verify   i index graph   r re-read   ? keys   esc close".to_string()
+            } else {
+                "↑↓ move   enter connect/repair   x disconnect   s scope   v verify   i index graph   r re-read   ? keys   esc close".to_string()
+            }
+        } else if plain {
+            format!(
+                "up/down move   space toggle   t host switch   enter install/copy   v receipts{get_hint}   ? keys"
+            )
         } else {
-            "↑↓ move   space toggle   t host switch   enter install/copy   / filter   v receipts   ? keys"
+            format!(
+                "↑↓ move   space toggle   t host switch   enter install/copy   / filter   v receipts{get_hint}   ? keys"
+            )
         };
         frame.render_widget(
             Paragraph::new(footer)
@@ -2917,6 +4285,42 @@ impl Overlay for McpsOverlay {
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        if self.tab == Tab::Hosts {
+            return vec![
+                ("↑/↓", "choose host"),
+                ("enter", "connect or repair at profile code, then verify"),
+                ("x", "disconnect: removes only the memnoth entry"),
+                ("s", "toggle project/user scope (hosts that support it)"),
+                ("v", "verify this host's handshake: initialize + tools/list"),
+                ("i", "index this workspace graph"),
+                (
+                    "space",
+                    "flip the host's own config switch, where it has one",
+                ),
+                ("d", "probe every registered host"),
+                ("r", "re-read host configs"),
+                ("tab/←→", "switch section"),
+                ("?", "toggle this help"),
+                ("esc", "back"),
+            ];
+        }
+        if self.tab == Tab::Live {
+            return vec![
+                ("↑/↓", "select request"),
+                ("end", "follow newest traffic"),
+                ("space", "pause / resume following"),
+                ("enter", "toggle request detail"),
+                ("v", "toggle argument values"),
+                (
+                    "g",
+                    "get a hosted MCP token (signs in first when signed out)",
+                ),
+                ("c", "cycle client filter (chips are clickable too)"),
+                ("tab/←→", "switch section"),
+                ("?", "toggle this help"),
+                ("esc", "back"),
+            ];
+        }
         vec![
             ("↑/↓", "choose entry"),
             ("tab/←→", "switch section"),
@@ -2927,6 +4331,10 @@ impl Overlay for McpsOverlay {
             (
                 "t",
                 "on the catalog, switch this server in the host app configs",
+            ),
+            (
+                "g",
+                "get a hosted MCP token (signs in first when signed out)",
             ),
             ("/", "filter by name, task or source"),
             (
@@ -3036,6 +4444,23 @@ fn verify_receipt_chain(path: &std::path::Path) -> ReceiptChainStatus {
     }
 }
 
+/// The journal directory, `<memnoth home>/mcp`, resolved exactly as the
+/// writer resolves its home (`MEMNOTH_HOME`, else `$HOME/.memnoth`, else
+/// `%USERPROFILE%/.memnoth`): the TUI and the server are different
+/// processes, so the path is part of the contract between them, not a
+/// detail either side may re-derive differently.
+fn live_journal_dir() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("MEMNOTH_HOME") {
+        let explicit = std::path::PathBuf::from(explicit);
+        if !explicit.as_os_str().is_empty() {
+            return Some(explicit.join("mcp"));
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| std::path::PathBuf::from(home).join(".memnoth").join("mcp"))
+}
+
 /// `C:\Users\me\.codex\config.toml` → `~\.codex\config.toml`. The path is
 /// still the whole path; only the part the reader already knows is dropped.
 fn short_path(path: &str) -> String {
@@ -3046,6 +4471,35 @@ fn short_path(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+/// `HH:MM` local for an RFC 3339 instant, the stats clock's shape, with the
+/// same `--:--` for one the server sent in a form chrono cannot read.
+fn expiry_hhmm(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|_| "--:--".to_string())
+}
+
+/// The customer console page that sells credits, built from the endpoint's
+/// own origin: the console mounts at `/app` on that origin and the credits
+/// card lives on its Usage page. An endpoint with no origin falls back to
+/// the one console URL definition every other link uses.
+fn credits_topup_url(endpoint: &str) -> String {
+    if endpoint.is_empty() {
+        return crate::context::console_url("usage");
+    }
+    let origin = match endpoint.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &endpoint[scheme_end + 3..];
+            match after_scheme.find('/') {
+                Some(host_end) => &endpoint[..scheme_end + 3 + host_end],
+                None => endpoint.trim_end_matches('/'),
+            }
+        }
+        None => endpoint.trim_end_matches('/'),
+    };
+    format!("{origin}/app/usage")
 }
 
 /// Truncate to `width` characters, marking the cut with an ellipsis.
@@ -3201,6 +4655,9 @@ mod tests {
     fn tab_labels_are_truthful_about_what_memnoth_can_do() {
         // No "Installed"/"Recommended"/"Add custom" — each mispredicts its
         // destination. Catalog is browse-only, Wired is the real state.
+        assert_eq!(Tab::Live.label(), "Live");
+        assert_eq!(Tab::ALL[0], Tab::Live, "Live is the first tab");
+        assert_eq!(McpsOverlay::default().tab, Tab::Live, "and the default");
         assert_eq!(Tab::Catalog.label(), "Catalog");
         assert_eq!(Tab::Wired.label(), "Wired in");
         assert_eq!(Tab::Hosts.label(), "Connect host");
@@ -3295,15 +4752,22 @@ mod tests {
             detected: Some(vec!["claude".into(), "cursor".into()]),
             ..Default::default()
         };
-        assert_eq!(overlay.rows(), vec!["claude", "cursor"]);
+        // Every supported host is listed now; detection greys a row instead
+        // of dropping it (its snippet is the point of showing it).
+        let all: Vec<&str> = ClientKind::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(overlay.rows(), all);
         assert_eq!(overlay.host_state("claude"), "linked");
         assert_eq!(overlay.host_state("cursor"), "unknown");
+        assert_eq!(overlay.host_connect_state("claude"), "connected");
+        assert_eq!(overlay.host_connect_state("cursor"), "absent");
+        assert_eq!(overlay.host_detected("zed"), Some(false));
         let detail = overlay.detail();
-        assert!(detail.contains("State: linked"), "{detail}");
+        assert!(detail.contains("State: connected"), "{detail}");
         assert!(
-            detail.contains("mn mcp add --local --clients claude"),
+            detail.contains("mn mcp add --local --profile code --clients claude"),
             "{detail}"
         );
+        assert!(detail.contains("Restart:"), "{detail}");
     }
 
     #[test]
@@ -3345,13 +4809,198 @@ mod tests {
 
     #[test]
     fn hosts_tab_hides_hosts_that_are_not_on_this_machine() {
+        // Changed with the per-host journey: an undetected host is kept
+        // visible (greyed, snippet in flight) rather than hidden.
         let overlay = McpsOverlay {
             tab: Tab::Hosts,
             hosts: vec![host("claude", true, true), host("cursor", false, true)],
             detected: Some(vec!["cursor".into()]),
             ..Default::default()
         };
-        assert_eq!(overlay.rows(), vec!["cursor"]);
+        assert_eq!(overlay.rows().len(), ClientKind::ALL.len());
+        assert!(overlay.rows().iter().any(|row| row == "claude"));
+        assert_eq!(overlay.host_detected("claude"), Some(false));
+        assert_eq!(overlay.host_detected("cursor"), Some(true));
+        assert_eq!(overlay.host_connect_state("cursor"), "absent");
+    }
+
+    #[test]
+    fn connect_state_names_a_missing_binary_broken() {
+        let status = crate::mcp::clients::ClientStatus {
+            client: "cursor".into(),
+            path: "/home/u/.cursor/mcp.json".into(),
+            present: true,
+            registered: true,
+            found: true,
+            ok: true,
+            detail: "registered (local stdio)".into(),
+        };
+        let stale = Registration {
+            transport: ClientTransport::Stdio,
+            url: None,
+            authorized: false,
+            command: Some("gone-binary".into()),
+            command_exists: false,
+            enabled: None,
+        };
+        assert_eq!(connect_state_of(&status, Some(&stale)), "broken");
+        let live = Registration {
+            command_exists: true,
+            ..stale
+        };
+        assert_eq!(connect_state_of(&status, Some(&live)), "connected");
+    }
+
+    #[test]
+    fn verify_status_text_reports_the_handshake_and_names_skew() {
+        let verify = crate::mcp::HostVerify {
+            client: "cursor".into(),
+            ok: true,
+            tool_count: 20,
+            elapsed_ms: 42,
+            server_version: Some("0.2.8".into()),
+            detail: "initialize answered · 20 tools".into(),
+        };
+        assert_eq!(
+            verify_status_text(&verify, "0.2.8"),
+            "✓ 20 tools · 42ms · server 0.2.8"
+        );
+        let skewed = crate::mcp::HostVerify {
+            server_version: Some("0.2.7".into()),
+            ..verify.clone()
+        };
+        assert_eq!(
+            verify_status_text(&skewed, "0.2.8"),
+            "✓ 20 tools · 42ms · version skew: server 0.2.7 vs cli 0.2.8"
+        );
+        let failed = crate::mcp::HostVerify {
+            ok: false,
+            tool_count: 0,
+            server_version: None,
+            detail: "did not answer within 5s\nextra noise".into(),
+            ..verify
+        };
+        assert_eq!(
+            verify_status_text(&failed, "0.2.8"),
+            "✗ did not answer within 5s"
+        );
+    }
+
+    #[test]
+    fn scope_toggle_on_a_global_only_host_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = agent_context(dir.path());
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Hosts,
+            ctx: Some(ctx),
+            detected: Some(vec!["claude".into()]),
+            ..Default::default()
+        };
+        overlay.selected = overlay
+            .rows()
+            .iter()
+            .position(|row| row == "claude")
+            .unwrap();
+        overlay.toggle_host_scope_selected();
+        assert_eq!(overlay.note.as_deref(), Some("global only for claude"));
+    }
+
+    #[test]
+    fn scope_toggle_moves_a_vscode_registration_to_user_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = agent_context(dir.path());
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Hosts,
+            ctx: Some(ctx.clone()),
+            detected: Some(vec!["vscode".into()]),
+            ..Default::default()
+        };
+        // Connect at the default (project) scope first.
+        overlay.register_host("vscode", &ctx, Some(home.clone()));
+        let project = dir.path().join(".vscode").join("mcp.json");
+        let at_project: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert!(at_project["servers"]["memnoth"].is_object(), "{at_project}");
+        assert_eq!(
+            at_project["servers"]["memnoth"]["env"]["MEMNOTH_MCP_PROFILE"],
+            "code"
+        );
+        overlay.toggle_host_scope("vscode", &ctx, Some(home.clone()));
+        assert!(!overlay.host_project_pref("vscode"));
+        let at_project: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert!(
+            at_project["servers"]["memnoth"].is_null(),
+            "the project copy moved away: {at_project}"
+        );
+        let user_path = ClientKind::VSCode.config_path_for(&home, None);
+        let at_user: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&user_path).unwrap()).unwrap();
+        assert!(at_user["servers"]["memnoth"].is_object(), "{at_user}");
+        assert_eq!(
+            at_user["servers"]["memnoth"]["env"]["MEMNOTH_MCP_PROFILE"],
+            "code"
+        );
+    }
+
+    #[test]
+    fn disconnect_removes_only_the_memnoth_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cursor_dir = home.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        std::fs::write(
+            cursor_dir.join("mcp.json"),
+            "{\"mcpServers\":{\"other\":{\"command\":\"other-bin\",\"args\":[]}}}\n",
+        )
+        .unwrap();
+        let ctx = agent_context(dir.path());
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Hosts,
+            ctx: Some(ctx.clone()),
+            detected: Some(vec!["cursor".into()]),
+            ..Default::default()
+        };
+        overlay.register_host("cursor", &ctx, Some(home.clone()));
+        overlay.disconnect_host("cursor", &ctx, Some(home));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+                .unwrap();
+        assert!(written["mcpServers"]["memnoth"].is_null(), "{written}");
+        assert_eq!(written["mcpServers"]["other"]["command"], "other-bin");
+        let outcome = overlay.outcome.expect("disconnect reports an outcome");
+        assert!(outcome.title.contains("disconnected"), "{}", outcome.title);
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|(_, line)| line.contains("restart Cursor")),
+            "{:?}",
+            outcome.lines
+        );
+    }
+
+    #[test]
+    fn an_undetected_host_detail_shows_its_snippet() {
+        let mut overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            detected: Some(vec!["claude".into()]),
+            ..Default::default()
+        };
+        overlay.selected = overlay
+            .rows()
+            .iter()
+            .position(|row| row == "cursor")
+            .unwrap();
+        let detail = overlay.detail();
+        assert!(detail.contains("~/.cursor/mcp.json"), "{detail}");
+        assert!(detail.contains("MEMNOTH_MCP_PROFILE"), "{detail}");
+        assert!(detail.contains("Detected: no"), "{detail}");
     }
 
     #[test]
@@ -3523,6 +5172,10 @@ mod tests {
         )
         .unwrap();
         assert!(root["mcpServers"]["memnoth"].is_object(), "{root}");
+        assert_eq!(
+            root["mcpServers"]["memnoth"]["env"]["MEMNOTH_MCP_PROFILE"], "code",
+            "a tab connect writes the code profile: {root}"
+        );
         assert!(
             overlay.outcome.is_some(),
             "the registration outcome must survive the reload"
@@ -3576,6 +5229,7 @@ mod tests {
     fn the_full_screen_shows_counts_and_every_section() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3591,6 +5245,7 @@ mod tests {
     fn catalog_rows_are_a_table_not_a_dot_run() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3641,6 +5296,7 @@ mod tests {
     fn a_list_longer_than_the_viewport_draws_a_scrollbar() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3655,6 +5311,7 @@ mod tests {
     fn the_detail_block_puts_every_value_in_one_column() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -3698,7 +5355,10 @@ mod tests {
 
     #[test]
     fn a_host_with_no_config_has_no_scope_to_report() {
-        let overlay = McpsOverlay {
+        // The Scope column now names the scope this tab will write at (the
+        // toggle's answer), so a config-less row reads absent at its scope
+        // instead of scope-less; the Wired tab keeps the read-scope word.
+        let mut overlay = McpsOverlay {
             tab: Tab::Hosts,
             hosts: vec![HostRow {
                 client: "vscode".into(),
@@ -3713,10 +5373,17 @@ mod tests {
             detected: Some(vec!["vscode".into()]),
             ..Default::default()
         };
-        assert_eq!(overlay.table_cells("vscode", true)[1], "—");
+        overlay.selected = overlay
+            .rows()
+            .iter()
+            .position(|row| row == "vscode")
+            .unwrap();
+        assert_eq!(overlay.table_cells("vscode", true)[1], "absent");
+        assert_eq!(overlay.table_cells("vscode", true)[2], "project");
         let detail = overlay.detail();
-        assert!(!detail.contains("Scope: user"), "{detail}");
-        assert!(detail.contains("Scope: —"), "{detail}");
+        assert!(detail.contains("State: absent"), "{detail}");
+        assert!(detail.contains("Scope: project"), "{detail}");
+        assert!(detail.contains("Profile: code (on connect)"), "{detail}");
     }
 
     #[test]
@@ -3752,6 +5419,7 @@ mod tests {
     fn the_key_page_shows_its_last_key_instead_of_clipping_it() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let mut app = App::new("s", false);
@@ -3774,24 +5442,170 @@ mod tests {
         let mut overlay = McpsOverlay {
             visible: true,
             endpoint: "https://memnoth.astrivya.ai/mcp".into(),
-            token_present: false,
             ..Default::default()
         };
         let app = App::new("s", false);
         let text = frame_text(&mut overlay, &app, 100, 30);
         assert!(text.contains("https://memnoth.astrivya.ai/mcp"), "{text}");
         assert!(text.contains("no token"), "{text}");
-        overlay.token_present = true;
+        assert!(text.contains("[get token]"), "{text}");
+        assert!(overlay.token_zone.is_some(), "the ask must be clickable");
+        assert!(text.contains("g get token"), "{text}");
+        let endpoint = overlay.endpoint.clone();
+        overlay.token_state = TokenState::Ready {
+            expires_hhmm: String::new(),
+            token: String::new(),
+            endpoint,
+        };
         let text = frame_text(&mut overlay, &app, 100, 30);
         assert!(text.contains("token set"), "{text}");
+        assert!(!text.contains("[get token]"), "{text}");
+        assert!(overlay.token_zone.is_none());
+    }
+
+    fn minted_response() -> memnoth_cloud_client::McpTokenResponse {
+        memnoth_cloud_client::McpTokenResponse {
+            token: "test-token-value".into(),
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            expires_at: "2099-01-02T03:04:05Z".into(),
+        }
+    }
+
+    #[test]
+    fn applying_a_mint_shows_token_set_with_its_expiry() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_state: TokenState::Minting,
+            ..Default::default()
+        };
+        overlay.apply_mint_result(Ok(minted_response()));
+        assert!(overlay.token_present());
+        let TokenState::Ready { expires_hhmm, .. } = &overlay.token_state else {
+            panic!("a mint must land Ready, got {:?}", overlay.token_state);
+        };
+        assert_eq!(expires_hhmm.len(), 5, "{expires_hhmm}");
+        assert_ne!(expires_hhmm, "--:--");
+        let line = overlay.endpoint_line();
+        assert!(line.contains("token set"), "{line}");
+        assert!(line.contains("expires "), "{line}");
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("token set"), "{text}");
+        assert!(text.contains("expires"), "{text}");
+    }
+
+    #[test]
+    fn a_zero_balance_mint_points_at_the_credits_page() {
+        let mut overlay = McpsOverlay {
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_state: TokenState::Minting,
+            ..Default::default()
+        };
+        overlay.apply_mint_result(Err(memnoth_cloud_client::CloudError::CreditsExhausted(
+            "zero balance".into(),
+        )));
+        let TokenState::Failed(message) = &overlay.token_state else {
+            panic!("402 must land Failed, got {:?}", overlay.token_state);
+        };
+        assert!(
+            message.contains("no credits — top up at https://memnoth.astrivya.ai/app/usage"),
+            "{message}"
+        );
+        assert!(!overlay.token_present());
+    }
+
+    #[test]
+    fn another_mint_error_is_one_clipped_line_with_a_retry_key() {
+        let mut overlay = McpsOverlay {
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_state: TokenState::Minting,
+            ..Default::default()
+        };
+        overlay.apply_mint_result(Err(memnoth_cloud_client::CloudError::NetworkError(
+            "connection refused\nsecond line that must not show".into(),
+        )));
+        let TokenState::Failed(message) = &overlay.token_state else {
+            panic!(
+                "other errors must land Failed, got {:?}",
+                overlay.token_state
+            );
+        };
+        assert!(message.contains("connection refused"), "{message}");
+        assert!(!message.contains("second line"), "{message}");
+        assert!(message.contains("press g to retry"), "{message}");
+    }
+
+    #[test]
+    fn g_asks_for_a_token_and_waits_for_sign_in_when_signed_out() {
+        // No ctx and no account: the transition and the ask are the whole
+        // observable, and neither may touch the network or the keyring.
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert!(matches!(overlay.token_state, TokenState::Minting));
+        assert!(app.mint_token_after_login, "login success must mint next");
+    }
+
+    #[test]
+    fn clicking_get_token_asks_exactly_like_g() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let _ = frame_text(&mut overlay, &app, 100, 30);
+        let (y, start, end) = overlay.token_zone.expect("the ask has a hit area");
+        assert!(end > start);
+        let mut app = App::new("s", false);
+        overlay.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: start,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        );
+        assert!(matches!(overlay.token_state, TokenState::Minting));
+        assert!(app.mint_token_after_login);
+    }
+
+    #[test]
+    fn a_mint_parked_on_the_app_lands_on_the_next_open() {
+        let mut overlay = McpsOverlay {
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        app.pending_mcp_token = Some(crate::tui::app::McpTokenMinted {
+            result: Ok(minted_response()),
+        });
+        overlay.on_open(&mut app);
+        assert!(overlay.token_present());
+        assert!(app.pending_mcp_token.is_none());
+        let line = overlay.endpoint_line();
+        assert!(line.contains("token set"), "{line}");
+        assert!(line.contains("expires"), "{line}");
     }
 
     #[test]
     fn enter_on_an_empty_section_says_so() {
+        // The Hosts list itself is never empty now (every host has a row);
+        // a filter with no match is the empty section Enter must name.
         let mut overlay = McpsOverlay {
             visible: true,
             tab: Tab::Hosts,
             detected: Some(Vec::new()),
+            query: "zzz".into(),
             ..Default::default()
         };
         let mut app = App::new("s", false);
@@ -3928,6 +5742,7 @@ mod tests {
     fn the_catalog_separates_the_machine_from_the_suggestions() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             servers: vec![DiscoveredServer {
                 name: "context7".into(),
                 host: "opencode".into(),
@@ -4081,6 +5896,7 @@ mod tests {
 
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ctx: Some(ctx),
             ..Default::default()
         };
@@ -4124,6 +5940,7 @@ mod tests {
         let missing = tempfile::tempdir().unwrap();
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ctx: Some(agent_context(missing.path())),
             ..Default::default()
         };
@@ -4142,6 +5959,7 @@ mod tests {
         // Without a vault context there is no path to check.
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let mut app = App::new("s", false);
@@ -4222,6 +6040,7 @@ mod tests {
     fn a_click_selects_its_row_and_a_tab_click_switches_section() {
         let mut overlay = McpsOverlay {
             visible: true,
+            tab: Tab::Catalog,
             ..Default::default()
         };
         let app = App::new("s", false);
@@ -4241,7 +6060,8 @@ mod tests {
         // The first line is the "suggested" rule, so the second selectable
         // row sits one line lower than its index.
         assert_eq!(overlay.selected, 1);
-        let (start, _, tab) = overlay.tab_zones[1];
+        // Live is first now, so Wired is the third zone.
+        let (start, _, tab) = overlay.tab_zones[2];
         assert_eq!(tab, Tab::Wired);
         overlay.handle_mouse(
             MouseEvent {
@@ -4253,5 +6073,205 @@ mod tests {
             &mut app,
         );
         assert_eq!(overlay.tab, Tab::Wired);
+    }
+
+    fn journal_event(
+        client: Option<&str>,
+        tool: &str,
+        status: live::LiveStatus,
+        latency_ms: u64,
+        ago_ms: i64,
+        preview: Option<&str>,
+    ) -> live::LiveEvent {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        live::LiveEvent {
+            ts_ms: now_ms - ago_ms,
+            pid: 7,
+            client: client.map(str::to_string),
+            client_version: Some("1.0".to_string()),
+            tool: tool.to_string(),
+            args_keys: vec!["q".to_string()],
+            args_bytes: 9,
+            args_preview: preview.map(str::to_string),
+            status,
+            latency_ms,
+            receipt: Some("rc_test".to_string()),
+            error: (status == live::LiveStatus::Error).then(|| "boom".to_string()),
+        }
+    }
+
+    fn live_overlay(events: Vec<live::LiveEvent>) -> McpsOverlay {
+        McpsOverlay {
+            visible: true,
+            tab: Tab::Live,
+            live: live::LiveState::from_events(events),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_live_tab_renders_statistics_chips_and_the_stream() {
+        let mut overlay = live_overlay(vec![
+            journal_event(
+                Some("cursor"),
+                "mem_now",
+                live::LiveStatus::Error,
+                3,
+                2_000,
+                None,
+            ),
+            journal_event(
+                Some("claude"),
+                "mem_search",
+                live::LiveStatus::Ok,
+                12,
+                1_000,
+                None,
+            ),
+        ]);
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("req/min 2"), "{text}");
+        assert!(text.contains("hosts 2"), "{text}");
+        assert!(text.contains("errors 1"), "{text}");
+        assert!(text.contains("avg 8ms"), "{text}");
+        assert!(text.contains("[All 2]"), "{text}");
+        assert!(text.contains("mem_search"), "{text}");
+        assert!(text.contains("mem_now"), "{text}");
+        assert!(text.contains("end follow"), "{text}");
+        assert!(text.contains("enter detail"), "{text}");
+        // Newest at the bottom: the cursor call is older, so it sits above.
+        let claude_row = text.find("mem_search").expect("claude row");
+        let cursor_row = text.find("mem_now").expect("cursor row");
+        assert!(cursor_row < claude_row, "oldest first, newest last: {text}");
+    }
+
+    #[test]
+    fn enter_opens_detail_and_v_reveals_recorded_values() {
+        let mut overlay = live_overlay(vec![journal_event(
+            Some("claude"),
+            "mem_search",
+            live::LiveStatus::Ok,
+            5,
+            1_000,
+            Some("preview-token"),
+        )]);
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        assert!(overlay.live.detail_open());
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("rc_test"), "{text}");
+        assert!(
+            !text.contains("preview-token"),
+            "values stay hidden until v: {text}"
+        );
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("preview-token"), "{text}");
+        // Esc folds the detail block instead of closing the screen.
+        let mut app = App::new("s", false);
+        let action = overlay.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
+        assert!(matches!(action, OverlayAction::None));
+        assert!(!overlay.live.detail_open());
+    }
+
+    #[test]
+    fn v_names_the_server_when_no_values_were_recorded() {
+        let mut overlay = live_overlay(vec![journal_event(
+            Some("claude"),
+            "mem_search",
+            live::LiveStatus::Ok,
+            5,
+            1_000,
+            None,
+        )]);
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(text.contains("values hidden by server"), "{text}");
+    }
+
+    #[test]
+    fn space_pauses_following_and_end_resumes_it() {
+        let mut overlay = live_overlay(vec![
+            journal_event(Some("claude"), "a", live::LiveStatus::Ok, 1, 3_000, None),
+            journal_event(Some("claude"), "b", live::LiveStatus::Ok, 1, 2_000, None),
+            journal_event(Some("claude"), "c", live::LiveStatus::Ok, 1, 1_000, None),
+        ]);
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert!(!overlay.live.is_following(), "space pauses");
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &mut app);
+        assert_eq!(overlay.live.selected(), 1);
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &mut app);
+        assert!(overlay.live.is_following(), "end resumes following");
+        assert_eq!(overlay.live.selected(), 2);
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 30);
+        assert!(
+            !text.contains("paused"),
+            "following shows no pause mark: {text}"
+        );
+    }
+
+    #[test]
+    fn the_live_empty_states_name_the_journal_and_the_filter() {
+        let mut absent = live_overlay(Vec::new());
+        let app = App::new("s", false);
+        let text = frame_text(&mut absent, &app, 110, 30);
+        assert!(
+            text.contains("No MCP traffic yet — connect a host in the Connect host tab."),
+            "{text}"
+        );
+
+        let mut filtered = live_overlay(vec![journal_event(
+            Some("claude"),
+            "mem_search",
+            live::LiveStatus::Ok,
+            5,
+            1_000,
+            None,
+        )]);
+        filtered.live.set_filter(Some("cursor".to_string()));
+        let app = App::new("s", false);
+        let text = frame_text(&mut filtered, &app, 110, 30);
+        assert!(text.contains("No traffic from cursor yet."), "{text}");
+    }
+
+    #[test]
+    fn c_cycles_the_client_filter_on_live() {
+        let mut overlay = live_overlay(vec![
+            journal_event(Some("cursor"), "a", live::LiveStatus::Ok, 1, 2_000, None),
+            journal_event(Some("claude"), "b", live::LiveStatus::Ok, 1, 1_000, None),
+        ]);
+        assert_eq!(overlay.live.filter(), None);
+        for expected in [Some("claude"), Some("cursor"), None] {
+            let mut app = App::new("s", false);
+            overlay.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+                &mut app,
+            );
+            assert_eq!(overlay.live.filter(), expected);
+        }
     }
 }

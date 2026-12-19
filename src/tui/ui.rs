@@ -77,17 +77,13 @@ fn footer_hint(app: &App) -> String {
     }
     // The tranche surfaces own the same keys their in-window key line names;
     // the footer repeats only what the top overlay actually does.
-    if app
-        .overlay_stack
-        .top_is(crate::tui::overlays::OverlayKind::Dreaming)
-    {
-        return "↑↓ row · pgup/pgdn jump · enter approve · esc close".to_string();
-    }
+    // The review hub reports as Inbox whichever tab it opened on; its keys
+    // act on the active tab (Memories a/d/u, Drafts/Consents enter).
     if app
         .overlay_stack
         .top_is(crate::tui::overlays::OverlayKind::Inbox)
     {
-        return "↑↓ row · a approve · d decline · u undo · esc close".to_string();
+        return "tab/] tab · [ back · ↑↓ row · a/d/u or enter act · esc close".to_string();
     }
     if app
         .overlay_stack
@@ -101,12 +97,20 @@ fn footer_hint(app: &App) -> String {
     {
         return "↑↓ row · pgup/pgdn jump · r re-verify · esc close".to_string();
     }
+    if app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Memory)
+    {
+        return "↑↓ row · pgup/pgdn jump · enter evidence · f forget · esc close".to_string();
+    }
     // The memory surface (Ctrl+4) is still a title until a chain is composed.
     // Naming the command is honest; drawing a fake chain would not be.
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
         return "/evidence <subject> composes the five-page chain on this surface".to_string();
     }
-    if app.pending_cd.is_some() {
+    if app.cd_picker.is_some() {
+        "↑↓ move · enter open · esc cancel".to_string()
+    } else if app.pending_cd.is_some() {
         // The `/cd` card is pinned over whatever is on screen; the footer
         // names its three answers (and ctrl-c, which also cancels) here too.
         "y trust · r restricted · n/esc/ctrl-c cancel".to_string()
@@ -201,6 +205,18 @@ fn footer_hint(app: &App) -> String {
         "enter send · ctrl-x remove attachment · alt+m models".to_string()
     } else if !app.input.is_empty() {
         "enter send · shift-enter newline · alt+m models".to_string()
+    } else if app.tool_cards
+        && let Some(card_index) = app.last_tool_card_index()
+        && let Some(card) = app.entries[card_index].card.as_ref()
+    {
+        // The newest card's own keys, named only while a card stands to
+        // answer them: `o` opens or folds it, and an edit claim also
+        // scrubs its Time-Fold with ←/→. Five keys is still the budget.
+        if matches!(card, crate::tui::app::ToolCard::Edit { .. }) {
+            "type message · o expand · ←→ fold · / commands · ? help".to_string()
+        } else {
+            "type message · o expand · / commands · ↓ activity · ? help".to_string()
+        }
     } else {
         // The idle row names the two discovery keys as well as the work keys:
         // `/` lists every command and `?` opens help, and neither is
@@ -358,6 +374,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // detail — the same card shape for a write approval, a parked shell
     // command, a consent verb and an untrusted `/cd`, so "waiting on you"
     // looks the same whichever tool asked.
+    if app.cd_picker.is_some() {
+        draw_cd_picker(frame, area, app);
+    }
     draw_decision_banner(frame, area, app);
     if let Some(pending) = &app.pending_cd {
         draw_approval(
@@ -389,6 +408,43 @@ fn cd_card_text(raw: &str) -> String {
          Moving there can load its project config, hooks and MCP servers.\n\n\
          y trust · r restricted · n or esc cancel"
     )
+}
+
+/// The bare `/cd` folder list, drawn as one pinned card.
+///
+/// The window follows the selected row, so a folder near the end of a long
+/// list stays visible without drawing every entry. The count says where the
+/// person is; the arrow is a character, not a colour, so the row still reads
+/// under NO_COLOR and a screen reader.
+fn draw_cd_picker(frame: &mut Frame, area: Rect, app: &App) {
+    const VISIBLE: usize = 10;
+    let Some(picker) = &app.cd_picker else {
+        return;
+    };
+    let len = picker.entries.len();
+    if len == 0 {
+        return;
+    }
+    let selected = picker.selected.min(len - 1);
+    let start = selected
+        .saturating_sub(VISIBLE - 1)
+        .min(len.saturating_sub(VISIBLE));
+    let mut text = format!("/cd\n\n{}\n\n", crate::cd::display(&picker.root));
+    for (index, path) in picker.entries.iter().enumerate().skip(start).take(VISIBLE) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::cd::display(path));
+        text.push_str(if index == selected { "> " } else { "  " });
+        text.push_str(&name);
+        text.push_str("/\n");
+    }
+    text.push_str(&format!(
+        "\n{} of {}\n↑↓ move · enter open · esc cancel\n",
+        selected + 1,
+        len
+    ));
+    draw_approval(frame, area, &text, "DIRECTORY · choose a folder");
 }
 
 /// One warning row across the top of the frame while a decision is pending.
@@ -1521,8 +1577,14 @@ fn draw_completions(
     }
 
     // A single row the prompt already spells out is not a list: a one-row box
-    // under it would only repeat what is on the prompt.
-    if rows.len() == 1 && app.slash.exact() {
+    // under it would only repeat what is on the prompt. The same holds at any
+    // row count while choosing a command: once the prompt exactly spells the
+    // highlighted command (`/models`), that command is fully typed and there
+    // is nothing left to suggest, so the list must not paint it a second time
+    // alongside longer names it merely prefixes (`/model-stamp`). Argument
+    // lists keep their rows: an exact value there still leaves siblings to
+    // pick from, and only the one-row case above is a pure echo.
+    if app.slash.exact() && (rows.len() == 1 || app.slash.choosing_command()) {
         return None;
     }
 
@@ -2025,7 +2087,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                     _ => style,
                 };
-                let (glyph, mut glyph_style) = match (*role, *header) {
+                let (glyph, glyph_style) = match (*role, *header) {
                     // The marker lives in the glyph column only: the header text
                     // used to carry its own `▸`, so the row said "collapsed"
                     // twice.
@@ -2102,6 +2164,50 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         Style::default().fg(t.error).add_modifier(Modifier::BOLD),
                     ),
                     _ => (glyph.to_string(), style.add_modifier(Modifier::BOLD)),
+                };
+                // A case-file card row carries its kind glyph (claim,
+                // exhibit, run) on the first line, and the spine connector
+                // on continuations when a neighbouring entry is also a
+                // tool row — adjacency shown, not a rail on every row.
+                // The card body already arrived styled from the renderer;
+                // the glyph's one ember accent is spent here and nowhere
+                // else in the card.
+                let (glyph, mut glyph_style) = match entry.and_then(|entry| {
+                    (app.tool_cards
+                        && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed))
+                    .then_some(entry.card.as_ref())
+                    .flatten()
+                }) {
+                    Some(card) if *header => {
+                        let style = if plain_mode(app) {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                        };
+                        (format!("{} ", card.glyph()), style)
+                    }
+                    Some(_) => {
+                        let adjacent_tool = entry_index.is_some_and(|index| {
+                            let toolish = |i: usize| {
+                                app.entries.get(i).is_some_and(|candidate| {
+                                    matches!(
+                                        candidate.role,
+                                        EntryRole::Tool
+                                            | EntryRole::ToolDone
+                                            | EntryRole::ToolFailed
+                                            | EntryRole::ToolInterrupted
+                                    )
+                                })
+                            };
+                            (index > 0 && toolish(index - 1))
+                                || (index + 1 < app.entries.len() && toolish(index + 1))
+                        });
+                        (
+                            if adjacent_tool { "│ " } else { "  " }.to_string(),
+                            Style::default().fg(t.muted),
+                        )
+                    }
+                    None => (glyph, glyph_style),
                 };
                 if selected {
                     glyph_style = mouse_selection_style(glyph_style, t);
@@ -4001,6 +4107,7 @@ mod tests {
 
     #[test]
     fn user_turns_carry_an_ash_band_and_answers_stay_ink_only() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let mut app = App::new("s", false);
         app.push(EntryRole::User, "a question from you");
@@ -4041,6 +4148,7 @@ mod tests {
 
     #[test]
     fn a_wrapped_user_turn_has_one_glyph_one_label_and_banded_padding_rows() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let mut app = App::new("s", false);
         app.push(EntryRole::Answer, "an answer before the question");

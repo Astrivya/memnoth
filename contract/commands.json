@@ -2787,7 +2787,7 @@
           "tool-chaos '{\"faults\":[\"F1\",\"F4-bypass\"]}'"
         ],
         "hidden": true,
-        "long_description": "One JSON value naming the fault kinds to inject: a kind string, a faults array of strings (F1..F6, descriptive aliases, or a -bypass variant modelling an absent guard), or a bare array of kind strings. Returns the containment receipt naming every breach. No tool, model or network is involved.",
+        "long_description": "One JSON value naming the fault kinds to inject: a kind string, a faults array of strings (numbered fault kinds, descriptive aliases, or a -bypass variant modelling an absent guard), or a bare array of kind strings. Returns the containment receipt naming every breach. No tool, model or network is involved.",
         "name": "tool-chaos",
         "overlay": "none",
         "palette": null,
@@ -4963,7 +4963,7 @@
           {
             "default": "",
             "deprecated": null,
-            "description": "Specific version to install (e.g. 0.2.8)",
+            "description": "Specific version to install (e.g. 0.3.0)",
             "env": null,
             "hidden": false,
             "long": null,
@@ -19041,7 +19041,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Permission-aware retrieval over one JSON argument (F140): allowed owners' docs reach hits and embeddings, denied docs are counted only in excluded_count and named nowhere",
+        "description": "Permission-aware retrieval over one JSON argument: allowed owners' docs reach hits and embeddings, denied docs are counted only in excluded_count and named nowhere",
         "examples": [
           "permission-retrieval '{\"docs\":[{\"id\":\"doc-a\",\"owner\":\"alice\",\"embedding\":[0.1,0.2]}],\"allowed_owners\":[\"alice\"]}'"
         ],
@@ -19095,7 +19095,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Zero-knowledge lane claim matrix over one lanes JSON argument (F61): a claimed-private lane in plaintext fails the claim and is named; unclaimed plaintext lanes do not vote",
+        "description": "Zero-knowledge lane claim matrix over one lanes JSON argument: a claimed-private lane in plaintext fails the claim and is named; unclaimed plaintext lanes do not vote",
         "examples": [
           "zk-lane-matrix '{\"lanes\":[{\"name\":\"vault\",\"plaintext\":false,\"claimed_private\":true}]}'"
         ],
@@ -21659,7 +21659,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Honest team-routing check over tenant key plus teams JSON (P0-09): an org-keyed key reports G8 team-vs-team isolation not achievable with the reason named, and an embedded team id isolates that team only; never claims isolation it cannot show",
+        "description": "Honest team-routing check over tenant key plus teams JSON: an org-keyed key reports G8 team-vs-team isolation not achievable with the reason named, and an embedded team id isolates that team only; never claims isolation it cannot show",
         "examples": [
           "team-routing-check '{\"tenant_key\":\"org:acme+team\",\"teams\":[\"platform\",\"growth\"]}'"
         ],
@@ -21713,7 +21713,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Help discovery over rows, q and all JSON (HA-02): grouped and counted rows with shown plus hidden always equalling the total, keyword search over verbs and keywords, and hidden rows only when asked",
+        "description": "Help discovery over rows, q and all JSON: grouped and counted rows with shown plus hidden always equalling the total, keyword search over verbs and keywords, and hidden rows only when asked",
         "examples": [
           "help-discovery '{\"rows\":[{\"verb\":\"doctor\",\"group\":\"inspect\",\"hidden\":false,\"keywords\":[\"check\"]}],\"q\":\"check\"}'"
         ],
@@ -21767,7 +21767,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Line input editing over text and op/ops JSON (HA-08): word motions, kill word, yank and undo on one line buffer, applied in order with the kill buffer and history in the receipt",
+        "description": "Line input editing over text and op/ops JSON: word motions, kill word, yank and undo on one line buffer, applied in order with the kill buffer and history in the receipt",
         "examples": [
           "input-editing '{\"text\":\"hello world\",\"op\":\"word_left\"}'"
         ],
@@ -21821,7 +21821,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Registry presence verify over listings JSON (MC-49): verified only when a listing named memnoth is present with a live detail page; missing and dead-detail listings are named, dot-form names flagged",
+        "description": "Registry presence verify over listings JSON: verified only when a listing named memnoth is present with a live detail page; missing and dead-detail listings are named, dot-form names flagged",
         "examples": [
           "presence-verify '{\"listings\":[{\"name\":\"ai.astrivya/memnoth\",\"detail_live\":true}]}'"
         ],
@@ -21875,7 +21875,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Plan-mode gate over op/mode/approved JSON (HA-21): entering Plan is always read-only and chat-only; Plan moves to Build only when approved, unknown modes fail closed to Plan",
+        "description": "Plan-mode gate over op/mode/approved JSON: entering Plan is always read-only and chat-only; Plan moves to Build only when approved, unknown modes fail closed to Plan",
         "examples": [
           "plan-mode '{\"op\":\"transition\",\"mode\":\"plan\",\"approved\":true}'"
         ],
@@ -21929,7 +21929,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Replay pieces over lines JSON (HA-24): a settled turn is re-derived from persisted piece ids in order; a torn final line is skipped and counted, a malformed middle line fails naming its line number",
+        "description": "Replay pieces over lines JSON: a settled turn is re-derived from persisted piece ids in order; a torn final line is skipped and counted, a malformed middle line fails naming its line number",
         "examples": [
           "replay-pieces '{\"lines\":[\"p-001|user|hello\",\"p-002|assistant|settled\"]}'"
         ],
@@ -21983,7 +21983,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Docker import plan over image, digest and tools JSON (MC-48): planned only with a digest pinned to 64 hex characters and at least one tool; unpinned digests are refused by name, tools always listed sorted",
+        "description": "Docker import plan over image, digest and tools JSON: planned only with a digest pinned to 64 hex characters and at least one tool; unpinned digests are refused by name, tools always listed sorted",
         "examples": [
           "docker-import-plan '{\"image\":\"tools-image\",\"digest\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"tools\":[\"read_file\",\"write_file\"]}'"
         ],
@@ -22037,7 +22037,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Streaming-resilience retry decision over attempt and retries_used JSON (HA-28): a retry is advised only before the first delta and inside the retry budget; auth and post-delta failures always surface",
+        "description": "Streaming-resilience retry decision over attempt and retries_used JSON: a retry is advised only before the first delta and inside the retry budget; auth and post-delta failures always surface",
         "examples": [
           "streaming-retry '{\"attempt\":\"pre_delta_error\",\"retries_used\":1}'"
         ],
@@ -22091,7 +22091,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Remembered-grants skip decision over grants, pattern, tier and now JSON (HA-38): an exact fresh grant at a grantable tier skips the prompt unless a revoked, expired or tier-3 exact-match grant vetoes it",
+        "description": "Remembered-grants skip decision over grants, pattern, tier and now JSON: an exact fresh grant at a grantable tier skips the prompt unless a revoked, expired or tier-3 exact-match grant vetoes it",
         "examples": [
           "remembered-grants '{\"pattern\":\"run_command\",\"tier\":2,\"now_ms\":1500,\"grants\":[{\"pattern\":\"run_command\",\"tier\":2,\"expires_at_ms\":2000,\"revoked\":false}]}'"
         ],
@@ -22145,7 +22145,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Proposals wall over path and facts JSON (HA-32): only a proposed write is admitted, deduped expiry-first; a direct assert is refused and carries no facts",
+        "description": "Proposals wall over path and facts JSON: only a proposed write is admitted, deduped expiry-first; a direct assert is refused and carries no facts",
         "examples": [
           "proposals-wall '{\"path\":\"proposed\",\"facts\":[{\"text\":\"fact-a\",\"expiry\":100},{\"text\":\"fact-a\",\"expiry\":50}]}'"
         ],
@@ -22199,7 +22199,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Frame scheduling over mark/frame JSON ops (HA-09): dirty regions drawn once in first-marked order, duplicate marks coalesced; an empty frame is reported empty",
+        "description": "Frame scheduling over mark/frame JSON ops: dirty regions drawn once in first-marked order, duplicate marks coalesced; an empty frame is reported empty",
         "examples": [
           "frame-scheduling '{\"marks\":[\"body\",\"header\",\"body\"]}'"
         ],
@@ -22253,7 +22253,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Plain-mode sweep over lines and plain JSON (HA-10): in plain mode every decorative drawing glyph becomes a space, one per glyph, and the rendered lines are re-swept and counted fresh",
+        "description": "Plain-mode sweep over lines and plain JSON: in plain mode every decorative drawing glyph becomes a space, one per glyph, and the rendered lines are re-swept and counted fresh",
         "examples": [
           "plain-mode '{\"lines\":[\"ready\"],\"plain\":true}'"
         ],
@@ -22307,7 +22307,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Tool discovery over tools and query JSON (F110): tools matching every query term load their schema, the rest stay deferred; saved_bytes is the deferred schema total computed from the inputs",
+        "description": "Tool discovery over tools and query JSON: tools matching every query term load their schema, the rest stay deferred; saved_bytes is the deferred schema total computed from the inputs",
         "examples": [
           "tool-discovery '{\"tools\":[{\"name\":\"search_files\",\"schema_bytes\":1200},{\"name\":\"run_command\",\"schema_bytes\":800}],\"query\":\"search\"}'"
         ],
@@ -22361,7 +22361,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Pricing policy pack notice over one change JSON argument (F163): a change is compliant only with the required notice period and grandfathering; each violation is named with its gap",
+        "description": "Pricing policy pack notice over one change JSON argument: a change is compliant only with the required notice period and grandfathering; each violation is named with its gap",
         "examples": [
           "price-notice '{\"change\":{\"announced_at_ms\":1700000000000,\"effective_at_ms\":1707776000000,\"grandfathers_existing\":true}}'"
         ],
@@ -22415,7 +22415,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Tax-inclusive display breakup over one lines JSON argument (F164): the lines must sum exactly to the displayed total; a mismatch names the total and its signed delta",
+        "description": "Tax-inclusive display breakup over one lines JSON argument: the lines must sum exactly to the displayed total; a mismatch names the total and its signed delta",
         "examples": [
           "tax-breakup '{\"lines\":[{\"base_micros\":1000,\"tax_micros\":180}],\"displayed_total_micros\":1180}'"
         ],
@@ -22469,7 +22469,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Release-update policy over one policy and available JSON argument (HA-60): a pinned available version installs, auto-apply off reports only, otherwise the latest installs",
+        "description": "Release-update policy over one policy and available JSON argument: a pinned available version installs, auto-apply off reports only, otherwise the latest installs",
         "examples": [
           "update-policy '{\"auto_apply\":false,\"pinned\":\"0.2.0\",\"channel\":\"stable\",\"available\":[\"0.2.0\",\"0.3.0\"]}'"
         ],
@@ -22523,7 +22523,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Token-budget receipt over estimator, text and ceiling JSON (HA-27): the one estimator is stamped on every receipt and an override may only tighten the ceiling, never raise it",
+        "description": "Token-budget receipt over estimator, text and ceiling JSON: the one estimator is stamped on every receipt and an override may only tighten the ceiling, never raise it",
         "examples": [
           "token-budget '{\"estimator_id\":\"chars-div-4-v1\",\"text\":\"abcd\",\"ceiling\":100}'"
         ],
@@ -22632,7 +22632,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Calls-left receipt over balance, per-call and displayed JSON (HA-30): derived by integer division of the ledger balance by the caller-supplied per-call charge; a zero charge is 0",
+        "description": "Calls-left receipt over balance, per-call and displayed JSON: derived by integer division of the ledger balance by the caller-supplied per-call charge; a zero charge is 0",
         "examples": [
           "calls-left '{\"balance_micros\":1000,\"per_call_micros\":250,\"displayed\":4}'"
         ],
@@ -22740,7 +22740,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Telemetry privacy over one JSON argument (HA-42): collection only with explicit consent and no kill-switch, absolute paths redacted to workspace-relative ids, egress endpoints listed exactly as declared",
+        "description": "Telemetry privacy over one JSON argument: collection only with explicit consent and no kill-switch, absolute paths redacted to workspace-relative ids, egress endpoints listed exactly as declared",
         "examples": [
           "telemetry-privacy '{\"action\":\"check\",\"kill_switch\":false,\"consented\":true}'"
         ],
@@ -22794,7 +22794,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Text geometry over one JSON argument (HA-59): display width in terminal cells and single-line ellipsizing that never splits a wide character or exceeds the width budget",
+        "description": "Text geometry over one JSON argument: display width in terminal cells and single-line ellipsizing that never splits a wide character or exceeds the width budget",
         "examples": [
           "text-geometry '{\"text\":\"hello world\",\"max_width\":8}'"
         ],
@@ -22848,7 +22848,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Theme resolver over one JSON argument (HA-11): environment theme beats config theme beats the default, and no_color forces the mono theme over every source",
+        "description": "Theme resolver over one JSON argument: environment theme beats config theme beats the default, and no_color forces the mono theme over every source",
         "examples": [
           "theme-resolver '{\"env_theme\":\"nord\",\"config_theme\":\"cream\",\"no_color\":false}'"
         ],
@@ -23234,7 +23234,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Egress redaction over text JSON (HA-39): shaped secrets are replaced with a fixed placeholder and never echoed in the receipt or an error",
+        "description": "Egress redaction over text JSON: shaped secrets are replaced with a fixed placeholder and never echoed in the receipt or an error",
         "examples": [
           "egress-redactor '{\"text\":\"Authorization: Bearer synthetic-placeholder-value-0001\"}'"
         ],
@@ -23468,7 +23468,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Stage, verify and swap a restore over one store/live/staged/checksum JSON argument (P0-14): live is replaced only after the staged bytes checksum-verify; a mismatch or missing live is a refused receipt",
+        "description": "Stage, verify and swap a restore over one store/live/staged/checksum JSON argument: live is replaced only after the staged bytes checksum-verify; a mismatch or missing live is a refused receipt",
         "examples": [
           "staged-restore '{\"store\":{\"vault.db\":\"old-bytes\"},\"live\":\"vault.db\",\"staged\":\"new-bytes\",\"checksum\":\"b9b032d087ce84f7\"}'"
         ],
@@ -23522,7 +23522,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Shelf-vs-wire honesty diff over one shelf/wire JSON argument (P0-13): every drifting key is named in sorted order; clean only when both sides are identical as (key, value) sets",
+        "description": "Shelf-vs-wire honesty diff over one shelf/wire JSON argument: every drifting key is named in sorted order; clean only when both sides are identical as (key, value) sets",
         "examples": [
           "shelf-diff '{\"shelf\":{\"alpha\":\"a-1\"},\"wire\":[[\"alpha\",\"a-1\"]]}'"
         ],
@@ -23576,7 +23576,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Planted-corruption check over one edges JSON argument (P0-15): placeholder edges are named by endpoint; a graph carrying one must not be answered from",
+        "description": "Planted-corruption check over one edges JSON argument: placeholder edges are named by endpoint; a graph carrying one must not be answered from",
         "examples": [
           "corruption-fixture '{\"edges\":[{\"from\":\"parser\",\"to\":\"ast\",\"kind\":\"contains\"}]}'"
         ],
@@ -23630,7 +23630,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "External-agent handshake over agent, protocol and policy_ok JSON (F113): attached only on the supported protocol with a passing policy check; every other offer is refused by name",
+        "description": "External-agent handshake over agent, protocol and policy_ok JSON: attached only on the supported protocol with a passing policy check; every other offer is refused by name",
         "examples": [
           "acp-handshake '{\"agent\":\"external-agent\",\"protocol\":\"acp/1\",\"policy_ok\":true}'"
         ],
@@ -23754,7 +23754,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "LSP tools over method, term and rows JSON (HA-52): diagnostics are the error rows only, references match a term, definition is the first exact-name hit or an honest none",
+        "description": "LSP tools over method, term and rows JSON: diagnostics are the error rows only, references match a term, definition is the first exact-name hit or an honest none",
         "examples": [
           "lsp-tools '{\"method\":\"diagnostics\",\"rows\":[\"error: one\",\"ok\"]}'"
         ],
@@ -23876,7 +23876,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Parse-error envelope over text or error JSON (HA-03): a missing argument keeps the parser wording, an unknown verb is named with a fix, both at the usage exit code",
+        "description": "Parse-error envelope over text or error JSON: a missing argument keeps the parser wording, an unknown verb is named with a fix, both at the usage exit code",
         "examples": [
           "error-envelope '{\"text\":\"error: unrecognized subcommand valut\"}'"
         ],
@@ -23966,7 +23966,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Repomap packing over one syms/budget/map_enabled JSON argument (HA-51): mentions rank first, the chat boost breaks ties, a common definer goes last, packing is a byte-exact prefix, and map-off packs nothing honestly",
+        "description": "Repomap packing over one syms/budget/map_enabled JSON argument: mentions rank first, the chat boost breaks ties, a common definer goes last, packing is a byte-exact prefix, and map-off packs nothing honestly",
         "examples": [
           "repomap-packing '{\"syms\":[{\"name\":\"alpha\",\"mentions\":9,\"bytes\":4}],\"budget\":100,\"map_enabled\":true}'"
         ],
@@ -24020,7 +24020,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Session lifecycle over one op/id/lines JSON argument (HA-15): continue names the last turn, fork copies without mutating the original, a torn tail is skipped and counted, and a missing session is refused by name",
+        "description": "Session lifecycle over one op/id/lines JSON argument: continue names the last turn, fork copies without mutating the original, a torn tail is skipped and counted, and a missing session is refused by name",
         "examples": [
           "session-lifecycle '{\"op\":\"load_lenient\",\"lines\":[\"{\\\"turn\\\":1}\"]}'"
         ],
@@ -24074,7 +24074,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Steering interrupts over one ops JSON argument (HA-18): a steer raised while busy is enqueued, a mode change is staged, and both take effect only at the next tool boundary; nothing running is discarded",
+        "description": "Steering interrupts over one ops JSON argument: a steer raised while busy is enqueued, a mode change is staged, and both take effect only at the next tool boundary; nothing running is discarded",
         "examples": [
           "steering '{\"pending\":[\"use the second file\"],\"boundary\":false}'"
         ],
@@ -24128,7 +24128,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Comparison pages over rows JSON (HA-50): dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld",
+        "description": "Comparison pages over rows JSON: dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld",
         "examples": [
           "comparison-pages '[{\"topic\":\"retries\",\"winner\":\"capped\",\"loser\":\"unbounded\",\"evidence\":\"2026-09-01\",\"dated\":true}]'"
         ],
@@ -24182,7 +24182,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Bi-temporal rectangle over op/rect JSON (P0-17): contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis",
+        "description": "Bi-temporal rectangle over op/rect JSON: contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis",
         "examples": [
           "temporal-rectangle '{\"op\":\"contains\",\"rect\":{\"valid_from\":10,\"valid_to\":20,\"known_from\":0,\"known_to\":5},\"valid\":15,\"known\":3}'"
         ],
@@ -24236,7 +24236,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Shadow checkpoint over op/files JSON (HA-46): snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths",
+        "description": "Shadow checkpoint over op/files JSON: snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths",
         "examples": [
           "shadow-git '{\"op\":\"snapshot\",\"files\":{\"a.txt\":\"hello\"}}'"
         ],
@@ -24344,7 +24344,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Error-recovery remedy table over code/table JSON (HA-55): a known code renders its cause, fix and run as one exact line; an unknown code is refused by name with no generic fallback row",
+        "description": "Error-recovery remedy table over code/table JSON: a known code renders its cause, fix and run as one exact line; an unknown code is refused by name with no generic fallback row",
         "examples": [
           "remedy-table '{\"code\":\"MN_VAULT_LOCKED\",\"table\":[{\"code\":\"MN_VAULT_LOCKED\",\"cause\":\"vault is locked\",\"fix\":\"close the holding process\",\"run\":\"mn vault status\"}]}'"
         ],
@@ -24398,7 +24398,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Sandboxing corpus audit over spawns JSON (HA-37): every unconfined spawn named by index and path, every secret-shaped environment value named by key only; values are never echoed",
+        "description": "Sandboxing corpus audit over spawns JSON: every unconfined spawn named by index and path, every secret-shaped environment value named by key only; values are never echoed",
         "examples": [
           "sandbox-corpus '{\"spawns\":[{\"path\":\"tools/helper\",\"confined\":true,\"env\":[\"MODE=release\"]}]}'"
         ],
@@ -24452,7 +24452,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Startup trace check over segments/budgets JSON (HA-54): over-budget and unbudgeted segments are named with their measured and budgeted milliseconds; empty evidence is unverified, never a pass",
+        "description": "Startup trace check over segments/budgets JSON: over-budget and unbudgeted segments are named with their measured and budgeted milliseconds; empty evidence is unverified, never a pass",
         "examples": [
           "startup-trace '{\"segments\":[{\"name\":\"parse\",\"ms\":40}],\"budgets\":[{\"name\":\"parse\",\"budget_ms\":100}]}'"
         ],
@@ -24506,7 +24506,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Fleet worktree spawn over worker, path and create_ok JSON (HA-20): a worker is claimed only when its worktree was really created; a refused spawn carries no claim id and names the failure",
+        "description": "Fleet worktree spawn over worker, path and create_ok JSON: a worker is claimed only when its worktree was really created; a refused spawn carries no claim id and names the failure",
         "examples": [
           "worktree-spawn '{\"worker\":\"worker-alpha\",\"path\":\".memnoth/worktrees/worker-alpha\",\"create_ok\":true}'"
         ],
@@ -24560,7 +24560,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Permission classification over tool or rows JSON (HA-22): one table classifies every tool, unknown tools fail closed to write, and a screen label that disagrees is flagged by name",
+        "description": "Permission classification over tool or rows JSON: one table classifies every tool, unknown tools fail closed to write, and a screen label that disagrees is flagged by name",
         "examples": [
           "permission-class '{\"tool\":\"read_file\"}'"
         ],
@@ -24614,7 +24614,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Hook matching over event, payload and hooks JSON (HA-23): the first matching hook decides, no match allows by name, and a malformed verdict denies fail-closed",
+        "description": "Hook matching over event, payload and hooks JSON: the first matching hook decides, no match allows by name, and a malformed verdict denies fail-closed",
         "examples": [
           "hook-matcher '{\"event\":\"tool-call\",\"payload\":\"run ls\",\"hooks\":[{\"event\":\"tool-call\",\"matcher\":\"*\",\"verdict\":\"allow\"}]}'"
         ],
@@ -24668,7 +24668,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Tool classification over tool/elevated JSON (HA-41): one table decides read, write or destructive, an unlisted destructive shape escalates, and a destructive tool is unreachable without elevation",
+        "description": "Tool classification over tool/elevated JSON: one table decides read, write or destructive, an unlisted destructive shape escalates, and a destructive tool is unreachable without elevation",
         "examples": [
           "tool-class '{\"tool\":\"delete_file\",\"elevated\":false}'"
         ],
@@ -24722,7 +24722,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Signed tail checkpoint over op/events/secret JSON (HA-40): seal a list of events, or verify a presented list against a checkpoint offline; truncation, forks and reseals without the secret are refused",
+        "description": "Signed tail checkpoint over op/events/secret JSON: seal a list of events, or verify a presented list against a checkpoint offline; truncation, forks and reseals without the secret are refused",
         "examples": [
           "tail-checkpoint '{\"op\":\"checkpoint\",\"events\":[\"boot\",\"login:alice\"],\"secret\":\"s3cret\"}'"
         ],
@@ -24776,7 +24776,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Delegation doors over door/write JSON (HA-19): the model, TUI and headless doors all resolve to the one session delegator, and delegated memory persists only by committing a slice",
+        "description": "Delegation doors over door/write JSON: the model, TUI and headless doors all resolve to the one session delegator, and delegated memory persists only by committing a slice",
         "examples": [
           "delegation-doors '{\"door\":\"model\",\"write\":\"commit_slice\"}'"
         ],
@@ -24830,7 +24830,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Focus contract over width/footers JSON (HA-07): no invisible focus below 88 columns, and a footer that advertises a key which does not work is flagged by name",
+        "description": "Focus contract over width/footers JSON: no invisible focus below 88 columns, and a footer that advertises a key which does not work is flagged by name",
         "examples": [
           "focus-contract '{\"width\":88,\"footers\":[{\"key\":\"tab\",\"label\":\"tab pane\",\"works\":true}]}'"
         ],
@@ -24884,7 +24884,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "PTY budget over waits/budget JSON (HA-56): typed stable waits consumed in order against one cumulative budget token; a timeout names the needle that crossed it, and silence never passes",
+        "description": "PTY budget over waits/budget JSON: typed stable waits consumed in order against one cumulative budget token; a timeout names the needle that crossed it, and silence never passes",
         "examples": [
           "pty-budget '{\"budget_ms\":500,\"waits\":[{\"needle\":\"ready\",\"appeared_after_ms\":120}]}'"
         ],
@@ -24938,7 +24938,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Logs pipeline over lines JSON (HA-57): one redacting pipeline in order — shaped secrets replaced, absolute paths relativized, clean lines unchanged",
+        "description": "Logs pipeline over lines JSON: one redacting pipeline in order — shaped secrets replaced, absolute paths relativized, clean lines unchanged",
         "examples": [
           "logs-pipeline '{\"lines\":[\"token=abcdefgh12345678 ready\"]}'"
         ],
@@ -24992,7 +24992,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Provider plans over provider/plans JSON (HA-25): only the exact provider's plans are returned, with that provider's own usage endpoint; an unknown provider yields an empty list and a null endpoint, never a substitute",
+        "description": "Provider plans over provider/plans JSON: only the exact provider's plans are returned, with that provider's own usage endpoint; an unknown provider yields an empty list and a null endpoint, never a substitute",
         "examples": [
           "provider-plans '{\"provider\":\"provider-a\",\"plans\":[{\"provider\":\"provider-a\",\"endpoint\":\"https://provider-a.example/usage\",\"allowance_calls\":1000}]}'"
         ],
@@ -25046,7 +25046,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Model stamp over stamped/current JSON (HA-26): an exact model and price-pair match passes; any drifted field is named in the receipt with a restamp required, and an unstamped model switch never passes",
+        "description": "Model stamp over stamped/current JSON: an exact model and price-pair match passes; any drifted field is named in the receipt with a restamp required, and an unstamped model switch never passes",
         "examples": [
           "model-stamp '{\"stamped\":{\"model\":\"model-a\",\"input_micros\":0,\"output_micros\":0},\"current\":{\"model\":\"model-a\",\"input_micros\":0,\"output_micros\":0}}'"
         ],
@@ -25100,7 +25100,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Decision point over tier/autonomy JSON (HA-17): deny, allow or ask from the consent tier and autonomy level; an unknown tier or autonomy word fails closed to deny",
+        "description": "Decision point over tier/autonomy JSON: deny, allow or ask from the consent tier and autonomy level; an unknown tier or autonomy word fails closed to deny",
         "examples": [
           "decision-point '{\"tier\":2,\"autonomy\":\"auto\"}'"
         ],
@@ -25154,7 +25154,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Context loader precedence over files JSON (HA-31): files ordered root first by path depth, stable within a depth, provenance named per piece; an empty file list is an honest empty load",
+        "description": "Context loader precedence over files JSON: files ordered root first by path depth, stable within a depth, provenance named per piece; an empty file list is an honest empty load",
         "examples": [
           "context-loader '{\"files\":[{\"path\":\"crates/foo/AGENTS.md\",\"content\":\"nested rules\"},{\"path\":\"AGENTS.md\",\"content\":\"root rules\"}]}'"
         ],
@@ -25208,7 +25208,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Settled evidence over settled/known JSON (HA-34): tool, vault and dropped ids captured verbatim at settle with derived counts; when known ids are supplied, every unresolvable id is flagged by class and position",
+        "description": "Settled evidence over settled/known JSON: tool, vault and dropped ids captured verbatim at settle with derived counts; when known ids are supplied, every unresolvable id is flagged by class and position",
         "examples": [
           "settled-evidence '{\"tool_ids\":[\"tool-a\"],\"vault_ids\":[\"vault-1\"],\"known\":[\"tool-a\",\"vault-1\"]}'"
         ],
@@ -25262,7 +25262,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Graph-query precision floor over rows/floor/cap JSON (HA-33): only rows at or above the precision floor are returned in input order, each naming its witness; a cap is labelled in the receipt, never applied silently",
+        "description": "Graph-query precision floor over rows/floor/cap JSON: only rows at or above the precision floor are returned in input order, each naming its witness; a cap is labelled in the receipt, never applied silently",
         "examples": [
           "graph-query '{\"floor\":\"lexical\",\"rows\":[{\"term\":\"alpha\",\"precision\":\"unknown\",\"witness\":\"w-alpha\"},{\"term\":\"beta\",\"precision\":\"precise\",\"witness\":\"w-beta\"}]}'"
         ],
@@ -26077,7 +26077,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Live-host smoke gate over env JSON (MC-55): a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied",
+        "description": "Live-host smoke gate over env JSON: a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied",
         "examples": [
           "live-host-smoke '{\"env\":{\"MN_HOST_SMOKE\":\"1\"}}'"
         ],
@@ -26131,7 +26131,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Org-brain cited answers over question/sources JSON (F41): only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer",
+        "description": "Org-brain cited answers over question/sources JSON: only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer",
         "examples": [
           "org-brain-answers '{\"question\":\"reset policy\",\"sources\":[{\"id\":\"s1\",\"text\":\"reset needs approval\"}]}'"
         ],
@@ -26185,7 +26185,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Orphan reaper over procs/live_hosts JSON (MC-56): names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named",
+        "description": "Orphan reaper over procs/live_hosts JSON: names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named",
         "examples": [
           "orphan-reaper '{\"procs\":[{\"pid\":100,\"owner_host\":\"host-a\",\"alive\":true}],\"live_hosts\":[\"host-b\"]}'"
         ],
@@ -26239,7 +26239,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "MCP permissions drill-down over tools JSON (MC-17): effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name",
+        "description": "MCP permissions drill-down over tools JSON: effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name",
         "examples": [
           "permissions-drill '{\"tools\":[{\"tool\":\"mem_add_fact\",\"decision\":\"allow\",\"floor\":\"deny\"}]}'"
         ],
@@ -26293,7 +26293,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "MCP profile intent precedence over layers JSON (MC-19): an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled",
+        "description": "MCP profile intent precedence over layers JSON: an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled",
         "examples": [
           "profile-intent '{\"layers\":[{\"scope\":\"default\",\"enabled\":true},{\"scope\":\"host\",\"enabled\":false}]}'"
         ],
@@ -26347,7 +26347,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Host sandbox permission translation over one kind/tier JSON (MC-35): tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny",
+        "description": "Host sandbox permission translation over one kind/tier JSON: tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny",
         "examples": [
           "sandbox-perms '{\"kind\":\"claude\",\"tier\":2}'"
         ],
@@ -26401,7 +26401,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Skill discovery preview/loader parity over one manifest JSON (HA-53): a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift",
+        "description": "Skill discovery preview/loader parity over one manifest JSON: a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift",
         "examples": [
           "skill-discovery '{\"files\":[{\"path\":\"SKILL.md\",\"valid\":true,\"trusted\":true}]}'"
         ],
@@ -26455,7 +26455,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Sync support-bundle receipt over steps/tail/env JSON (MC-58): the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed",
+        "description": "Sync support-bundle receipt over steps/tail/env JSON: the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed",
         "examples": [
           "support-bundle '{\"steps\":[{\"name\":\"spawn\",\"ok\":true}],\"tail\":[\"server ready\"],\"env_keys\":[\"PATH\"]}'"
         ],
@@ -26509,7 +26509,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed (F70)",
+        "description": "Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed",
         "examples": [
           "airgapped-vault '{\"attempts\":[{\"dest\":\"/tmp/vault.db\",\"kind\":\"file\"}]}'"
         ],
@@ -26563,7 +26563,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path (F75)",
+        "description": "Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path",
         "examples": [
           "docs-mcp '{\"action\":\"list\",\"pages\":[{\"path\":\"pricing.md\",\"public\":true,\"body\":\"Pricing\"}]}'"
         ],
@@ -26617,7 +26617,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused (F77)",
+        "description": "Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused",
         "examples": [
           "template-gallery '{\"template\":{\"id\":\"welcome\",\"body\":\"Hello {{name}}\"},\"vars\":{\"name\":\"Ada\"}}'"
         ],
@@ -26671,7 +26671,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named (F78)",
+        "description": "Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named",
         "examples": [
           "integration-directory '{\"listings\":[{\"name\":\"GitHub\",\"origin\":\"github\",\"activations\":3}]}'"
         ],
@@ -26725,7 +26725,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate (F50)",
+        "description": "Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate",
         "examples": [
           "memory-dividends '{\"contributors\":[{\"contributor\":\"Ada\",\"receipts\":3,\"behaviour_changes\":2}]}'"
         ],
@@ -26779,7 +26779,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar (F51)",
+        "description": "Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar",
         "examples": [
           "outcome-settlements '{\"bar_permille\":100,\"settlements\":[{\"reference\":\"s1\",\"settled\":true,\"disputed\":false}]}'"
         ],
@@ -26833,7 +26833,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot (F52)",
+        "description": "Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot",
         "examples": [
           "memory-api-pilots '{\"pilots\":[{\"harness\":\"h1\",\"calls_per_week\":12000,\"days\":90}]}'"
         ],
@@ -26887,7 +26887,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code (F53)",
+        "description": "White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code",
         "examples": [
           "white-label '{\"revenue_micros\":100,\"cost_micros\":50,\"support_hours\":1,\"baseline_hours\":2}'"
         ],
@@ -26941,7 +26941,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline (F73)",
+        "description": "Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline",
         "examples": [
           "cliff-concierge '{\"now_ms\":100,\"waves\":[{\"id\":\"w1\",\"deadline_ms\":200,\"completed_at_ms\":150}]}'"
         ],
@@ -26995,7 +26995,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore (F120)",
+        "description": "Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore",
         "examples": [
           "backup-drills '{\"backup\":{\"id\":\"b1\",\"subjects\":[\"a\",\"b\"],\"tombstones\":[\"b\"]},\"deleted\":[]}'"
         ],
@@ -27049,7 +27049,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published (F157)",
+        "description": "Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published",
         "examples": [
           "eval-ops '{\"frozen\":[[\"case-1\",\"first frozen prompt\"]],\"judge_grid\":[[\"helpfulness\",0.5]]}'"
         ],
@@ -27103,7 +27103,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Routing consent loop over one proposals JSON argument (F42): accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted",
+        "description": "Routing consent loop over one proposals JSON argument: accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted",
         "examples": [
           "routing-consent '{\"proposals\":[{\"id\":\"p1\",\"candidate\":\"c1\",\"consent\":\"accept\"}]}'"
         ],
@@ -27157,7 +27157,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Decision lineage timeline over one decisions JSON argument (F43): outcomes close decisions and a named reopen reopens a decision, counted in a receipt",
+        "description": "Decision lineage timeline over one decisions JSON argument: outcomes close decisions and a named reopen reopens a decision, counted in a receipt",
         "examples": [
           "lineage-timeline '{\"decisions\":[{\"id\":\"d1\",\"at_ms\":1,\"outcome\":\"done\"}]}'"
         ],
@@ -27211,7 +27211,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt (F43 credited via lineage-timeline)",
+        "description": "Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt",
         "examples": [
           "decision-lineage '{\"decisions\":[{\"id\":\"d1\",\"title\":\"choice\",\"at_ms\":1,\"outcome\":\"done\"}]}'"
         ],
@@ -27265,7 +27265,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Onboarding mission ladder over one missions JSON argument (F44): a day-1 PR receipt is minted only when every supplied mission is done and force is refused",
+        "description": "Onboarding mission ladder over one missions JSON argument: a day-1 PR receipt is minted only when every supplied mission is done and force is refused",
         "examples": [
           "onboarding-ladder '{\"missions\":[{\"id\":\"m1\",\"done\":true}]}'"
         ],
@@ -27317,7 +27317,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Selective-disclosure proof over one claims JSON argument (Wave-6 F63): revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle",
+        "description": "Selective-disclosure proof over one claims JSON argument: revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle",
         "examples": [
           "disclosure-proof '{\"claims\":[{\"name\":\"email\",\"value\":\"a@b\",\"disclosure\":\"withhold\"}]}'"
         ],
@@ -27369,7 +27369,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Poisoned-memory quarantine gate over one scores JSON argument (Wave-6 F65): a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices",
+        "description": "Poisoned-memory quarantine gate over one scores JSON argument: a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices",
         "examples": [
           "poison-quarantine '{\"local\":[[\"k\",0.5]],\"hosted\":[[\"k\",0.9]]}'"
         ],
@@ -27421,7 +27421,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Regulatory evidence pack over one items JSON argument (Wave-6 F68): one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check",
+        "description": "Regulatory evidence pack over one items JSON argument: one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check",
         "examples": [
           "evidence-pack '{\"items\":[{\"id\":\"e1\",\"kind\":\"proof\",\"at_ms\":1}]}'"
         ],
@@ -27473,7 +27473,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Dead-man switch over one switch JSON argument (Wave-6 F69): release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key",
+        "description": "Dead-man switch over one switch JSON argument: release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key",
         "examples": [
           "deadman-switch '{\"switch\":{\"deadline_ms\":1,\"heirs\":[\"h1\"]},\"now_ms\":2,\"released_by_heir\":true}'"
         ],
@@ -27527,7 +27527,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Offboarding time capsule over one items/canary JSON argument (F45): items are sealed, canary leaks counted, and a sealed item revived only when named",
+        "description": "Offboarding time capsule over one items/canary JSON argument: items are sealed, canary leaks counted, and a sealed item revived only when named",
         "examples": [
           "capsule-seal '{\"items\":[\"a\"],\"canary\":\"tok\",\"scan\":[\"clean\"],\"revive\":\"a\"}'"
         ],
@@ -27581,7 +27581,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Honest tool annotations and hints trust over one JSON argument (MC-26): the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths",
+        "description": "Honest tool annotations and hints trust over one JSON argument: the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths",
         "examples": [
           "annotations-hints-trust '{\"tools\":[{\"name\":\"vault.search\",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}]}'"
         ],
@@ -27635,7 +27635,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Notifications resumability over one JSON argument (MC-27): bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery",
+        "description": "Notifications resumability over one JSON argument: bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery",
         "examples": [
           "resumability '{\"events\":[{\"seq\":1,\"kind\":\"tools\"}],\"after_seq\":0,\"cap\":10}'"
         ],
@@ -27689,7 +27689,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "JSON-RPC pre-dispatch validation over one JSON argument (MC-29): an id-less or unknown call is refused with a structured code instead of being dispatched",
+        "description": "JSON-RPC pre-dispatch validation over one JSON argument: an id-less or unknown call is refused with a structured code instead of being dispatched",
         "examples": [
           "jsonrpc-validate '{\"method\":\"tools/call\",\"id\":1,\"tool\":\"vault.search\",\"known_tool\":true}'"
         ],
@@ -27743,7 +27743,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Bounded cursor-pagination follower over one JSON argument (MC-30): repeated and non-string cursors stop the walk and are named, budgets always bound it",
+        "description": "Bounded cursor-pagination follower over one JSON argument: repeated and non-string cursors stop the walk and are named, budgets always bound it",
         "examples": [
           "pagination-follower '{\"pages\":[{\"cursor\":null,\"items\":[\"a\"],\"next\":null}]}'"
         ],
@@ -27797,7 +27797,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Memory forensics replay over one ops/expected JSON argument (Wave-6 F05): replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction",
+        "description": "Memory forensics replay over one ops/expected JSON argument: replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction",
         "examples": [
           "memory-forensics '{\"ops\":[{\"op\":\"set\",\"key\":\"a\",\"value\":\"b\"}],\"expected\":{\"a\":\"b\"}}'"
         ],
@@ -27851,7 +27851,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Epistemic calibration over one samples JSON argument (Wave-6 F07): Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only",
+        "description": "Epistemic calibration over one samples JSON argument: Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only",
         "examples": [
           "epistemic-calibration '{\"samples\":[{\"asserted\":0.2,\"calibrated\":0.1,\"outcome\":false}]}'"
         ],
@@ -27905,7 +27905,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Meeting-to-memory over one records JSON argument (Wave-6 F47): a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor",
+        "description": "Meeting-to-memory over one records JSON argument: a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor",
         "examples": [
           "meeting-to-memory '{\"records\":[{\"attributed\":\"a\",\"actual\":\"a\",\"accepted\":true}]}'"
         ],
@@ -27959,7 +27959,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Customer context-bundle isolation over one JSON argument (Wave-6 F48): zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused",
+        "description": "Customer context-bundle isolation over one JSON argument: zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused",
         "examples": [
           "customer-isolation '{\"bundle\":{\"customer\":\"acme\",\"records\":[{\"owner\":\"acme\",\"content\":\"note\"}]},\"roster\":[\"acme\"]}'"
         ],
@@ -28013,7 +28013,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Partner-federated memory over one events/certs JSON argument (Wave-6 F49): replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign",
+        "description": "Partner-federated memory over one events/certs JSON argument: replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign",
         "examples": [
           "partner-federation-core '{\"events\":[{\"partner\":\"acme\",\"action\":\"sign\"}],\"certs\":{\"acme\":\"cert-1\"}}'"
         ],
@@ -28067,7 +28067,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Team graph-sync round trip over one JSON argument (Wave-6 F153): canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name",
+        "description": "Team graph-sync round trip over one JSON argument: canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name",
         "examples": [
           "graph-sync-roundtrip '{\"operations\":[{\"id\":\"op-1\",\"kind\":\"upsert\"},{\"id\":\"op-2\",\"kind\":\"delete\"}]}'"
         ],
@@ -28121,7 +28121,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Transcript visibility narrowing over one JSON argument (Wave-6 F154): a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row",
+        "description": "Transcript visibility narrowing over one JSON argument: a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row",
         "examples": [
           "transcript-visibility '{\"viewer\":\"alice\",\"transcripts\":[{\"id\":\"t1\",\"allowed_viewers\":[\"alice\"]}]}'"
         ],
@@ -28175,7 +28175,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Per-call figure grounding over one JSON argument (Wave-6 F155): only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals",
+        "description": "Per-call figure grounding over one JSON argument: only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals",
         "examples": [
           "cost-grounding '{\"figures\":[{\"id\":\"hosted-mcp\",\"source\":\"counter\",\"calls\":10,\"total_units\":100}]}'"
         ],
@@ -28229,7 +28229,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Claim-revision alignment over one JSON argument (Wave-6 F156): a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named",
+        "description": "Claim-revision alignment over one JSON argument: a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named",
         "examples": [
           "claim-revision '{\"claims\":[{\"lane\":\"mcp\",\"revision\":1,\"shipped\":true}],\"receipts\":[{\"lane\":\"mcp\",\"revision\":1,\"shipped\":true}]}'"
         ],
@@ -28283,7 +28283,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side claim-gate receipt checker over supplied evidence (Wave-6 P0-01): names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side claim-gate receipt checker over supplied evidence: names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed",
         "examples": [
           "claim-gate '{\"claims\":[{\"lane\":\"mcp\",\"claim\":\"shipped\",\"gated\":true}]}'"
         ],
@@ -28337,7 +28337,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side identity-denial receipt checker over supplied evidence (Wave-6 P0-02): grades a supplied principal by named deny rule; performs no authentication",
+        "description": "CLI-side identity-denial receipt checker over supplied evidence: grades a supplied principal by named deny rule; performs no authentication",
         "examples": [
           "identity-denial '{\"principal\":{\"db_role\":\"member\",\"state\":\"active\",\"grant_present\":false}}'"
         ],
@@ -28391,7 +28391,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side billing-authority receipt checker over supplied evidence (Wave-6 P0-03): grades a supplied actor/action pair by named money rule; moves no money and provisions nothing",
+        "description": "CLI-side billing-authority receipt checker over supplied evidence: grades a supplied actor/action pair by named money rule; moves no money and provisions nothing",
         "examples": [
           "billing-authority '{\"actor\":{\"role\":\"owner\",\"key_scope\":\"write\",\"key_bound\":false},\"action\":\"money_write\"}'"
         ],
@@ -28445,7 +28445,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side MCP-audience receipt checker over supplied evidence (Wave-6 P0-04): grades supplied mode and scope against a target surface by named rule; verifies no token",
+        "description": "CLI-side MCP-audience receipt checker over supplied evidence: grades supplied mode and scope against a target surface by named rule; verifies no token",
         "examples": [
           "mcp-audience '{\"credential\":{\"mode\":\"rs256_session\",\"scopes\":[\"mcp:read\"]},\"surface\":\"cloud_api\"}'"
         ],
@@ -28499,7 +28499,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side device-approval receipt checker over supplied evidence (Wave-6 P0-05): grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side device-approval receipt checker over supplied evidence: grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed",
         "examples": [
           "device-approval-receipt '{\"approver\":{\"guest\":false,\"key_project\":null,\"key_scope\":\"write\",\"mcp_scope\":false},\"requested_scope\":\"write\",\"approver_scope\":\"write\",\"expires_at\":\"2030-01-01T00:00:00Z\"}'"
         ],
@@ -28553,7 +28553,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side credential-confinement receipt checker over supplied evidence (Wave-6 P0-06): grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side credential-confinement receipt checker over supplied evidence: grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed",
         "examples": [
           "credential-confinement-receipt '{\"key_project\":null,\"key_scope\":\"write\",\"lanes\":[{\"id\":\"lane-1\",\"project_id\":\"p1\",\"write\":true}]}'"
         ],
@@ -28607,7 +28607,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side SCIM org-scope receipt checker over supplied evidence (Wave-6 P0-07): grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side SCIM org-scope receipt checker over supplied evidence: grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed",
         "examples": [
           "scim-org-scope-receipt '{\"presented_digest\":\"d\",\"token_rows\":[{\"org\":\"org-1\",\"digest\":\"d\",\"revoked\":false}],\"deployment_digest\":null,\"deployment_org\":null,\"org_ids\":[\"org-1\"],\"operation\":\"list\",\"target_org\":\"org-1\"}'"
         ],
@@ -28661,7 +28661,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side session primary-key receipt checker over supplied evidence (Wave-6 P0-08): grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side session primary-key receipt checker over supplied evidence: grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed",
         "examples": [
           "session-pk-receipt '{\"rows\":[{\"org\":\"org-1\",\"id\":\"s1\",\"owner\":null}],\"report\":{\"org\":\"org-1\",\"id\":\"s1\",\"owner\":\"u1\"}}'"
         ],
@@ -28715,7 +28715,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side paid-window receipt checker over supplied evidence (Wave-6 P0-10): grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side paid-window receipt checker over supplied evidence: grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed",
         "examples": [
           "paid-window-receipt '{\"mandate\":{\"status\":\"active\",\"window_open\":true,\"date_present\":true},\"action\":\"write\"}'"
         ],
@@ -28769,7 +28769,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side audit dual-write receipt checker over supplied evidence (Wave-6 P0-11): grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side audit dual-write receipt checker over supplied evidence: grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed",
         "examples": [
           "audit-dual-write-receipt '{\"mutations\":[{\"lane\":\"mcp\",\"db_row_written\":true,\"in_tx\":true,\"export_queued\":true,\"actor_is_caller\":true,\"rows_affected\":1,\"sink_enabled\":true,\"drops_counted\":false,\"hand_rolled\":false,\"metadata_has_secret\":false}]}'"
         ],
@@ -28823,7 +28823,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side money-leak receipt checker over supplied evidence (Wave-6 P0-12): grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side money-leak receipt checker over supplied evidence: grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed",
         "examples": [
           "money-leak-receipt '{\"events\":[{\"kind\":\"activate\",\"key\":\"period-1\",\"payment_id\":\"pay-1\"}]}'"
         ],
@@ -28877,7 +28877,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side erasure receipt checker over supplied evidence (Wave-6 P0-16): grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed",
+        "description": "CLI-side erasure receipt checker over supplied evidence: grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed",
         "examples": [
           "erasure-receipt '{\"plan\":{\"subject_hash\":\"h\",\"certificate_digest\":\"d\",\"backup_boundary\":\"b\",\"has_raw_identifier\":false,\"has_reason_text\":false,\"tombstone_present\":true,\"lanes\":[{\"lane\":\"db\",\"action\":\"purge_now\",\"records_estimate\":2,\"measured\":true,\"label_claims_purged\":true},{\"lane\":\"backups\",\"action\":\"expire_by_retention\",\"records_estimate\":3,\"measured\":true,\"label_claims_purged\":false}]}}'"
         ],
@@ -28931,7 +28931,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "CLI-side bounded host-fixture gate over supplied evidence (Wave-6 F171): grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof",
+        "description": "CLI-side bounded host-fixture gate over supplied evidence: grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof",
         "examples": [
           "host-fixture-gate '{\"fixtures\":[{\"host\":\"host-a\",\"evidence_date\":\"2026-12-01\",\"result\":\"fail_closed\"},{\"host\":\"host-b\",\"evidence_date\":\"2026-12-02\",\"result\":\"fail_closed\"},{\"host\":\"host-c\",\"evidence_date\":\"2026-12-03\",\"result\":\"fail_closed\"}]}'"
         ],
@@ -28985,7 +28985,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Credits ledger liability fold over one JSON argument (Wave-6 F118): replay is inert, a void restores only its named spend and liability never goes negative",
+        "description": "Credits ledger liability fold over one JSON argument: replay is inert, a void restores only its named spend and liability never goes negative",
         "examples": [
           "metering-liability '{\"granted\":10,\"allocations\":[{\"ref_id\":\"call-1\",\"amount\":4,\"state\":\"committed\"}]}'"
         ],
@@ -29039,7 +29039,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Palette honesty over one JSON argument (Wave-6 F123): every command the palette offers must have a runnable counterpart; an unrunable offer is named",
+        "description": "Palette honesty over one JSON argument: every command the palette offers must have a runnable counterpart; an unrunable offer is named",
         "examples": [
           "palette-honesty '{\"offered\":[\"alpha\"],\"runnable\":[\"alpha\"]}'"
         ],
@@ -29093,7 +29093,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Evidence-change expiry over one JSON argument (Wave-6 F132): the first differing observation expires a fact; no observations leave expiry undecided",
+        "description": "Evidence-change expiry over one JSON argument: the first differing observation expires a fact; no observations leave expiry undecided",
         "examples": [
           "evidence-change-expiry '{\"evidence_hash\":\"h0\",\"observed\":[\"h0\",\"h1\"]}'"
         ],
@@ -29147,7 +29147,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Task context load manifest over one JSON argument (Wave-6 F138): each recorded load states loaded_from, as_of and its trim reasons",
+        "description": "Task context load manifest over one JSON argument: each recorded load states loaded_from, as_of and its trim reasons",
         "examples": [
           "task-context-manifest '{\"task\":\"task-1\",\"items\":[{\"loaded_from\":\"vault/note-7\",\"as_of\":\"rev-3\"}]}'"
         ],
@@ -29201,7 +29201,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Shared skills/playbooks library over one JSON argument (Wave-6 F142): export a pinned manifest with provenance, or import one that refuses a tampered body",
+        "description": "Shared skills/playbooks library over one JSON argument: export a pinned manifest with provenance, or import one that refuses a tampered body",
         "examples": [
           "skills-library '{\"skills\":[{\"id\":\"review-loop\",\"body\":\"read the diff\",\"pinned\":true}]}'"
         ],
@@ -29255,7 +29255,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Team context API over one JSON argument (Wave-6 F144): an external scope is admitted only when listed; the eval suite names every mismatch with its denominator",
+        "description": "Team context API over one JSON argument: an external scope is admitted only when listed; the eval suite names every mismatch with its denominator",
         "examples": [
           "team-context-api '{\"policy\":{\"allowed_scopes\":[\"context:read\"]},\"scope\":\"context:read\"}'"
         ],
@@ -29309,7 +29309,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Shared sessions over one JSON argument (Wave-6 F148): a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named",
+        "description": "Shared sessions over one JSON argument: a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named",
         "examples": [
           "shared-sessions '{\"packets\":[{\"author\":\"alice\",\"approver\":\"bob\",\"claim\":\"the window moved\"}]}'"
         ],
@@ -29363,7 +29363,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Community/supply governance over one JSON argument (Wave-6 F158): policies are counted against their total and audits past their cadence are named overdue",
+        "description": "Community/supply governance over one JSON argument: policies are counted against their total and audits past their cadence are named overdue",
         "examples": [
           "community-governance '{\"policies\":[{\"id\":\"oss-policy\",\"published\":true,\"cadence_days\":30,\"last_audit_ms\":0}]}'"
         ],
@@ -29417,7 +29417,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Proof-carrying summaries over one claims JSON argument (Wave-6 F86): each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name",
+        "description": "Proof-carrying summaries over one claims JSON argument: each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name",
         "examples": [
           "summary-proof '{\"claims\":[{\"text\":\"a\",\"span\":\"s1\",\"ledger_id\":\"L1\"}]}'"
         ],
@@ -29471,7 +29471,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Synthetic teammate personas over one cards JSON argument (Wave-6 F87): a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run",
+        "description": "Synthetic teammate personas over one cards JSON argument: a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run",
         "examples": [
           "teammate-persona '{\"cards\":[{\"label\":\"scout\",\"role\":\"recon\",\"synthetic\":true}]}'"
         ],
@@ -29525,7 +29525,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Autonomous red-team campaign board over one probes JSON argument (Wave-6 F88): an escaped probe is a stop-ship refusal and an unknown verdict fails closed",
+        "description": "Autonomous red-team campaign board over one probes JSON argument: an escaped probe is a stop-ship refusal and an unknown verdict fails closed",
         "examples": [
           "sandbox-red-team '{\"probes\":[{\"id\":\"p1\",\"verdict\":\"contained\"}]}'"
         ],
@@ -29579,7 +29579,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Memory compiler over one slots/budget JSON argument (Wave-6 F89): retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit",
+        "description": "Memory compiler over one slots/budget JSON argument: retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit",
         "examples": [
           "memory-compile '{\"slots\":[{\"name\":\"core\",\"weight\":2,\"required\":true}],\"budget\":4,\"verify\":true}'"
         ],
@@ -29631,7 +29631,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Propose-only watchdog proposals feed (Wave-6 F90): signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed",
+        "description": "Propose-only watchdog proposals feed: signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed",
         "examples": [
           "watchdog-proposals '{\"signals\":[{\"id\":\"s1\",\"kind\":\"k\",\"confidence\":900}],\"decisions\":[],\"policy\":{\"min_confidence\":500,\"min_precision\":700,\"futility_streak\":3}}'"
         ],
@@ -29683,7 +29683,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Cross-editor twin parity (Wave-6 F94): receipts must be byte-identical across at least two distinct editors",
+        "description": "Cross-editor twin parity: receipts must be byte-identical across at least two distinct editors",
         "examples": [
           "twin-receipt-parity '{\"receipts\":[[\"editor-a\",\"same\"],[\"editor-b\",\"same\"]]}'"
         ],
@@ -29735,7 +29735,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Exit-ramp dry run (Wave-6 F96): a resolved index counts a bounded import plan, with no runtime import performed",
+        "description": "Exit-ramp dry run: a resolved index counts a bounded import plan, with no runtime import performed",
         "examples": [
           "index-exit-receipt '{\"index\":{\"tier\":\"resolved\",\"symbols\":[\"s1\"],\"edges\":[]},\"baseline_symbols\":0}'"
         ],
@@ -29787,7 +29787,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Local wiki citation gate (Wave-6 F97): a page enters the wiki only when every citation resolves to a committed file",
+        "description": "Local wiki citation gate: a page enters the wiki only when every citation resolves to a committed file",
         "examples": [
           "wiki-citation-gate '{\"pages\":[{\"path\":\"docs/a.md\",\"citations\":[\"docs/b.md\"]}],\"committed_files\":[\"docs/b.md\"]}'"
         ],
@@ -29841,7 +29841,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Local custody drift board over one grants JSON argument (Wave-6 F98): a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported",
+        "description": "Local custody drift board over one grants JSON argument: a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported",
         "examples": [
           "custody-grants '{\"grants\":[{\"name\":\"g1\",\"secret\":\"slot-a\",\"pinned\":\"d1\",\"observed\":\"d1\"}]}'"
         ],
@@ -29895,7 +29895,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Scope transitions and subscriptions over one JSON argument (Wave-6 F104): promotions, demotions and unchanged facts are receipted and a subscription fires only on change",
+        "description": "Scope transitions and subscriptions over one JSON argument: promotions, demotions and unchanged facts are receipted and a subscription fires only on change",
         "examples": [
           "scope-subscriptions '{\"scopes\":[\"private\",\"team\"],\"facts\":[{\"id\":\"f1\",\"from\":\"private\",\"to\":\"team\",\"verified\":true,\"contradicted\":false}],\"subscriptions\":[{\"id\":\"s1\",\"watch\":\"f1\"}]}'"
         ],
@@ -29949,7 +29949,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Single query admission surface over one aliases JSON argument (Wave-6 F105): aliases are admitted only at the declared precision; label drift and ambiguous names are refused",
+        "description": "Single query admission surface over one aliases JSON argument: aliases are admitted only at the declared precision; label drift and ambiguous names are refused",
         "examples": [
           "query-verb-unifier '{\"declared_precision\":\"symbol\",\"aliases\":[{\"name\":\"sym\",\"target\":\"kg.symbol\",\"precision\":\"symbol\"}],\"fixtures\":[{\"alias\":\"sym\",\"expected_target\":\"kg.symbol\"}]}'"
         ],
@@ -30003,7 +30003,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Precise-import tier separation over one occurrences JSON argument (Wave-6 F107): compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled",
+        "description": "Precise-import tier separation over one occurrences JSON argument: compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled",
         "examples": [
           "scip-separation '{\"occurrences\":[{\"symbol\":\"kg.status\",\"tier\":\"scip\",\"source\":\"compiler\"}]}'"
         ],
@@ -30057,7 +30057,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Coverage envelopes over one shards JSON argument (Wave-6 F108): per-language and per-shard ratios travel with their denominators and an overstating shard is refused",
+        "description": "Coverage envelopes over one shards JSON argument: per-language and per-shard ratios travel with their denominators and an overstating shard is refused",
         "examples": [
           "coverage-envelope '{\"shards\":[{\"name\":\"core\",\"repo\":\"cli\",\"language\":\"rust\",\"files\":10,\"covered_files\":8}]}'"
         ],
@@ -30111,7 +30111,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Neural-symbolic promotion gate over one claims JSON argument (Wave-6 F82): a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain",
+        "description": "Neural-symbolic promotion gate over one claims JSON argument: a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain",
         "examples": [
           "neural-symbolic-promotion '{\"claims\":[{\"claim_id\":\"c1\",\"score\":0.9,\"verdicts\":[{\"verifier\":\"v1\",\"verdict\":\"PROVEN\",\"tier\":\"T2\",\"resolution\":\"settled\"}]}]}'"
         ],
@@ -30165,7 +30165,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Codebase digital-twin missed-event gate over one JSON argument (Wave-6 F83): a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade",
+        "description": "Codebase digital-twin missed-event gate over one JSON argument: a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade",
         "examples": [
           "twin-reconcile-gate '{\"pinned_root\":\"h1\",\"root_match\":true,\"observed\":{\"a\":\"p1\"},\"swept\":{\"a\":\"p1\"}}'"
         ],
@@ -30219,7 +30219,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Skill-evolution promote/rollback gate over one JSON argument (Wave-6 F84): a named human promotes, automation may only demote, and a rollback keeps the bad version in history",
+        "description": "Skill-evolution promote/rollback gate over one JSON argument: a named human promotes, automation may only demote, and a rollback keeps the bad version in history",
         "examples": [
           "skill-evolution-gate '{\"proposals\":[{\"id\":\"p1\",\"risk_class\":\"evidence-repair\",\"shadow\":\"trialled\",\"replay_nonempty\":true,\"counterevidence_open\":false,\"proposer\":\"alice\"}],\"rollbacks\":[]}'"
         ],
@@ -30273,7 +30273,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "SCIP precision tiers over one JSON argument (F107): only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown",
+        "description": "SCIP precision tiers over one JSON argument: only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown",
         "examples": [
           "scip-tiers '{\"sources\":[\"scip-index\",\"lexical-fallback\"]}'"
         ],
@@ -30327,7 +30327,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Skill-evolution precision core over one JSON argument (F84): per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version",
+        "description": "Skill-evolution precision core over one JSON argument: per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version",
         "examples": [
           "skill-evolution '{\"uses\":[{\"skill\":\"review\",\"correct\":true}],\"history\":[\"v1\",\"v2\"]}'"
         ],
@@ -30381,7 +30381,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Synthetic personas over one JSON argument (F87): a labelled persona renders text with a synthetic marker and a real person id is refused",
+        "description": "Synthetic personas over one JSON argument: a labelled persona renders text with a synthetic marker and a real person id is refused",
         "examples": [
           "synthetic-personas '{\"id\":\"reviewer\",\"label\":\"Synthetic reviewer\"}'"
         ],
@@ -30435,7 +30435,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Console correctness over one JSON argument (F154): transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny",
+        "description": "Console correctness over one JSON argument: transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny",
         "examples": [
           "console-correctness '{\"route_responds\":true,\"cli_responds\":true,\"role\":\"viewer\",\"target_private_to_role\":false}'"
         ],
@@ -30489,7 +30489,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Neural-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked with its reason",
+        "description": "Neural-symbolic promotion core over one JSON argument: only a verified edge is promoted; an unverified score alone is blocked with its reason",
         "examples": [
           "neural-symbolic '{\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"score\":0.9,\"verified\":true}]}'"
         ],
@@ -30543,7 +30543,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Offboarding capsule over one JSON argument (F45): a seal names its owner and items, and a revival restores only for the matching reviver",
+        "description": "Offboarding capsule over one JSON argument: a seal names its owner and items, and a revival restores only for the matching reviver",
         "examples": [
           "offboarding-capsule '{\"op\":\"seal\",\"owner\":\"alice\",\"items\":[\"doc\"]}'"
         ],
@@ -30597,7 +30597,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate, with a verdict per key",
+        "description": "Quarantine service over one JSON argument: local scores gate hosted scores before they propagate, with a verdict per key",
         "examples": [
           "quarantine-service '{\"local\":[[\"a\",0.1]],\"hosted\":[[\"a\",0.9]]}'"
         ],
@@ -30651,7 +30651,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Reference architecture drift over one JSON argument (F156): documented claims are checked against shipped lanes and every gap is named",
+        "description": "Reference architecture drift over one JSON argument: documented claims are checked against shipped lanes and every gap is named",
         "examples": [
           "reference-architecture '{\"claims\":[[\"docs\",true]],\"lanes\":[[\"docs\",true]]}'"
         ],
@@ -30705,7 +30705,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Causal tier-and-backtest gate over one JSON argument (Wave-6 F85): tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator",
+        "description": "Causal tier-and-backtest gate over one JSON argument: tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator",
         "examples": [
           "causal-tier-gate '{\"candidates\":[{\"id\":\"c1\",\"in_window\":true,\"cochange\":true,\"typed_path\":true,\"confounders_run\":true,\"open_confounders\":0,\"intervention_run\":true,\"flipped\":true,\"placebo_nonflip\":true,\"confidence\":0.9}],\"backtest\":[{\"case\":\"b1\",\"top_path\":\"c1\",\"accepted_fix\":\"c1\"}]}'"
         ],
@@ -30759,7 +30759,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Install-onboarding gate over one artifacts JSON argument (Wave-6 HA-05): every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty",
+        "description": "Install-onboarding gate over one artifacts JSON argument: every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty",
         "examples": [
           "install-gate '{\"artifacts\":[{\"name\":\"binary\",\"signed\":true}]}'"
         ],
@@ -30813,7 +30813,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Help build-once dedupe over one rows JSON argument (Wave-6 HA-12): one row per id, repeated identical text folded, conflicting text refused by name",
+        "description": "Help build-once dedupe over one rows JSON argument: one row per id, repeated identical text folded, conflicting text refused by name",
         "examples": [
           "help-dedupe '{\"rows\":[{\"id\":\"session\",\"text\":\"open a session\"}]}'"
         ],
@@ -30867,7 +30867,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Key-source precedence over one sources JSON argument (Wave-6 HA-29): the first present source with a non-empty value is selected; presence without a value is refused by name",
+        "description": "Key-source precedence over one sources JSON argument: the first present source with a non-empty value is selected; presence without a value is refused by name",
         "examples": [
           "key-source '{\"sources\":[{\"name\":\"env\",\"present\":true,\"value\":\"example\"}]}'"
         ],
@@ -30919,7 +30919,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Offline semantic-diff kernel over one snapshots JSON argument (Wave-6 F16): a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate",
+        "description": "Offline semantic-diff kernel over one snapshots JSON argument: a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate",
         "examples": [
           "semantic-diff '{\"base\":{\"symbols\":[]},\"head\":{\"symbols\":[]}}'"
         ],
@@ -30971,7 +30971,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Shareable receipt-artefact kernel over one JSON argument (Wave-6 F71): bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate",
+        "description": "Shareable receipt-artefact kernel over one JSON argument: bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate",
         "examples": [
           "receipt-artifacts '{\"action\":\"mint\",\"label\":\"change-1\",\"body\":{\"commit\":\"abc123\"}}'"
         ],
@@ -31023,7 +31023,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Sync-v2 decision kernel over one replay JSON argument (Wave-6 F117): bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate",
+        "description": "Sync-v2 decision kernel over one replay JSON argument: bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate",
         "examples": [
           "sync-v2 '{\"state\":{\"head\":0,\"quota_remaining\":10,\"reservations\":[]},\"events\":[]}'"
         ],
@@ -31075,7 +31075,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Blast-radius v2 kernel over one edges JSON argument (Wave-6 F152): bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate",
+        "description": "Blast-radius v2 kernel over one edges JSON argument: bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate",
         "examples": [
           "blast-radius-v2 '{\"target\":\"sym\",\"depth\":1,\"edges\":[]}'"
         ],
@@ -31127,7 +31127,7 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Release-verification kernel over one attestations JSON argument (Wave-6 F161): bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate",
+        "description": "Release-verification kernel over one attestations JSON argument: bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate",
         "examples": [
           "release-signature '{\"artifacts\":[],\"previous_versions\":[],\"rollback_to\":\"\"}'"
         ],

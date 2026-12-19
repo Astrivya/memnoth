@@ -2,7 +2,7 @@
 #
 # Companion files in this directory:
 #   mcp-stdio.Dockerfile  image build (stdio entrypoint, vault volume /data)
-#   tools.json            memory-profile tools/list output (22 tools);
+#   tools.json            memory-profile tools/list output (24 tools);
 #                         regenerate with generate-tools.py, never hand-edit
 #   server.yaml           this file
 #
@@ -55,7 +55,7 @@ name: ai.astrivya/memnoth # UNVERIFIED: registry submissions use a short slug; s
 description: "Local-first memory, code intelligence, and multi-agent coordination for coding agents."
 type: server # Local containerized server.
 image: "ghcr.io/astrivya/memnoth-mcp:sha-<rev>" # PLACEHOLDER: substitute the full commit SHA; immutable tag only.
-tools: tools.json # UNVERIFIED field name; sibling file, memory profile (22 tools). Kept for the local checker; see header.
+tools: tools.json # UNVERIFIED field name; sibling file, memory profile (24 tools). Kept for the local checker; see header.
 
 meta:
   category: ai # From the registry wizard category list.
@@ -92,7 +92,7 @@ config:
     properties:
       memnoth_mcp_profile:
         type: string
-        description: "Tool surface to expose (memory = 22 tools, as in the sibling tools.json). One of [micro, memory, code, coord, full]."
+        description: "Tool surface to expose (memory = 24 tools, as in the sibling tools.json). One of [micro, memory, code, coord, full]."
         default: memory
       workspace:
         type: string

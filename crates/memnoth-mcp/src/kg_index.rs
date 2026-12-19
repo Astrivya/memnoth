@@ -1,7 +1,9 @@
 //! The `kg_index` tool body, split out of `lib.rs` (which is over the size
 //! ratchet) and cohesive: everything that decides *what* an index run reads.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Context, Result};
 use memnoth_codegraph::{
@@ -93,6 +95,96 @@ fn run_kg_index_inner(args: &Value) -> Result<Value> {
         }
         Ok(payload)
     }
+}
+
+/// Environment switch for first-connect auto-indexing: `MEMNOTH_MCP_AUTOINDEX=0`
+/// (or `false`/`off`/`no`) disables it; unset or any other value keeps it on.
+pub(crate) const AUTOINDEX_ENV: &str = "MEMNOTH_MCP_AUTOINDEX";
+
+/// The auto-index switch as a pure predicate over an explicit env value, so
+/// tests never mutate the process environment (the journal's pattern).
+pub(crate) fn autoindex_enabled_value(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn autoindex_enabled() -> bool {
+    autoindex_enabled_value(std::env::var(AUTOINDEX_ENV).ok().as_deref())
+}
+
+fn has_graph(root: &Path) -> bool {
+    root.join(".memnoth/graph.db").is_file() || root.join(".memnoth/kg.db").is_file()
+}
+
+/// A repo root for auto-index purposes: a `.git` entry (directory or worktree
+/// file), or an existing graph marking a previously indexed workspace. The
+/// code-graph crate exposes no repo detection of its own, so this is the
+/// check `initialize` can afford: three stats, never a tree walk.
+fn is_repo_root(root: &Path) -> bool {
+    root.join(".git").exists() || has_graph(root)
+}
+
+/// Whether a first connect should background-build this workspace's graph:
+/// enabled, a repo root, and no graph yet (the CLI graph or the legacy store
+/// both count as having one, matching what `kg_status` can answer from).
+pub(crate) fn should_autoindex(root: &Path, enabled: bool) -> bool {
+    enabled && is_repo_root(root) && !has_graph(root)
+}
+
+static AUTOINDEX_ATTEMPTED: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Spawn the one background index build for `root`, if [`should_autoindex`]
+/// allows it and this process has not already attempted this workspace.
+/// Runs the same [`run_kg_index`] the tool uses, with the tool's own
+/// defaults (no `codebases`/`incremental`, so the CLI graph when a CLI is
+/// beside this binary, else the bundled indexer; `embed` unset, as a caller
+/// who passed nothing would get). Failures are swallowed: `kg_status` shows
+/// a still-missing graph, and an explicit `kg_index` remains the retry.
+pub(crate) fn spawn_autoindex(root: &Path, enabled: bool) -> bool {
+    if !should_autoindex(root, enabled) {
+        return false;
+    }
+    let key = root.to_path_buf();
+    let mut attempted = AUTOINDEX_ATTEMPTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !attempted.insert(key) {
+        return false;
+    }
+    drop(attempted);
+    let workspace = crate::kg_tools::display_path(root);
+    std::thread::spawn(move || {
+        let _ = run_kg_index(&serde_json::json!({ "workspace": workspace }));
+    });
+    true
+}
+
+/// The workspace a server process speaks for, for auto-index: the vault's own
+/// workspace when the vault is workspace-local, else the trusted root frozen
+/// at startup, else the `kg_*` resolution (explicit env, then cwd). A
+/// multi-repo root resolves to itself here and simply fails `is_repo_root`;
+/// `kg_status` covers that case instead.
+fn autoindex_workspace(vault: Option<&Path>) -> Option<PathBuf> {
+    crate::workspace_root_for_vault(vault)
+        .or_else(crate::kg_tools::trusted_workspace_root)
+        .or_else(|| {
+            crate::kg_tools::workspace_arg(&serde_json::json!({}))
+                .ok()
+                .map(PathBuf::from)
+        })
+}
+
+/// After a handshake completes, background-build the server workspace's graph
+/// when it has none. Spawning a thread is the whole cost on the handshake
+/// path, so this never delays the response it follows.
+pub(crate) fn maybe_autoindex(vault: Option<&Path>) -> bool {
+    let Some(root) = autoindex_workspace(vault) else {
+        return false;
+    };
+    spawn_autoindex(&root, autoindex_enabled())
 }
 
 /// The `memnoth` CLI, when it can be found.
@@ -248,5 +340,137 @@ mod tests {
                 "{label}: count parity"
             );
         }
+    }
+
+    fn autoindex_tmp(tag: &str, git_marker: bool) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-autoindex-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        if git_marker {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        std::fs::write(dir.join("src/a.rs"), "fn alpha_probe() {}\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "fn beta_probe() { alpha_probe(); }\n").unwrap();
+        dir
+    }
+
+    fn graph_symbols(root: &Path) -> i64 {
+        // Tolerant while the background indexer still holds the file: a
+        // locked or half-written graph reads as 0 and the poll retries.
+        if root.join(".memnoth/graph.db").is_file() {
+            crate::cli_graph::CliGraph::open(root)
+                .map(|graph| graph.status()["symbols"].as_i64().unwrap_or(0))
+                .unwrap_or(0)
+        } else if root.join(".memnoth/kg.db").is_file() {
+            memnoth_codegraph::open_store(&root.join(".memnoth/kg.db"))
+                .ok()
+                .and_then(|store| store.symbol_count().ok())
+                .unwrap_or(0) as i64
+        } else {
+            0
+        }
+    }
+
+    fn wait_for_graph(root: &Path) -> bool {
+        // The file appears before its rows commit (the bundled indexer opens
+        // the store first), so poll for symbols, not mere existence.
+        for _ in 0..400 {
+            if graph_symbols(root) > 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[test]
+    fn autoindex_switch_is_a_pure_predicate_over_the_env_value() {
+        assert!(autoindex_enabled_value(None));
+        assert!(autoindex_enabled_value(Some("1")));
+        assert!(autoindex_enabled_value(Some("true")));
+        assert!(!autoindex_enabled_value(Some("0")));
+        assert!(!autoindex_enabled_value(Some("false")));
+        assert!(!autoindex_enabled_value(Some(" off ")));
+        assert!(!autoindex_enabled_value(Some("NO")));
+    }
+
+    #[test]
+    fn autoindex_spawns_once_and_builds_a_fresh_repo_graph() {
+        let root = autoindex_tmp("spawn", true);
+        assert!(should_autoindex(&root, true), "a fresh repo must qualify");
+        assert!(spawn_autoindex(&root, true), "the first attempt must spawn");
+        assert!(
+            !spawn_autoindex(&root, true),
+            "the once-per-process guard must refuse a second spawn"
+        );
+        assert!(
+            wait_for_graph(&root),
+            "the background build must produce a graph within 10s"
+        );
+        assert!(
+            graph_symbols(&root) > 0,
+            "the auto-built graph must hold symbols"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn autoindex_disabled_and_non_repo_spawn_nothing() {
+        let disabled = autoindex_tmp("disabled", true);
+        assert!(!spawn_autoindex(&disabled, false));
+        let non_repo = autoindex_tmp("nonrepo", false);
+        assert!(!should_autoindex(&non_repo, true));
+        assert!(!spawn_autoindex(&non_repo, true));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for root in [&disabled, &non_repo] {
+            assert!(
+                !root.join(".memnoth/graph.db").exists() && !root.join(".memnoth/kg.db").exists(),
+                "nothing may be indexed here: {}",
+                root.display()
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// The modern handshake wiring: a `server/discover` against a fresh repo
+    /// (vault inside its `.memnoth`) leaves the response untouched and builds
+    /// the graph behind it.
+    #[test]
+    fn autoindex_fires_after_discover_for_a_fresh_repo() {
+        let root = autoindex_tmp("discover", true);
+        std::fs::create_dir_all(root.join(".memnoth")).unwrap();
+        let vault = root.join(".memnoth/vault.db");
+        let engine = memnoth_engine::open_in_memory().unwrap();
+        let coord = memnoth_coord::Coord::open(&vault).unwrap();
+        let resp = crate::handle_message_for_profile(
+            &engine,
+            &coord,
+            crate::Profile::Full,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": {"clientInfo": {"name": "autoindex-test", "version": "1"}},
+            }),
+            None,
+            Some(&vault),
+        )
+        .expect("discover must answer");
+        assert!(resp.get("result").is_some(), "discover answered: {resp}");
+        assert!(
+            wait_for_graph(&root),
+            "discover must have kicked off the background build"
+        );
+        assert!(graph_symbols(&root) > 0, "the graph must hold symbols");
+        drop(coord);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

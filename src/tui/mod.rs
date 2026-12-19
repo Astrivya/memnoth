@@ -42,6 +42,7 @@ pub mod rail;
 pub mod slash;
 pub mod surface;
 pub mod theme;
+pub mod tool_card;
 pub mod ui;
 use anyhow::{Context, Result};
 use crossterm::cursor::Show;
@@ -75,7 +76,7 @@ use crate::session::{SessionStore, validate_name};
 use crate::tui::app::VerbDone;
 use crate::tui::app::{
     App, Attention, EntryRole, Fact, Home, HomeState, Parsed, PendingConsent, PendingShell,
-    SessionSwitch, Step, TasksCommand, TeamUpdate, combined_search_answer, display_path,
+    SessionSwitch, Step, TasksCommand, TeamUpdate, ToolCard, combined_search_answer, display_path,
     parse_line,
 };
 /// How far one wheel notch moves the transcript.
@@ -437,17 +438,39 @@ fn inline_cd(
         return;
     }
     let Some(raw) = args.path.as_deref() else {
-        // Bare `/cd` is the report form: where this session is, whether this
-        // machine trusts it, where `/cd -` would go, and the forms that move.
-        app.push(
-            EntryRole::Info,
-            format!(
-                "{}usage: /cd <directory> · /cd - previous · /cd .. parent · /pwd prints the current directory",
-                crate::cd::pwd(ctx).text
-            ),
-        );
+        // Bare `/cd` lists the folders a person can move into. It never means
+        // "go home": the session stays put until one row is chosen.
+        let entries = crate::cd::directory_candidates(ctx, "");
+        if entries.is_empty() {
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "No subdirectories in {} — use /cd <path> to move, or /cd .. for the parent",
+                    crate::cd::display(&ctx.root)
+                ),
+            );
+            return;
+        }
+        app.cd_picker = Some(crate::tui::app::CdPicker {
+            root: ctx.root.clone(),
+            entries,
+            selected: 0,
+        });
         return;
     };
+    begin_cd(app, ctx, store, session, raw);
+}
+
+/// Preview one destination and either move there, ask about trust, or explain
+/// why it cannot move. Shared by a typed `/cd <path>` and a row chosen from the
+/// bare `/cd` list, so both paths take the same trust checks.
+fn begin_cd(
+    app: &mut App,
+    ctx: &mut AppContext,
+    store: &SessionStore,
+    session: &Session,
+    raw: &str,
+) {
     let preview = match crate::cd::preview(ctx, raw) {
         Ok(preview) => preview,
         Err(error) => {
@@ -684,6 +707,33 @@ fn pending_cd_action(key: &KeyEvent) -> PendingCdAction {
         KeyCode::Char('r' | 'R') => PendingCdAction::Restricted,
         KeyCode::Esc | KeyCode::Char('3' | 'n' | 'N') => PendingCdAction::Cancel,
         _ => PendingCdAction::Keep,
+    }
+}
+
+/// What one key means while the bare `/cd` folder list is open.
+///
+/// Up and Down wrap, Enter opens the highlighted folder, and Esc or ctrl-c
+/// closes the list without moving. Every other key leaves the list standing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdPickerAction {
+    Up,
+    Down,
+    Open,
+    Cancel,
+    Keep,
+}
+
+fn cd_picker_action(key: &KeyEvent) -> CdPickerAction {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return CdPickerAction::Cancel;
+    }
+    match key.code {
+        KeyCode::Up => CdPickerAction::Up,
+        KeyCode::Down => CdPickerAction::Down,
+        KeyCode::Enter => CdPickerAction::Open,
+        KeyCode::Esc => CdPickerAction::Cancel,
+        _ => CdPickerAction::Keep,
     }
 }
 
@@ -1303,6 +1353,10 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             app.thinking_view = crate::tui::app::ThinkingView::parse(view).unwrap_or_default();
             app.touch_visual();
         }
+        if let Some(cards) = ui.tool_cards {
+            app.tool_cards = cards;
+            app.touch_visual();
+        }
         if let Some(mode) = ui.mode.as_deref() {
             app.mode = crate::mode::Mode::parse(mode).unwrap_or_default();
         }
@@ -1616,6 +1670,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     // waits on the organisation to say who signed in.
                     app.push(EntryRole::Info, login::status_line(Some(&email)));
                     refresh(ctx, &mut app, &session);
+                    // `/mcps` asked for a hosted token while signed out: the
+                    // credential is stored by now, so the mint it waited for
+                    // can start here, at the one login success site.
+                    if app.mint_token_after_login {
+                        app.mint_token_after_login = false;
+                        app.start_mcp_token_mint();
+                    }
                 }
                 login::LoginEvent::Enriched { org_name, .. } => {
                     app.push(EntryRole::Info, format!("organization {org_name}"));
@@ -1624,6 +1685,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     app.login_busy = false;
                     app.login_started = None;
                     app.login_prompt = None;
+                    app.mint_token_after_login = false;
                     app.push(
                         EntryRole::Info,
                         "sign in cancelled — nothing was stored".to_string(),
@@ -1633,6 +1695,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     app.login_busy = false;
                     app.login_started = None;
                     app.login_prompt = None;
+                    app.mint_token_after_login = false;
                     app.push(EntryRole::Error, format!("sign in failed: {message}"));
                 }
             }
@@ -1658,6 +1721,15 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         while let Some(result) = app.try_recv_provider_test_result() {
             force_next_draw = true;
             app.overlay_stack.deliver_provider_test(&result);
+        }
+
+        // Hosted token mints finish the same way. The answer is parked on the
+        // app rather than handed to a screen by position: an open `/mcps`
+        // collects it on its next tick, and a closed one finds it on open.
+        while let Some(minted) = app.try_recv_mcp_token() {
+            force_next_draw = true;
+            app.mcp_token_inflight = false;
+            app.pending_mcp_token = Some(minted);
         }
 
         // Model lists do the same, for the same reason: `/model` asks the
@@ -2059,7 +2131,30 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     // chords identical; the physical key tells them apart
                     // while the event is the newest thing that happened.
                     let key = restore_shift_enter(key);
-                    if let Some(pending) = app.pending_cd.take() {
+                    if let Some(mut picker) = app.cd_picker.take() {
+                        match cd_picker_action(&key) {
+                            CdPickerAction::Up => {
+                                let len = picker.entries.len().max(1);
+                                picker.selected = (picker.selected + len - 1) % len;
+                                app.cd_picker = Some(picker);
+                            }
+                            CdPickerAction::Down => {
+                                let len = picker.entries.len().max(1);
+                                picker.selected = (picker.selected + 1) % len;
+                                app.cd_picker = Some(picker);
+                            }
+                            CdPickerAction::Open => {
+                                if let Some(path) = picker.entries.get(picker.selected) {
+                                    let raw = path.to_string_lossy().into_owned();
+                                    begin_cd(&mut app, ctx, &store, &session, &raw);
+                                }
+                            }
+                            CdPickerAction::Cancel => {
+                                app.push(EntryRole::Info, "stay here · nothing was changed");
+                            }
+                            CdPickerAction::Keep => app.cd_picker = Some(picker),
+                        }
+                    } else if let Some(pending) = app.pending_cd.take() {
                         // An untrusted `/cd` waits for one explicit key. Any
                         // other key leaves the decision standing, so a stray
                         // character can never move the session.
@@ -3269,6 +3364,29 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         return;
     }
 
+    // Case-file cards own two keys on an empty prompt, where both are
+    // otherwise no-ops: `o` opens or folds the newest tool card (`ctrl-o`
+    // attaches a file by path, so it cannot be the toggle), and ←/→ scrub
+    // the newest edit's Time-Fold instead of moving a cursor that has no
+    // line to move in. With text in the prompt both keys keep their
+    // typing and cursor meanings, and with no card standing they fall
+    // through unchanged — an `o` with nothing to open is a letter.
+    if app.input.is_empty()
+        && !ctrl
+        && !alt
+        && app.active_pane == 0
+        && !app.overlay_stack.has_overlay()
+        && !app.home_showing()
+        && !app.slash.is_open()
+    {
+        match key.code {
+            KeyCode::Char('o') if app.toggle_latest_tool_card() => return,
+            KeyCode::Left if app.adjust_latest_edit_fold(-0.1) => return,
+            KeyCode::Right if app.adjust_latest_edit_fold(0.1) => return,
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Char('c' | 'C') if ctrl => {
             // The Ctrl-C ladder, one rung per press — never an instant quit
@@ -3367,14 +3485,18 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Char('t') if ctrl => app.toggle_tasks(),
         // Ctrl+1..4 focus_pane used to live here; it was unreachable behind
         // the surface switch and is gone. Pane focus is Tab's grammar now.
-        // Ctrl+K is deliberately unbound: it is a chord in VS Code and other
-        // terminal hosts, so it must reach the IDE rather than open a palette
-        // here. The palette stays reachable through `/palette`, and `/` lists
-        // every command without a chord.
+        // Ctrl+K is the command chord: the same action as typing `/` — a
+        // bare slash at the cursor with the dropdown open over it. The
+        // dropdown is the one command surface, so the chord opens it rather
+        // than a second palette.
+        KeyCode::Char('k') if ctrl => {
+            app.insert_char('/');
+            app.sync_slash();
+        }
 
         // '/' starts a command, and the dropdown under the prompt lists them:
-        // a command is discovered instead of remembered. `/palette` opens the
-        // full modal for someone who wants it.
+        // a command is discovered instead of remembered. `/palette` lands on
+        // the same dropdown.
         KeyCode::Char('/') => {
             app.insert_char('/');
             app.sync_slash();
@@ -4312,17 +4434,10 @@ fn submit(
         // The JSON surfaces open on the line they were typed with: the
         // tranche cores are stateless, so the overlay renders the receipt
         // for exactly that JSON and says nothing is stored behind it.
-        Parsed::DreamingOverlay(input) => {
+        Parsed::ReviewOverlay(tab, input) => {
             crate::tui::overlays::present(
                 app,
-                Box::new(crate::tui::overlays::DreamingOverlay::with_input(input)),
-            );
-            None
-        }
-        Parsed::InboxOverlay(input) => {
-            crate::tui::overlays::present(
-                app,
-                Box::new(crate::tui::overlays::InboxOverlay::with_input(input)),
+                Box::new(crate::tui::overlays::ReviewOverlay::with_input(tab, input)),
             );
             None
         }
@@ -4466,6 +4581,10 @@ fn submit(
             run_memory(app, ctx);
             None
         }
+        Parsed::MemoryOverlay => {
+            open_overlay(app, crate::tui::overlays::OverlayKind::Memory);
+            None
+        }
         Parsed::Help => {
             open_overlay(app, crate::tui::overlays::OverlayKind::Help);
             None
@@ -4497,6 +4616,15 @@ fn submit(
         }
         Parsed::McpsOverlay => {
             open_overlay(app, crate::tui::overlays::OverlayKind::Mcps);
+            None
+        }
+        Parsed::LiveOverlay => {
+            // `/live` is the Mcps screen preset to its traffic tab, not a
+            // second overlay kind: one surface, two doors.
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::McpsOverlay::with_live()),
+            );
             None
         }
         Parsed::ThemePicker => {
@@ -4626,7 +4754,12 @@ fn submit(
             None
         }
         Parsed::PaletteOverlay => {
-            open_overlay(app, crate::tui::overlays::OverlayKind::Palette);
+            // The inline dropdown is the one command surface: /palette puts
+            // a bare "/" in the prompt and sync_slash opens the dropdown
+            // over it — the same state typing "/" produces.
+            app.input = "/".to_string();
+            app.cursor = 1;
+            app.sync_slash();
             None
         }
         Parsed::Onboarding => {
@@ -4634,7 +4767,9 @@ fn submit(
             None
         }
         Parsed::CommandsOverlay => {
-            open_overlay(app, crate::tui::overlays::OverlayKind::Commands);
+            // /commands folds into Help: its Commands tab lists the same
+            // projection rows, so there is no second browser to keep.
+            open_overlay(app, crate::tui::overlays::OverlayKind::Help);
             None
         }
         Parsed::Info(message) => {
@@ -6745,6 +6880,8 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
     // Activity panel's Commands list already reads. It used to push only the
     // output, which made a build vanish from the one surface built to show it.
     app.push_tool(format!("shell  {cmd}"));
+    let card_index = app.entries.len().saturating_sub(1);
+    let started = Instant::now();
     let output = Command::new(&launch.program).args(&launch.args).output();
     let code = output
         .as_ref()
@@ -6752,6 +6889,21 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
         .and_then(|result| result.status.code())
         .unwrap_or(-1);
     let ok = output.as_ref().is_ok_and(|result| result.status.success());
+    // The card's tail is stdout then stderr, the order the pushes below
+    // print them in; the full text still lands as its own rows.
+    let tail = match &output {
+        Ok(result) => {
+            let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
+            if !result.stderr.is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&String::from_utf8_lossy(&result.stderr));
+            }
+            crate::tui::app::shell_tail(&text)
+        }
+        Err(_) => String::new(),
+    };
     if let Some(entry) = app.entries.last_mut()
         && entry.role == EntryRole::Tool
     {
@@ -6762,7 +6914,16 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
         };
         entry.text = format!("shell · exit {code}");
         entry.live = false;
+        entry.card = Some(ToolCard::Shell {
+            cmd: cmd.to_string(),
+            tail,
+            ok,
+            secs: Some(started.elapsed().as_secs_f64()),
+        });
         app.touch_visual();
+    }
+    if !ok {
+        app.expanded_tools.insert(card_index);
     }
     match output {
         Ok(result) => {
@@ -7060,10 +7221,10 @@ mod tests {
     }
 
     /// The inline door takes the whole rest of the line as the path, so a
-    /// directory with spaces or unicode is one argument, and `/cd` with no
-    /// argument stays a report rather than a jump home.
+    /// directory with spaces or unicode is one argument, and bare `/cd` asks
+    /// for a choice instead of jumping home.
     #[test]
-    fn directory_verb_keeps_paths_with_spaces_and_bare_cd_as_a_report() {
+    fn directory_verb_keeps_paths_with_spaces_and_bare_cd_as_a_picker() {
         let (pwd, args) = directory_verb("/cd").unwrap();
         assert!(!pwd);
         assert!(args.path.is_none());
@@ -7507,10 +7668,15 @@ mod tests {
         assert!(!preview_matches(&preview, ".."));
     }
 
-    /// Bare `/cd` is the report form: root, trust state and usage in one entry.
+    /// Bare `/cd` lists the current folder's subdirectories and selects the
+    /// first row. Choosing a row goes through the same trust check as a typed
+    /// path; opening the list itself changes nothing.
     #[test]
-    fn bare_cd_reports_the_root_its_trust_and_the_usage() {
+    fn bare_cd_opens_a_sorted_directory_picker() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("README.md"), "not a directory").unwrap();
         let mut ctx = context(dir.path());
         let mut app = App::new("s", false);
         let store = SessionStore::new(dir.path().join("sessions"));
@@ -7523,12 +7689,70 @@ mod tests {
             "/cd",
             &crate::cli::CdArgs::default(),
         );
-        let text = &app.entries.last().expect("the report entry").text;
-        assert!(text.contains(&crate::cd::display(dir.path())), "{text}");
-        assert!(text.contains("trust:"), "{text}");
-        assert!(text.contains("usage: /cd <directory>"), "{text}");
-        assert!(text.contains("/cd - previous"), "{text}");
-        assert!(app.pending_cd.is_none());
+        let picker = app.cd_picker.as_ref().expect("the picker state");
+        let names: Vec<String> = picker
+            .entries
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["docs", "src"], "sorted folders, no files");
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.root, dir.path());
+        assert!(app.pending_cd.is_none(), "opening a list moves nothing");
+    }
+
+    #[test]
+    fn bare_cd_without_subdirectories_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "not a directory").unwrap();
+        let mut ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let session = Session::new(crate::session::SESSION_MODEL);
+        inline_cd(
+            &mut app,
+            &mut ctx,
+            &store,
+            &session,
+            "/cd",
+            &crate::cli::CdArgs::default(),
+        );
+        let text = &app.entries.last().expect("the empty-list entry").text;
+        assert!(text.contains("No subdirectories in"), "{text}");
+        assert!(text.contains("/cd <path>"), "{text}");
+        assert!(app.cd_picker.is_none());
+    }
+
+    #[test]
+    fn cd_picker_keys_open_or_cancel_the_list() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Up, KeyModifiers::NONE)),
+            CdPickerAction::Up
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Down, KeyModifiers::NONE)),
+            CdPickerAction::Down
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            CdPickerAction::Open
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Esc, KeyModifiers::NONE)),
+            CdPickerAction::Cancel
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            CdPickerAction::Cancel
+        );
+        for code in [KeyCode::Char('x'), KeyCode::Tab, KeyCode::Backspace] {
+            assert_eq!(
+                cd_picker_action(&key(code, KeyModifiers::NONE)),
+                CdPickerAction::Keep,
+                "{code:?} must leave the folder list standing"
+            );
+        }
     }
 
     /// The launch budget is the contract for "immediately": nothing that can
@@ -8601,6 +8825,7 @@ mod tests {
     /// the config save ran and the choice was lost on the next launch.
     #[test]
     fn theme_and_screen_reader_verbs_persist_to_config() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let mut app = App::new("s", false);
@@ -9398,6 +9623,51 @@ mod tests {
         );
         assert_eq!(app.input, "first line\n");
         assert!(!app.pending_submit, "shift-enter is an edit, not a send");
+    }
+
+    #[test]
+    fn empty_prompt_o_toggles_the_newest_card_and_arrows_scrub_its_fold() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("c1", "edit_file");
+        app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
+        app.finish_tool_call("c1", "edited a.rs", None);
+        assert!(app.expanded_tools.contains(&0), "a claim starts opened");
+        let root = std::path::Path::new(".");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            root,
+        );
+        assert!(!app.expanded_tools.contains(&0), "o folds the newest card");
+        assert!(app.input.is_empty(), "o did not type");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.fold_pos.get(&0), Some(&0.9), "← scrubs the fold back");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.fold_pos.get(&0), Some(&1.0), "→ scrubs it forward");
+
+        // With a draft standing, both keys mean what they always meant.
+        app.input = "draft".to_string();
+        app.cursor = 5;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.input, "drafto", "o types into a draft");
+        assert!(
+            !app.expanded_tools.contains(&0),
+            "and does not fold the card"
+        );
     }
 
     #[test]

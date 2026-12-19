@@ -2826,6 +2826,9 @@ impl<'a> Toolbox<'a> {
         if !stderr.trim().is_empty() {
             text.push_str(&format!("--stderr--\n{}\n", clip(&stderr, 4000)));
         }
+        if let Some(hint) = cmd_failure_hint(&stderr) {
+            text.push_str(hint);
+        }
         if stdout.trim().is_empty() && stderr.trim().is_empty() {
             text.push_str("(no output)\n");
         }
@@ -4223,7 +4226,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "run_command",
-            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
+            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4275,6 +4278,34 @@ fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
 
 /// The instructions the model runs under. Paths are absolute so a citation can
 /// be opened by the person reading it.
+/// When `cmd.exe` reports an unknown command, point the model at the shell it
+/// is actually in and the commands that shell understands.
+fn cmd_failure_hint(stderr: &str) -> Option<&'static str> {
+    stderr
+        .contains("is not recognized as an internal or external command")
+        .then_some(
+            "hint: run_command uses Windows cmd.exe. Use dir, type, findstr, where, or more \
+             instead of ls, cat, head, grep, or pwd.\n",
+        )
+}
+
+/// The shell `run_command` uses on this platform, and the command style the
+/// model should write for it. Stated in the prompt so the model does not
+/// assume a Unix shell on Windows and burn rounds on `ls`/`cat`/`head`.
+fn shell_guidance() -> &'static str {
+    if cfg!(windows) {
+        "Shell: `run_command` runs through Windows `cmd.exe` (`cmd /C`). Use cmd-compatible \
+         commands (`dir`, `type`, `findstr`, `where`, `more`); do not use Unix commands such as \
+         `ls`, `cat`, `head`, `grep`, or `pwd` unless a POSIX shell is confirmed. If a command \
+         fails because of the shell, explain the failure briefly and retry once with a \
+         cmd-compatible alternative."
+    } else {
+        "Shell: `run_command` runs through `sh -c`. Use POSIX shell commands; if a command \
+         fails because of the shell, explain the failure briefly and retry once with a \
+         compatible alternative."
+    }
+}
+
 fn identity_prompt(root: &Path, offered: &[&str]) -> String {
     // A child whose allowlist has no MCP tool must not be told it has one:
     // naming a tool the wire does not carry is the same defect as omitting a
@@ -4302,6 +4333,11 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
         "You have no `ask_user` tool this run and cannot reach the person: if a choice is \
          blocked, state the options and your recommendation instead of asking in prose."
     };
+    let shell_para = if has("run_command") {
+        format!("{}\n\n", shell_guidance())
+    } else {
+        String::new()
+    };
     let mcp = if !mcp_tools {
         "This subagent has no MCP tools; say so if asked and do not promise one.".to_string()
     } else {
@@ -4328,13 +4364,13 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          `mcp_add` connects a new MCP server and `mcp_call` runs a tool on one. Indexing is \
          derived data, so call `kg_index` yourself whenever the graph is missing or `kg_status` \
          says it is stale - never ask the person to run `memnoth kg index` for you. The mode \
-         directive in the current user message overrides this paragraph for this turn: in ASK, \
-         PLAN and REVIEW do not perform direct local actions even when asked - say in one \
-         sentence that the mode refuses it and continue read-only. In BUILD/DEBUG/REVIEW, local \
-         `edit_file`/`create_dir`/`vault_remember` and Allow-classified `run_command` are \
-         applied and receipted without a card (an Ask-classified command still shows its \
-         card). In ASK they are refused with the mode's reason. \
-         In PLAN only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
+         directive in the current user message overrides this paragraph for this turn: in the \
+         ASK, PLAN and REVIEW modes do not perform direct local actions even when asked - say in \
+         one sentence that the mode refuses it and continue read-only. In BUILD, DEBUG and REVIEW \
+         modes, local `edit_file`/`create_dir`/`vault_remember` and Allow-classified \
+         `run_command` are applied and receipted without a card (an Ask-classified command still \
+         shows its card). In ASK mode they are refused with the mode's reason. \
+         In PLAN mode only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
          its card; AcceptEdits/Auto receipt it). `mcp_add`/`mcp_call` always show a card; \
          `web_search`/`web_fetch` show a card unless autonomy is auto; cloud/team/admin calls \
          keep their card. With no approver (headless), gated tools are refused. If the person \
@@ -4347,6 +4383,7 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          recoverable error (a non-zero command exit or an edit/read error), up to 24 extra \
          rounds are available to diagnose it, fix the affected file, retry the command, and \
          verify that it succeeds before you answer; do not stop while the error is unresolved.\n\n\
+         {shell_para}\
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
@@ -4378,7 +4415,9 @@ const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
   their history. vault_remember is a write, for curator roles only.\n\
 - Files: read_file reads one file (never a directory); search_text finds literal text or a \
   regex. Prefer the graph before whole files.\n\
-- Shell: run_command verifies a check with a timeout; never for open-ended browsing.\n\
+- Shell: run_command runs through the platform shell (`cmd.exe` on Windows, `sh` \
+  elsewhere); use commands it supports, explain a shell failure briefly and retry once with a \
+  compatible form; it verifies a check with a timeout, never for open-ended browsing.\n\
 - Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and may need approval; never use \
   them for private or loopback URLs. If web research is off, say so from local evidence only.\n\
 - If a query turns into a broad sweep, stop and report what you found instead of calling more \
@@ -8763,6 +8802,50 @@ mod tests {
         assert!(prompt.contains("mcp_list"), "{prompt}");
         assert!(prompt.contains("mcp_call"), "{prompt}");
         assert!(!prompt.contains("Available tools this turn: kg_search, vault_recall"));
+    }
+
+    #[test]
+    fn the_prompt_and_tool_description_name_the_platform_shell_and_fallback() {
+        let prompt = system_prompt(Path::new("/work/thing"));
+        let expected = if cfg!(windows) { "cmd.exe" } else { "sh -c" };
+        assert!(prompt.contains(expected), "{prompt}");
+        assert!(prompt.contains("retry once"), "{prompt}");
+
+        let description = spec()
+            .into_iter()
+            .find(|(name, _, _)| *name == "run_command")
+            .map(|(_, description, _)| description)
+            .expect("run_command spec");
+        assert!(description.contains(expected), "{description}");
+        assert!(description.contains("retry once"), "{description}");
+
+        let child = child_prompt(
+            "explore",
+            None,
+            "inspect the project",
+            &[],
+            crate::mode::Mode::Build,
+            crate::mode::Autonomy::Ask,
+            false,
+        );
+        assert!(child.contains("cmd.exe") || !cfg!(windows), "{child}");
+        assert!(child.contains("platform shell"), "{child}");
+        assert!(child.contains("explain a shell failure"), "{child}");
+    }
+
+    #[test]
+    fn a_cmd_unknown_command_error_carries_a_compatible_command_hint() {
+        let hint = cmd_failure_hint(
+            "'ls' is not recognized as an internal or external command,\r\noperable program or batch file.",
+        )
+        .expect("cmd unknown-command errors carry a hint");
+        assert!(hint.contains("cmd.exe"), "{hint}");
+        assert!(hint.contains("dir"), "{hint}");
+        assert!(hint.contains("ls"), "{hint}");
+        assert_eq!(cmd_failure_hint("ordinary build error"), None);
+        // The hint is in the tool result, so it guides the next round even if
+        // the model ignored the prompt on the first attempt.
+        assert!(cmd_failure_hint("Exit code 1").is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Memnoth CLI Command Reference
 
-Version: 0.2.8
+Version: 0.3.0
 
 ---
 
@@ -24,7 +24,7 @@ memnoth acp
 
 ### `memnoth acp-handshake`
 
-External-agent handshake over agent, protocol and policy_ok JSON (F113): attached only on the supported protocol with a passing policy check; every other offer is refused by name
+External-agent handshake over agent, protocol and policy_ok JSON: attached only on the supported protocol with a passing policy check; every other offer is refused by name
 
 **Examples:**
 
@@ -118,7 +118,7 @@ memnoth agents unpack w-abc123
 
 ### `memnoth airgapped-vault`
 
-Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed (F70)
+Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed
 
 **Examples:**
 
@@ -180,7 +180,7 @@ memnoth ambient-consent '{"action":"check","subject":"asha"}'
 
 ### `memnoth annotations-hints-trust`
 
-Honest tool annotations and hints trust over one JSON argument (MC-26): the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths
+Honest tool annotations and hints trust over one JSON argument: the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths
 
 **Examples:**
 
@@ -335,7 +335,7 @@ memnoth audit export --out audit.jsonl
 
 ### `memnoth audit-dual-write-receipt`
 
-CLI-side audit dual-write receipt checker over supplied evidence (Wave-6 P0-11): grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed
+CLI-side audit dual-write receipt checker over supplied evidence: grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -587,7 +587,7 @@ memnoth automation ci index --full
 
 ### `memnoth backup-drills`
 
-Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore (F120)
+Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore
 
 **Examples:**
 
@@ -686,7 +686,7 @@ memnoth billing limits
 
 ### `memnoth billing-authority`
 
-CLI-side billing-authority receipt checker over supplied evidence (Wave-6 P0-03): grades a supplied actor/action pair by named money rule; moves no money and provisions nothing
+CLI-side billing-authority receipt checker over supplied evidence: grades a supplied actor/action pair by named money rule; moves no money and provisions nothing
 
 **Examples:**
 
@@ -732,7 +732,7 @@ memnoth bitemporal-proof '{"valid_ms":1,"known_ms":2,"claim":"…"}' --secret <S
 
 ### `memnoth blast-radius-v2`
 
-Blast-radius v2 kernel over one edges JSON argument (Wave-6 F152): bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate
+Blast-radius v2 kernel over one edges JSON argument: bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate
 
 **Examples:**
 
@@ -852,7 +852,7 @@ memnoth calibration --labels '[{...}]'
 
 ### `memnoth calls-left`
 
-Calls-left receipt over balance, per-call and displayed JSON (HA-30): derived by integer division of the ledger balance by the caller-supplied per-call charge; a zero charge is 0
+Calls-left receipt over balance, per-call and displayed JSON: derived by integer division of the ledger balance by the caller-supplied per-call charge; a zero charge is 0
 
 **Examples:**
 
@@ -915,7 +915,7 @@ memnoth capability-receipt '{"token_scopes":["hosted:call"],"per_call_micros":41
 
 ### `memnoth capsule-seal`
 
-Offboarding time capsule over one items/canary JSON argument (F45): items are sealed, canary leaks counted, and a sealed item revived only when named
+Offboarding time capsule over one items/canary JSON argument: items are sealed, canary leaks counted, and a sealed item revived only when named
 
 **Examples:**
 
@@ -975,7 +975,7 @@ memnoth catalogue-probe '{"signed":true,"reachable":true,"entries":3}'
 
 ### `memnoth causal-tier-gate`
 
-Causal tier-and-backtest gate over one JSON argument (Wave-6 F85): tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator
+Causal tier-and-backtest gate over one JSON argument: tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator
 
 **Examples:**
 
@@ -1057,7 +1057,7 @@ memnoth charter-gate '{"charters":[{"org":"acme","signed":true,"funded":true},{"
 
 ### `memnoth claim-gate`
 
-CLI-side claim-gate receipt checker over supplied evidence (Wave-6 P0-01): names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed
+CLI-side claim-gate receipt checker over supplied evidence: names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -1077,7 +1077,7 @@ memnoth claim-gate '{"claims":[{"lane":"mcp","claim":"shipped","gated":true}]}'
 
 ### `memnoth claim-revision`
 
-Claim-revision alignment over one JSON argument (Wave-6 F156): a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named
+Claim-revision alignment over one JSON argument: a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named
 
 **Examples:**
 
@@ -1097,7 +1097,7 @@ memnoth claim-revision '{"claims":[{"lane":"mcp","revision":1,"shipped":true}],"
 
 ### `memnoth cliff-concierge`
 
-Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline (F73)
+Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline
 
 **Examples:**
 
@@ -1315,7 +1315,7 @@ memnoth impact --diff
 
 ### `memnoth community-governance`
 
-Community/supply governance over one JSON argument (Wave-6 F158): policies are counted against their total and audits past their cadence are named overdue
+Community/supply governance over one JSON argument: policies are counted against their total and audits past their cadence are named overdue
 
 **Examples:**
 
@@ -1355,7 +1355,7 @@ memnoth compact
 
 ### `memnoth comparison-pages`
 
-Comparison pages over rows JSON (HA-50): dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld
+Comparison pages over rows JSON: dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld
 
 **Examples:**
 
@@ -1707,7 +1707,7 @@ memnoth consent-receipts '{"action":"list","consents":[]}'
 
 ### `memnoth console-correctness`
 
-Console correctness over one JSON argument (F154): transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny
+Console correctness over one JSON argument: transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny
 
 **Examples:**
 
@@ -1815,7 +1815,7 @@ memnoth context-access-audit
 
 ### `memnoth context-loader`
 
-Context loader precedence over files JSON (HA-31): files ordered root first by path depth, stable within a depth, provenance named per piece; an empty file list is an honest empty load
+Context loader precedence over files JSON: files ordered root first by path depth, stable within a depth, provenance named per piece; an empty file list is an honest empty load
 
 **Examples:**
 
@@ -1881,7 +1881,7 @@ memnoth contradictions '{"claims":[{"id":"c1","text":"the service is up"},{"id":
 
 ### `memnoth corruption-fixture`
 
-Planted-corruption check over one edges JSON argument (P0-15): placeholder edges are named by endpoint; a graph carrying one must not be answered from
+Planted-corruption check over one edges JSON argument: placeholder edges are named by endpoint; a graph carrying one must not be answered from
 
 **Examples:**
 
@@ -1921,7 +1921,7 @@ memnoth cost-autopilot '{"tasks":[{"task":"pilot","baseline_micros":1000,"autopi
 
 ### `memnoth cost-grounding`
 
-Per-call figure grounding over one JSON argument (Wave-6 F155): only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals
+Per-call figure grounding over one JSON argument: only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals
 
 **Examples:**
 
@@ -1965,7 +1965,7 @@ memnoth counterfactual --scenario scenario.json --trunk main@7 --branch port-fix
 
 ### `memnoth coverage-envelope`
 
-Coverage envelopes over one shards JSON argument (Wave-6 F108): per-language and per-shard ratios travel with their denominators and an overstating shard is refused
+Coverage envelopes over one shards JSON argument: per-language and per-shard ratios travel with their denominators and an overstating shard is refused
 
 **Examples:**
 
@@ -1985,7 +1985,7 @@ memnoth coverage-envelope '{"shards":[{"name":"core","repo":"cli","language":"ru
 
 ### `memnoth credential-confinement-receipt`
 
-CLI-side credential-confinement receipt checker over supplied evidence (Wave-6 P0-06): grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed
+CLI-side credential-confinement receipt checker over supplied evidence: grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -2067,7 +2067,7 @@ memnoth custody-badges '{"entries":[{"name":"service-api-key","env_key":"SERVICE
 
 ### `memnoth custody-grants`
 
-Local custody drift board over one grants JSON argument (Wave-6 F98): a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported
+Local custody drift board over one grants JSON argument: a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported
 
 **Examples:**
 
@@ -2087,7 +2087,7 @@ memnoth custody-grants '{"grants":[{"name":"g1","secret":"slot-a","pinned":"d1",
 
 ### `memnoth customer-isolation`
 
-Customer context-bundle isolation over one JSON argument (Wave-6 F48): zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused
+Customer context-bundle isolation over one JSON argument: zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused
 
 **Examples:**
 
@@ -2127,7 +2127,7 @@ memnoth dead-resurrection '{"op":"stage","symbols":["alice:dead_fn"]}'
 
 ### `memnoth deadman-switch`
 
-Dead-man switch over one switch JSON argument (Wave-6 F69): release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key
+Dead-man switch over one switch JSON argument: release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key
 
 **Examples:**
 
@@ -2147,7 +2147,7 @@ memnoth deadman-switch '{"switch":{"deadline_ms":1,"heirs":["h1"]},"now_ms":2,"r
 
 ### `memnoth decision-lineage`
 
-Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt (F43 credited via lineage-timeline)
+Decision lineage titled superset over one decisions JSON argument: titled decisions whose outcomes close them and a named reopen reopens a decision, counted in a receipt
 
 **Examples:**
 
@@ -2167,7 +2167,7 @@ memnoth decision-lineage '{"decisions":[{"id":"d1","title":"choice","at_ms":1,"o
 
 ### `memnoth decision-point`
 
-Decision point over tier/autonomy JSON (HA-17): deny, allow or ask from the consent tier and autonomy level; an unknown tier or autonomy word fails closed to deny
+Decision point over tier/autonomy JSON: deny, allow or ask from the consent tier and autonomy level; an unknown tier or autonomy word fails closed to deny
 
 **Examples:**
 
@@ -2208,7 +2208,7 @@ memnoth delegate scout map auth entry points
 
 ### `memnoth delegation-doors`
 
-Delegation doors over door/write JSON (HA-19): the model, TUI and headless doors all resolve to the one session delegator, and delegated memory persists only by committing a slice
+Delegation doors over door/write JSON: the model, TUI and headless doors all resolve to the one session delegator, and delegated memory persists only by committing a slice
 
 **Examples:**
 
@@ -2290,7 +2290,7 @@ memnoth deprecation-radar '{"tools":[["legacy-tool",30]]}'
 
 ### `memnoth device-approval-receipt`
 
-CLI-side device-approval receipt checker over supplied evidence (Wave-6 P0-05): grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed
+CLI-side device-approval receipt checker over supplied evidence: grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -2370,7 +2370,7 @@ memnoth simulate modify src/main.rs
 
 ### `memnoth disclosure-proof`
 
-Selective-disclosure proof over one claims JSON argument (Wave-6 F63): revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle
+Selective-disclosure proof over one claims JSON argument: revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle
 
 **Examples:**
 
@@ -2390,7 +2390,7 @@ memnoth disclosure-proof '{"claims":[{"name":"email","value":"a@b","disclosure":
 
 ### `memnoth docker-import-plan`
 
-Docker import plan over image, digest and tools JSON (MC-48): planned only with a digest pinned to 64 hex characters and at least one tool; unpinned digests are refused by name, tools always listed sorted
+Docker import plan over image, digest and tools JSON: planned only with a digest pinned to 64 hex characters and at least one tool; unpinned digests are refused by name, tools always listed sorted
 
 **Examples:**
 
@@ -2461,7 +2461,7 @@ memnoth docs-drift '{"claims":[{"path":"guide.md","claim":"fn alpha()","code_ref
 
 ### `memnoth docs-mcp`
 
-Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path (F75)
+Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path
 
 **Examples:**
 
@@ -2541,7 +2541,7 @@ memnoth dual-harness '[{"kind":"terminal","listed":true,"env":{"API_KEY":"{env:M
 
 ### `memnoth egress-redactor`
 
-Egress redaction over text JSON (HA-39): shaped secrets are replaced with a fixed placeholder and never echoed in the receipt or an error
+Egress redaction over text JSON: shaped secrets are replaced with a fixed placeholder and never echoed in the receipt or an error
 
 **Examples:**
 
@@ -2647,7 +2647,7 @@ memnoth env-contract '{"existing":{"PATH":"/bin"},"updates":{"TRACE":"debug"}}'
 
 ### `memnoth epistemic-calibration`
 
-Epistemic calibration over one samples JSON argument (Wave-6 F07): Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only
+Epistemic calibration over one samples JSON argument: Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only
 
 **Examples:**
 
@@ -2667,7 +2667,7 @@ memnoth epistemic-calibration '{"samples":[{"asserted":0.2,"calibrated":0.1,"out
 
 ### `memnoth erasure-receipt`
 
-CLI-side erasure receipt checker over supplied evidence (Wave-6 P0-16): grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed
+CLI-side erasure receipt checker over supplied evidence: grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -2687,7 +2687,7 @@ memnoth erasure-receipt '{"plan":{"subject_hash":"h","certificate_digest":"d","b
 
 ### `memnoth error-envelope`
 
-Parse-error envelope over text or error JSON (HA-03): a missing argument keeps the parser wording, an unknown verb is named with a fix, both at the usage exit code
+Parse-error envelope over text or error JSON: a missing argument keeps the parser wording, an unknown verb is named with a fix, both at the usage exit code
 
 **Examples:**
 
@@ -2709,7 +2709,7 @@ memnoth error-envelope '{"text":"error: unrecognized subcommand valut"}'
 
 ### `memnoth eval-ops`
 
-Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published (F157)
+Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published
 
 **Examples:**
 
@@ -2751,7 +2751,7 @@ memnoth evidence-room '{"now_ms":1800000000000,"claims":[{"id":"claim-7","artefa
 
 ### `memnoth evidence-change-expiry`
 
-Evidence-change expiry over one JSON argument (Wave-6 F132): the first differing observation expires a fact; no observations leave expiry undecided
+Evidence-change expiry over one JSON argument: the first differing observation expires a fact; no observations leave expiry undecided
 
 **Examples:**
 
@@ -2771,7 +2771,7 @@ memnoth evidence-change-expiry '{"evidence_hash":"h0","observed":["h0","h1"]}'
 
 ### `memnoth evidence-pack`
 
-Regulatory evidence pack over one items JSON argument (Wave-6 F68): one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check
+Regulatory evidence pack over one items JSON argument: one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check
 
 **Examples:**
 
@@ -2919,7 +2919,7 @@ memnoth fleet-kernel '{"spec":"worker-1","verified":true}'
 
 ### `memnoth focus-contract`
 
-Focus contract over width/footers JSON (HA-07): no invisible focus below 88 columns, and a footer that advertises a key which does not work is flagged by name
+Focus contract over width/footers JSON: no invisible focus below 88 columns, and a footer that advertises a key which does not work is flagged by name
 
 **Examples:**
 
@@ -2963,7 +2963,7 @@ memnoth forget-proof --forgotten alice --surface vault:closed-row --surface kg:e
 
 ### `memnoth frame-scheduling`
 
-Frame scheduling over mark/frame JSON ops (HA-09): dirty regions drawn once in first-marked order, duplicate marks coalesced; an empty frame is reported empty
+Frame scheduling over mark/frame JSON ops: dirty regions drawn once in first-marked order, duplicate marks coalesced; an empty frame is reported empty
 
 **Examples:**
 
@@ -3112,7 +3112,7 @@ memnoth governed-defaults '{"advertised":["alpha","beta"],"callable":["alpha","b
 
 ### `memnoth graph-query`
 
-Graph-query precision floor over rows/floor/cap JSON (HA-33): only rows at or above the precision floor are returned in input order, each naming its witness; a cap is labelled in the receipt, never applied silently
+Graph-query precision floor over rows/floor/cap JSON: only rows at or above the precision floor are returned in input order, each naming its witness; a cap is labelled in the receipt, never applied silently
 
 **Examples:**
 
@@ -3132,7 +3132,7 @@ memnoth graph-query '{"floor":"lexical","rows":[{"term":"alpha","precision":"unk
 
 ### `memnoth graph-sync-roundtrip`
 
-Team graph-sync round trip over one JSON argument (Wave-6 F153): canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name
+Team graph-sync round trip over one JSON argument: canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name
 
 **Examples:**
 
@@ -3298,7 +3298,7 @@ memnoth health-tiers '{"registered":true,"server_up":true,"launched":true,"call_
 
 ### `memnoth help-dedupe`
 
-Help build-once dedupe over one rows JSON argument (Wave-6 HA-12): one row per id, repeated identical text folded, conflicting text refused by name
+Help build-once dedupe over one rows JSON argument: one row per id, repeated identical text folded, conflicting text refused by name
 
 **Examples:**
 
@@ -3318,7 +3318,7 @@ memnoth help-dedupe '{"rows":[{"id":"session","text":"open a session"}]}'
 
 ### `memnoth help-discovery`
 
-Help discovery over rows, q and all JSON (HA-02): grouped and counted rows with shown plus hidden always equalling the total, keyword search over verbs and keywords, and hidden rows only when asked
+Help discovery over rows, q and all JSON: grouped and counted rows with shown plus hidden always equalling the total, keyword search over verbs and keywords, and hidden rows only when asked
 
 **Examples:**
 
@@ -3354,7 +3354,7 @@ memnoth brief
 
 ### `memnoth hook-matcher`
 
-Hook matching over event, payload and hooks JSON (HA-23): the first matching hook decides, no match allows by name, and a malformed verdict denies fail-closed
+Hook matching over event, payload and hooks JSON: the first matching hook decides, no match allows by name, and a malformed verdict denies fail-closed
 
 **Examples:**
 
@@ -3436,7 +3436,7 @@ memnoth host-e2e-harness '{"fixtures":[{"host":"host-a","registered":true,"tools
 
 ### `memnoth host-fixture-gate`
 
-CLI-side bounded host-fixture gate over supplied evidence (Wave-6 F171): grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof
+CLI-side bounded host-fixture gate over supplied evidence: grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof
 
 **Examples:**
 
@@ -3536,7 +3536,7 @@ memnoth http-fallback '{"kind":"example-server","transport":"stdio","scope":"loc
 
 ### `memnoth identity-denial`
 
-CLI-side identity-denial receipt checker over supplied evidence (Wave-6 P0-02): grades a supplied principal by named deny rule; performs no authentication
+CLI-side identity-denial receipt checker over supplied evidence: grades a supplied principal by named deny rule; performs no authentication
 
 **Examples:**
 
@@ -3703,7 +3703,7 @@ memnoth incognito-report '{"surfaces":[["vault",0],["transcript",0]]}'
 
 ### `memnoth index-exit-receipt`
 
-Exit-ramp dry run (Wave-6 F96): a resolved index counts a bounded import plan, with no runtime import performed
+Exit-ramp dry run: a resolved index counts a bounded import plan, with no runtime import performed
 
 **Examples:**
 
@@ -3723,7 +3723,7 @@ memnoth index-exit-receipt '{"index":{"tier":"resolved","symbols":["s1"],"edges"
 
 ### `memnoth input-editing`
 
-Line input editing over text and op/ops JSON (HA-08): word motions, kill word, yank and undo on one line buffer, applied in order with the kill buffer and history in the receipt
+Line input editing over text and op/ops JSON: word motions, kill word, yank and undo on one line buffer, applied in order with the kill buffer and history in the receipt
 
 **Examples:**
 
@@ -3743,7 +3743,7 @@ memnoth input-editing '{"text":"hello world","op":"word_left"}'
 
 ### `memnoth install-gate`
 
-Install-onboarding gate over one artifacts JSON argument (Wave-6 HA-05): every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty
+Install-onboarding gate over one artifacts JSON argument: every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty
 
 **Examples:**
 
@@ -3763,7 +3763,7 @@ memnoth install-gate '{"artifacts":[{"name":"binary","signed":true}]}'
 
 ### `memnoth integration-directory`
 
-Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named (F78)
+Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named
 
 **Examples:**
 
@@ -3805,7 +3805,7 @@ memnoth integrations '{"connector":{"name":"source-a","supported":true},"items":
 
 ### `memnoth jsonrpc-validate`
 
-JSON-RPC pre-dispatch validation over one JSON argument (MC-29): an id-less or unknown call is refused with a structured code instead of being dispatched
+JSON-RPC pre-dispatch validation over one JSON argument: an id-less or unknown call is refused with a structured code instead of being dispatched
 
 **Examples:**
 
@@ -3825,7 +3825,7 @@ memnoth jsonrpc-validate '{"method":"tools/call","id":1,"tool":"vault.search","k
 
 ### `memnoth key-source`
 
-Key-source precedence over one sources JSON argument (Wave-6 HA-29): the first present source with a non-empty value is selected; presence without a value is refused by name
+Key-source precedence over one sources JSON argument: the first present source with a non-empty value is selected; presence without a value is refused by name
 
 **Examples:**
 
@@ -4157,7 +4157,7 @@ memnoth legal-brand-ops '{"assets":[{"name":"guideline","review_due_ms":1000,"re
 
 ### `memnoth lineage-timeline`
 
-Decision lineage timeline over one decisions JSON argument (F43): outcomes close decisions and a named reopen reopens a decision, counted in a receipt
+Decision lineage timeline over one decisions JSON argument: outcomes close decisions and a named reopen reopens a decision, counted in a receipt
 
 **Examples:**
 
@@ -4177,7 +4177,7 @@ memnoth lineage-timeline '{"decisions":[{"id":"d1","at_ms":1,"outcome":"done"}]}
 
 ### `memnoth live-host-smoke`
 
-Live-host smoke gate over env JSON (MC-55): a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied
+Live-host smoke gate over env JSON: a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied
 
 **Examples:**
 
@@ -4217,7 +4217,7 @@ memnoth local-mcp-scan '{"names":["mem_search"],"schema_bytes":512}'
 
 ### `memnoth logs-pipeline`
 
-Logs pipeline over lines JSON (HA-57): one redacting pipeline in order — shaped secrets replaced, absolute paths relativized, clean lines unchanged
+Logs pipeline over lines JSON: one redacting pipeline in order — shaped secrets replaced, absolute paths relativized, clean lines unchanged
 
 **Examples:**
 
@@ -4237,7 +4237,7 @@ memnoth logs-pipeline '{"lines":["token=abcdefgh12345678 ready"]}'
 
 ### `memnoth lsp-tools`
 
-LSP tools over method, term and rows JSON (HA-52): diagnostics are the error rows only, references match a term, definition is the first exact-name hit or an honest none
+LSP tools over method, term and rows JSON: diagnostics are the error rows only, references match a term, definition is the first exact-name hit or an honest none
 
 **Examples:**
 
@@ -4387,7 +4387,7 @@ memnoth mcp selftest
 
 ### `memnoth mcp-audience`
 
-CLI-side MCP-audience receipt checker over supplied evidence (Wave-6 P0-04): grades supplied mode and scope against a target surface by named rule; verifies no token
+CLI-side MCP-audience receipt checker over supplied evidence: grades supplied mode and scope against a target surface by named rule; verifies no token
 
 **Examples:**
 
@@ -4467,7 +4467,7 @@ memnoth mcps-frame '{"rows":[{"host":"local","checked":true}]}'
 
 ### `memnoth meeting-to-memory`
 
-Meeting-to-memory over one records JSON argument (Wave-6 F47): a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor
+Meeting-to-memory over one records JSON argument: a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor
 
 **Examples:**
 
@@ -4559,7 +4559,7 @@ memnoth evidence rate_limit
 
 ### `memnoth memory-api-pilots`
 
-Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot (F52)
+Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot
 
 **Examples:**
 
@@ -4579,7 +4579,7 @@ memnoth memory-api-pilots '{"pilots":[{"harness":"h1","calls_per_week":12000,"da
 
 ### `memnoth memory-compile`
 
-Memory compiler over one slots/budget JSON argument (Wave-6 F89): retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit
+Memory compiler over one slots/budget JSON argument: retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit
 
 **Examples:**
 
@@ -4599,7 +4599,7 @@ memnoth memory-compile '{"slots":[{"name":"core","weight":2,"required":true}],"b
 
 ### `memnoth memory-dividends`
 
-Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate (F50)
+Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate
 
 **Examples:**
 
@@ -4619,7 +4619,7 @@ memnoth memory-dividends '{"contributors":[{"contributor":"Ada","receipts":3,"be
 
 ### `memnoth memory-forensics`
 
-Memory forensics replay over one ops/expected JSON argument (Wave-6 F05): replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction
+Memory forensics replay over one ops/expected JSON argument: replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction
 
 **Examples:**
 
@@ -4659,7 +4659,7 @@ memnoth merge <branch>
 
 ### `memnoth metering-liability`
 
-Credits ledger liability fold over one JSON argument (Wave-6 F118): replay is inert, a void restores only its named spend and liability never goes negative
+Credits ledger liability fold over one JSON argument: replay is inert, a void restores only its named spend and liability never goes negative
 
 **Examples:**
 
@@ -4739,7 +4739,7 @@ memnoth mission-board '{"items":[{"id":"w1","state":"running","needs_human":true
 
 ### `memnoth model-stamp`
 
-Model stamp over stamped/current JSON (HA-26): an exact model and price-pair match passes; any drifted field is named in the receipt with a restamp required, and an unstamped model switch never passes
+Model stamp over stamped/current JSON: an exact model and price-pair match passes; any drifted field is named in the receipt with a restamp required, and an unstamped model switch never passes
 
 **Examples:**
 
@@ -4759,7 +4759,7 @@ memnoth model-stamp '{"stamped":{"model":"model-a","input_micros":0,"output_micr
 
 ### `memnoth money-leak-receipt`
 
-CLI-side money-leak receipt checker over supplied evidence (Wave-6 P0-12): grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed
+CLI-side money-leak receipt checker over supplied evidence: grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -4799,7 +4799,7 @@ memnoth nested-instructions '{"docs":[{"path":"AGENTS.md","body":"mode=base"},{"
 
 ### `memnoth neural-symbolic`
 
-Neural-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked with its reason
+Neural-symbolic promotion core over one JSON argument: only a verified edge is promoted; an unverified score alone is blocked with its reason
 
 **Examples:**
 
@@ -4819,7 +4819,7 @@ memnoth neural-symbolic '{"edges":[{"from":"a","to":"b","score":0.9,"verified":t
 
 ### `memnoth neural-symbolic-promotion`
 
-Neural-symbolic promotion gate over one claims JSON argument (Wave-6 F82): a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain
+Neural-symbolic promotion gate over one claims JSON argument: a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain
 
 **Examples:**
 
@@ -4905,7 +4905,7 @@ memnoth observability --total 1000 --failures 5
 
 ### `memnoth offboarding-capsule`
 
-Offboarding capsule over one JSON argument (F45): a seal names its owner and items, and a revival restores only for the matching reviver
+Offboarding capsule over one JSON argument: a seal names its owner and items, and a revival restores only for the matching reviver
 
 **Examples:**
 
@@ -4964,7 +4964,7 @@ memnoth onboarding
 
 ### `memnoth onboarding-ladder`
 
-Onboarding mission ladder over one missions JSON argument (F44): a day-1 PR receipt is minted only when every supplied mission is done and force is refused
+Onboarding mission ladder over one missions JSON argument: a day-1 PR receipt is minted only when every supplied mission is done and force is refused
 
 **Examples:**
 
@@ -5238,7 +5238,7 @@ memnoth org switch-org astrivya
 
 ### `memnoth org-brain-answers`
 
-Org-brain cited answers over question/sources JSON (F41): only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer
+Org-brain cited answers over question/sources JSON: only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer
 
 **Examples:**
 
@@ -5299,7 +5299,7 @@ memnoth origin-validation '{"origin":"http://127.0.0.1:8788","allowed":["http://
 
 ### `memnoth orphan-reaper`
 
-Orphan reaper over procs/live_hosts JSON (MC-56): names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named
+Orphan reaper over procs/live_hosts JSON: names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named
 
 **Examples:**
 
@@ -5344,7 +5344,7 @@ memnoth oss-boundary '{"lines":["clean line","bad token here"],"forbidden":["bad
 
 ### `memnoth outcome-settlements`
 
-Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar (F51)
+Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar
 
 **Examples:**
 
@@ -5448,7 +5448,7 @@ memnoth pack-passport '{"pack":"release","grants":["rules.core"],"cancelled":tru
 
 ### `memnoth pagination-follower`
 
-Bounded cursor-pagination follower over one JSON argument (MC-30): repeated and non-string cursors stop the walk and are named, budgets always bound it
+Bounded cursor-pagination follower over one JSON argument: repeated and non-string cursors stop the walk and are named, budgets always bound it
 
 **Examples:**
 
@@ -5468,7 +5468,7 @@ memnoth pagination-follower '{"pages":[{"cursor":null,"items":["a"],"next":null}
 
 ### `memnoth paid-window-receipt`
 
-CLI-side paid-window receipt checker over supplied evidence (Wave-6 P0-10): grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed
+CLI-side paid-window receipt checker over supplied evidence: grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -5488,7 +5488,7 @@ memnoth paid-window-receipt '{"mandate":{"status":"active","window_open":true,"d
 
 ### `memnoth palette-honesty`
 
-Palette honesty over one JSON argument (Wave-6 F123): every command the palette offers must have a runnable counterpart; an unrunable offer is named
+Palette honesty over one JSON argument: every command the palette offers must have a runnable counterpart; an unrunable offer is named
 
 **Examples:**
 
@@ -5528,7 +5528,7 @@ memnoth parcel-shipping '{"paths":[["shard-a","hello world"]]}'
 
 ### `memnoth partner-federation-core`
 
-Partner-federated memory over one events/certs JSON argument (Wave-6 F49): replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign
+Partner-federated memory over one events/certs JSON argument: replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign
 
 **Examples:**
 
@@ -5568,7 +5568,7 @@ memnoth performance-leagues '{"entrants":3,"report_hash":"abc"}'
 
 ### `memnoth permission-class`
 
-Permission classification over tool or rows JSON (HA-22): one table classifies every tool, unknown tools fail closed to write, and a screen label that disagrees is flagged by name
+Permission classification over tool or rows JSON: one table classifies every tool, unknown tools fail closed to write, and a screen label that disagrees is flagged by name
 
 **Examples:**
 
@@ -5588,7 +5588,7 @@ memnoth permission-class '{"tool":"read_file"}'
 
 ### `memnoth permission-retrieval`
 
-Permission-aware retrieval over one JSON argument (F140): allowed owners' docs reach hits and embeddings, denied docs are counted only in excluded_count and named nowhere
+Permission-aware retrieval over one JSON argument: allowed owners' docs reach hits and embeddings, denied docs are counted only in excluded_count and named nowhere
 
 **Examples:**
 
@@ -5608,7 +5608,7 @@ memnoth permission-retrieval '{"docs":[{"id":"doc-a","owner":"alice","embedding"
 
 ### `memnoth permissions-drill`
 
-MCP permissions drill-down over tools JSON (MC-17): effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name
+MCP permissions drill-down over tools JSON: effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name
 
 **Examples:**
 
@@ -5708,7 +5708,7 @@ memnoth pinned-packs '{"pin":"pack-1","items":["alpha"],"trimmed":["stale"]}'
 
 ### `memnoth plain-mode`
 
-Plain-mode sweep over lines and plain JSON (HA-10): in plain mode every decorative drawing glyph becomes a space, one per glyph, and the rendered lines are re-swept and counted fresh
+Plain-mode sweep over lines and plain JSON: in plain mode every decorative drawing glyph becomes a space, one per glyph, and the rendered lines are re-swept and counted fresh
 
 **Examples:**
 
@@ -5751,7 +5751,7 @@ memnoth plan
 
 ### `memnoth plan-mode`
 
-Plan-mode gate over op/mode/approved JSON (HA-21): entering Plan is always read-only and chat-only; Plan moves to Build only when approved, unknown modes fail closed to Plan
+Plan-mode gate over op/mode/approved JSON: entering Plan is always read-only and chat-only; Plan moves to Build only when approved, unknown modes fail closed to Plan
 
 **Examples:**
 
@@ -5771,7 +5771,7 @@ memnoth plan-mode '{"op":"transition","mode":"plan","approved":true}'
 
 ### `memnoth poison-quarantine`
 
-Poisoned-memory quarantine gate over one scores JSON argument (Wave-6 F65): a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices
+Poisoned-memory quarantine gate over one scores JSON argument: a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices
 
 **Examples:**
 
@@ -5841,7 +5841,7 @@ memnoth prefetch --signals '[{"piece_ref":"a","kind":"fact","used":true,"at_ms":
 
 ### `memnoth presence-verify`
 
-Registry presence verify over listings JSON (MC-49): verified only when a listing named memnoth is present with a live detail page; missing and dead-detail listings are named, dot-form names flagged
+Registry presence verify over listings JSON: verified only when a listing named memnoth is present with a live detail page; missing and dead-detail listings are named, dot-form names flagged
 
 **Examples:**
 
@@ -5861,7 +5861,7 @@ memnoth presence-verify '{"listings":[{"name":"ai.astrivya/memnoth","detail_live
 
 ### `memnoth price-notice`
 
-Pricing policy pack notice over one change JSON argument (F163): a change is compliant only with the required notice period and grandfathering; each violation is named with its gap
+Pricing policy pack notice over one change JSON argument: a change is compliant only with the required notice period and grandfathering; each violation is named with its gap
 
 **Examples:**
 
@@ -6035,7 +6035,7 @@ memnoth update --check
 
 - `--check` (bool) — Only check for updates, don't apply (default: false)
 - `--channel` (string) — Release channel to check/use (default: "")
-- `--version` (string) — Specific version to install (e.g. 0.2.8) (default: "")
+- `--version` (string) — Specific version to install (e.g. 0.3.0) (default: "")
 - `--no-verify` (bool) — Install without verifying the release signature (default: false)
 - `--list` (bool) — List the versions this release host advertises, without installing (default: false)
 - `--history` (bool) — Show the updates recorded on this machine, without installing (default: false)
@@ -6279,7 +6279,7 @@ memnoth profile-caps-core '{"model":"m1","profiles":[{"model":"m1"}]}'
 
 ### `memnoth profile-intent`
 
-MCP profile intent precedence over layers JSON (MC-19): an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled
+MCP profile intent precedence over layers JSON: an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled
 
 **Examples:**
 
@@ -6579,7 +6579,7 @@ memnoth proof-tours '{"tours":[{"steps":["rerun: build"],"aide":false}]}'
 
 ### `memnoth proposals-wall`
 
-Proposals wall over path and facts JSON (HA-32): only a proposed write is admitted, deduped expiry-first; a direct assert is refused and carries no facts
+Proposals wall over path and facts JSON: only a proposed write is admitted, deduped expiry-first; a direct assert is refused and carries no facts
 
 **Examples:**
 
@@ -6713,7 +6713,7 @@ memnoth connect test
 
 ### `memnoth provider-plans`
 
-Provider plans over provider/plans JSON (HA-25): only the exact provider's plans are returned, with that provider's own usage endpoint; an unknown provider yields an empty list and a null endpoint, never a substitute
+Provider plans over provider/plans JSON: only the exact provider's plans are returned, with that provider's own usage endpoint; an unknown provider yields an empty list and a null endpoint, never a substitute
 
 **Examples:**
 
@@ -6733,7 +6733,7 @@ memnoth provider-plans '{"provider":"provider-a","plans":[{"provider":"provider-
 
 ### `memnoth pty-budget`
 
-PTY budget over waits/budget JSON (HA-56): typed stable waits consumed in order against one cumulative budget token; a timeout names the needle that crossed it, and silence never passes
+PTY budget over waits/budget JSON: typed stable waits consumed in order against one cumulative budget token; a timeout names the needle that crossed it, and silence never passes
 
 **Examples:**
 
@@ -6789,7 +6789,7 @@ memnoth pwd
 
 ### `memnoth quarantine-service`
 
-Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate, with a verdict per key
+Quarantine service over one JSON argument: local scores gate hosted scores before they propagate, with a verdict per key
 
 **Examples:**
 
@@ -6809,7 +6809,7 @@ memnoth quarantine-service '{"local":[["a",0.1]],"hosted":[["a",0.9]]}'
 
 ### `memnoth query-verb-unifier`
 
-Single query admission surface over one aliases JSON argument (Wave-6 F105): aliases are admitted only at the declared precision; label drift and ambiguous names are refused
+Single query admission surface over one aliases JSON argument: aliases are admitted only at the declared precision; label drift and ambiguous names are refused
 
 **Examples:**
 
@@ -6901,7 +6901,7 @@ memnoth receipt verify
 
 ### `memnoth receipt-artifacts`
 
-Shareable receipt-artefact kernel over one JSON argument (Wave-6 F71): bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate
+Shareable receipt-artefact kernel over one JSON argument: bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate
 
 **Examples:**
 
@@ -6957,7 +6957,7 @@ memnoth redo
 
 ### `memnoth reference-architecture`
 
-Reference architecture drift over one JSON argument (F156): documented claims are checked against shipped lanes and every gap is named
+Reference architecture drift over one JSON argument: documented claims are checked against shipped lanes and every gap is named
 
 **Examples:**
 
@@ -7019,7 +7019,7 @@ memnoth rehearsals '{"incident":"incident: checkout-latency\nexpect: contained\n
 
 ### `memnoth release-signature`
 
-Release-verification kernel over one attestations JSON argument (Wave-6 F161): bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate
+Release-verification kernel over one attestations JSON argument: bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate
 
 **Examples:**
 
@@ -7039,7 +7039,7 @@ memnoth release-signature '{"artifacts":[],"previous_versions":[],"rollback_to":
 
 ### `memnoth remedy-table`
 
-Error-recovery remedy table over code/table JSON (HA-55): a known code renders its cause, fix and run as one exact line; an unknown code is refused by name with no generic fallback row
+Error-recovery remedy table over code/table JSON: a known code renders its cause, fix and run as one exact line; an unknown code is refused by name with no generic fallback row
 
 **Examples:**
 
@@ -7059,7 +7059,7 @@ memnoth remedy-table '{"code":"MN_VAULT_LOCKED","table":[{"code":"MN_VAULT_LOCKE
 
 ### `memnoth remembered-grants`
 
-Remembered-grants skip decision over grants, pattern, tier and now JSON (HA-38): an exact fresh grant at a grantable tier skips the prompt unless a revoked, expired or tier-3 exact-match grant vetoes it
+Remembered-grants skip decision over grants, pattern, tier and now JSON: an exact fresh grant at a grantable tier skips the prompt unless a revoked, expired or tier-3 exact-match grant vetoes it
 
 **Examples:**
 
@@ -7099,7 +7099,7 @@ memnoth rename <name>
 
 ### `memnoth replay-pieces`
 
-Replay pieces over lines JSON (HA-24): a settled turn is re-derived from persisted piece ids in order; a torn final line is skipped and counted, a malformed middle line fails naming its line number
+Replay pieces over lines JSON: a settled turn is re-derived from persisted piece ids in order; a torn final line is skipped and counted, a malformed middle line fails naming its line number
 
 **Examples:**
 
@@ -7119,7 +7119,7 @@ memnoth replay-pieces '{"lines":["p-001|user|hello","p-002|assistant|settled"]}'
 
 ### `memnoth repomap-packing`
 
-Repomap packing over one syms/budget/map_enabled JSON argument (HA-51): mentions rank first, the chat boost breaks ties, a common definer goes last, packing is a byte-exact prefix, and map-off packs nothing honestly
+Repomap packing over one syms/budget/map_enabled JSON argument: mentions rank first, the chat boost breaks ties, a common definer goes last, packing is a byte-exact prefix, and map-off packs nothing honestly
 
 **Examples:**
 
@@ -7139,7 +7139,7 @@ memnoth repomap-packing '{"syms":[{"name":"alpha","mentions":9,"bytes":4}],"budg
 
 ### `memnoth resumability`
 
-Notifications resumability over one JSON argument (MC-27): bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery
+Notifications resumability over one JSON argument: bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery
 
 **Examples:**
 
@@ -7262,7 +7262,7 @@ memnoth revision-guard '{"checksum":"cbf29ce484222325","expected_checksum":"cbf2
 
 ### `memnoth routing-consent`
 
-Routing consent loop over one proposals JSON argument (F42): accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted
+Routing consent loop over one proposals JSON argument: accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted
 
 **Examples:**
 
@@ -7342,7 +7342,7 @@ memnoth sandbox setup
 
 ### `memnoth sandbox-corpus`
 
-Sandboxing corpus audit over spawns JSON (HA-37): every unconfined spawn named by index and path, every secret-shaped environment value named by key only; values are never echoed
+Sandboxing corpus audit over spawns JSON: every unconfined spawn named by index and path, every secret-shaped environment value named by key only; values are never echoed
 
 **Examples:**
 
@@ -7362,7 +7362,7 @@ memnoth sandbox-corpus '{"spawns":[{"path":"tools/helper","confined":true,"env":
 
 ### `memnoth sandbox-perms`
 
-Host sandbox permission translation over one kind/tier JSON (MC-35): tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny
+Host sandbox permission translation over one kind/tier JSON: tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny
 
 **Examples:**
 
@@ -7382,7 +7382,7 @@ memnoth sandbox-perms '{"kind":"claude","tier":2}'
 
 ### `memnoth sandbox-red-team`
 
-Autonomous red-team campaign board over one probes JSON argument (Wave-6 F88): an escaped probe is a stop-ship refusal and an unknown verdict fails closed
+Autonomous red-team campaign board over one probes JSON argument: an escaped probe is a stop-ship refusal and an unknown verdict fails closed
 
 **Examples:**
 
@@ -7442,7 +7442,7 @@ memnoth schema-tax '{"tools":[{"host":"local","schema_bytes":120,"loaded":true}]
 
 ### `memnoth scim-org-scope-receipt`
 
-CLI-side SCIM org-scope receipt checker over supplied evidence (Wave-6 P0-07): grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed
+CLI-side SCIM org-scope receipt checker over supplied evidence: grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -7462,7 +7462,7 @@ memnoth scim-org-scope-receipt '{"presented_digest":"d","token_rows":[{"org":"or
 
 ### `memnoth scip-separation`
 
-Precise-import tier separation over one occurrences JSON argument (Wave-6 F107): compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled
+Precise-import tier separation over one occurrences JSON argument: compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled
 
 **Examples:**
 
@@ -7482,7 +7482,7 @@ memnoth scip-separation '{"occurrences":[{"symbol":"kg.status","tier":"scip","so
 
 ### `memnoth scip-tiers`
 
-SCIP precision tiers over one JSON argument (F107): only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown
+SCIP precision tiers over one JSON argument: only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown
 
 **Examples:**
 
@@ -7502,7 +7502,7 @@ memnoth scip-tiers '{"sources":["scip-index","lexical-fallback"]}'
 
 ### `memnoth scope-subscriptions`
 
-Scope transitions and subscriptions over one JSON argument (Wave-6 F104): promotions, demotions and unchanged facts are receipted and a subscription fires only on change
+Scope transitions and subscriptions over one JSON argument: promotions, demotions and unchanged facts are receipted and a subscription fires only on change
 
 **Examples:**
 
@@ -7542,7 +7542,7 @@ memnoth self-healing-graph '[["a","b","tree-sitter"],["a","c","placeholder"]]'
 
 ### `memnoth semantic-diff`
 
-Offline semantic-diff kernel over one snapshots JSON argument (Wave-6 F16): a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate
+Offline semantic-diff kernel over one snapshots JSON argument: a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate
 
 **Examples:**
 
@@ -7736,7 +7736,7 @@ memnoth session-lease '{"req":{"session":"s1","generation":2,"idem_key":"k1"}}'
 
 ### `memnoth session-lifecycle`
 
-Session lifecycle over one op/id/lines JSON argument (HA-15): continue names the last turn, fork copies without mutating the original, a torn tail is skipped and counted, and a missing session is refused by name
+Session lifecycle over one op/id/lines JSON argument: continue names the last turn, fork copies without mutating the original, a torn tail is skipped and counted, and a missing session is refused by name
 
 **Examples:**
 
@@ -7756,7 +7756,7 @@ memnoth session-lifecycle '{"op":"load_lenient","lines":["{\"turn\":1}"]}'
 
 ### `memnoth session-pk-receipt`
 
-CLI-side session primary-key receipt checker over supplied evidence (Wave-6 P0-08): grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed
+CLI-side session primary-key receipt checker over supplied evidence: grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed
 
 **Examples:**
 
@@ -7776,7 +7776,7 @@ memnoth session-pk-receipt '{"rows":[{"org":"org-1","id":"s1","owner":null}],"re
 
 ### `memnoth settled-evidence`
 
-Settled evidence over settled/known JSON (HA-34): tool, vault and dropped ids captured verbatim at settle with derived counts; when known ids are supplied, every unresolvable id is flagged by class and position
+Settled evidence over settled/known JSON: tool, vault and dropped ids captured verbatim at settle with derived counts; when known ids are supplied, every unresolvable id is flagged by class and position
 
 **Examples:**
 
@@ -7796,7 +7796,7 @@ memnoth settled-evidence '{"tool_ids":["tool-a"],"vault_ids":["vault-1"],"known"
 
 ### `memnoth shadow-git`
 
-Shadow checkpoint over op/files JSON (HA-46): snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths
+Shadow checkpoint over op/files JSON: snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths
 
 **Examples:**
 
@@ -7836,7 +7836,7 @@ memnoth shared-dreaming '{"proposals":[{"id":"p1","content":"daily standup notes
 
 ### `memnoth shared-sessions`
 
-Shared sessions over one JSON argument (Wave-6 F148): a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named
+Shared sessions over one JSON argument: a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named
 
 **Examples:**
 
@@ -7856,7 +7856,7 @@ memnoth shared-sessions '{"packets":[{"author":"alice","approver":"bob","claim":
 
 ### `memnoth shelf-diff`
 
-Shelf-vs-wire honesty diff over one shelf/wire JSON argument (P0-13): every drifting key is named in sorted order; clean only when both sides are identical as (key, value) sets
+Shelf-vs-wire honesty diff over one shelf/wire JSON argument: every drifting key is named in sorted order; clean only when both sides are identical as (key, value) sets
 
 **Examples:**
 
@@ -8058,7 +8058,7 @@ memnoth skill edit deploy-check
 
 ### `memnoth skill-discovery`
 
-Skill discovery preview/loader parity over one manifest JSON (HA-53): a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift
+Skill discovery preview/loader parity over one manifest JSON: a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift
 
 **Examples:**
 
@@ -8078,7 +8078,7 @@ memnoth skill-discovery '{"files":[{"path":"SKILL.md","valid":true,"trusted":tru
 
 ### `memnoth skill-evolution`
 
-Skill-evolution precision core over one JSON argument (F84): per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version
+Skill-evolution precision core over one JSON argument: per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version
 
 **Examples:**
 
@@ -8098,7 +8098,7 @@ memnoth skill-evolution '{"uses":[{"skill":"review","correct":true}],"history":[
 
 ### `memnoth skill-evolution-gate`
 
-Skill-evolution promote/rollback gate over one JSON argument (Wave-6 F84): a named human promotes, automation may only demote, and a rollback keeps the bad version in history
+Skill-evolution promote/rollback gate over one JSON argument: a named human promotes, automation may only demote, and a rollback keeps the bad version in history
 
 **Examples:**
 
@@ -8118,7 +8118,7 @@ memnoth skill-evolution-gate '{"proposals":[{"id":"p1","risk_class":"evidence-re
 
 ### `memnoth skills-library`
 
-Shared skills/playbooks library over one JSON argument (Wave-6 F142): export a pinned manifest with provenance, or import one that refuses a tampered body
+Shared skills/playbooks library over one JSON argument: export a pinned manifest with provenance, or import one that refuses a tampered body
 
 **Examples:**
 
@@ -8158,7 +8158,7 @@ memnoth sponsored-packs '{"cohorts":[{"pack":"alpha-pack","prepaid":true,"settle
 
 ### `memnoth staged-restore`
 
-Stage, verify and swap a restore over one store/live/staged/checksum JSON argument (P0-14): live is replaced only after the staged bytes checksum-verify; a mismatch or missing live is a refused receipt
+Stage, verify and swap a restore over one store/live/staged/checksum JSON argument: live is replaced only after the staged bytes checksum-verify; a mismatch or missing live is a refused receipt
 
 **Examples:**
 
@@ -8178,7 +8178,7 @@ memnoth staged-restore '{"store":{"vault.db":"old-bytes"},"live":"vault.db","sta
 
 ### `memnoth startup-trace`
 
-Startup trace check over segments/budgets JSON (HA-54): over-budget and unbudgeted segments are named with their measured and budgeted milliseconds; empty evidence is unverified, never a pass
+Startup trace check over segments/budgets JSON: over-budget and unbudgeted segments are named with their measured and budgeted milliseconds; empty evidence is unverified, never a pass
 
 **Examples:**
 
@@ -8218,7 +8218,7 @@ memnoth stdio-only '{"transport":"stdio","trust_flag":false}'
 
 ### `memnoth steering`
 
-Steering interrupts over one ops JSON argument (HA-18): a steer raised while busy is enqueued, a mode change is staged, and both take effect only at the next tool boundary; nothing running is discarded
+Steering interrupts over one ops JSON argument: a steer raised while busy is enqueued, a mode change is staged, and both take effect only at the next tool boundary; nothing running is discarded
 
 **Examples:**
 
@@ -8238,7 +8238,7 @@ memnoth steering '{"pending":["use the second file"],"boundary":false}'
 
 ### `memnoth streaming-retry`
 
-Streaming-resilience retry decision over attempt and retries_used JSON (HA-28): a retry is advised only before the first delta and inside the retry budget; auth and post-delta failures always surface
+Streaming-resilience retry decision over attempt and retries_used JSON: a retry is advised only before the first delta and inside the retry budget; auth and post-delta failures always surface
 
 **Examples:**
 
@@ -8258,7 +8258,7 @@ memnoth streaming-retry '{"attempt":"pre_delta_error","retries_used":1}'
 
 ### `memnoth summary-proof`
 
-Proof-carrying summaries over one claims JSON argument (Wave-6 F86): each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name
+Proof-carrying summaries over one claims JSON argument: each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name
 
 **Examples:**
 
@@ -8278,7 +8278,7 @@ memnoth summary-proof '{"claims":[{"text":"a","span":"s1","ledger_id":"L1"}]}'
 
 ### `memnoth support-bundle`
 
-Sync support-bundle receipt over steps/tail/env JSON (MC-58): the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed
+Sync support-bundle receipt over steps/tail/env JSON: the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed
 
 **Examples:**
 
@@ -8387,7 +8387,7 @@ memnoth sync-conflicts --offline offline.json --incoming incoming.json
 
 ### `memnoth sync-v2`
 
-Sync-v2 decision kernel over one replay JSON argument (Wave-6 F117): bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate
+Sync-v2 decision kernel over one replay JSON argument: bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate
 
 **Examples:**
 
@@ -8407,7 +8407,7 @@ memnoth sync-v2 '{"state":{"head":0,"quota_remaining":10,"reservations":[]},"eve
 
 ### `memnoth synthetic-personas`
 
-Synthetic personas over one JSON argument (F87): a labelled persona renders text with a synthetic marker and a real person id is refused
+Synthetic personas over one JSON argument: a labelled persona renders text with a synthetic marker and a real person id is refused
 
 **Examples:**
 
@@ -8427,7 +8427,7 @@ memnoth synthetic-personas '{"id":"reviewer","label":"Synthetic reviewer"}'
 
 ### `memnoth tail-checkpoint`
 
-Signed tail checkpoint over op/events/secret JSON (HA-40): seal a list of events, or verify a presented list against a checkpoint offline; truncation, forks and reseals without the secret are refused
+Signed tail checkpoint over op/events/secret JSON: seal a list of events, or verify a presented list against a checkpoint offline; truncation, forks and reseals without the secret are refused
 
 **Examples:**
 
@@ -8447,7 +8447,7 @@ memnoth tail-checkpoint '{"op":"checkpoint","events":["boot","login:alice"],"sec
 
 ### `memnoth task-context-manifest`
 
-Task context load manifest over one JSON argument (Wave-6 F138): each recorded load states loaded_from, as_of and its trim reasons
+Task context load manifest over one JSON argument: each recorded load states loaded_from, as_of and its trim reasons
 
 **Examples:**
 
@@ -8467,7 +8467,7 @@ memnoth task-context-manifest '{"task":"task-1","items":[{"loaded_from":"vault/n
 
 ### `memnoth tax-breakup`
 
-Tax-inclusive display breakup over one lines JSON argument (F164): the lines must sum exactly to the displayed total; a mismatch names the total and its signed delta
+Tax-inclusive display breakup over one lines JSON argument: the lines must sum exactly to the displayed total; a mismatch names the total and its signed delta
 
 **Examples:**
 
@@ -8579,7 +8579,7 @@ memnoth team-completeness '{"surfaces":[{"surface":"cli","shown":3,"trimmed":1}]
 
 ### `memnoth team-context-api`
 
-Team context API over one JSON argument (Wave-6 F144): an external scope is admitted only when listed; the eval suite names every mismatch with its denominator
+Team context API over one JSON argument: an external scope is admitted only when listed; the eval suite names every mismatch with its denominator
 
 **Examples:**
 
@@ -8674,7 +8674,7 @@ memnoth team-pack apply --pack <JSON> --vault <PATH>
 
 ### `memnoth team-routing-check`
 
-Honest team-routing check over tenant key plus teams JSON (P0-09): an org-keyed key reports G8 team-vs-team isolation not achievable with the reason named, and an embedded team id isolates that team only; never claims isolation it cannot show
+Honest team-routing check over tenant key plus teams JSON: an org-keyed key reports G8 team-vs-team isolation not achievable with the reason named, and an embedded team id isolates that team only; never claims isolation it cannot show
 
 **Examples:**
 
@@ -8716,7 +8716,7 @@ memnoth team-rules <JSON>
 
 ### `memnoth teammate-persona`
 
-Synthetic teammate personas over one cards JSON argument (Wave-6 F87): a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run
+Synthetic teammate personas over one cards JSON argument: a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run
 
 **Examples:**
 
@@ -9067,7 +9067,7 @@ memnoth teams audit --range 7d
 
 ### `memnoth telemetry-privacy`
 
-Telemetry privacy over one JSON argument (HA-42): collection only with explicit consent and no kill-switch, absolute paths redacted to workspace-relative ids, egress endpoints listed exactly as declared
+Telemetry privacy over one JSON argument: collection only with explicit consent and no kill-switch, absolute paths redacted to workspace-relative ids, egress endpoints listed exactly as declared
 
 **Examples:**
 
@@ -9087,7 +9087,7 @@ memnoth telemetry-privacy '{"action":"check","kill_switch":false,"consented":tru
 
 ### `memnoth template-gallery`
 
-Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused (F77)
+Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused
 
 **Examples:**
 
@@ -9129,7 +9129,7 @@ memnoth temporal-distill '{"valid_ms":1735689600123,"known_ms":1735689742987,"te
 
 ### `memnoth temporal-rectangle`
 
-Bi-temporal rectangle over op/rect JSON (P0-17): contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis
+Bi-temporal rectangle over op/rect JSON: contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis
 
 **Examples:**
 
@@ -9149,7 +9149,7 @@ memnoth temporal-rectangle '{"op":"contains","rect":{"valid_from":10,"valid_to":
 
 ### `memnoth text-geometry`
 
-Text geometry over one JSON argument (HA-59): display width in terminal cells and single-line ellipsizing that never splits a wide character or exceeds the width budget
+Text geometry over one JSON argument: display width in terminal cells and single-line ellipsizing that never splits a wide character or exceeds the width budget
 
 **Examples:**
 
@@ -9169,7 +9169,7 @@ memnoth text-geometry '{"text":"hello world","max_width":8}'
 
 ### `memnoth theme-resolver`
 
-Theme resolver over one JSON argument (HA-11): environment theme beats config theme beats the default, and no_color forces the mono theme over every source
+Theme resolver over one JSON argument: environment theme beats config theme beats the default, and no_color forces the mono theme over every source
 
 **Examples:**
 
@@ -9214,7 +9214,7 @@ memnoth timeout-policy '{"startup_timeout_ms":30000,"call_timeout_ms":300000,"re
 
 ### `memnoth token-budget`
 
-Token-budget receipt over estimator, text and ceiling JSON (HA-27): the one estimator is stamped on every receipt and an override may only tighten the ceiling, never raise it
+Token-budget receipt over estimator, text and ceiling JSON: the one estimator is stamped on every receipt and an override may only tighten the ceiling, never raise it
 
 **Examples:**
 
@@ -9279,7 +9279,7 @@ memnoth tool-browser '{"tools":[{"name":"search","title":"Search","has_output_sc
 
 Inject named tool faults and name any governance invariant breach
 
-One JSON value naming the fault kinds to inject: a kind string, a faults array of strings (F1..F6, descriptive aliases, or a -bypass variant modelling an absent guard), or a bare array of kind strings. Returns the containment receipt naming every breach. No tool, model or network is involved.
+One JSON value naming the fault kinds to inject: a kind string, a faults array of strings (numbered fault kinds, descriptive aliases, or a -bypass variant modelling an absent guard), or a bare array of kind strings. Returns the containment receipt naming every breach. No tool, model or network is involved.
 
 **Examples:**
 
@@ -9299,7 +9299,7 @@ memnoth tool-chaos '{"faults":["F1","F4-bypass"]}'
 
 ### `memnoth tool-class`
 
-Tool classification over tool/elevated JSON (HA-41): one table decides read, write or destructive, an unlisted destructive shape escalates, and a destructive tool is unreachable without elevation
+Tool classification over tool/elevated JSON: one table decides read, write or destructive, an unlisted destructive shape escalates, and a destructive tool is unreachable without elevation
 
 **Examples:**
 
@@ -9319,7 +9319,7 @@ memnoth tool-class '{"tool":"delete_file","elevated":false}'
 
 ### `memnoth tool-discovery`
 
-Tool discovery over tools and query JSON (F110): tools matching every query term load their schema, the rest stay deferred; saved_bytes is the deferred schema total computed from the inputs
+Tool discovery over tools and query JSON: tools matching every query term load their schema, the rest stay deferred; saved_bytes is the deferred schema total computed from the inputs
 
 **Examples:**
 
@@ -9464,7 +9464,7 @@ memnoth transcript-find --lines '["opening line","an alpha hit"]' --needle alpha
 
 ### `memnoth transcript-visibility`
 
-Transcript visibility narrowing over one JSON argument (Wave-6 F154): a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row
+Transcript visibility narrowing over one JSON argument: a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row
 
 **Examples:**
 
@@ -9524,7 +9524,7 @@ memnoth trust-ops '{"controls":[{"id":"soc2-readiness","evidence":"evidence/soc2
 
 ### `memnoth twin-receipt-parity`
 
-Cross-editor twin parity (Wave-6 F94): receipts must be byte-identical across at least two distinct editors
+Cross-editor twin parity: receipts must be byte-identical across at least two distinct editors
 
 **Examples:**
 
@@ -9544,7 +9544,7 @@ memnoth twin-receipt-parity '{"receipts":[["editor-a","same"],["editor-b","same"
 
 ### `memnoth twin-reconcile-gate`
 
-Codebase digital-twin missed-event gate over one JSON argument (Wave-6 F83): a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade
+Codebase digital-twin missed-event gate over one JSON argument: a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade
 
 **Examples:**
 
@@ -9618,7 +9618,7 @@ memnoth undo
 
 ### `memnoth update-policy`
 
-Release-update policy over one policy and available JSON argument (HA-60): a pinned available version installs, auto-apply off reports only, otherwise the latest installs
+Release-update policy over one policy and available JSON argument: a pinned available version installs, auto-apply off reports only, otherwise the latest installs
 
 **Examples:**
 
@@ -9900,7 +9900,7 @@ memnoth watchdog --id vault-rot --precision-floor medium --input signals.json
 
 ### `memnoth watchdog-proposals`
 
-Propose-only watchdog proposals feed (Wave-6 F90): signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed
+Propose-only watchdog proposals feed: signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed
 
 **Examples:**
 
@@ -9920,7 +9920,7 @@ memnoth watchdog-proposals '{"signals":[{"id":"s1","kind":"k","confidence":900}]
 
 ### `memnoth white-label`
 
-White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code (F53)
+White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code
 
 **Examples:**
 
@@ -9940,7 +9940,7 @@ memnoth white-label '{"revenue_micros":100,"cost_micros":50,"support_hours":1,"b
 
 ### `memnoth wiki-citation-gate`
 
-Local wiki citation gate (Wave-6 F97): a page enters the wiki only when every citation resolves to a committed file
+Local wiki citation gate: a page enters the wiki only when every citation resolves to a committed file
 
 **Examples:**
 
@@ -10108,7 +10108,7 @@ memnoth worktree diff main spike
 
 ### `memnoth worktree-spawn`
 
-Fleet worktree spawn over worker, path and create_ok JSON (HA-20): a worker is claimed only when its worktree was really created; a refused spawn carries no claim id and names the failure
+Fleet worktree spawn over worker, path and create_ok JSON: a worker is claimed only when its worktree was really created; a refused spawn carries no claim id and names the failure
 
 **Examples:**
 
@@ -10169,7 +10169,7 @@ memnoth zero-charge '{"outcome":"refused"}'
 
 ### `memnoth zk-lane-matrix`
 
-Zero-knowledge lane claim matrix over one lanes JSON argument (F61): a claimed-private lane in plaintext fails the claim and is named; unclaimed plaintext lanes do not vote
+Zero-knowledge lane claim matrix over one lanes JSON argument: a claimed-private lane in plaintext fails the claim and is named; unclaimed plaintext lanes do not vote
 
 **Examples:**
 

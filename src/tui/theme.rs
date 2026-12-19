@@ -905,6 +905,18 @@ pub fn tokens() -> Tokens {
     Tokens::for_palette(palette())
 }
 
+/// Serializes tests that switch the process-global palette against tests
+/// that sample `tokens()`: a switch landing between a sample and a draw
+/// makes the sampled colour stale. Poison is recovered so one panicking
+/// palette test cannot cascade into the rest.
+#[cfg(test)]
+static PALETTE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn palette_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    PALETTE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod token_tests {
     use super::*;
@@ -1417,6 +1429,7 @@ mod token_tests {
 
     #[test]
     fn init_palette_follows_repeated_calls() {
+        let _guard = palette_test_guard();
         // An AtomicU8 store overwrites cleanly: the picker can call this on
         // every cursor move and again on Enter without a one-shot lock.
         for &p in Palette::all() {

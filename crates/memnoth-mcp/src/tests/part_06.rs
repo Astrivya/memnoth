@@ -1,0 +1,203 @@
+use super::*;
+
+/// The golden scenario from a real agent session, end to end through the
+/// dispatcher: memory knows "Hostel Management System Plan", the served
+/// workspace's code does not, and every surface must say so honestly instead
+/// of deadlocking on the mismatch.
+///
+/// * three facts land through `mem_add_fact` with provenance auto-filled
+///   from the handshake client (no `author`/`source` arguments sent),
+/// * one `search_all` call shows the memory hit, empty code/files sections
+///   and the mismatch `warnings[]` entry,
+/// * `memnoth_status` echoes the served workspace and reports zero
+///   unattributed facts for the vault those facts landed in,
+/// * `kg_explore` on the concept resolves nothing but carries the memory
+///   fallback candidate in the same response.
+#[test]
+fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
+    let ws = shared_workspace_root().join(format!(
+        "golden-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    let memnoth_dir = ws.join(".memnoth");
+    std::fs::create_dir_all(&memnoth_dir).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src").join("main.rs"),
+        "fn unrelated_helper() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let vault_path = memnoth_dir.join("vault.db");
+    let engine = memnoth_engine::open_vault(&vault_path).unwrap();
+    let coord = Coord::open(&vault_path).unwrap();
+
+    // The client identity provenance must be filled from. `set_client` is
+    // first-writer-wins process-wide, so read back whoever actually holds
+    // the slot (this test or an earlier handshake) and assert against that.
+    activity::set_client("golden-client", "1.0");
+    let client_name = activity::client()
+        .expect("a handshake client identity must be recorded by now")
+        .0;
+
+    let call = |id: i64, name: &str, arguments: Value| -> Value {
+        let resp = handle_message_for_profile(
+            &engine,
+            &coord,
+            Profile::Full,
+            rpc(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            ),
+            None,
+            Some(&vault_path),
+        )
+        .unwrap_or_else(|| panic!("`{name}` must answer"));
+        let result = &resp["result"];
+        assert_ne!(
+            result["isError"],
+            json!(true),
+            "tools/call {name} failed: {result}"
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        serde_json::from_str(text)
+            .unwrap_or_else(|error| panic!("tools/call {name} returned non-JSON {text:?}: {error}"))
+    };
+
+    let entity = "Hostel Management System Plan";
+    for (index, content) in [
+        "Hostel fee collection runs each term",
+        "Hostel rooms are allotted by lottery",
+        "The hostel plan needs a warden roster",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let added = call(
+            index as i64 + 1,
+            "mem_add_fact",
+            json!({"entity_name": entity, "content": content}),
+        );
+        assert_eq!(
+            added["provenance_used"]["author"].as_str(),
+            Some(client_name.as_str()),
+            "author must be auto-filled from the handshake client: {added}"
+        );
+        let source = added["provenance_used"]["source"]
+            .as_str()
+            .unwrap_or_else(|| panic!("provenance_used.source must be filled: {added}"));
+        assert!(
+            source == "mcp" || source.starts_with("mcp:"),
+            "source must be the mcp default when the caller sent none: {added}"
+        );
+        assert!(
+            added.get("unattributed").is_none() || added["unattributed"] == json!(false),
+            "a fact with filled provenance must not be unattributed: {added}"
+        );
+    }
+
+    // The stored shape is the one vault_history reads: the chain's author is
+    // the client, so the fact is attributed on every surface.
+    let history = call(10, "vault_history", json!({"name": entity}));
+    let authors: Vec<&str> = history["versions"]
+        .as_array()
+        .expect("versions array")
+        .iter()
+        .filter_map(|version| version["chain"].as_array())
+        .flatten()
+        .filter_map(|fact| fact["author"].as_str())
+        .collect();
+    assert!(
+        authors.len() >= 3 && authors.iter().all(|author| *author == client_name.as_str()),
+        "every stored fact must read back attributed to the client: {history}"
+    );
+
+    let found = call(
+        11,
+        "search_all",
+        json!({"query": "hostel management system"}),
+    );
+    let sections = found["sections"].as_array().expect("sections array");
+    let section = |kind: &str| {
+        sections
+            .iter()
+            .find(|section| section["kind"] == json!(kind))
+            .unwrap_or_else(|| panic!("search_all must carry a {kind} section: {found}"))
+    };
+    let memory_hits = section("memory")["hits"].as_array().unwrap();
+    assert!(
+        memory_hits
+            .iter()
+            .any(|hit| hit["name"].as_str() == Some(entity)),
+        "memory section must contain the hostel entity: {found}"
+    );
+    assert_eq!(
+        section("code")["hits"].as_array().unwrap().len(),
+        0,
+        "code section must be empty — nothing in the workspace matches: {found}"
+    );
+    assert_eq!(
+        section("files")["hits"].as_array().unwrap().len(),
+        0,
+        "files section must be empty — no file names match: {found}"
+    );
+    let warnings = found["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().is_some_and(|text| text
+                .contains("memory describes 'Hostel Management System Plan'")
+                && text.contains("no matching code or files"))),
+        "the mismatch warning must name the disagreement: {found}"
+    );
+
+    let status = call(12, "memnoth_status", json!({}));
+    let expected_workspace = crate::kg_tools::display_path(&ws.canonicalize().unwrap());
+    assert_eq!(
+        status["workspace"].as_str(),
+        Some(expected_workspace.as_str()),
+        "status must echo the normalized served workspace: {status}"
+    );
+    assert_eq!(status["profile"], json!("full"), "{status}");
+    assert!(
+        status["advertised_tool_count"].as_u64().unwrap_or(0) > 0,
+        "status must report the advertised tool count: {status}"
+    );
+    assert_eq!(
+        status["unattributed_facts"], 0,
+        "the three golden facts are attributed, and the vault holds no others: {status}"
+    );
+    assert_eq!(status["total_facts"], 3, "{status}");
+
+    let explored = call(
+        13,
+        "kg_explore",
+        json!({
+            "workspace": expected_workspace,
+            "query": "hostel management system",
+        }),
+    );
+    assert_eq!(
+        explored["resolved"],
+        json!(false),
+        "the concept is not code — unresolved must stay false: {explored}"
+    );
+    let fallbacks = explored["fallbacks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unresolved kg_explore must carry fallbacks: {explored}"));
+    assert!(
+        fallbacks.iter().any(|candidate| {
+            candidate["source"] == json!("memory") && candidate["name"].as_str() == Some(entity)
+        }),
+        "a memory fallback candidate for the entity must ride along: {explored}"
+    );
+    assert!(
+        explored["next_step"]
+            .as_str()
+            .is_some_and(|text| text.contains("vault_history")),
+        "next_step must point at the follow-up call: {explored}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

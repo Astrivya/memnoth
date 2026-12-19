@@ -102,6 +102,11 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         value_type: "string",
     },
     ConfigKey {
+        key: "ui.tool_cards",
+        description: "Whether finished tool rows draw as case-file cards",
+        value_type: "boolean",
+    },
+    ConfigKey {
         key: "update.channel",
         description: "Default release channel for `mn update`: stable, beta or nightly",
         value_type: "string",
@@ -151,6 +156,17 @@ fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
                             .as_str()
                             .to_string())
                 ),
+                if stored.is_some() {
+                    "config"
+                } else {
+                    "default"
+                },
+            )
+        }
+        "ui.tool_cards" => {
+            let stored = config.ui.as_ref().and_then(|ui| ui.tool_cards);
+            (
+                json!(stored.unwrap_or(true)),
                 if stored.is_some() {
                     "config"
                 } else {
@@ -679,6 +695,14 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
             let view = crate::tui::app::ThinkingView::parse(&args.value)
                 .map_err(|message| anyhow::anyhow!(message))?;
             config.ui.get_or_insert_default().thinking = Some(view.as_str().to_string());
+        }
+        "ui.tool_cards" => {
+            let enabled = match args.value.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" | "on" => true,
+                "false" | "no" | "0" | "off" => false,
+                _ => bail!("ui.tool_cards must be true or false"),
+            };
+            config.ui.get_or_insert_default().tool_cards = Some(enabled);
         }
         "update.channel" => {
             let channel = memnoth_update::Channel::parse(&args.value).map_err(|_| {

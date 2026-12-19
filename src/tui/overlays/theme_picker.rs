@@ -548,10 +548,6 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    /// Serialize these tests: `init_palette` is process-wide, and the picker's
-    /// whole contract is about observing that shared state.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Open over a known palette so tests do not depend on the process's env.
     fn open(p: Palette) -> (ThemePickerOverlay, App) {
         let mut overlay = ThemePickerOverlay::with_original(p);
@@ -562,7 +558,7 @@ mod tests {
 
     #[test]
     fn navigation_previews_the_palette_without_touching_config() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let all = Palette::all();
         assert!(all.len() >= 2, "the picker needs more than one theme");
         let original = all[0];
@@ -581,7 +577,7 @@ mod tests {
 
     #[test]
     fn j_and_k_preview_too() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let all = Palette::all();
         let (mut overlay, mut app) = open(all[0]);
         let down = overlay.filtered[1];
@@ -594,7 +590,7 @@ mod tests {
 
     #[test]
     fn esc_after_preview_restores_the_original_palette() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let all = Palette::all();
         let original = all[0];
         let (mut overlay, mut app) = open(original);
@@ -608,7 +604,7 @@ mod tests {
 
     #[test]
     fn esc_first_clears_the_filter_then_closes() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let all = Palette::all();
         let (mut overlay, mut app) = open(all[0]);
         overlay.handle_key(key(KeyCode::Char('/')), &mut app);
@@ -629,7 +625,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_cancels_without_saving() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let all = Palette::all();
         let original = all[0];
         let (mut overlay, mut app) = open(original);
@@ -644,7 +640,7 @@ mod tests {
 
     #[test]
     fn enter_commits_and_persists_once() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let all = Palette::all();
         let original = all[0];
         let (mut overlay, mut app) = open(original);
@@ -680,7 +676,7 @@ mod tests {
 
     #[test]
     fn filtering_preserves_the_selection_by_id() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let (mut overlay, mut app) = open(Palette::Cream);
         let chosen = Palette::Gruvbox;
         overlay.selected_id = chosen.id();
@@ -710,7 +706,7 @@ mod tests {
 
     #[test]
     fn no_color_rows_carry_glyph_and_bold_instead_of_ink() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let (overlay, _app) = open(Palette::NoColor);
         let t = Tokens::for_palette(Palette::NoColor);
         assert!(!t.colored(), "NO_COLOR palette has no ink to rely on");
@@ -743,7 +739,7 @@ mod tests {
 
     #[test]
     fn the_overlay_closes_and_restores_from_a_plain_show() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         // The reachability suite opens overlays with `show` alone. That path
         // must still snapshot a palette and leave via Esc.
         let (mut overlay, mut app) = open(Palette::Dark);
@@ -755,7 +751,7 @@ mod tests {
 
     #[test]
     fn choosing_no_color_syncs_the_app_theme_the_strip_gates_on() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let (mut overlay, mut app) = open(Palette::Dark);
         let path = std::env::temp_dir().join(format!(
             "memnoth-theme-picker-nocolor-{}.toml",
@@ -793,7 +789,7 @@ mod tests {
 
     #[test]
     fn a_failed_save_stays_open_and_renders_the_failure_note() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = crate::tui::theme::palette_test_guard();
         let (mut overlay, mut app) = open(Palette::Dark);
         // A directory as the config path: the write cannot succeed.
         app.config_path = std::env::temp_dir();

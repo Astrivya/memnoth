@@ -6,6 +6,8 @@
 
 mod activity;
 pub(crate) mod command_rows;
+/// The Live tab's pure journal reader and follow state; `mcps` drives it.
+pub(crate) mod live;
 
 // The Work surface docks in the composer band; ui.rs needs its height budget.
 pub(crate) use activity::{DOCKED_HEIGHT, MIN_DOCKED_HEIGHT};
@@ -52,16 +54,15 @@ pub enum OverlayKind {
     Questions,
     /// `/vault`: beliefs you can see, with their windows and origin.
     Vault,
+    /// Bare `/memory`: the vault's current beliefs, newest first, live.
+    Memory,
     Help,
     Feedback,
     /// `/issue` and `/bug`: the feedback card, pointed at the public tracker.
     Issue,
-    Palette,
     /// `/onboarding`: the five-stage tour, replayable without changing the
     /// first-run flag.
     Onboarding,
-    /// `/commands`: the whole registry, grouped, with no row limit.
-    Commands,
     Connect,
     /// `/teams members` with no id: pick the team from the org's list.
     Teams,
@@ -365,9 +366,7 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Help => Box::new(HelpOverlay::new()),
         OverlayKind::Feedback => Box::new(crate::feedback::FeedbackOverlay::new()),
         OverlayKind::Issue => Box::new(crate::feedback::FeedbackOverlay::for_issue()),
-        OverlayKind::Palette => Box::new(PaletteOverlay::new()),
         OverlayKind::Onboarding => Box::new(OnboardingOverlay::replay()),
-        OverlayKind::Commands => Box::new(CommandsOverlay::new()),
         OverlayKind::Connect => Box::new(ConnectOverlay::new()),
         OverlayKind::Permissions => Box::new(PermissionsOverlay::new()),
         OverlayKind::Teams => Box::new(DirectoryOverlay::teams()),
@@ -380,8 +379,9 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Focus => Box::new(crate::tui::agents::focus::AgentFocus::new()),
         OverlayKind::Trace => Box::new(crate::tui::agents::trace::AgentTrace::new()),
         OverlayKind::Checkpoints => Box::new(checkpoints::CheckpointsOverlay::new()),
-        OverlayKind::Dreaming => Box::new(dreaming::DreamingOverlay::new()),
-        OverlayKind::Inbox => Box::new(inbox::InboxOverlay::new()),
+        // Both kinds open the one review hub; Dreaming lands on Drafts.
+        OverlayKind::Dreaming => Box::new(inbox::ReviewOverlay::with_tab(inbox::ReviewTab::Dreams)),
+        OverlayKind::Inbox => Box::new(inbox::ReviewOverlay::new()),
         OverlayKind::Mission => Box::new(mission::MissionOverlay::new()),
         OverlayKind::Audit => Box::new(audit::AuditOverlay::new()),
         // Usually opened with a request and a reply channel, which is why it
@@ -389,6 +389,7 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         // rather than rendering an empty card.
         OverlayKind::Questions => Box::new(QuestionOverlay::empty()),
         OverlayKind::Vault => Box::new(VaultOverlay::new()),
+        OverlayKind::Memory => Box::new(memory::MemoryOverlay::new()),
         OverlayKind::Goal => Box::new(crate::tui::agents::goal::GoalOverlay::new()),
         OverlayKind::Plan => Box::new(crate::tui::agents::plan::PlanOverlay::new()),
         OverlayKind::Evidence => Box::new(EvidenceOverlay::new()),
@@ -427,8 +428,9 @@ pub fn present(app: &mut App, mut overlay: Box<dyn Overlay>) {
 }
 
 // Import all overlay implementations
+mod audit;
+mod checkpoints;
 mod cloud_form;
-mod commands;
 mod connect;
 mod context;
 mod diff;
@@ -436,20 +438,16 @@ mod directory;
 pub(crate) mod directory_actions;
 mod directory_chips;
 mod directory_form;
+mod dreaming;
 mod evidence;
 mod help;
+mod inbox;
 mod mcps;
+mod memory;
+mod mission;
 mod models;
 pub(crate) mod onboarding;
 mod organization;
-// Crate-visible because the inline slash dropdown reads the same command list
-// the modal palette does.
-mod audit;
-mod checkpoints;
-mod dreaming;
-mod inbox;
-mod mission;
-pub(crate) mod palette;
 mod permissions;
 mod questions;
 pub use questions::QuestionOverlay;
@@ -470,19 +468,18 @@ mod theme_picker;
 
 pub use audit::AuditOverlay;
 pub use cloud_form::{InviteOverlay, KeyCreateOverlay};
-pub use commands::CommandsOverlay;
 pub use connect::ConnectOverlay;
 pub use context::ContextOverlay;
 pub use diff::DiffOverlay;
 pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
-pub use dreaming::DreamingOverlay;
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
-pub use inbox::InboxOverlay;
+pub use inbox::{ReviewOverlay, ReviewTab};
+pub use mcps::McpsOverlay;
+pub use memory::MemoryOverlay;
 pub use mission::MissionOverlay;
 pub use models::ModelsOverlay;
 pub use onboarding::OnboardingOverlay;
-pub use palette::PaletteOverlay;
 pub use permissions::PermissionsOverlay;
 pub use popover::PopoverOverlay;
 pub use rewind::RewindOverlay;
@@ -511,9 +508,7 @@ mod reachability {
         OverlayKind::Help,
         OverlayKind::Feedback,
         OverlayKind::Issue,
-        OverlayKind::Palette,
         OverlayKind::Onboarding,
-        OverlayKind::Commands,
         OverlayKind::Connect,
         OverlayKind::Teams,
         OverlayKind::Organization,
@@ -527,6 +522,7 @@ mod reachability {
         OverlayKind::Inbox,
         OverlayKind::Mission,
         OverlayKind::Audit,
+        OverlayKind::Memory,
         OverlayKind::Goal,
         OverlayKind::Plan,
         OverlayKind::Evidence,
@@ -536,6 +532,7 @@ mod reachability {
 
     #[test]
     fn every_overlay_opens_and_closes_from_the_keyboard() {
+        let _guard = crate::tui::theme::palette_test_guard();
         // W13-15: a surface a keyboard cannot leave is a trap, and one it
         // cannot reach is invisible. Opening is `show` + `on_open` — the same
         // pair the host calls when it pushes the overlay.
@@ -556,6 +553,7 @@ mod reachability {
 
     #[test]
     fn every_overlay_survives_navigation_keys_before_anything_is_loaded() {
+        let _guard = crate::tui::theme::palette_test_guard();
         // A key pressed on an empty list must not panic: several overlays load
         // their rows asynchronously, and the arrow is the first thing a person
         // presses while that is still in flight.

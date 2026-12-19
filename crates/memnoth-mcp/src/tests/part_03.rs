@@ -253,7 +253,7 @@ fn resources_list_static_and_entities() {
         resources.iter().any(|r| r["name"] == "res-listed"),
         "current entities must be enumerated: {resources:?}"
     );
-    assert!(resources.len() <= 3 + ENTITY_LIST_CAP);
+    assert!(resources.len() <= 4 + ENTITY_LIST_CAP);
 }
 
 #[test]
@@ -550,7 +550,7 @@ fn modern_request_with_the_current_version_needs_no_handshake() {
     )
     .unwrap();
     assert_eq!(resp["result"]["resultType"], "complete");
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 49);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 51);
 }
 
 #[test]
@@ -1079,8 +1079,8 @@ fn resource_entities_page_with_a_cursor_instead_of_truncating() {
     let items = first["result"]["resources"].as_array().unwrap();
     assert_eq!(
         items.len(),
-        3 + ENTITY_LIST_CAP,
-        "the first page is the static three plus one full page of entities"
+        4 + ENTITY_LIST_CAP,
+        "the first page is the static four (stats, tasks, room, guide) plus one full page of entities"
     );
     let cursor = first["result"]["nextCursor"]
         .as_str()
@@ -1116,7 +1116,7 @@ fn resource_entities_page_with_a_cursor_instead_of_truncating() {
     uris.sort();
     uris.dedup();
     assert_eq!(uris.len(), seen, "pages must not overlap");
-    assert_eq!(uris.len(), 3 + total, "and must cover every resource");
+    assert_eq!(uris.len(), 4 + total, "and must cover every resource");
 
     let bad = handle_message(&e, &c, rpc(3, "resources/list", json!({"cursor": "nope"})));
     assert_eq!(

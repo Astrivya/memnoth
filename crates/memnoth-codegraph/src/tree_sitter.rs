@@ -9,6 +9,11 @@
 //!
 //! The grammars are loaded once at startup from the `tree-sitter-*` crates'
 //! embedded language pointers.
+//!
+//! Astro (`.astro`) is registered alongside the eight: its grammar declares
+//! frontmatter and `<script>` bodies as TypeScript injections, and symbols
+//! and references are read through those injected ranges with their ranges
+//! shifted back into the `.astro` file (see `astro_symbols`).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -16,7 +21,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Language, Parser, Query, QueryCursor, Tree};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 use crate::lsp::TOP_EIGHT_LANGUAGES;
 use crate::precision::Precision;
@@ -83,6 +88,9 @@ impl TreeSitter {
     /// Extract symbols from `source` using tree-sitter queries.
     pub fn symbols(&self, language: &str, source: &[u8]) -> Result<Vec<TreeSymbol>> {
         let parsed = self.parse(language, source)?;
+        if language == "astro" {
+            return self.astro_symbols(&parsed);
+        }
         let query = self.query_for(language, SYMBOL_QUERY)?;
         let mut symbols = Vec::new();
         let mut cursor = QueryCursor::new();
@@ -117,6 +125,9 @@ impl TreeSitter {
     /// Extract references from `source` using tree-sitter queries.
     pub fn references(&self, language: &str, source: &[u8]) -> Result<Vec<TreeReference>> {
         let parsed = self.parse(language, source)?;
+        if language == "astro" {
+            return self.astro_references(&parsed);
+        }
         let query = self.query_for(language, REFERENCE_QUERY)?;
         let mut refs = Vec::new();
         let mut cursor = QueryCursor::new();
@@ -142,6 +153,103 @@ impl TreeSitter {
                     row_range: (start_line, end_line),
                     precision: Precision::TreeSitter,
                 });
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Symbols declared in an Astro file's injected TypeScript.
+    ///
+    /// The Astro grammar's own tree carries no declaration nodes: its
+    /// `node-types.json` leaves frontmatter as an opaque
+    /// `frontmatter_js_block` and `<script>` bodies as `raw_text`, and its
+    /// shipped `injections.scm` declares both of those ranges TypeScript.
+    /// Reading declarations therefore goes through that injection — each
+    /// injected range is parsed with the TypeScript grammar and its symbol
+    /// ranges are shifted back by the range's byte and row offset — rather
+    /// than through a query against the Astro tree, which has nothing to
+    /// capture. A malformed file (unclosed frontmatter, broken markup)
+    /// still parses to a tree with error nodes, so this returns whatever
+    /// the injected ranges yielded, possibly nothing, instead of failing.
+    fn astro_symbols(&self, parsed: &ParsedFile) -> Result<Vec<TreeSymbol>> {
+        let query = self.query_for("typescript", SYMBOL_QUERY)?;
+        let mut symbols = Vec::new();
+        for (byte_start, byte_end, row_start) in injection_blocks(parsed) {
+            let slice = &parsed.source[byte_start..byte_end];
+            let injected = self.parse("typescript", slice)?;
+            let mut cursor = QueryCursor::new();
+            let mut captures =
+                cursor.captures(query, injected.tree.root_node(), injected.source.as_slice());
+            while let Some((mat, _i)) = captures.next() {
+                for capture in mat.captures {
+                    let node = capture.node;
+                    let name = node
+                        .utf8_text(injected.source.as_slice())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let range = node.byte_range();
+                    // the name node's parent is the declaration itself
+                    // (`function_declaration`, `interface_declaration`,
+                    // `variable_declarator`, ...), which is the kind a
+                    // graph row wants; the name node alone is only ever
+                    // an `identifier`/`type_identifier`.
+                    let kind = node
+                        .parent()
+                        .map(|parent| parent.kind().to_string())
+                        .unwrap_or_else(|| node.kind().to_string());
+                    symbols.push(TreeSymbol {
+                        name,
+                        kind,
+                        byte_range: (range.start + byte_start, range.end + byte_start),
+                        row_range: (
+                            node.start_position().row + row_start,
+                            node.end_position().row + row_start,
+                        ),
+                        precision: Precision::TreeSitter,
+                    });
+                }
+            }
+        }
+        Ok(symbols)
+    }
+
+    /// References in an Astro file's injected TypeScript; see
+    /// [`Self::astro_symbols`] for why this goes through the injection.
+    fn astro_references(&self, parsed: &ParsedFile) -> Result<Vec<TreeReference>> {
+        let query = self.query_for("typescript", REFERENCE_QUERY)?;
+        let mut refs = Vec::new();
+        for (byte_start, byte_end, row_start) in injection_blocks(parsed) {
+            let slice = &parsed.source[byte_start..byte_end];
+            let injected = self.parse("typescript", slice)?;
+            let mut cursor = QueryCursor::new();
+            let mut captures =
+                cursor.captures(query, injected.tree.root_node(), injected.source.as_slice());
+            while let Some((mat, _i)) = captures.next() {
+                for capture in mat.captures {
+                    let node = capture.node;
+                    let name = node
+                        .utf8_text(injected.source.as_slice())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let range = node.byte_range();
+                    refs.push(TreeReference {
+                        name,
+                        byte_range: (range.start + byte_start, range.end + byte_start),
+                        row_range: (
+                            node.start_position().row + row_start,
+                            node.end_position().row + row_start,
+                        ),
+                        precision: Precision::TreeSitter,
+                    });
+                }
             }
         }
         Ok(refs)
@@ -182,6 +290,39 @@ impl Default for TreeSitter {
     }
 }
 
+/// The TypeScript-injected ranges of an Astro tree, as
+/// `(byte_start, byte_end, start_row)` triples.
+///
+/// These are exactly the ranges the grammar's `injections.scm` marks as
+/// TypeScript: frontmatter (`frontmatter_js_block`) and `<script>` bodies
+/// (`raw_text` under a `script_element` — `raw_text` under a `style_element`
+/// is CSS and is left alone). <style> and template expressions are not
+/// declaration sites, so they are not collected.
+fn injection_blocks(parsed: &ParsedFile) -> Vec<(usize, usize, usize)> {
+    let mut blocks = Vec::new();
+    collect_injection_blocks(parsed.tree.root_node(), None, &mut blocks);
+    blocks
+}
+
+fn collect_injection_blocks(
+    node: Node<'_>,
+    parent_kind: Option<&str>,
+    blocks: &mut Vec<(usize, usize, usize)>,
+) {
+    let kind = node.kind();
+    if kind == "frontmatter_js_block"
+        || (kind == "raw_text" && parent_kind == Some("script_element"))
+    {
+        let range = node.byte_range();
+        blocks.push((range.start, range.end, node.start_position().row));
+    }
+    for index in 0..node.child_count() {
+        if let Some(child) = node.child(index) {
+            collect_injection_blocks(child, Some(kind), blocks);
+        }
+    }
+}
+
 /// Tree-sitter language pointers for the top eight languages.
 ///
 /// Each grammar crate exposes a `LANGUAGE` constant (`LanguageFn`) that we
@@ -196,6 +337,10 @@ fn language_pointer(language: &str) -> Result<Language> {
         "java" => Ok(tree_sitter_java::LANGUAGE.into()),
         "cpp" => Ok(tree_sitter_cpp::LANGUAGE.into()),
         "ruby" => Ok(tree_sitter_ruby::LANGUAGE.into()),
+        // astro has no entry in the query maps below: its tree has no
+        // declaration nodes to capture, so `symbols`/`references` read its
+        // TypeScript injection instead (see `astro_symbols`).
+        "astro" => Ok(tree_sitter_astro_next::LANGUAGE.into()),
         other => Err(anyhow::anyhow!("unsupported tree-sitter language: {other}")),
     }
 }
@@ -407,5 +552,88 @@ mod eight_language_tests {
                 "{language} is promised but has no fixture"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod astro_tests {
+    use super::*;
+
+    /// Frontmatter declarations (an exported async function, a const and an
+    /// interface), a `<script>` declaration, and template markup around
+    /// them — the shape of a real `.astro` component.
+    const FIXTURE: &str = "---\nexport interface Props {\n  title?: string;\n}\nexport const pageSize = 24;\nexport async function fetchTitle(): Promise<string> {\n  return \"hi\";\n}\nconst local = fetchTitle();\n---\n<h1>{Props}</h1>\n<script>\nfunction onReady() { return pageSize; }\n</script>\n";
+
+    #[test]
+    fn frontmatter_and_script_declarations_become_symbols() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        let symbols = parser
+            .symbols("astro", FIXTURE.as_bytes())
+            .expect("astro symbols extract");
+        assert!(
+            symbols.len() >= 4,
+            "frontmatter and script declarations were extracted: {symbols:?}"
+        );
+        for (name, kind) in [
+            ("Props", "interface_declaration"),
+            ("pageSize", "variable_declarator"),
+            ("fetchTitle", "function_declaration"),
+            ("onReady", "function_declaration"),
+        ] {
+            let symbol = symbols
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .unwrap_or_else(|| panic!("no `{name}` symbol in {symbols:?}"));
+            assert_eq!(symbol.kind, kind, "`{name}` keeps its declaration kind");
+            assert_eq!(
+                &FIXTURE[symbol.byte_range.0..symbol.byte_range.1],
+                name,
+                "`{name}` byte range slices the name out of the .astro source"
+            );
+            assert_eq!(
+                symbol.precision,
+                Precision::TreeSitter,
+                "`{name}` must report tree-sitter precision"
+            );
+        }
+        // `fetchTitle` is declared on the sixth line of the fixture: the
+        // injection's row offset lands it back in the .astro file.
+        let fetch_title = symbols
+            .iter()
+            .find(|symbol| symbol.name == "fetchTitle")
+            .unwrap();
+        assert_eq!(fetch_title.row_range.0, 5);
+    }
+
+    #[test]
+    fn astro_references_come_from_the_frontmatter_injection() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        let refs = parser
+            .references("astro", FIXTURE.as_bytes())
+            .expect("astro references extract");
+        assert!(
+            refs.iter().any(|reference| reference.name == "fetchTitle"),
+            "the frontmatter call to fetchTitle is a reference: {refs:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_and_template_only_astro_files_do_not_fail() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        // Unclosed frontmatter and broken markup are parse errors in the
+        // grammar, not extraction failures: the file still yields whatever
+        // its (partial) injection contains and never panics.
+        let malformed = parser.symbols("astro", b"---\nconst broken = 1;\n<div>never closed\n");
+        assert!(malformed.is_ok(), "malformed astro extracts: {malformed:?}");
+        let template_only = parser
+            .symbols(
+                "astro",
+                b"<h1>Hello</h1>\n<style>.a { color: red; }</style>\n",
+            )
+            .expect("template-only astro extracts");
+        assert!(
+            template_only.is_empty(),
+            "markup and styles declare no graph symbols: {template_only:?}"
+        );
     }
 }
