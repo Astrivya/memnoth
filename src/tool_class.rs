@@ -64,6 +64,7 @@ pub const TOOL_CLASS_TABLE: &[(&str, &str)] = &[
     ("cat", READ),
     ("exists", READ),
     ("fetch_file", READ),
+    ("get_diagnostics", READ),
     ("get_file", READ),
     ("glob", READ),
     ("grep", READ),

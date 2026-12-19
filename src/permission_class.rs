@@ -44,6 +44,7 @@ pub const CLASSIFICATION_TABLE: &[(&str, &str)] = &[
     ("exists", READ),
     ("fetch", READ),
     ("fetch_file", READ),
+    ("get_diagnostics", READ),
     ("get_file", READ),
     ("glob", READ),
     ("grep", READ),

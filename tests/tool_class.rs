@@ -33,6 +33,7 @@ fn destructive_tools_are_classified_destructive() {
         assert_eq!(classify(tool), DESTRUCTIVE, "tool {tool:?}");
     }
     assert_eq!(classify("read_file"), READ);
+    assert_eq!(classify("get_diagnostics"), READ);
     assert_eq!(classify("write_file"), WRITE);
 
     let receipt = run(&json!({ "tool": "delete_file" })).expect("destructive tool must run");
