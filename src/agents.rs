@@ -144,6 +144,12 @@ fn run_agent(ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutc
     ))
 }
 
+/// The refusal for an id no agent in the coordination room carries.
+fn unknown_agent(id: &str) -> ErrorOutcome {
+    ErrorOutcome::not_found(format!("agent {id} not found"))
+        .with_fix("list agent ids with `mn agents list`")
+}
+
 /// `mn agents result <id>` — show an agent's result.
 fn result(ctx: &AppContext, args: &AgentResultArgs) -> Result<Outcome, ErrorOutcome> {
     let coord = Coord::open(&ctx.coord_path()).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -154,7 +160,7 @@ fn result(ctx: &AppContext, args: &AgentResultArgs) -> Result<Outcome, ErrorOutc
     let worker = workers
         .into_iter()
         .find(|w| w.id == args.id)
-        .ok_or_else(|| ErrorOutcome::not_found(format!("agent {id} not found", id = args.id)))?;
+        .ok_or_else(|| unknown_agent(&args.id))?;
 
     let data = json!({
         "worker_id": worker.id,
@@ -194,11 +200,49 @@ fn unpack(ctx: &AppContext, args: &AgentUnpackArgs) -> Result<Outcome, ErrorOutc
     let worker = workers
         .into_iter()
         .find(|w| w.id == args.id)
-        .ok_or_else(|| ErrorOutcome::not_found(format!("agent {id} not found", id = args.id)))?;
+        .ok_or_else(|| unknown_agent(&args.id))?;
 
-    let result = worker.result.as_deref().ok_or_else(|| {
-        ErrorOutcome::not_found(format!("agent {id} has no result", id = args.id))
-    })?;
+    unpack_worker(&worker)
+}
+
+/// What `unpack` answers for one existing worker. Pure, so every state can be
+/// tested without a coordination database.
+fn unpack_worker(worker: &WorkerRow) -> Result<Outcome, ErrorOutcome> {
+    // The agent exists, so "not found" (exit 4) would tell a script the id is
+    // wrong. An agent that has not finished is a state conflict (exit 6) and
+    // says which state it is in; a failed one carries its error.
+    let result = match (&worker.status, worker.result.as_deref()) {
+        (WorkerStatus::Done, Some(result)) => result,
+        (WorkerStatus::Failed, _) => {
+            let error = ErrorOutcome::conflict(format!(
+                "agent {id} failed, so it has no result to unpack",
+                id = worker.id
+            ))
+            .with_fix(format!("see why with `mn agents result {}`", worker.id));
+            return Err(match worker.error.as_deref() {
+                Some(cause) => error.with_cause(cause),
+                None => error,
+            });
+        }
+        (WorkerStatus::Done, None) => {
+            return Err(ErrorOutcome::conflict(format!(
+                "agent {id} finished without recording a result",
+                id = worker.id
+            ))
+            .with_fix(format!("inspect it with `mn agents result {}`", worker.id)));
+        }
+        (status, _) => {
+            return Err(ErrorOutcome::conflict(format!(
+                "agent {id} is {status}, so it has no result to unpack yet",
+                id = worker.id,
+                status = status.as_str()
+            ))
+            .with_fix(format!(
+                "check its status with `mn agents result {}`",
+                worker.id
+            )));
+        }
+    };
 
     let data = json!({
         "worker_id": worker.id,
@@ -289,6 +333,45 @@ mod tests {
         let workers = coord.worker_list(None).unwrap();
         assert_eq!(workers.len(), 1, "the queued worker is still recorded");
         assert_eq!(workers[0].id, outcome.data["worker_id"].as_str().unwrap());
+    }
+
+    #[test]
+    fn unpack_tells_an_unfinished_agent_apart_from_an_unknown_id() {
+        let not_found = crate::output::ExitCode::NotFound as u8;
+        let conflict = crate::output::ExitCode::Conflict as u8;
+
+        // An unknown id is the only "not found", and it says where ids live.
+        let unknown = unknown_agent("nope");
+        assert_eq!(unknown.code, not_found);
+        assert!(unknown.fix.as_deref().unwrap().contains("mn agents list"));
+
+        // An agent that exists but has not finished is a conflict naming its
+        // state, never exit 4.
+        for status in [Pending, Running, Cancelled] {
+            let error = unpack_worker(&row(status)).unwrap_err();
+            assert_eq!(error.code, conflict, "{status:?}");
+            assert!(error.message.contains(status.as_str()), "{}", error.message);
+            assert!(
+                error.fix.as_deref().unwrap().contains("mn agents result w"),
+                "{status:?}"
+            );
+        }
+
+        // A failed agent carries its error instead of hiding it.
+        let mut failed = row(Failed);
+        failed.error = Some("provider returned 402".to_string());
+        let error = unpack_worker(&failed).unwrap_err();
+        assert_eq!(error.code, conflict);
+        assert_eq!(error.cause.as_deref(), Some("provider returned 402"));
+
+        // Done without a result is still not "not found".
+        assert_eq!(unpack_worker(&row(Done)).unwrap_err().code, conflict);
+
+        // Done with a result unpacks it.
+        let mut done = row(Done);
+        done.result = Some("hello.txt written".to_string());
+        let outcome = unpack_worker(&done).unwrap();
+        assert_eq!(outcome.data["result"], "hello.txt written");
     }
 
     #[test]
