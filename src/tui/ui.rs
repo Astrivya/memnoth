@@ -108,7 +108,9 @@ fn footer_hint(app: &App) -> String {
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
         return "/evidence <subject> composes the five-page chain on this surface".to_string();
     }
-    if app.pending_cd.is_some() {
+    if app.cd_picker.is_some() {
+        "↑↓ move · enter open · esc cancel".to_string()
+    } else if app.pending_cd.is_some() {
         // The `/cd` card is pinned over whatever is on screen; the footer
         // names its three answers (and ctrl-c, which also cancels) here too.
         "y trust · r restricted · n/esc/ctrl-c cancel".to_string()
@@ -372,6 +374,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // detail — the same card shape for a write approval, a parked shell
     // command, a consent verb and an untrusted `/cd`, so "waiting on you"
     // looks the same whichever tool asked.
+    if app.cd_picker.is_some() {
+        draw_cd_picker(frame, area, app);
+    }
     draw_decision_banner(frame, area, app);
     if let Some(pending) = &app.pending_cd {
         draw_approval(
@@ -403,6 +408,43 @@ fn cd_card_text(raw: &str) -> String {
          Moving there can load its project config, hooks and MCP servers.\n\n\
          y trust · r restricted · n or esc cancel"
     )
+}
+
+/// The bare `/cd` folder list, drawn as one pinned card.
+///
+/// The window follows the selected row, so a folder near the end of a long
+/// list stays visible without drawing every entry. The count says where the
+/// person is; the arrow is a character, not a colour, so the row still reads
+/// under NO_COLOR and a screen reader.
+fn draw_cd_picker(frame: &mut Frame, area: Rect, app: &App) {
+    const VISIBLE: usize = 10;
+    let Some(picker) = &app.cd_picker else {
+        return;
+    };
+    let len = picker.entries.len();
+    if len == 0 {
+        return;
+    }
+    let selected = picker.selected.min(len - 1);
+    let start = selected
+        .saturating_sub(VISIBLE - 1)
+        .min(len.saturating_sub(VISIBLE));
+    let mut text = format!("/cd\n\n{}\n\n", crate::cd::display(&picker.root));
+    for (index, path) in picker.entries.iter().enumerate().skip(start).take(VISIBLE) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::cd::display(path));
+        text.push_str(if index == selected { "> " } else { "  " });
+        text.push_str(&name);
+        text.push_str("/\n");
+    }
+    text.push_str(&format!(
+        "\n{} of {}\n↑↓ move · enter open · esc cancel\n",
+        selected + 1,
+        len
+    ));
+    draw_approval(frame, area, &text, "DIRECTORY · choose a folder");
 }
 
 /// One warning row across the top of the frame while a decision is pending.
