@@ -4520,11 +4520,23 @@ fn wire_tools(kind: Kind) -> Value {
     wire_tools_filtered(kind, None)
 }
 
+#[cfg(test)]
 fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
+    wire_tools_with(kind, allowed, None)
+}
+
+/// The same wire list, minus tools a turn has stopped offering after repeated
+/// identical failures.
+fn wire_tools_with(
+    kind: Kind,
+    allowed: Option<&[String]>,
+    blocked: Option<&BTreeSet<String>>,
+) -> Value {
     let tools: Vec<Value> = spec()
         .into_iter()
         .filter(|(name, _, _)| {
             allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
+                && blocked.is_none_or(|blocked| !blocked.contains(*name))
         })
         .map(|(name, description, parameters)| match kind {
             Kind::Anthropic => json!({
@@ -5386,7 +5398,6 @@ pub(crate) fn run_turn_attached_activatable(
     // no call succeeds remove that tool from the wire for the rest of the turn.
     let mut failure_guard = FailureGuard::new();
     let mut guard_notes: Vec<String> = Vec::new();
-    let mut blocked_calls: BTreeSet<String> = BTreeSet::new();
     // A recoverable tool failure keeps the turn alive past the normal round
     // budget until the failing tool succeeds again.
     let mut recovery = RecoveryState::default();
@@ -5558,8 +5569,7 @@ pub(crate) fn run_turn_attached_activatable(
             });
             let label = describe_call(&call.name, &call.input);
             on_note(&label);
-            let signature = call_signature(&call.name, &call.input);
-            let blocked = blocked_calls.contains(&signature);
+            let blocked = conversation.blocked_tools.contains(&call.name);
             // The allowlist filters the wire, but enforcement belongs here: a
             // model that emits an unlisted call anyway (headless read-only
             // turns, scoped children) must be refused at dispatch, not merely
@@ -5599,11 +5609,11 @@ pub(crate) fn run_turn_attached_activatable(
             } else if blocked {
                 (
                     format!(
-                        "that exact `{}` call already failed three times in a row and was not \
-                         run again. Change its arguments or use a different tool to continue.",
+                        "{} is no longer offered this turn after repeated identical failures; \
+                         answer from the evidence already gathered.",
                         call.name
                     ),
-                    Some("identical call blocked after repeated failures".to_string()),
+                    Some("tool blocked after repeated identical failures".to_string()),
                 )
             } else {
                 let result = tools.call(&call.name, &call.input);
@@ -6366,6 +6376,9 @@ struct Conversation<'a> {
     /// Whether the late wrap-up instruction has already been given. It is one
     /// message in one turn: a model that ignores it must not be nagged again.
     wrap_up_nudged: bool,
+    /// Tools removed from the wire after three consecutive identical failures.
+    /// A child that keeps asking for one is told to answer from evidence.
+    blocked_tools: BTreeSet<String>,
     /// Whether the recovery-oriented wrap-up instruction has already been given.
     recovery_wrap_up_nudged: bool,
     /// The session id a derived header (OpenCode Go) is built from. It is a
@@ -6433,6 +6446,7 @@ impl<'a> Conversation<'a> {
             attachments,
             allowed_tools: allowed_tools.map(<[String]>::to_vec),
             wrap_up_nudged: false,
+            blocked_tools: BTreeSet::new(),
             recovery_wrap_up_nudged: false,
             session_id: session_id.to_string(),
             seen_call_ids: BTreeSet::new(),
@@ -6544,7 +6558,11 @@ impl<'a> Conversation<'a> {
                     "max_tokens": self.settings.max_tokens,
                     "system": format!("{}\n\n{}", self.prefix, self.tail),
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
+                    "tools": wire_tools_with(
+                        Kind::Anthropic,
+                        self.allowed_tools.as_deref(),
+                        Some(&self.blocked_tools),
+                    ),
                 }));
                 let url = turn_url(self.settings);
                 let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
@@ -6570,7 +6588,11 @@ impl<'a> Conversation<'a> {
                 // several gateways 400 on an explicit empty array (and on a
                 // tool_choice naming tools that are not there), while the
                 // no-tools reading is exactly what this turn means.
-                let tools = wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref());
+                let tools = wire_tools_with(
+                    Kind::OpenAi,
+                    self.allowed_tools.as_deref(),
+                    Some(&self.blocked_tools),
+                );
                 let mut body = json!({
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
@@ -6626,6 +6648,12 @@ impl<'a> Conversation<'a> {
     /// One instruction in the existing conversation, never a new tool round.
     fn add_instruction(&mut self, note: &str) {
         append_instruction(&mut self.messages, note);
+    }
+
+    /// Stop offering a tool that has failed identically three times running.
+    /// Returns `true` only the first time, so the note is injected once.
+    fn block_tool(&mut self, name: &str) -> bool {
+        self.blocked_tools.insert(name.to_string())
     }
 
     /// The request that ends a turn with no tool rounds left.
