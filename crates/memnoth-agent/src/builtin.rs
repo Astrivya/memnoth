@@ -102,20 +102,21 @@ never edit files or run commands. Quote evidence and reference file paths.
 
 /// Plan agent: make a plan and write the plan file.
 ///
-/// Isolation `readonly`, memory `read`, approval `default`. Read-only except
-/// for `plans/<slug>.md` via `edit_file`; never runs commands.
+/// Isolation `shared`, memory `read`, approval `default`. Its only write is
+/// `edit_file(plans/**)`, so the plan-file rule is a grant, not a request in
+/// the prompt; it never runs commands.
 fn plan() -> AgentSpec {
     let text = r#"---
 name: plan
 description: Make a plan and write it to plans/<slug>.md
-isolation: readonly
+isolation: shared
 memory: read
 approval: default
 effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [read_file, search_text, kg_search, kg_explore, edit_file]
+tools: [read_file, search_text, kg_search, kg_explore, edit_file(plans/**)]
 ---
 
 You plan. Given a goal, investigate with read_file, search_text, and kg_search
@@ -158,13 +159,14 @@ describing changes over making them.
 
 /// Test-runner agent: run tests and report results.
 ///
-/// Isolation `readonly`, memory `read`, approval `default`. Never edits files;
-/// runs the test commands the task names.
+/// Isolation `shared`, memory `read`, approval `default`. Never edits files,
+/// but it runs the test commands the task names through an unscoped shell,
+/// and a build writes, so it is not labelled `readonly`.
 fn test_runner() -> AgentSpec {
     let text = r#"---
 name: test-runner
 description: Run tests and report results
-isolation: readonly
+isolation: shared
 memory: read
 approval: default
 effort: medium
@@ -345,7 +347,7 @@ fn browser_verifier() -> AgentSpec {
     let text = r#"---
 name: browser-verifier
 description: Verify a UI with run_command checks and web_fetch, without a browser tool
-isolation: readonly
+isolation: shared
 memory: read
 approval: default
 effort: medium
@@ -371,7 +373,7 @@ fn release_mechanic() -> AgentSpec {
     let text = r#"---
 name: release-mechanic
 description: Diagnose CI and release failures and verify the release gate
-isolation: readonly
+isolation: shared
 memory: read
 approval: default
 effort: medium
@@ -395,7 +397,7 @@ fn migration_specialist() -> AgentSpec {
     let text = r#"---
 name: migration-specialist
 description: Plan and apply migrations with compatibility and rollback
-isolation: worktree
+isolation: shared
 memory: propose
 approval: default
 effort: medium
@@ -420,7 +422,7 @@ fn docs_writer() -> AgentSpec {
     let text = r#"---
 name: docs-writer
 description: Update README, reference and changelog for a change
-isolation: worktree
+isolation: shared
 memory: propose
 approval: default
 effort: low
