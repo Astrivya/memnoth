@@ -470,6 +470,48 @@ pub fn preview_edit(root: &Path, relative: &str, old: &str, new: &str) -> Result
     })
 }
 
+/// Work out a whole-file write without writing it.
+///
+/// Unlike `edit_file` (which replaces one snippet and refuses to overwrite an
+/// existing file with an empty `old`), `write_file` is the explicit full-file
+/// operation: it creates a missing file or replaces an existing one with
+/// `content`. The same size bound, UTF-8 requirement, workspace confinement
+/// and write-time re-checks as an edit apply.
+pub fn preview_write(root: &Path, relative: &str, content: &str) -> Result<Preview> {
+    let path = resolve(root, relative)?;
+    let parent = path
+        .parent()
+        .map(Path::to_path_buf)
+        .with_context(|| format!("{relative} does not name a file in a directory"))?;
+    if content.len() as u64 > MAX_FILE_BYTES {
+        bail!("the content is larger than {MAX_FILE_BYTES} bytes");
+    }
+    let exists = path.exists();
+    let before = if exists {
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        if !meta.is_file() {
+            bail!(
+                "{} is not a file; write_file writes files, not directories",
+                relative.trim()
+            );
+        }
+        read_utf8(&path)?
+    } else {
+        String::new()
+    };
+    Ok(Preview {
+        path,
+        parent,
+        display: relative.trim().to_string(),
+        before: before.clone(),
+        after: content.to_string(),
+        created: !exists,
+        removed: if exists { before.lines().count() } else { 0 },
+        added: content.lines().count(),
+    })
+}
+
 /// Write a previewed change. The caller must have confirmed it first.
 ///
 /// The confirmation is the last word, so what is written has to still be what

@@ -53,6 +53,71 @@ pub struct TreeReference {
     pub precision: Precision,
 }
 
+/// One syntax error found by tree-sitter, with 1-based line and column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxIssue {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
+/// Syntax errors in `source` parsed as `language`.
+///
+/// Tree-sitter recovers from malformed input, so an unparsable file is still a
+/// tree: every `ERROR` node and every missing token becomes one issue. A file
+/// that parses cleanly returns an empty list. Languages without a compiled
+/// grammar return an error instead of pretending the file is clean.
+pub fn syntax_issues(language: &str, source: &[u8]) -> Result<Vec<SyntaxIssue>> {
+    let parser = TreeSitter::new()?;
+    let parsed = parser.parse(language, source)?;
+    let mut issues = Vec::new();
+    collect_syntax_issues(
+        parsed.tree.root_node(),
+        parsed.source.as_slice(),
+        &mut issues,
+    );
+    issues.sort_by(|a, b| (a.line, a.column, &a.message).cmp(&(b.line, b.column, &b.message)));
+    issues.dedup_by(|a, b| a.line == b.line && a.column == b.column && a.message == b.message);
+    Ok(issues)
+}
+
+fn collect_syntax_issues(node: Node<'_>, source: &[u8], issues: &mut Vec<SyntaxIssue>) {
+    if issues.len() >= 100 {
+        return;
+    }
+    if node.is_error() || node.is_missing() {
+        let start = node.start_position();
+        let message = if node.is_missing() {
+            format!("syntax error: missing `{}`", node.kind())
+        } else {
+            let text = node.utf8_text(source).unwrap_or("");
+            let snippet: String = text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(60)
+                .collect();
+            if snippet.is_empty() {
+                "syntax error: unexpected token".to_string()
+            } else {
+                format!("syntax error near `{snippet}`")
+            }
+        };
+        issues.push(SyntaxIssue {
+            line: start.row + 1,
+            column: start.column + 1,
+            message,
+        });
+    }
+    for index in 0..node.child_count() {
+        if let Some(child) = node.child(index) {
+            collect_syntax_issues(child, source, issues);
+        }
+    }
+}
+
 /// The tree-sitter query pool: one query set per language.
 pub struct TreeSitter {
     queries: OnceLock<HashMap<String, HashMap<String, Query>>>,

@@ -1749,6 +1749,7 @@ pub fn requires_approval(name: &str) -> bool {
         name,
         "vault_remember"
             | "edit_file"
+            | "write_file"
             | "create_dir"
             | "run_command"
             | "mcp_add"
@@ -2651,7 +2652,9 @@ impl<'a> Toolbox<'a> {
             match tool {
                 "fs_read" | "read_file" => Some("read_file"),
                 "fs_write" | "edit_file" => Some("edit_file"),
+                "write_file" => Some("write_file"),
                 "fs_mkdir" | "create_dir" => Some("create_dir"),
+                "get_diagnostics" | "fs_diagnostics" => Some("get_diagnostics"),
                 "command" | "bash" | "shell" | "run_command" => Some("run_command"),
                 "code_search" | "grep" | "glob_search" | "search_text" => Some("search_text"),
                 "web_search" => Some("web_search"),
@@ -3011,20 +3014,16 @@ impl<'a> Toolbox<'a> {
         Ok(text)
     }
 
-    fn edit_file(&mut self, input: &Value) -> Result<String> {
-        let path = text_arg("edit_file", input, "path")?;
-        let old = input["old"].as_str().unwrap_or("");
-        let new = input["new"]
-            .as_str()
-            .with_context(|| "edit_file needs a `new` string".to_string())?;
-        // The mode's refusal comes before the preview: there is no point
-        // computing a change that this turn is not allowed to make.
-        // Plan-mode confinement is judged on the resolved canonical path
-        // (symlinks included), never on the spelling: `plans/link/x.md`
-        // through a symlink lands in source and is refused here, before
-        // any preview or approval.
+    /// The mode's refusal for a local file write, shared by `edit_file` and
+    /// `write_file` so both tools follow the same matrix.
+    ///
+    /// Plan-mode confinement is judged on the resolved canonical path
+    /// (symlinks included), never on the spelling: `plans/link/x.md` through a
+    /// symlink lands in source and is refused here, before any preview or
+    /// approval.
+    fn check_write_allowed(&self, path: &str) -> Result<()> {
         let canonical_plan_doc =
-            crate::edit::resolved_is_plan_doc(&self.ctx.root, &path).unwrap_or(false);
+            crate::edit::resolved_is_plan_doc(&self.ctx.root, path).unwrap_or(false);
         if self.mode == crate::mode::Mode::Plan && !canonical_plan_doc {
             bail!(
                 "Plan mode writes only plan documents under plans/*.md or .memnoth/plans/*.md; \
@@ -3032,7 +3031,7 @@ impl<'a> Toolbox<'a> {
                  Use Build to change code."
             );
         }
-        if canonical_plan_doc || crate::mode::Mode::is_plan_doc(&path) {
+        if canonical_plan_doc || crate::mode::Mode::is_plan_doc(path) {
             // The plan artifact is the one write Plan mode exists to make.
             if !matches!(
                 self.mode,
@@ -3057,6 +3056,18 @@ impl<'a> Toolbox<'a> {
                 self.mode.directive()
             );
         }
+        Ok(())
+    }
+
+    fn edit_file(&mut self, input: &Value) -> Result<String> {
+        let path = text_arg("edit_file", input, "path")?;
+        let old = input["old"].as_str().unwrap_or("");
+        let new = input["new"]
+            .as_str()
+            .with_context(|| "edit_file needs a `new` string".to_string())?;
+        // The mode's refusal comes before the preview: there is no point
+        // computing a change that this turn is not allowed to make.
+        self.check_write_allowed(&path)?;
         let preview = crate::edit::preview_edit(&self.ctx.root, &path, old, new)?;
         let request = ApprovalRequest {
             tool: "edit_file",
@@ -3093,6 +3104,67 @@ impl<'a> Toolbox<'a> {
         self.writes.push(receipt);
 
         Ok(result)
+    }
+
+    /// Write a complete file (create or replace) inside the workspace.
+    ///
+    /// This is the full-file counterpart to `edit_file`: it takes the whole
+    /// content, creates missing parents, and replaces an existing file instead
+    /// of requiring an exact `old` snippet. It uses the same mode matrix,
+    /// approval gate, write receipt, 256 KiB cap, and post-write diagnostics.
+    fn write_file(&mut self, input: &Value) -> Result<String> {
+        let path = text_arg("write_file", input, "path")?;
+        let content = input["content"]
+            .as_str()
+            .with_context(|| "write_file needs a `content` string".to_string())?;
+        self.check_write_allowed(&path)?;
+        let preview = crate::edit::preview_write(&self.ctx.root, &path, content)?;
+        let request = ApprovalRequest {
+            tool: "write_file",
+            title: format!(
+                "{} {}",
+                if preview.created { "create" } else { "write" },
+                preview.display
+            ),
+            body: preview.confirmation(),
+            classification: ApprovalClassification::Allow,
+        };
+        self.confirm(&request)?;
+        let mut result = crate::edit::apply(&preview)?;
+        if let Some(summary) = crate::lsp_diag::after_write(
+            &self.ctx.root,
+            Path::new(&preview.display),
+            &preview.after,
+        ) {
+            result.push_str("\n\n");
+            result.push_str(&summary);
+        }
+
+        let receipt = WriteReceipt {
+            at_ms: session_now_ms(),
+            path: preview.display.clone(),
+            before: preview.before.clone(),
+            after: preview.after.clone(),
+            turn_id: self.turn_id,
+        };
+        self.writes.push(receipt);
+
+        Ok(result)
+    }
+
+    /// Check one workspace file for syntax, type, or lint errors and return a
+    /// structured JSON report. Read-only, so no approval card is needed.
+    fn get_diagnostics(&self, input: &Value) -> Result<String> {
+        let path = text_arg("get_diagnostics", input, "path")?;
+        let resolved = crate::edit::resolve(&self.ctx.root, &path)?;
+        if !resolved.is_file() {
+            bail!(
+                "{} is not a file; get_diagnostics diagnoses one file",
+                path.trim()
+            );
+        }
+        let report = crate::lsp_diag::diagnose(&self.ctx.root, &resolved, path.trim())?;
+        serde_json::to_string_pretty(&report).context("cannot format diagnostics")
     }
 }
 
@@ -3214,6 +3286,8 @@ impl<'a> Toolbox<'a> {
             "run_command" => return self.run_command(input),
             "ask_user" => return self.ask_user(input),
             "edit_file" => return self.edit_file(input),
+            "write_file" => return self.write_file(input),
+            "get_diagnostics" => return self.get_diagnostics(input),
             "create_dir" => {
                 let path = text_arg(name, input, "path")?;
                 if !self.mode.allows_writes() {
@@ -3806,6 +3880,12 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             body: "Make this directory, and any missing parent, inside the workspace?".to_string(),
             classification: ApprovalClassification::Allow,
         },
+        "write_file" => ApprovalRequest {
+            tool: "write_file",
+            title: format!("write {}", input["path"].as_str().unwrap_or("?")),
+            body: "Write this full file content inside the workspace?".to_string(),
+            classification: ApprovalClassification::Allow,
+        },
         "mcp_add" => {
             // The card shows the executable and its arguments, and the
             // *names* of any env vars / headers it will carry — never their
@@ -4375,6 +4455,29 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         (
+            "write_file",
+            "Write the full content of a UTF-8 file inside the workspace, creating missing parent directories and replacing the file when it already exists. Use this for complete new files or whole-file rewrites; use `edit_file` for a targeted snippet change. Call this directly and follow the approval matrix in the instructions (Build/Debug receipt it, Ask refuses it, Plan allows only plans/*.md). Files are capped at 256 KiB. A refusal is final.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to the workspace, or an absolute path inside it. Missing parent directories are created." },
+                    "content": { "type": "string", "description": "Full UTF-8 content to write to the file." }
+                },
+                "required": ["path", "content"]
+            }),
+        ),
+        (
+            "get_diagnostics",
+            "Check one workspace file for syntax, type, or lint errors and return structured diagnostics with file, 1-based line and column, severity, code, and message. Tree-sitter syntax checks always run; type and lint diagnostics from a language server appear when MEMNOTH_AUTO_LSP=1 and the language is allowed. A clean file returns clean: true and an empty diagnostics list.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path relative to the workspace, or an absolute path inside it." }
+                },
+                "required": ["path"]
+            }),
+        ),
+        (
             "ask_user",
             "Ask the person one to four multiple-choice questions when the next step genuinely depends on their answer: scope, approach, format, or a missing credential. Each question offers two to six options, may allow several, and the person can always type their own answer instead. Do not use it for a question you can answer by reading the code, and do not print questions as prose instead. Never use it to ask permission for a local action the person just requested: a direct request is consent, and the tool's own approval card is the single confirmation. If nobody can answer (headless), the call fails: state the assumption and continue instead of asking in prose.",
             json!({
@@ -4440,11 +4543,23 @@ fn wire_tools(kind: Kind) -> Value {
     wire_tools_filtered(kind, None)
 }
 
+#[cfg(test)]
 fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
+    wire_tools_with(kind, allowed, None)
+}
+
+/// The same wire list, minus tools a turn has stopped offering after repeated
+/// identical failures.
+fn wire_tools_with(
+    kind: Kind,
+    allowed: Option<&[String]>,
+    blocked: Option<&BTreeSet<String>>,
+) -> Value {
     let tools: Vec<Value> = spec()
         .into_iter()
         .filter(|(name, _, _)| {
             allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
+                && blocked.is_none_or(|blocked| !blocked.contains(*name))
         })
         .map(|(name, description, parameters)| match kind {
             Kind::Anthropic => json!({
@@ -4545,14 +4660,14 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          decide where a new folder goes. The evidence and citation rule above is for questions \
          about this codebase or this team's history, not for a directory or note-only action.\n\n\
          Tools that change state: `kg_index` builds the code graph, `vault_remember` records a \
-         belief, `edit_file`/`create_dir` change files, `run_command` runs a command, \
+         belief, `edit_file`/`write_file`/`create_dir` change files, `get_diagnostics` checks a file, `run_command` runs a command, \
          `mcp_add` connects a new MCP server and `mcp_call` runs a tool on one. Indexing is \
          derived data, so call `kg_index` yourself whenever the graph is missing or `kg_status` \
          says it is stale - never ask the person to run `memnoth kg index` for you. The mode \
          directive in the current user message overrides this paragraph for this turn: in the \
          ASK, PLAN and REVIEW modes do not perform direct local actions even when asked - say in \
          one sentence that the mode refuses it and continue read-only. In BUILD, DEBUG and REVIEW \
-         modes, local `edit_file`/`create_dir`/`vault_remember` and Allow-classified \
+         modes, local `edit_file`/`write_file`/`create_dir`/`vault_remember` and Allow-classified \
          `run_command` are applied and receipted without a card (an Ask-classified command still \
          shows its card). In ASK mode they are refused with the mode's reason. \
          In PLAN mode only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
@@ -4580,7 +4695,8 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
-         snippet.\n\n\
+         snippet. Use `write_file` for a complete new file or whole-file rewrite, and call \
+         `get_diagnostics` after writing or whenever a file may have syntax, type, or lint errors.\n\n\
          {mcp}\n\n\
          Answer as terminal text: short paragraphs or dashed lists, no markdown headings, no \
          preamble about what you are about to do. {ask_para}\n\n\
@@ -4606,8 +4722,9 @@ const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
   kg_status checks index freshness; kg_index rebuilds it.\n\
 - Memory: vault_recall finds beliefs; vault_asof, vault_contradictions and vault_history give \
   their history. vault_remember is a write, for curator roles only.\n\
-- Files: read_file reads one file (never a directory); search_text finds literal text or a \
-  regex. Prefer the graph before whole files.\n\
+- Files: read_file reads one file (never a directory); write_file writes a full file; \
+  edit_file replaces one snippet; get_diagnostics reports syntax, type, or lint errors; \
+  search_text finds literal text or a regex. Prefer the graph before whole files.\n\
 - Shell: run_command runs through the platform shell (`cmd.exe` on Windows, `sh` \
   elsewhere); use commands it supports, explain a shell failure briefly and retry once with a \
   compatible form; it verifies a check with a timeout, never for open-ended browsing. Exit 0 \
@@ -5305,7 +5422,6 @@ pub(crate) fn run_turn_attached_activatable(
     // no call succeeds remove that tool from the wire for the rest of the turn.
     let mut failure_guard = FailureGuard::new();
     let mut guard_notes: Vec<String> = Vec::new();
-    let mut blocked_calls: BTreeSet<String> = BTreeSet::new();
     // A recoverable tool failure keeps the turn alive past the normal round
     // budget until the failing tool succeeds again.
     let mut recovery = RecoveryState::default();
@@ -5477,8 +5593,7 @@ pub(crate) fn run_turn_attached_activatable(
             });
             let label = describe_call(&call.name, &call.input);
             on_note(&label);
-            let signature = call_signature(&call.name, &call.input);
-            let blocked = blocked_calls.contains(&signature);
+            let blocked = conversation.blocked_tools.contains(&call.name);
             // The allowlist filters the wire, but enforcement belongs here: a
             // model that emits an unlisted call anyway (headless read-only
             // turns, scoped children) must be refused at dispatch, not merely
@@ -5518,11 +5633,11 @@ pub(crate) fn run_turn_attached_activatable(
             } else if blocked {
                 (
                     format!(
-                        "that exact `{}` call already failed three times in a row and was not \
-                         run again. Change its arguments or use a different tool to continue.",
+                        "{} is no longer offered this turn after repeated identical failures; \
+                         answer from the evidence already gathered.",
                         call.name
                     ),
-                    Some("identical call blocked after repeated failures".to_string()),
+                    Some("tool blocked after repeated identical failures".to_string()),
                 )
             } else {
                 let result = tools.call(&call.name, &call.input);
@@ -6285,6 +6400,9 @@ struct Conversation<'a> {
     /// Whether the late wrap-up instruction has already been given. It is one
     /// message in one turn: a model that ignores it must not be nagged again.
     wrap_up_nudged: bool,
+    /// Tools removed from the wire after three consecutive identical failures.
+    /// A child that keeps asking for one is told to answer from evidence.
+    blocked_tools: BTreeSet<String>,
     /// Whether the recovery-oriented wrap-up instruction has already been given.
     recovery_wrap_up_nudged: bool,
     /// The session id a derived header (OpenCode Go) is built from. It is a
@@ -6352,6 +6470,7 @@ impl<'a> Conversation<'a> {
             attachments,
             allowed_tools: allowed_tools.map(<[String]>::to_vec),
             wrap_up_nudged: false,
+            blocked_tools: BTreeSet::new(),
             recovery_wrap_up_nudged: false,
             session_id: session_id.to_string(),
             seen_call_ids: BTreeSet::new(),
@@ -6463,7 +6582,11 @@ impl<'a> Conversation<'a> {
                     "max_tokens": self.settings.max_tokens,
                     "system": format!("{}\n\n{}", self.prefix, self.tail),
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
+                    "tools": wire_tools_with(
+                        Kind::Anthropic,
+                        self.allowed_tools.as_deref(),
+                        Some(&self.blocked_tools),
+                    ),
                 }));
                 let url = turn_url(self.settings);
                 let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
@@ -6489,7 +6612,11 @@ impl<'a> Conversation<'a> {
                 // several gateways 400 on an explicit empty array (and on a
                 // tool_choice naming tools that are not there), while the
                 // no-tools reading is exactly what this turn means.
-                let tools = wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref());
+                let tools = wire_tools_with(
+                    Kind::OpenAi,
+                    self.allowed_tools.as_deref(),
+                    Some(&self.blocked_tools),
+                );
                 let mut body = json!({
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
@@ -6545,6 +6672,12 @@ impl<'a> Conversation<'a> {
     /// One instruction in the existing conversation, never a new tool round.
     fn add_instruction(&mut self, note: &str) {
         append_instruction(&mut self.messages, note);
+    }
+
+    /// Stop offering a tool that has failed identically three times running.
+    /// Returns `true` only the first time, so the note is injected once.
+    fn block_tool(&mut self, name: &str) -> bool {
+        self.blocked_tools.insert(name.to_string())
     }
 
     /// The request that ends a turn with no tool rounds left.
@@ -7349,7 +7482,9 @@ pub fn describe_call(name: &str, input: &Value) -> String {
     // One human label per tool family, so activity rows never fall back to
     // clipped raw JSON for the calls people actually make.
     let specific: Option<String> = match name {
-        "read_file" | "edit_file" | "create_dir" => input["path"].as_str().map(str::to_string),
+        "read_file" | "edit_file" | "write_file" | "create_dir" | "get_diagnostics" => {
+            input["path"].as_str().map(str::to_string)
+        }
         "run_command" => input["command"].as_str().map(|c| clip(c, 60)),
         "web_fetch" => input["url"].as_str().map(|u| {
             u.split("://")
@@ -7848,13 +7983,15 @@ mod tests {
     fn every_offered_tool_has_an_implementation_behind_it() {
         let input = json!({
             "query": "q", "name": "n", "symbol": "s", "at": "2026-01-01",
-            "text": "t", "path": "p", "new": "n"
+            "text": "t", "path": "p", "new": "n", "content": "c"
         });
         for name in tool_names() {
             let implemented = matches!(
                 name,
                 "read_file"
                     | "edit_file"
+                    | "write_file"
+                    | "get_diagnostics"
                     | "create_dir"
                     | "search_text"
                     | "run_command"
@@ -7878,6 +8015,7 @@ mod tests {
     fn only_the_write_tools_ask_the_person_first() {
         assert!(requires_approval("vault_remember"));
         assert!(requires_approval("edit_file"));
+        assert!(requires_approval("write_file"));
         assert!(requires_approval("mcp_add"));
         assert!(requires_approval("mcp_call"));
         assert!(requires_approval("web_search"));
@@ -7889,6 +8027,7 @@ mod tests {
             "kg_explore",
             "kg_callers",
             "read_file",
+            "get_diagnostics",
             "kg_status",
         ] {
             assert!(!requires_approval(read_only), "{read_only}");
@@ -8224,6 +8363,225 @@ mod tests {
             tools.call("edit_file", &edit).is_err(),
             "plan mode must not touch source"
         );
+    }
+
+    #[test]
+    fn write_file_creates_and_replaces_full_files_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Ask);
+        let first = "fn main() {\n    println!(\"hi\");\n}\n";
+        let created = tools
+            .call(
+                "write_file",
+                &json!({ "path": "src/app/main.rs", "content": first }),
+            )
+            .expect("write_file creates a nested file");
+        assert!(created.contains("created"), "{created}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/app/main.rs")).unwrap(),
+            first
+        );
+
+        let second = "fn main() {\n    println!(\"replaced\");\n}\n";
+        tools
+            .call(
+                "write_file",
+                &json!({ "path": "src/app/main.rs", "content": second }),
+            )
+            .expect("write_file replaces an existing file");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("src/app/main.rs")).unwrap(),
+            second
+        );
+
+        let absolute = dir.path().join("notes.txt");
+        tools
+            .call(
+                "write_file",
+                &json!({ "path": absolute.to_string_lossy(), "content": "hello\n" }),
+            )
+            .expect("an absolute path inside the workspace is accepted");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "hello\n"
+        );
+        let writes = tools.take_writes();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[0].before, "");
+        assert_eq!(writes[0].after, first);
+        assert_eq!(writes[1].before, first);
+        assert_eq!(writes[1].after, second);
+    }
+
+    #[test]
+    fn write_file_refuses_paths_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = test_context(&root);
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Ask);
+        let relative = tools
+            .call(
+                "write_file",
+                &json!({ "path": "../escape.txt", "content": "bad\n" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(relative.contains(".."), "{relative}");
+        let outside = dir.path().join("outside.txt");
+        let absolute = tools
+            .call(
+                "write_file",
+                &json!({
+                    "path": outside.to_string_lossy(),
+                    "content": "bad\n"
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(absolute.contains("outside"), "{absolute}");
+        assert!(!dir.path().join("escape.txt").exists());
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn write_file_follows_the_mode_approval_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let write = json!({ "path": "a.txt", "content": "two\n" });
+
+        // No approver: a write is refused rather than performed silently.
+        let mut alone = Toolbox::new(&ctx);
+        let error = alone.call("write_file", &write).unwrap_err().to_string();
+        assert!(error.contains("no one to ask"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\n"
+        );
+
+        // Ask and Review refuse the write by the mode's rule.
+        for mode in [crate::mode::Mode::Ask, crate::mode::Mode::Review] {
+            let mut tools = Toolbox::new(&ctx)
+                .with_approver(Box::new(Approve))
+                .with_mode(mode, crate::mode::Autonomy::Ask);
+            let error = tools.call("write_file", &write).unwrap_err().to_string();
+            assert!(error.contains(&format!("{} mode", mode)), "{mode}: {error}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "one\n"
+            );
+        }
+
+        // Plan writes only its own plan document.
+        let mut plan = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        plan.call(
+            "write_file",
+            &json!({ "path": "plans/01-x.md", "content": "# Plan\n" }),
+        )
+        .expect("write_file may create the plan artifact in Plan mode");
+        assert!(ctx.root.join("plans/01-x.md").is_file());
+        assert!(plan.call("write_file", &write).is_err());
+
+        // Debug needs a failure before it writes the fix.
+        let mut debug = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Debug, crate::mode::Autonomy::Ask);
+        let error = debug.call("write_file", &write).unwrap_err().to_string();
+        assert!(error.contains("reproduce"), "{error}");
+        let failing = if cfg!(windows) { "exit /B 3" } else { "exit 3" };
+        debug
+            .call("run_command", &json!({ "command": failing }))
+            .unwrap();
+        debug
+            .call("write_file", &write)
+            .expect("after a reproduction the fix is allowed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn get_diagnostics_returns_structured_errors_and_passes_clean_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::write(
+            dir.path().join("broken.rs"),
+            "fn main( {\n    let x = ;\n}\n",
+        )
+        .unwrap();
+        let mut tools = Toolbox::new(&ctx);
+        let raw = tools
+            .call("get_diagnostics", &json!({ "path": "broken.rs" }))
+            .expect("get_diagnostics returns a report for a broken file");
+        let report: Value =
+            serde_json::from_str(&raw).expect("diagnostics output is structured JSON");
+        assert_eq!(report["file"], json!("broken.rs"));
+        assert_eq!(report["clean"], json!(false));
+        assert!(report["errors"].as_u64().unwrap_or(0) >= 1, "{report}");
+        let diagnostics = report["diagnostics"].as_array().expect("diagnostics array");
+        let first = &diagnostics[0];
+        assert_eq!(first["file"], json!("broken.rs"));
+        assert!(first["line"].as_u64().unwrap_or(0) >= 1, "{first}");
+        assert!(first["column"].as_u64().unwrap_or(0) >= 1, "{first}");
+        assert_eq!(first["severity"], json!("error"));
+        assert!(
+            first["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{first}"
+        );
+
+        std::fs::write(
+            dir.path().join("clean.rs"),
+            "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+        )
+        .unwrap();
+        let raw = tools
+            .call("get_diagnostics", &json!({ "path": "clean.rs" }))
+            .expect("get_diagnostics returns a report for a clean file");
+        let report: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(report["clean"], json!(true), "{report}");
+        assert_eq!(report["errors"], json!(0), "{report}");
+        assert_eq!(report["diagnostics"], json!([]), "{report}");
+
+        let outside = tools
+            .call("get_diagnostics", &json!({ "path": "../outside.rs" }))
+            .unwrap_err()
+            .to_string();
+        assert!(outside.contains(".."), "{outside}");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let directory = tools
+            .call("get_diagnostics", &json!({ "path": "src" }))
+            .unwrap_err()
+            .to_string();
+        assert!(directory.contains("not a file"), "{directory}");
     }
 
     #[test]
@@ -9282,7 +9640,7 @@ mod tests {
                     assert!(description.contains("is consent"), "{name}");
                     assert!(!description.contains("approves it first"), "{name}");
                 }
-                "edit_file" => {
+                "edit_file" | "write_file" => {
                     assert!(description.contains("Call this directly"), "{name}");
                     assert!(!description.contains("must approve it before"), "{name}");
                 }
