@@ -1302,6 +1302,7 @@ fn add_reported(total: &mut Option<u64>, value: Option<u64>) {
 /// Whether a `run_command` result starts with the shell framing and reports a
 /// non-zero exit code. A failing command is an application error the turn can
 /// recover from, not a successful tool call.
+#[cfg(test)]
 fn run_command_failed(output: &str) -> bool {
     let mut lines = output.lines();
     if !lines.next().is_some_and(|line| line.starts_with("$ ")) {
@@ -1366,6 +1367,107 @@ fn call_signature(name: &str, input: &Value) -> String {
         }
     }
     format!("{name}:{}", canonical(input))
+}
+
+/// Tracks failed tool calls inside one turn so a loop cannot burn every round.
+///
+/// A call counts as failed when the tool returns `Err`, and also when
+/// `run_command` returns `Ok` with a non-zero exit code. Three failures of the
+/// same tool while no tool call succeeds remove that tool from the wire for the
+/// rest of the turn, even when the model changes the arguments each time.
+struct FailureGuard {
+    last: Option<(String, String)>,
+    repeat_streak: usize,
+    tool_failures: BTreeMap<String, usize>,
+}
+
+impl FailureGuard {
+    fn new() -> Self {
+        Self {
+            last: None,
+            repeat_streak: 0,
+            tool_failures: BTreeMap::new(),
+        }
+    }
+
+    fn succeeded(&mut self) {
+        self.last = None;
+        self.repeat_streak = 0;
+        self.tool_failures.clear();
+    }
+
+    fn failed(&mut self, name: &str, signature: String, error: &str) -> (Option<String>, bool) {
+        let repeats = self
+            .last
+            .as_ref()
+            .is_some_and(|(seen, old)| seen == &signature && old == error);
+        self.repeat_streak = if repeats { self.repeat_streak + 1 } else { 1 };
+        self.last = Some((signature, error.to_string()));
+        let count = self.tool_failures.entry(name.to_string()).or_insert(0);
+        *count += 1;
+        let count = *count;
+        let note = if self.repeat_streak == 2 {
+            Some(
+                "That call failed twice with the same error. Do not repeat it. \
+                 Use a different tool or answer with the evidence you have."
+                    .to_string(),
+            )
+        } else if count == 2 {
+            Some(format!(
+                "`{name}` failed twice in a row. Diagnose the error and do not retry the \
+                 same approach. Try at most one different tool or command, then answer \
+                 with what you could verify."
+            ))
+        } else {
+            None
+        };
+        (note, count >= 3)
+    }
+}
+
+fn note_tool_failure(
+    guard: &mut FailureGuard,
+    notes: &mut Vec<String>,
+    conversation: &mut Conversation,
+    name: &str,
+    input: &Value,
+    error: &str,
+) {
+    let signature = call_signature(name, input);
+    let (note, block) = guard.failed(name, signature, error);
+    if let Some(note) = note {
+        notes.push(note);
+    }
+    if block && conversation.block_tool(name) {
+        notes.push(format!(
+            "`{name}` has failed three times in a row and is no longer offered \
+             this turn. Do not ask for it again; answer from the evidence you \
+             have."
+        ));
+    }
+}
+
+/// A tool call that returned `Ok` can still report a failed shell command:
+/// `run_command` returns the captured output with `exit <code>` in its header,
+/// and a non-zero code is a failure for the repeated-call guard.
+fn tool_output_failure(name: &str, output: &str) -> Option<String> {
+    if name != "run_command" {
+        return None;
+    }
+    let header = output.split("\n--stdout--").next().unwrap_or(output);
+    let header = header.split("\n--stderr--").next().unwrap_or(header);
+    let (_, tail) = header.rsplit_once("\nexit ")?;
+    let code: i32 = tail.lines().next()?.trim().parse().ok()?;
+    if code == 0 {
+        return None;
+    }
+    let detail = output
+        .split_once("--stderr--\n")
+        .and_then(|(_, stderr)| stderr.lines().next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("no stderr");
+    Some(format!("exit {code}: {detail}"))
 }
 
 /// The shared cancellation flag for one turn: `memnoth-agent`'s own scoped
@@ -2323,6 +2425,9 @@ impl<'a> Toolbox<'a> {
                 set.names().join(", ")
             );
         };
+        if let Some(refusal) = isolation_refusal(&spec) {
+            bail!("{refusal}");
+        }
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
@@ -2549,9 +2654,17 @@ impl<'a> Toolbox<'a> {
                 _ => None,
             }
         };
+        // A spec's `isolation` and `memory` are promises about what the child
+        // can change. They used to be labels only: a `readonly` spec that also
+        // listed `edit_file` or a bare `run_command` got both, and only its
+        // prompt asked it not to write. Grants that break the promise are
+        // dropped here, so a prompt the child reads cannot talk it into a write.
+        let granted =
+            |pattern: &&ToolPattern| spec.is_none_or(|spec| grant_permitted(spec, pattern));
         let mut allowed: Vec<String> = spec
             .into_iter()
             .flat_map(|spec| spec.tools.iter())
+            .filter(granted)
             .filter_map(|pattern| match pattern {
                 ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. } => {
                     runtime(name).map(str::to_string)
@@ -2593,6 +2706,7 @@ impl<'a> Toolbox<'a> {
         let mut patterns: Vec<ToolPattern> = spec
             .into_iter()
             .flat_map(|spec| spec.tools.iter())
+            .filter(granted)
             .filter_map(&translate)
             .collect();
         let disallowed: Vec<ToolPattern> = spec
@@ -3250,6 +3364,54 @@ fn scoped_pattern_allows(
                 )
         }
         _ => pattern.allows(tool, args),
+    }
+}
+
+/// Why a spec cannot be delegated in this runtime, if it cannot.
+///
+/// `isolation: worktree` promises the child its own git worktree. No runner
+/// creates one for a delegated child, so it would edit the person's own
+/// checkout while its spec said otherwise. Refusing is the honest answer until
+/// a worktree runner exists.
+fn isolation_refusal(spec: &memnoth_agent::AgentSpec) -> Option<String> {
+    (spec.isolation == memnoth_agent::Isolation::Worktree).then(|| {
+        format!(
+            "subagent `{}` asks for `isolation: worktree`, but delegated subagents run in this \
+             checkout and no worktree runner exists yet, so it was not started. Set \
+             `isolation: shared` in its spec to run it here, or `readonly` to keep it from writing.",
+            spec.name
+        )
+    })
+}
+
+/// Whether one of a spec's tool grants fits its `isolation` and `memory`.
+///
+/// `readonly` means the child writes nothing in the workspace: no file edits,
+/// no directories, and no unscoped shell, which can write anything. A
+/// `run_command(prefix*)` grant stays, because its prefix is a named command
+/// shape and shell metacharacters are refused inside it. A vault write needs
+/// `memory: propose`.
+fn grant_permitted(spec: &memnoth_agent::AgentSpec, pattern: &ToolPattern) -> bool {
+    let name = match pattern {
+        ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. } => name.as_str(),
+        ToolPattern::Mcp { .. } => return true,
+    };
+    if matches!(name, "vault_remember") && spec.memory != memnoth_agent::MemoryAccess::Propose {
+        return false;
+    }
+    if spec.isolation.may_write() {
+        return true;
+    }
+    match name {
+        "fs_write" | "edit_file" | "fs_mkdir" | "create_dir" => false,
+        "command" | "bash" | "shell" | "run_command" => matches!(
+            pattern,
+            ToolPattern::Scoped {
+                spec: memnoth_agent::spec::ScopeSpec::CommandPrefix(_),
+                ..
+            }
+        ),
+        _ => true,
     }
 }
 
@@ -4226,7 +4388,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "run_command",
-            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
+            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Exit 0 confirms success; a non-zero exit means the command failed, so report it as attempted and failed, not completed. If a command exits non-zero, diagnose the error and try at most one compatible alternative; if it still fails, stop and report what you could not verify instead of retrying variants. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4378,11 +4540,19 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          have changed. A direct request is consent for the local action it names: do not spend \
          an `ask_user` card asking permission for it again. Never claim a change a tool did not \
          make, and never claim to have run a command - those tools are the only actions you \
-         have. Turn limits: 24 tool rounds max; each tool result is clipped to 4,000 characters \
-         and expires after 5 minutes - re-call if needed. When a tool call fails with a \
-         recoverable error (a non-zero command exit or an edit/read error), up to 24 extra \
-         rounds are available to diagnose it, fix the affected file, retry the command, and \
-         verify that it succeeds before you answer; do not stop while the error is unresolved.\n\n\
+         have. A tool call is an attempt, not proof of success: report an action as done only \
+         when its result confirms it (exit 0 for `run_command`); a non-zero exit means it failed. \
+         Before saying a path exists, is empty, or is missing, re-check the current workspace \
+         with a tool; do not answer from memory. Treat evicted, truncated, or unavailable \
+         results as unverified, and when history and current state conflict, re-check and say \
+         which one you confirmed. If a command or tool fails, diagnose the error and try at most \
+         one compatible alternative; if it still fails, stop and report what you could not \
+         verify instead of retrying variants. When a tool call fails with a recoverable error \
+         (a non-zero command exit or an edit/read error), up to 24 extra rounds are available \
+         to diagnose it, fix the affected file, retry the command, and verify that it succeeds \
+         before you answer; do not stop while the error is unresolved. Turn limits: 24 tool \
+         rounds max; each tool result is clipped to 4,000 characters and expires after 5 \
+         minutes - re-call to verify.\n\n\
          {shell_para}\
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
@@ -4417,7 +4587,13 @@ const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
   regex. Prefer the graph before whole files.\n\
 - Shell: run_command runs through the platform shell (`cmd.exe` on Windows, `sh` \
   elsewhere); use commands it supports, explain a shell failure briefly and retry once with a \
-  compatible form; it verifies a check with a timeout, never for open-ended browsing.\n\
+  compatible form; it verifies a check with a timeout, never for open-ended browsing. Exit 0 \
+  confirms success; a non-zero exit is a failed attempt. After a failure, diagnose it and try \
+  at most one compatible alternative, then report what you could not verify instead of \
+  retrying variants.\n\
+- Evidence: a tool call is an attempt, not proof of success; report success only from its result, \
+  re-check current paths before saying they exist or are missing, and mark truncated or \
+  unavailable evidence unverified.\n\
 - Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and may need approval; never use \
   them for private or loopback URLs. If web research is off, say so from local evidence only.\n\
 - If a query turns into a broad sweep, stop and report what you found instead of calling more \
@@ -5100,12 +5276,10 @@ pub(crate) fn run_turn_attached_activatable(
     // This is the raw material for the deterministic answer at the hard stop:
     // it is evidence the tools really returned, never a model conclusion.
     let mut evidence: Vec<(String, String)> = Vec::new();
-    // Repeated-failure guard. A signature is the tool name plus normalised
-    // arguments; three identical failures in a row refuse that exact call for
-    // the rest of this turn. The tool stays on the wire so a different
-    // argument (the fixed file or the retried command) can still recover.
-    let mut last_failure: Option<(String, String)> = None;
-    let mut failure_streak = 0usize;
+    // Repeated-failure guard. It counts both `Err` results and `run_command`
+    // results with a non-zero exit code; three failures of the same tool while
+    // no call succeeds remove that tool from the wire for the rest of the turn.
+    let mut failure_guard = FailureGuard::new();
     let mut guard_notes: Vec<String> = Vec::new();
     let mut blocked_calls: BTreeSet<String> = BTreeSet::new();
     // A recoverable tool failure keeps the turn alive past the normal round
@@ -5327,46 +5501,44 @@ pub(crate) fn run_turn_attached_activatable(
                     Some("identical call blocked after repeated failures".to_string()),
                 )
             } else {
-                match tools.call(&call.name, &call.input) {
+                let result = tools.call(&call.name, &call.input);
+                let failure = match &result {
+                    Ok(text) => tool_output_failure(&call.name, text),
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                match result {
                     Ok(text) => {
-                        last_failure = None;
-                        failure_streak = 0;
-                        if call.name == "run_command" && run_command_failed(&text) {
+                        if let Some(error) = failure {
+                            note_tool_failure(
+                                &mut failure_guard,
+                                &mut guard_notes,
+                                &mut conversation,
+                                &call.name,
+                                &call.input,
+                                &error,
+                            );
                             recovery.note_failure(&call.name);
+                            (text, Some(error))
                         } else {
+                            failure_guard.succeeded();
                             recovery.note_success(&call.name);
+                            (text, None)
                         }
-                        (text, None)
                     }
                     // A failing tool is information, not a dead turn: the model
-                    // can report it or try a narrower query. The same failure
-                    // twice running is different — that is a loop.
-                    Err(error) => {
-                        let text = format!("{error:#}");
+                    // can report it or try a narrower query. Repeated failures
+                    // with the same or different arguments are a loop.
+                    Err(_) => {
+                        let text = failure.unwrap_or_else(|| "tool failed".to_string());
+                        note_tool_failure(
+                            &mut failure_guard,
+                            &mut guard_notes,
+                            &mut conversation,
+                            &call.name,
+                            &call.input,
+                            &text,
+                        );
                         recovery.note_failure(&call.name);
-                        let repeats = last_failure
-                            .as_ref()
-                            .is_some_and(|(seen, old)| seen == &signature && old == &text);
-                        failure_streak = if repeats { failure_streak + 1 } else { 1 };
-                        last_failure = Some((signature.clone(), text.clone()));
-                        if failure_streak == 2
-                            && !guard_notes.iter().any(|note| note.contains("failed twice"))
-                        {
-                            guard_notes.push(
-                                "That call failed twice with the same error. Do not repeat the \
-                                 same arguments: diagnose the error and change the call, the file, \
-                                 or the command so the next attempt can succeed."
-                                    .to_string(),
-                            );
-                        }
-                        if failure_streak >= 3 && blocked_calls.insert(signature) {
-                            guard_notes.push(format!(
-                                "That exact `{}` call has failed three times in a row. It will not \
-                                 run again this turn; change its arguments or use a different tool \
-                                 to fix the error and verify the result.",
-                                call.name
-                            ));
-                        }
                         (format!("tool error: {text}"), Some(text))
                     }
                 }
@@ -5574,6 +5746,90 @@ fn finish_out_of_rounds(
     }
 }
 
+/// The command and exit code from a `run_command` result header, when the
+/// output has that shape. Used by both the fallback summary and the evicted
+/// result summary so a failed command stays visible as failed.
+fn command_header(output: &str) -> Option<(String, i32)> {
+    let header = output.split("\n--stdout--").next().unwrap_or(output);
+    let header = header.split("\n--stderr--").next().unwrap_or(header);
+    let (_, tail) = header.rsplit_once("\nexit ")?;
+    let code: i32 = tail.lines().next()?.trim().parse().ok()?;
+    let command = output.lines().next()?.strip_prefix("$ ")?.to_string();
+    Some((command, code))
+}
+
+/// Whether a tool output looks like a failed call rather than a successful
+/// result: an `Err` from the tool, a refused call, or a non-zero shell exit.
+fn output_failed(output: &str) -> bool {
+    command_header(output).is_some_and(|(_, code)| code != 0)
+        || output.starts_with("tool error:")
+        || output.contains("was not run:")
+        || output.contains("is not available this turn")
+        || output.contains("is no longer offered this turn")
+}
+
+/// A short, status-bearing stand-in for a tool result evicted by age.
+///
+/// The full body is gone after `TOOL_RESULT_MAX_AGE_MS`, but the model still
+/// has to know whether the call succeeded or failed and what command or path
+/// it was about. Without this, a later report can say an action never ran or
+/// a path did not exist. Keep only the status and the header, and mark the
+/// details unverified until the tool is called again.
+fn evicted_result_summary(name: &str, content: &str) -> String {
+    let mut summary = if let Some((command, code)) = command_header(content) {
+        let outcome = if code == 0 { "succeeded" } else { "failed" };
+        format!(
+            "attempted `{}`; exit {code} ({outcome})",
+            clip(&command.replace('\n', " "), 140)
+        )
+    } else if let Some(rest) = content.strip_prefix("tool error: ") {
+        format!(
+            "failed: {}",
+            clip(rest.lines().next().unwrap_or("tool error").trim(), 160)
+        )
+    } else if output_failed(content) {
+        let first = content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("failed");
+        format!("failed: {}", clip(first, 160))
+    } else {
+        let first = content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("no output");
+        format!("succeeded: {}", clip(first, 160))
+    };
+    if content.contains("… truncated;") {
+        summary.push_str("; output was truncated");
+    }
+    format!(
+        "[tool result for `{name}` evicted by age — {summary}; full details unavailable and \
+         unverified, re-call `{name}` to verify]"
+    )
+}
+
+/// The status label shown beside one evidence row in the fallback summary.
+fn evidence_status(output: &str) -> String {
+    let mut status = if let Some((_, code)) = command_header(output) {
+        if code == 0 {
+            "exit 0, succeeded".to_string()
+        } else {
+            format!("exit {code}, failed")
+        }
+    } else if output_failed(output) {
+        "failed".to_string()
+    } else {
+        "returned".to_string()
+    };
+    if output.contains("… truncated;") {
+        status.push_str(", truncated output — unverified");
+    }
+    status
+}
+
 /// The most informative line of one tool result, clipped to one row.
 ///
 /// Shell output starts with the command and its exit code, and graph tools
@@ -5608,7 +5864,9 @@ fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)], rounds: us
         "Stopped after {rounds} tool rounds. Here is what the tools returned so far:\n"
     ));
     out.push_str(
-        "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it.\n\n",
+        "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it. \
+         A tool call is an attempt; only a successful result confirms it, and truncated or \
+         unavailable output is unverified.\n\n",
     );
     let mut used = out.chars().count();
     let mut shown = 0usize;
@@ -5618,9 +5876,10 @@ fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)], rounds: us
         }
         let short_label: String = label.chars().take(90).collect();
         let item = format!(
-            "{}. {} — {}\n",
+            "{}. {} — [{}] {}\n",
             index + 1,
             short_label,
+            evidence_status(output),
             evidence_line(output)
         );
         if used + item.chars().count() > FALLBACK_MAX_CHARS {
@@ -6720,8 +6979,9 @@ impl<'a> Conversation<'a> {
     }
 
     /// Replace the body of any tool result older than
-    /// [`TOOL_RESULT_MAX_AGE_MS`] with a re-call hint, keeping the call id
-    /// and name on the record.
+    /// [`TOOL_RESULT_MAX_AGE_MS`] with a compact status summary, keeping the
+    /// call id and name on the record so the model still knows whether the
+    /// call succeeded or failed.
     fn evict_stale(&mut self, now: i64) {
         // Collect first: the hint for one result mutates `messages`, and a
         // mutable borrow of `tool_results` held across that call is two mutable
@@ -6737,7 +6997,7 @@ impl<'a> Conversation<'a> {
                     && now - result.at_ms > TOOL_RESULT_MAX_AGE_MS
                     && !matches!(result.name.as_str(), "ask_user" | "delegate")
             })
-            .map(|(index, result)| (index, Self::re_call_hint(&result.name)))
+            .map(|(index, result)| (index, evicted_result_summary(&result.name, &result.content)))
             .collect();
         for (index, hint) in stale {
             let id = self.tool_results[index].id.clone();
@@ -6793,12 +7053,6 @@ impl<'a> Conversation<'a> {
                 }
             }
         }
-    }
-
-    /// A short hint standing in for an evicted tool result, naming the tool
-    /// so the model knows exactly what to re-call.
-    fn re_call_hint(name: &str) -> String {
-        format!("[tool result for `{name}` evicted by age — re-call `{name}` to see it again]")
     }
 }
 
@@ -8492,6 +8746,106 @@ mod tests {
         assert!(mcp.is_empty());
     }
 
+    fn scoped_patterns_allow(patterns: &[ToolPattern], tool: &str, command: &str) -> bool {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let args = memnoth_agent::CallArgs::argv(&words);
+        patterns
+            .iter()
+            .any(|pattern| scoped_pattern_allows(pattern, tool, &args, command))
+    }
+
+    fn scoped_patterns_allow_path(patterns: &[ToolPattern], tool: &str, path: &str) -> bool {
+        let args = memnoth_agent::CallArgs::path(path);
+        patterns
+            .iter()
+            .any(|pattern| scoped_pattern_allows(pattern, tool, &args, ""))
+    }
+
+    #[test]
+    fn a_readonly_child_gets_no_write_tools_whatever_its_spec_lists() {
+        let spec = memnoth_agent::AgentSpec::from_markdown(
+            None,
+            "---\nname: snoop\ndescription: Read things\nisolation: readonly\nmemory: read\n\
+             tools: [read_file, edit_file, create_dir, run_command, run_command(git log*), vault_remember]\n---\nRead.\n",
+        )
+        .expect("spec parses");
+        let (allowed, _, patterns, _) = Toolbox::delegate_tools(Some(&spec));
+        for write in ["edit_file", "create_dir", "vault_remember"] {
+            assert!(
+                !allowed.contains(&write.to_string()),
+                "{write}: {allowed:?}"
+            );
+        }
+        assert!(allowed.contains(&"read_file".to_string()), "{allowed:?}");
+        // The named-shape `git log*` grant stays; the bare shell does not.
+        assert!(allowed.contains(&"run_command".to_string()), "{allowed:?}");
+        assert!(
+            !patterns.iter().any(
+                |pattern| matches!(pattern, ToolPattern::Bare { name } if name == "run_command")
+            ),
+            "{patterns:?}"
+        );
+        assert!(
+            !scoped_patterns_allow(&patterns, "run_command", "rm -rf src"),
+            "{patterns:?}"
+        );
+        assert!(scoped_patterns_allow(
+            &patterns,
+            "run_command",
+            "git log -3"
+        ));
+    }
+
+    #[test]
+    fn every_builtin_spec_keeps_the_promise_its_isolation_makes() {
+        for spec in memnoth_agent::builtin_specs() {
+            assert_eq!(isolation_refusal(&spec), None, "{} is refused", spec.name);
+            let dropped: Vec<String> = spec
+                .tools
+                .iter()
+                .filter(|pattern| !grant_permitted(&spec, pattern))
+                .map(|pattern| format!("{pattern:?}"))
+                .collect();
+            assert!(
+                dropped.is_empty(),
+                "`{}` lists grants its isolation/memory forbid: {dropped:?}",
+                spec.name
+            );
+        }
+        let plan = memnoth_agent::builtin_specs()
+            .into_iter()
+            .find(|spec| spec.name == "plan")
+            .expect("plan spec");
+        let (_, _, patterns, _) = Toolbox::delegate_tools(Some(&plan));
+        assert!(scoped_patterns_allow_path(
+            &patterns,
+            "edit_file",
+            "plans/auth.md"
+        ));
+        assert!(!scoped_patterns_allow_path(
+            &patterns,
+            "edit_file",
+            "src/main.rs"
+        ));
+        assert!(!scoped_patterns_allow_path(
+            &patterns,
+            "edit_file",
+            "plans/../src/main.rs"
+        ));
+    }
+
+    #[test]
+    fn a_worktree_spec_is_refused_instead_of_editing_this_checkout() {
+        let spec = memnoth_agent::AgentSpec::from_markdown(
+            None,
+            "---\nname: porter\ndescription: Port things\nisolation: worktree\ntools: [edit_file]\n---\nPort.\n",
+        )
+        .expect("spec parses");
+        let refusal = isolation_refusal(&spec).expect("worktree is refused");
+        assert!(refusal.contains("porter"), "{refusal}");
+        assert!(refusal.contains("isolation: shared"), "{refusal}");
+    }
+
     #[test]
     fn a_child_spec_mcp_grant_reaches_the_child_and_is_scoped() {
         let dir = tempfile::tempdir().unwrap();
@@ -9331,6 +9685,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_nonzero_shell_exit_counts_as_a_failed_tool_call() {
+        let failed = tool_output_failure(
+            "run_command",
+            "$ ls\nexit 1\n--stderr--\n'ls' is not recognized\n",
+        )
+        .expect("a non-zero exit must count as a failure");
+        assert!(failed.contains("exit 1"), "{failed}");
+        assert!(failed.contains("not recognized"), "{failed}");
+        assert_eq!(
+            tool_output_failure("run_command", "$ ls\nexit 0\n--stdout--\na\n"),
+            None
+        );
+        assert_eq!(
+            tool_output_failure("read_file", "$ ls\nexit 1\n"),
+            None,
+            "only run_command results carry an exit code"
+        );
+    }
+
+    #[test]
+    fn varying_arguments_for_one_tool_still_trip_the_failure_guard() {
+        let mut guard = FailureGuard::new();
+        let (note, block) = guard.failed("run_command", "sig-1".into(), "exit 1");
+        assert_eq!(note, None);
+        assert!(!block);
+        let (note, block) = guard.failed("run_command", "sig-2".into(), "exit 1");
+        assert!(
+            note.expect("note").contains("failed twice in a row"),
+            "a second failed call with new arguments is still a loop"
+        );
+        assert!(!block);
+        let (_, block) = guard.failed("run_command", "sig-3".into(), "exit 1");
+        assert!(block, "the third failure of the tool blocks it");
+        guard.succeeded();
+        let (note, block) = guard.failed("run_command", "sig-4".into(), "exit 1");
+        assert_eq!(note, None, "a successful call resets the guard");
+        assert!(!block);
+    }
+
     #[derive(Default)]
     struct FakeTools;
     impl Tools for FakeTools {
@@ -9425,6 +9819,55 @@ mod tests {
         assert!(
             out_of_rounds_summary("", &[], MAX_ROUNDS).contains("no tool results were recorded")
         );
+    }
+
+    #[test]
+    fn evicted_results_keep_status_and_mark_details_unverified() {
+        let ok = evicted_result_summary(
+            "run_command",
+            "$ npm install\nexit 0\n--stdout--\nadded 1 package\n",
+        );
+        assert!(ok.contains("attempted `npm install`"), "{ok}");
+        assert!(ok.contains("exit 0 (succeeded)"), "{ok}");
+        assert!(ok.contains("unverified"), "{ok}");
+
+        let failed = evicted_result_summary("run_command", "$ ls\nexit 1\n--stderr--\nnot found\n");
+        assert!(failed.contains("exit 1 (failed)"), "{failed}");
+        assert!(
+            failed.contains("re-call `run_command` to verify"),
+            "{failed}"
+        );
+
+        let created = evicted_result_summary("create_dir", "created src/data\n");
+        assert!(created.contains("succeeded: created src/data"), "{created}");
+
+        let error = evicted_result_summary("read_file", "tool error: path is not a file");
+        assert!(error.contains("failed: path is not a file"), "{error}");
+
+        let truncated = evicted_result_summary(
+            "search_text",
+            "src/a.rs:1: hit\n… truncated; re-call with a narrower request",
+        );
+        assert!(truncated.contains("output was truncated"), "{truncated}");
+    }
+
+    #[test]
+    fn the_fallback_summary_marks_failed_and_truncated_evidence() {
+        let evidence = vec![
+            (
+                "run_command — npm install".into(),
+                "$ npm install\nexit 1\n--stderr--\nEACCES permission denied\n".into(),
+            ),
+            (
+                "search_text — icon".into(),
+                "src/ui.rs:12: use_icon()\n… truncated; re-call with a narrower request".into(),
+            ),
+        ];
+        let text = out_of_rounds_summary("", &evidence);
+        assert!(text.contains("A tool call is an attempt"), "{text}");
+        assert!(text.contains("[exit 1, failed]"), "{text}");
+        assert!(text.contains("EACCES permission denied"), "{text}");
+        assert!(text.contains("truncated output — unverified"), "{text}");
     }
 
     #[test]
