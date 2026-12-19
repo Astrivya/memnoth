@@ -1746,8 +1746,8 @@ jobs:
             bun_home="$(mktemp -d)"
             bun_cache="$(mktemp -d)"
             ok=""
-            if BUN_INSTALL="$bun_home" bun add -g --cache-dir "$bun_cache" \
-              "${PACKAGE_NAME}@${EXPECTED_NPM_TAG}" >"$bun_log" 2>&1; then
+            if (cd "$bun_home" && BUN_INSTALL="$bun_home" bun add -g --cache-dir "$bun_cache" \
+              "${PACKAGE_NAME}@${EXPECTED_NPM_TAG}") >"$bun_log" 2>&1; then
               ok="yes"
               for bin in $SMOKE_BINS; do
                 reported="$("$bun_home/bin/$bin" --version 2>>"$bun_log" || true)"
