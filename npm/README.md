@@ -10,11 +10,14 @@ memnoth --version
 ```
 
 The package carries a native binary for Linux x64/arm64, macOS x64/arm64 and
-Windows x64. The postinstall is a plain launcher, not a downloader, so installs
-work offline once the package is in the npm cache. Bun installs the same
-package; its global shims run the launcher directly on Windows, while on macOS
-and Linux the launcher starts with `#!/usr/bin/env node`, so Node.js 18 or newer
-must be on `PATH`.
+Windows x64. The launcher is a plain script, not a downloader, so installs work
+offline once the package is in the npm cache. Bun installs the same package;
+its global shims run the launcher directly on Windows. On macOS and Linux the
+installed launcher starts with `#!/usr/bin/env node` (Bun does not rewrite
+module shebangs on POSIX yet), so Node.js 18 or newer must be on `PATH` for
+`memnoth` from a Bun global install. On a Bun-only machine without Node, run
+`bunx --bun @astrivya/memnoth --help` or use the installer at
+<https://memnoth.astrivya.ai/download>.
 
 ## Versions, PATH and updates
 
