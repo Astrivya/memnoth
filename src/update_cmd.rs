@@ -36,6 +36,9 @@ const CANONICAL_DIST_BASE: &str = "https://memnoth.astrivya.ai/dist";
 /// The npm command that replaces a package-managed binary with a newer build.
 const NPM_UPGRADE_COMMAND: &str = "npm install -g @astrivya/memnoth@latest";
 
+/// The Bun command for the same package-managed upgrade.
+const BUN_UPGRADE_COMMAND: &str = "bun add -g @astrivya/memnoth@latest";
+
 /// The configuration every branch shares.
 ///
 /// `MEMNOTH_UPDATE_BASE` exists so a staging host — the same one the installer
@@ -1399,8 +1402,12 @@ fn status_text(
          {channel}), so there is no self-update from this release channel."
     );
     if from_npm {
-        text.push_str("\n\nThis build was installed by npm. Upgrade the package instead:\n  ");
+        text.push_str(
+            "\n\nThis build was installed by a package manager. Upgrade the package instead:\n  ",
+        );
         text.push_str(NPM_UPGRADE_COMMAND);
+        text.push_str("\n  ");
+        text.push_str(BUN_UPGRADE_COMMAND);
         text.push_str("\nor use the one-line installer at https://memnoth.astrivya.ai/download.");
     } else {
         text.push_str(
@@ -1601,10 +1608,11 @@ mod tests {
     }
 
     #[test]
-    fn an_npm_install_is_told_to_upgrade_the_package() {
+    fn a_package_install_is_told_to_upgrade_the_package() {
         let text = status_text("0.2.3", "0.2.0", "stable", true, CANONICAL_DIST_BASE, true);
-        assert!(text.contains("installed by npm"), "{text}");
+        assert!(text.contains("installed by a package manager"), "{text}");
         assert!(text.contains(NPM_UPGRADE_COMMAND), "{text}");
+        assert!(text.contains(BUN_UPGRADE_COMMAND), "{text}");
         assert!(!text.contains("mirror is stale"), "{text}");
         assert!(!text.contains("No update is available"), "{text}");
         assert!(!text.contains("MEMNOTH_UPDATE_BASE"), "{text}");

@@ -1482,8 +1482,10 @@ jobs:
         include:
           - package: "@astrivya/memnoth"
             smoke_bin: memnoth
+            smoke_bins: "memnoth mn"
           - package: "@astrivya/memnoth-mcp"
             smoke_bin: memnoth-mcp
+            smoke_bins: "memnoth-mcp"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -1714,6 +1716,63 @@ jobs:
             echo "npm install smoke returned '$installed_version', expected '$expected_version'" >&2
             exit 1
           }
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
+        with:
+          bun-version: 1.4.2
+
+      # Bun reads the same npm registry and dist-tags; there is no Bun package
+      # or tag to publish. What differs is the global shim Bun generates, so
+      # prove the tag this release chose installs and runs under Bun as well.
+      # Fresh install and cache directories per attempt keep a cached failure
+      # from hiding registry propagation; the npm smoke above has already
+      # waited for the package to become installable.
+      - name: verify bun install resolves to this release
+        if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
+        env:
+          PACKAGE_NAME: ${{ matrix.package }}
+          EXPECTED_NPM_TAG: ${{ steps.npm-publish-tag.outputs.tag }}
+          PACKAGE_VERSION: ${{ needs.dist.outputs.tag }}
+          SMOKE_BINS: ${{ matrix.smoke_bins }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${PACKAGE_VERSION#v}"
+          ok=""
+          bun_log="$(mktemp)"
+          for attempt in $(seq 1 15); do
+            : > "$bun_log"
+            bun_home="$(mktemp -d)"
+            bun_cache="$(mktemp -d)"
+            ok=""
+            if (cd "$bun_home" && BUN_INSTALL="$bun_home" bun add -g --cache-dir "$bun_cache" \
+              "${PACKAGE_NAME}@${EXPECTED_NPM_TAG}") >"$bun_log" 2>&1; then
+              ok="yes"
+              for bin in $SMOKE_BINS; do
+                reported="$("$bun_home/bin/$bin" --version 2>>"$bun_log" || true)"
+                reported="${reported##* }"
+                if [ "$reported" != "$version" ]; then
+                  echo "bun install smoke attempt ${attempt}: $bin reported '${reported}', expected '${version}'; $(tail -n 3 "$bun_log" | tr '\n' ' ')" >&2
+                  ok=""
+                  break
+                fi
+              done
+            else
+              echo "bun install smoke attempt ${attempt} failed: $(tail -n 3 "$bun_log" | tr '\n' ' ')" >&2
+            fi
+            if [ -n "$ok" ]; then
+              rm -rf "$bun_home" "$bun_cache"
+              break
+            fi
+            rm -rf "$bun_home" "$bun_cache"
+            sleep 15
+          done
+          rm -f "$bun_log"
+          if [ -z "$ok" ]; then
+            echo "bun install smoke did not resolve ${PACKAGE_NAME}@${EXPECTED_NPM_TAG} to ${version}" >&2
+            exit 1
+          fi
 
 
   # Sigstore/cosign provenance for the release. Both attestations are keyless
