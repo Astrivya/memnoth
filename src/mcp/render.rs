@@ -313,7 +313,7 @@ pub fn render_list(report: &ListReport) -> String {
 pub fn render_test(report: &TestReport) -> String {
     let mut text = String::new();
     text.push_str("mcp test\n");
-    text.push_str(&format!("  endpoint   {}\n", report.url));
+    text.push_str(&format!("  server     {}\n", report.server));
     text.push_str(&format!("  profile    {}\n", report.profile));
     text.push_str(&format!(
         "  tools/list {}\n",
@@ -442,6 +442,33 @@ pub fn render_restart(report: &RestartReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_test_names_the_local_server_it_reached_not_the_cloud_url() {
+        // The probe runs the local `memnoth-mcp` over stdio. Printing the cloud
+        // URL as the "endpoint" made a passing local test read as proof the
+        // hosted server worked, with no token involved.
+        let report = TestReport {
+            tools_list_ok: true,
+            tool_count: 22,
+            tools: Vec::new(),
+            server_name: "memnoth".into(),
+            server_version: "0.2.8".into(),
+            protocol_version: String::new(),
+            call_ok: true,
+            tool_called: "mem_stats".into(),
+            call_result: serde_json::json!({}),
+            url: "https://memnoth.astrivya.ai/mcp".into(),
+            server: "local stdio · /bin/memnoth-mcp".into(),
+            profile: "memory".into(),
+        };
+        let text = render_test(&report);
+        assert!(
+            text.contains("server     local stdio · /bin/memnoth-mcp"),
+            "{text}"
+        );
+        assert!(!text.contains("memnoth.astrivya.ai"), "{text}");
+    }
 
     #[test]
     fn add_with_no_results_lists_every_client_kind() {

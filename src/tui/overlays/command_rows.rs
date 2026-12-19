@@ -407,10 +407,11 @@ fn session_actions() -> Vec<CommandRow> {
         ("/clear", "Clear the transcript", "runs here", "read-only"),
         ("/home", "The session brief", "runs here", "read-only"),
         // User-only: `/cd` is an inline session verb, never a tool the model
-        // can call. Bare `/cd` reports the root; it never means "go home".
+        // can call. Bare `/cd` lists the current root's folders; it never
+        // means "go home".
         (
             "/cd [directory]",
-            "Change the session working directory (bare /cd reports it)",
+            "Change the session working directory (bare /cd lists folders)",
             "runs here",
             "writes",
         ),

@@ -1460,9 +1460,10 @@ pub enum Verb {
 
 /// Arguments for `mn cd` / `/cd`.
 ///
-/// A bare `/cd` reports the current root, its trust state and the usage line;
-/// it never means "go home". Paths are resolved against the session root,
-/// never the process cwd.
+/// In a session, a bare `/cd` lists the current root's subdirectories; it
+/// never means "go home". The headless `mn cd` command still reports the
+/// current root, its trust state and the usage line. Paths are resolved
+/// against the session root, never the process cwd.
 #[derive(Debug, Args, Default)]
 pub struct CdArgs {
     /// Directory: absolute, relative to the session root, `~`, a leading

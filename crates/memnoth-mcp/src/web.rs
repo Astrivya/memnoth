@@ -68,7 +68,8 @@ pub(crate) fn is_web_tool(name: &str) -> bool {
 /// `visible_tools` stays the definition projection so the parity tests can
 /// cross-check it against `TOOL_PROFILES`. This is the *exposure* projection:
 /// the same set with egress removed unless the operator opted in. Used by
-/// `tools/list`, `doctor` and the counts pseudo-tool in `lib.rs`.
+/// `tools/list`, `doctor` and the counts pseudo-tool in `lib.rs`. A read-only
+/// launch also drops the tools it would refuse (see `read_only_surface`).
 pub(crate) fn advertised_tools(profile: crate::Profile) -> Vec<Value> {
     let mut tools = crate::visible_tools(profile);
     if !enabled() {
@@ -79,6 +80,7 @@ pub(crate) fn advertised_tools(profile: crate::Profile) -> Vec<Value> {
                 .unwrap_or(true)
         });
     }
+    crate::read_only_surface(&mut tools, crate::read_only());
     tools
 }
 

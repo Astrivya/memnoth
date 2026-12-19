@@ -1683,8 +1683,11 @@ pub fn detect_managed_install() -> Option<String> {
 /// than blaming the package for a release mirror that has not caught up.
 ///
 /// Both separator styles are accepted because the same package is installed on
-/// Windows and Unix. The standalone `@astrivya/memnoth-mcp` package is included
-/// so its launcher gets the same honest answer.
+/// Windows and Unix. Bun's default global layout
+/// (`~/.bun/install/global/node_modules/...`) matches the same path, so an
+/// install through Bun is recognised too. The standalone
+/// `@astrivya/memnoth-mcp` package is included so its launcher gets the same
+/// honest answer.
 pub fn is_npm_package_path(path: &Path) -> bool {
     let normalized = path.to_string_lossy().to_lowercase().replace('\\', "/");
     normalized.contains("/node_modules/@astrivya/memnoth/")

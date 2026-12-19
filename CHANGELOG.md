@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Bun as an install path.** The package can be installed with `bun add -g @astrivya/memnoth` as well as npm, and the website's install bar offers both beside the curl installer. Bun's default global layout is detected as a package install, and the `/update` package hint now names both `npm install -g @astrivya/memnoth@latest` and `bun add -g @astrivya/memnoth@latest`.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

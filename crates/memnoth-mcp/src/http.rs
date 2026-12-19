@@ -568,6 +568,23 @@ async fn handle_connection(
         return Ok(());
     };
 
+    // Open mode has no auth behind it, so the only thing keeping a web page
+    // out is that its request must name this machine. DNS rebinding points an
+    // attacker's name at 127.0.0.1: the page then sends `Host: attacker.example`
+    // and a matching `Origin`, which the same-origin check below accepts. A
+    // rebound page cannot forge a loopback `Host`, so refuse every other name
+    // before anything — tools, metadata or metrics — is served.
+    if open && !loopback_host(request.host.as_deref()) {
+        return respond(
+            reader,
+            403,
+            "Forbidden",
+            &[],
+            b"host not allowed: this unauthenticated loopback server answers only to localhost, 127.0.0.1 or [::1]",
+        )
+        .await;
+    }
+
     // Prometheus scrape endpoint. Deliberately served before the auth
     // gate so the in-network scrape needs no bearer token; it only
     // exposes aggregate counters, never request bodies or tokens.
@@ -1363,6 +1380,35 @@ fn normalized_authority(value: &str, scheme: Option<&str>) -> Option<String> {
     Some(authority)
 }
 
+/// Whether a `Host` header names this machine by a loopback name:
+/// `localhost`, an IPv4 address in `127.0.0.0/8`, or `[::1]`, each with or
+/// without a port. A missing `Host` is refused: HTTP/1.0 may omit it, a
+/// rebinding attack cannot, so refusing costs nothing. Mirrors the guard
+/// `mn serve` applies (`src/serve.rs`).
+fn loopback_host(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, port)) if port.is_empty() || port.starts_with(':') => inner,
+            _ => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((head, port)) if port.chars().all(|c| c.is_ascii_digit()) => head,
+            _ => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name == "::1"
+        || name.eq_ignore_ascii_case("0:0:0:0:0:0:0:1")
+        || name.strip_prefix("127.").is_some_and(|rest| {
+            let parts: Vec<&str> = rest.split('.').collect();
+            parts.len() == 3 && parts.iter().all(|part| part.parse::<u8>().is_ok())
+        })
+}
+
 /// Whether a request's `Origin` may drive this endpoint.
 ///
 /// Absent `Origin` means a non-browser client and is always allowed. A
@@ -1796,6 +1842,39 @@ mod tests {
         assert!(!csrf_ok(true, None));
         assert!(!csrf_ok(true, Some("0")));
         assert!(csrf_ok(true, Some("1")));
+    }
+
+    #[test]
+    fn loopback_host_accepts_only_names_for_this_machine() {
+        for host in [
+            "localhost",
+            "LocalHost:7842",
+            "127.0.0.1",
+            "127.0.0.1:7842",
+            "127.1.2.3:80",
+            "[::1]",
+            "[::1]:7842",
+            " localhost ",
+        ] {
+            assert!(loopback_host(Some(host)), "{host} should be loopback");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:7842",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "127.0.0.1:7842.evil.example",
+            "127.1",
+            "128.0.0.1",
+            "0.0.0.0",
+            "[::1].evil.example",
+            "[::2]:7842",
+            "",
+            "   ",
+        ] {
+            assert!(!loopback_host(Some(host)), "{host:?} must be refused");
+        }
+        assert!(!loopback_host(None), "a missing Host must be refused");
     }
 
     #[test]
@@ -3071,6 +3150,90 @@ mod tests {
         // operator allowlists it.
         let resp = send(addr, "localhost:7842", Some("http://localhost:3000"), body).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    }
+
+    /// DNS rebinding: an attacker's name resolves to 127.0.0.1, so the page's
+    /// `Host` and `Origin` both carry that name and agree with each other. On
+    /// the open (no-auth) server that must be refused before any tool runs;
+    /// before the fix this request listed and called every tool.
+    #[tokio::test]
+    async fn open_server_refuses_a_rebound_host_even_when_origin_matches_it() {
+        let addr = start_server(None);
+        let send = |host: &str, origin: Option<&str>, raw_path: &str, body: String| {
+            let origin = origin
+                .map(|origin| format!("Origin: {origin}\r\n"))
+                .unwrap_or_default();
+            let raw = if body.is_empty() {
+                format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\n{origin}\r\n")
+            } else {
+                format!(
+                    "POST {raw_path} HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            async move { exchange(addr, &raw).await }
+        };
+        let body = post_body(1, "server/discover");
+
+        // The rebinding shape: Host and Origin agree, both attacker-owned.
+        let resp = send(
+            "evil.example:7842",
+            Some("http://evil.example:7842"),
+            "/mcp",
+            body.clone(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("host not allowed"), "{resp}");
+        // No Origin at all does not help a foreign Host either.
+        let resp = send("evil.example", None, "/mcp", body.clone()).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        // A name that merely starts like a loopback address is still foreign.
+        let resp = send("127.0.0.1.evil.example", None, "/mcp", body.clone()).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        // The pre-auth endpoints are covered too: nothing is served to a
+        // rebound name.
+        let resp = send("evil.example", None, "/metrics", String::new()).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        let resp = send(
+            "evil.example",
+            None,
+            crate::oauth::METADATA_PATH,
+            String::new(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // Sanity: every loopback spelling is still served, so the refusals
+        // above are caused by the Host and not by a dead server.
+        for host in [
+            "localhost",
+            "LOCALHOST:7842",
+            "127.0.0.1:7842",
+            "[::1]:7842",
+        ] {
+            let resp = send(host, None, "/mcp", body.clone()).await;
+            assert!(resp.starts_with("HTTP/1.1 200"), "{host}: {resp}");
+        }
+    }
+
+    /// An authenticated server keeps answering to any Host: a remote
+    /// deployment behind a proxy has its own name, and the bearer is what
+    /// keeps a rebound page out there.
+    #[tokio::test]
+    async fn authenticated_server_still_answers_to_its_own_name() {
+        let addr = start_server(Some("tok123".into()));
+        let body = post_body(1, "server/discover");
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: mcp.example.com\r\nAuthorization: Bearer tok123\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     }
 
     /// Legacy clients keep the handshake *and* the session requirement. Adding

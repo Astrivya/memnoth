@@ -5968,7 +5968,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
         ),
         // `/cd` is user-only: it is never exposed as a provider or MCP tool,
         // so a file in the workspace cannot steer the session into another
-        // root. Bare `/cd` reports the current root and its usage, never home.
+        // root. In a session, bare `/cd` lists the current root's folders;
+        // the headless command reports the root and usage. It never means home.
         {
             let mut spec = cloud_spec(
                 "cd",

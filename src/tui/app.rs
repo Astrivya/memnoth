@@ -1533,6 +1533,17 @@ pub struct PendingCd {
     pub raw: String,
 }
 
+/// The folders bare `/cd` offers, with the row the arrow keys are on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdPicker {
+    /// The folder whose immediate subdirectories are listed.
+    pub root: PathBuf,
+    /// Sorted subdirectories, already capped by the folder lister.
+    pub entries: Vec<PathBuf>,
+    /// Index into `entries`.
+    pub selected: usize,
+}
+
 /// The session screen's state.
 #[derive(Debug)]
 pub struct App {
@@ -1630,6 +1641,10 @@ pub struct App {
     /// chosen mode is applied by the run loop, which has the context and the
     /// session store; the pure state only holds what the person typed.
     pub pending_cd: Option<PendingCd>,
+    /// Bare `/cd` opened a list of the current folder's subdirectories. The
+    /// run loop owns the keys and applies the selected folder through the same
+    /// resolution and trust path as a typed `/cd <path>`.
+    pub cd_picker: Option<CdPicker>,
     /// Set when Enter was pressed; the run loop performs the dispatch so the
     /// pure state never needs an `AppContext`.
     pub pending_submit: bool,
@@ -2673,6 +2688,7 @@ impl App {
             rail_selection_origin: (0, 0),
             rail_selection_width: 0,
             pending_cd: None,
+            cd_picker: None,
             pending_submit: false,
             busy: false,
             stream_answer: None,

@@ -438,17 +438,39 @@ fn inline_cd(
         return;
     }
     let Some(raw) = args.path.as_deref() else {
-        // Bare `/cd` is the report form: where this session is, whether this
-        // machine trusts it, where `/cd -` would go, and the forms that move.
-        app.push(
-            EntryRole::Info,
-            format!(
-                "{}usage: /cd <directory> · /cd - previous · /cd .. parent · /pwd prints the current directory",
-                crate::cd::pwd(ctx).text
-            ),
-        );
+        // Bare `/cd` lists the folders a person can move into. It never means
+        // "go home": the session stays put until one row is chosen.
+        let entries = crate::cd::directory_candidates(ctx, "");
+        if entries.is_empty() {
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "No subdirectories in {} — use /cd <path> to move, or /cd .. for the parent",
+                    crate::cd::display(&ctx.root)
+                ),
+            );
+            return;
+        }
+        app.cd_picker = Some(crate::tui::app::CdPicker {
+            root: ctx.root.clone(),
+            entries,
+            selected: 0,
+        });
         return;
     };
+    begin_cd(app, ctx, store, session, raw);
+}
+
+/// Preview one destination and either move there, ask about trust, or explain
+/// why it cannot move. Shared by a typed `/cd <path>` and a row chosen from the
+/// bare `/cd` list, so both paths take the same trust checks.
+fn begin_cd(
+    app: &mut App,
+    ctx: &mut AppContext,
+    store: &SessionStore,
+    session: &Session,
+    raw: &str,
+) {
     let preview = match crate::cd::preview(ctx, raw) {
         Ok(preview) => preview,
         Err(error) => {
@@ -685,6 +707,33 @@ fn pending_cd_action(key: &KeyEvent) -> PendingCdAction {
         KeyCode::Char('r' | 'R') => PendingCdAction::Restricted,
         KeyCode::Esc | KeyCode::Char('3' | 'n' | 'N') => PendingCdAction::Cancel,
         _ => PendingCdAction::Keep,
+    }
+}
+
+/// What one key means while the bare `/cd` folder list is open.
+///
+/// Up and Down wrap, Enter opens the highlighted folder, and Esc or ctrl-c
+/// closes the list without moving. Every other key leaves the list standing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdPickerAction {
+    Up,
+    Down,
+    Open,
+    Cancel,
+    Keep,
+}
+
+fn cd_picker_action(key: &KeyEvent) -> CdPickerAction {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return CdPickerAction::Cancel;
+    }
+    match key.code {
+        KeyCode::Up => CdPickerAction::Up,
+        KeyCode::Down => CdPickerAction::Down,
+        KeyCode::Enter => CdPickerAction::Open,
+        KeyCode::Esc => CdPickerAction::Cancel,
+        _ => CdPickerAction::Keep,
     }
 }
 
@@ -2082,7 +2131,30 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     // chords identical; the physical key tells them apart
                     // while the event is the newest thing that happened.
                     let key = restore_shift_enter(key);
-                    if let Some(pending) = app.pending_cd.take() {
+                    if let Some(mut picker) = app.cd_picker.take() {
+                        match cd_picker_action(&key) {
+                            CdPickerAction::Up => {
+                                let len = picker.entries.len().max(1);
+                                picker.selected = (picker.selected + len - 1) % len;
+                                app.cd_picker = Some(picker);
+                            }
+                            CdPickerAction::Down => {
+                                let len = picker.entries.len().max(1);
+                                picker.selected = (picker.selected + 1) % len;
+                                app.cd_picker = Some(picker);
+                            }
+                            CdPickerAction::Open => {
+                                if let Some(path) = picker.entries.get(picker.selected) {
+                                    let raw = path.to_string_lossy().into_owned();
+                                    begin_cd(&mut app, ctx, &store, &session, &raw);
+                                }
+                            }
+                            CdPickerAction::Cancel => {
+                                app.push(EntryRole::Info, "stay here · nothing was changed");
+                            }
+                            CdPickerAction::Keep => app.cd_picker = Some(picker),
+                        }
+                    } else if let Some(pending) = app.pending_cd.take() {
                         // An untrusted `/cd` waits for one explicit key. Any
                         // other key leaves the decision standing, so a stray
                         // character can never move the session.
@@ -7149,10 +7221,10 @@ mod tests {
     }
 
     /// The inline door takes the whole rest of the line as the path, so a
-    /// directory with spaces or unicode is one argument, and `/cd` with no
-    /// argument stays a report rather than a jump home.
+    /// directory with spaces or unicode is one argument, and bare `/cd` asks
+    /// for a choice instead of jumping home.
     #[test]
-    fn directory_verb_keeps_paths_with_spaces_and_bare_cd_as_a_report() {
+    fn directory_verb_keeps_paths_with_spaces_and_bare_cd_as_a_picker() {
         let (pwd, args) = directory_verb("/cd").unwrap();
         assert!(!pwd);
         assert!(args.path.is_none());
@@ -7596,10 +7668,15 @@ mod tests {
         assert!(!preview_matches(&preview, ".."));
     }
 
-    /// Bare `/cd` is the report form: root, trust state and usage in one entry.
+    /// Bare `/cd` lists the current folder's subdirectories and selects the
+    /// first row. Choosing a row goes through the same trust check as a typed
+    /// path; opening the list itself changes nothing.
     #[test]
-    fn bare_cd_reports_the_root_its_trust_and_the_usage() {
+    fn bare_cd_opens_a_sorted_directory_picker() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("README.md"), "not a directory").unwrap();
         let mut ctx = context(dir.path());
         let mut app = App::new("s", false);
         let store = SessionStore::new(dir.path().join("sessions"));
@@ -7612,12 +7689,70 @@ mod tests {
             "/cd",
             &crate::cli::CdArgs::default(),
         );
-        let text = &app.entries.last().expect("the report entry").text;
-        assert!(text.contains(&crate::cd::display(dir.path())), "{text}");
-        assert!(text.contains("trust:"), "{text}");
-        assert!(text.contains("usage: /cd <directory>"), "{text}");
-        assert!(text.contains("/cd - previous"), "{text}");
-        assert!(app.pending_cd.is_none());
+        let picker = app.cd_picker.as_ref().expect("the picker state");
+        let names: Vec<String> = picker
+            .entries
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["docs", "src"], "sorted folders, no files");
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.root, dir.path());
+        assert!(app.pending_cd.is_none(), "opening a list moves nothing");
+    }
+
+    #[test]
+    fn bare_cd_without_subdirectories_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "not a directory").unwrap();
+        let mut ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let session = Session::new(crate::session::SESSION_MODEL);
+        inline_cd(
+            &mut app,
+            &mut ctx,
+            &store,
+            &session,
+            "/cd",
+            &crate::cli::CdArgs::default(),
+        );
+        let text = &app.entries.last().expect("the empty-list entry").text;
+        assert!(text.contains("No subdirectories in"), "{text}");
+        assert!(text.contains("/cd <path>"), "{text}");
+        assert!(app.cd_picker.is_none());
+    }
+
+    #[test]
+    fn cd_picker_keys_open_or_cancel_the_list() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Up, KeyModifiers::NONE)),
+            CdPickerAction::Up
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Down, KeyModifiers::NONE)),
+            CdPickerAction::Down
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            CdPickerAction::Open
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Esc, KeyModifiers::NONE)),
+            CdPickerAction::Cancel
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            CdPickerAction::Cancel
+        );
+        for code in [KeyCode::Char('x'), KeyCode::Tab, KeyCode::Backspace] {
+            assert_eq!(
+                cd_picker_action(&key(code, KeyModifiers::NONE)),
+                CdPickerAction::Keep,
+                "{code:?} must leave the folder list standing"
+            );
+        }
     }
 
     /// The launch budget is the contract for "immediately": nothing that can
