@@ -6001,9 +6001,13 @@ pub struct KeysCreateArgs {
     #[arg(long, value_name = "ID")]
     pub project: Option<String>,
 
-    /// Stop working after this many days.
+    /// Stop working after this many days (the server default is 90).
     #[arg(long, value_name = "DAYS")]
     pub expires_in_days: Option<i64>,
+
+    /// Explicitly create a key with no deadline instead of the 90-day default.
+    #[arg(long, conflicts_with = "expires_in_days")]
+    pub never_expires: bool,
 
     /// Output as JSON. The secret is in the envelope, so do not pipe it to a log.
     #[arg(long, global = true)]

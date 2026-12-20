@@ -9162,7 +9162,7 @@
           {
             "default": null,
             "deprecated": null,
-            "description": "Stop working after this many days",
+            "description": "Stop working after this many days (server default: 90)",
             "env": null,
             "hidden": false,
             "long": null,
@@ -9171,6 +9171,22 @@
               "max": null,
               "min": 1,
               "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Explicitly create a key with no deadline instead of the 90-day default",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "never_expires",
+            "param_type": {
+              "type": "boolean"
             },
             "position": null,
             "positional": false,

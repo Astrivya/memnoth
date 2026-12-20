@@ -21,7 +21,7 @@ use memnoth_auth::{
     CredentialStore, FileCredentialStore, KeyringCredentialStore, MultiCredentialStore,
 };
 use memnoth_cloud_client::{
-    ApprovedAccountKey, CloudClient, DeviceAuthRequest, DeviceAuthResponse,
+    ApiKeyInfo, ApprovedAccountKey, CloudClient, CloudError, DeviceAuthRequest, DeviceAuthResponse,
 };
 pub fn login(ctx: &AppContext, args: &AuthLoginArgs) -> Result<Outcome> {
     // Handle --with-token flag for CI/paste path
@@ -180,12 +180,24 @@ pub fn login(ctx: &AppContext, args: &AuthLoginArgs) -> Result<Outcome> {
     // whether the sign-in worked, so a network that cannot serve them leaves a
     // working credential and one honest line.
     let mut done = signed_in.clone();
+    let (login_expires_at, login_expiry_checked) = login_response_expiry(&token);
     match enrich_login(&token, args.tier.as_deref()) {
         Ok(enriched) => {
             done = enriched;
             if !ctx.json {
                 println!("  organization  {}", done.org_name);
                 println!("  tier          {}", done.tier);
+                if login_expiry_checked {
+                    println!(
+                        "  expires       {}",
+                        format_expiry(
+                            login_expires_at,
+                            true,
+                            ExpirySource::Live,
+                            crate::session::now_ms(),
+                        )
+                    );
+                }
             }
         }
         Err(error) => {
@@ -204,6 +216,8 @@ pub fn login(ctx: &AppContext, args: &AuthLoginArgs) -> Result<Outcome> {
             "org_name": done.org_name,
             "tier": done.tier,
             "status": done.status,
+            "expires_at": login_expires_at,
+            "expiry_checked": login_expiry_checked,
         }),
     ))
 }
@@ -241,6 +255,10 @@ fn login_with_token(ctx: &AppContext, token: &str) -> Result<Outcome> {
         .clone()
         .or_else(|| me.org.clone())
         .unwrap_or_else(|| "unknown".to_string());
+    let (expires_at, expiry_checked) = match lookup_key_deadline(&client, token) {
+        DeadlineLookup::Known(at) => (at, true),
+        DeadlineLookup::Rejected | DeadlineLookup::Unknown => (None, false),
+    };
     // Store the token
     let stored_token = StoredToken {
         api_key: token.to_string(),
@@ -250,7 +268,8 @@ fn login_with_token(ctx: &AppContext, token: &str) -> Result<Outcome> {
         org_name: org.name.clone(),
         tier: "unknown".to_string(),
         status: "active".to_string(),
-        expires_at: key_expiry_ms(&client, token),
+        expires_at,
+        expiry_checked,
     };
     store_token(&stored_token)?;
 
@@ -453,6 +472,7 @@ pub fn store_login(token: &ApprovedAccountKey, tier: Option<&str>) -> Result<Sig
         role: String::new(),
     };
 
+    let (expires_at, expiry_checked) = login_response_expiry(token);
     let stored_token = StoredToken {
         api_key: token.api_key.clone(),
         account_id: whoami.account_id.clone(),
@@ -461,7 +481,8 @@ pub fn store_login(token: &ApprovedAccountKey, tier: Option<&str>) -> Result<Sig
         org_name: whoami.org_name.clone(),
         tier: tier.unwrap_or(&token.tier).to_string(),
         status: token.status.clone(),
-        expires_at: None,
+        expires_at,
+        expiry_checked,
     };
     store_token(&stored_token)?;
     cache_whoami_direct(&whoami)?;
@@ -478,10 +499,11 @@ pub fn store_login(token: &ApprovedAccountKey, tier: Option<&str>) -> Result<Sig
 /// Fill in the organisation and the key's deadline behind an already-stored
 /// credential.
 ///
-/// `/org` is where the org's name and the caller's role are reported, and the
-/// deadline comes from the org's key list; both are enrichment reads that a
-/// sign-in survives without. The caller keeps the credential it stored and
-/// prints whatever error this returns as one line.
+/// `/org` is where the org's name and the caller's role are reported; the
+/// deadline comes from the login response itself, with `/keys/current` only as
+/// a fallback for a control plane that predates that field. Both are
+/// enrichment reads that a sign-in survives without, and a failed read must
+/// never erase a deadline the login response already supplied.
 pub fn enrich_login(token: &ApprovedAccountKey, tier: Option<&str>) -> Result<SignedIn> {
     let mut authed = CloudClient::from_env().context("failed to create cloud client")?;
     authed.set_auth_token(token.api_key.clone());
@@ -496,6 +518,16 @@ pub fn enrich_login(token: &ApprovedAccountKey, tier: Option<&str>) -> Result<Si
         role: org.role.clone(),
     };
     let tier = tier.unwrap_or(&token.tier).to_string();
+    let (mut expires_at, mut expiry_checked) = login_response_expiry(token);
+    if !expiry_checked {
+        match lookup_key_deadline(&authed, &token.api_key) {
+            DeadlineLookup::Known(at) => {
+                expires_at = at;
+                expiry_checked = true;
+            }
+            DeadlineLookup::Rejected | DeadlineLookup::Unknown => {}
+        }
+    }
     let stored_token = StoredToken {
         api_key: token.api_key.clone(),
         account_id: whoami.account_id.clone(),
@@ -504,7 +536,8 @@ pub fn enrich_login(token: &ApprovedAccountKey, tier: Option<&str>) -> Result<Si
         org_name: whoami.org_name.clone(),
         tier: tier.clone(),
         status: token.status.clone(),
-        expires_at: key_expiry_ms(&authed, &token.api_key),
+        expires_at,
+        expiry_checked,
     };
     store_token(&stored_token)?;
     cache_whoami_direct(&whoami)?;
@@ -593,6 +626,12 @@ struct StoredToken {
     /// into a date nobody promised.
     #[serde(default)]
     expires_at: Option<i64>,
+    /// Whether `expires_at` is an answer rather than a gap. `Some` always
+    /// counts as answered; this flag is what separates a server-confirmed
+    /// "never expires" (`true`, `None`) from a legacy token nobody has checked
+    /// (`false`, `None`). Older entries on disk lack it and load as unchecked.
+    #[serde(default)]
+    expiry_checked: bool,
 }
 
 /// Stored whoami information.
@@ -606,20 +645,117 @@ struct StoredWhoami {
     role: String,
 }
 
-/// The deadline the server reports for the key a login just minted.
-///
-/// Neither the device-approval nor the `/me` response carries one for the key
-/// itself, so it is read back from the org's key list and matched by prefix —
-/// still the server's own answer, never a lifetime this file made up. A list
-/// that cannot be read leaves the deadline unknown, which the status line says.
-fn key_expiry_ms(client: &CloudClient, api_key: &str) -> Option<i64> {
-    let keys = client.api_keys().ok()?;
-    keys.keys
-        .iter()
-        .find(|key| !key.prefix.is_empty() && api_key.starts_with(&key.prefix))
-        .and_then(|key| key.expires_at.as_deref())
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+/// Where the deadline shown on screen came from. The wording has to say when
+/// it is a cached answer or a server refusal, rather than presenting all three
+/// as the same live fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpirySource {
+    /// Read live from `GET /api/v1/keys/current` (or the login response).
+    Live,
+    /// The cached copy, because the server could not be reached.
+    Cached,
+    /// The server refused the key with 401: expired or revoked, regardless of
+    /// what the local clock says.
+    Rejected,
+}
+
+impl ExpirySource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Cached => "cached",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// What a lookup learned about the key's deadline. `Known(None)` is the
+/// server explicitly saying "never"; `Unknown` means nobody could answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlineLookup {
+    Known(Option<i64>),
+    Unknown,
+    Rejected,
+}
+
+fn parse_deadline(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
         .map(|at| at.timestamp_millis())
+}
+
+/// An API key carries `expires_at: Some(date)` or `null` (explicitly never).
+fn deadline_from_key(key: &ApiKeyInfo) -> DeadlineLookup {
+    match key.expires_at.as_deref() {
+        Some(raw) => parse_deadline(raw)
+            .map(|at| DeadlineLookup::Known(Some(at)))
+            .unwrap_or(DeadlineLookup::Unknown),
+        None => DeadlineLookup::Known(None),
+    }
+}
+
+/// The deadline already present on the login poll (`POST /auth/token`).
+/// Missing or malformed is unknown: an older server, never a made-up date.
+fn login_response_expiry(token: &ApprovedAccountKey) -> (Option<i64>, bool) {
+    match token.expires_at.as_deref() {
+        Some(raw) => match parse_deadline(raw) {
+            Some(at) => (Some(at), true),
+            None => (None, false),
+        },
+        None => (None, false),
+    }
+}
+
+/// Ask the server which deadline it enforces for this exact key.
+///
+/// `/keys/current` is the authoritative read. If the deployment predates that
+/// endpoint, fall back to the org key list and match by prefix — the old
+/// behaviour, kept only for rolling upgrades. A 401 is not "unknown": the
+/// server has already refused the credential and the CLI should say so.
+fn lookup_key_deadline(client: &CloudClient, api_key: &str) -> DeadlineLookup {
+    match client.current_key() {
+        Ok(key) => deadline_from_key(&key),
+        Err(CloudError::ClientError { status: 401, .. }) => DeadlineLookup::Rejected,
+        Err(_) => match client.api_keys() {
+            Ok(keys) => keys
+                .keys
+                .iter()
+                .find(|key| !key.prefix.is_empty() && api_key.starts_with(&key.prefix))
+                .map(deadline_from_key)
+                .unwrap_or(DeadlineLookup::Unknown),
+            Err(CloudError::ClientError { status: 401, .. }) => DeadlineLookup::Rejected,
+            Err(_) => DeadlineLookup::Unknown,
+        },
+    }
+}
+
+/// Refresh one stored token's deadline from the server and persist a change.
+///
+/// A cached deadline already behind the local clock is returned without a
+/// network round trip: the server enforces the same instant. Best-effort
+/// persistence means a read-only credential store never turns a status display
+/// into a failure.
+fn refresh_expiry(token: &mut StoredToken) -> ExpirySource {
+    // Always ask when a client can be built: a local clock can be skewed, and a
+    // server 401 is the one answer that proves the credential is dead. If the
+    // server cannot be reached, the cached deadline (even a past one) is used.
+    let Ok(mut client) = CloudClient::from_env() else {
+        return ExpirySource::Cached;
+    };
+    client.set_auth_token(token.api_key.clone());
+    match lookup_key_deadline(&client, &token.api_key) {
+        DeadlineLookup::Known(expires_at) => {
+            let changed = token.expires_at != expires_at || !token.expiry_checked;
+            token.expires_at = expires_at;
+            token.expiry_checked = true;
+            if changed {
+                let _ = store_token(token);
+            }
+            ExpirySource::Live
+        }
+        DeadlineLookup::Rejected => ExpirySource::Rejected,
+        DeadlineLookup::Unknown => ExpirySource::Cached,
+    }
 }
 
 /// One stored token's deadline, and whether it is already behind us.
@@ -629,6 +765,52 @@ fn expiry_state(token: Option<&StoredToken>) -> (Option<i64>, bool) {
     (expires_at, expired)
 }
 
+/// Format a deadline for one source. Pure so every source can be tested
+/// without a network or a credential store.
+fn format_expiry(expires_at: Option<i64>, checked: bool, source: ExpirySource, now: i64) -> String {
+    let stamp = expires_at.and_then(|at| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at)
+            .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+    });
+    let expired = expires_at.is_some_and(|at| at <= now);
+    let rejected = source == ExpirySource::Rejected;
+
+    if let (Some(at), Some(stamp)) = (expires_at, stamp) {
+        if expired {
+            return format!("{stamp} — expired, run `mn auth login`");
+        }
+        if rejected {
+            return format!("{stamp} — no longer accepted by the server, run `mn auth login`");
+        }
+        let left = at.saturating_sub(now).max(0) as u64;
+        let suffix = match source {
+            ExpirySource::Live => "",
+            ExpirySource::Cached => "; cached",
+            ExpirySource::Rejected => unreachable!("rejected is handled above"),
+        };
+        return format!(
+            "{stamp} (in {}{suffix})",
+            human_duration(Duration::from_millis(left))
+        );
+    }
+
+    if rejected {
+        return "no longer accepted by the server, run `mn auth login`".to_string();
+    }
+    if checked {
+        return match source {
+            ExpirySource::Cached => "never (cached)".to_string(),
+            _ => "never".to_string(),
+        };
+    }
+    match source {
+        ExpirySource::Cached => {
+            "unknown (server not reached; run `mn auth status` when online)".to_string()
+        }
+        _ => "unknown (no deadline reported; run `mn auth status` when online)".to_string(),
+    }
+}
+
 /// The status line for a deadline: the date and the time left, or the reason
 /// there is none.
 ///
@@ -636,22 +818,29 @@ fn expiry_state(token: Option<&StoredToken>) -> (Option<i64>, bool) {
 /// credential cannot be described two ways on one machine. The date is the
 /// server's; the span is this machine's clock against it, which is why it is
 /// rounded down rather than presented as a promise.
+#[cfg(test)]
 fn expiry_text(token: Option<&StoredToken>) -> String {
-    let (expires_at, expired) = expiry_state(token);
-    let Some(at) = expires_at else {
-        return "unknown (the server reported no deadline)".to_string();
+    let Some(token) = token else {
+        return "unknown (no token metadata)".to_string();
     };
-    let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at)
-        .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| at.to_string());
-    if expired {
-        return format!("{stamp} — expired, run `mn auth login`");
-    }
-    let left = at.saturating_sub(crate::session::now_ms()).max(0) as u64;
-    format!(
-        "{stamp} (in {})",
-        human_duration(Duration::from_millis(left))
+    format_expiry(
+        token.expires_at,
+        token.expiry_checked,
+        ExpirySource::Cached,
+        crate::session::now_ms(),
     )
+}
+
+fn expiry_line(token: Option<&StoredToken>, source: ExpirySource) -> String {
+    match token {
+        Some(token) => format_expiry(
+            token.expires_at,
+            token.expiry_checked,
+            source,
+            crate::session::now_ms(),
+        ),
+        None => "unknown (no token metadata)".to_string(),
+    }
 }
 
 /// Store the API token in the credential store.
@@ -732,9 +921,18 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
         .and_then(|s| serde_json::from_str(&s).ok());
 
     // Get token metadata
-    let token: Option<StoredToken> = store
+    let mut token: Option<StoredToken> = store
         .get_sync("token_metadata")?
         .and_then(|s| serde_json::from_str(&s).ok());
+    let expiry_source = token
+        .as_mut()
+        .map(refresh_expiry)
+        .unwrap_or(ExpirySource::Cached);
+    let (expires_at, mut expired) = expiry_state(token.as_ref());
+    if expiry_source == ExpirySource::Rejected {
+        expired = true;
+    }
+    let expires = expiry_line(token.as_ref(), expiry_source);
 
     // The plan and seat counts are the server's, not the cached token's: a
     // status line that reports yesterday's plan is worse than one that says the
@@ -750,8 +948,9 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
         });
     let (live_org, live_limits) = live.unwrap_or((None, None));
 
-    let authenticated = whoami.is_some();
-    let (_expires_at, _expired) = expiry_state(token.as_ref());
+    // An expired local deadline or a server refusal is not an authenticated
+    // session, whatever cached identity is still on disk.
+    let authenticated = whoami.is_some() && !expired;
 
     let data = serde_json::json!({
         "authenticated": authenticated,
@@ -763,6 +962,10 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
         "role": whoami.as_ref().map(|w| w.role.clone()),
         "tier": token.as_ref().map(|t| t.tier.clone()),
         "status": token.as_ref().map(|t| t.status.clone()),
+        "expires_at": expires_at,
+        "expired": expired,
+        "expires": expires,
+        "expiry_source": token.as_ref().map(|_| expiry_source.as_str()),
         "plan": live_org.as_ref().map(|org| org.plan.clone()),
         "seats": live_org.as_ref().map(|org| org.seats),
         "seats_used": live_org.as_ref().map(|org| org.seats_used),
@@ -783,7 +986,13 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
 
     if !ctx.json {
         if let Some(w) = &whoami {
-            println!("Authenticated: yes");
+            println!(
+                "Authenticated: {}",
+                if authenticated { "yes" } else { "no" }
+            );
+            if !authenticated {
+                println!("Credential:    expired or no longer accepted — run `mn auth login`");
+            }
             println!("Account:       {} ({})", w.email, w.account_id);
             if let Some(name) = &w.name {
                 println!("Name:          {}", name);
@@ -816,7 +1025,7 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
             // Printed even when unknown: a person checking a credential needs
             // to know whether the deadline is missing or merely far away, and a
             // missing line reads as "no expiry at all".
-            println!("Expires:       {}", expiry_text(token.as_ref()));
+            println!("Expires:       {expires}");
             println!("Billing:       {}", crate::context::console_url("org"));
         } else {
             println!("Authenticated: no");
@@ -846,11 +1055,21 @@ pub fn whoami(_ctx: &AppContext, _args: &WhoamiArgs) -> Result<Outcome> {
     // The key's deadline lives beside the token, not in `whoami`, so it is read
     // here for the same reason `auth status` reads it: "who am I" on a machine
     // that asks you to sign in again tomorrow is two facts, not one.
-    let token: Option<StoredToken> = store
+    let mut token: Option<StoredToken> = store
         .get_sync("token_metadata")?
         .and_then(|s| serde_json::from_str(&s).ok());
-    let (expires_at, expired) = expiry_state(token.as_ref());
-    let expires = expiry_text(token.as_ref());
+    // Ask the server which deadline it enforces for this key. The cache is a
+    // fallback for an unreachable server, not the answer: a stale or legacy
+    // entry must not keep printing "unknown" after the server knows the date.
+    let expiry_source = token
+        .as_mut()
+        .map(refresh_expiry)
+        .unwrap_or(ExpirySource::Cached);
+    let (expires_at, mut expired) = expiry_state(token.as_ref());
+    if expiry_source == ExpirySource::Rejected {
+        expired = true;
+    }
+    let expires = expiry_line(token.as_ref(), expiry_source);
 
     // The answer travels in Outcome.text, never a direct println: the TUI owns
     // the terminal, and raw stdout lines interleave with its frames and land on
@@ -868,6 +1087,8 @@ pub fn whoami(_ctx: &AppContext, _args: &WhoamiArgs) -> Result<Outcome> {
                 "expires_at": expires_at,
                 "expired": expired,
                 "expires": expires,
+                "expiry_source": expiry_source.as_str(),
+                "expiry_checked": token.as_ref().is_some_and(|t| t.expiry_checked || t.expires_at.is_some()),
             }),
             text,
         )
@@ -884,6 +1105,8 @@ pub fn whoami(_ctx: &AppContext, _args: &WhoamiArgs) -> Result<Outcome> {
                 "expires_at": null,
                 "expired": false,
                 "expires": null,
+                "expiry_source": null,
+                "expiry_checked": false,
             }),
             text,
         )
@@ -1163,6 +1386,7 @@ mod tests {
             org_name: "Acme".into(),
             tier: "pro".into(),
             status: "active".into(),
+            expiry_checked: expires_at.is_some(),
             expires_at,
         }
     }
@@ -1176,8 +1400,73 @@ mod tests {
             "tier":"pro","status":"active"}"#;
         let token: StoredToken = serde_json::from_str(legacy).expect("legacy token loads");
         assert_eq!(token.expires_at, None);
+        assert!(!token.expiry_checked, "an old entry has not been checked");
         assert_eq!(expiry_state(Some(&token)), (None, false));
         assert!(expiry_text(Some(&token)).contains("unknown"));
+    }
+
+    #[test]
+    fn every_expiry_source_has_distinct_honest_wording() {
+        let now = 1_800_000_000_000;
+        let future = now + 30 * 86_400_000;
+        let past = now - 1_000;
+        let date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(future)
+            .expect("timestamp")
+            .format("%Y-%m-%d %H:%M UTC")
+            .to_string();
+
+        let live = format_expiry(Some(future), true, ExpirySource::Live, now);
+        assert!(live.starts_with(&date), "{live}");
+        assert!(live.contains("in 30d 00h"), "{live}");
+        assert!(!live.contains("cached"), "{live}");
+
+        let cached = format_expiry(Some(future), true, ExpirySource::Cached, now);
+        assert!(cached.contains("; cached)"), "{cached}");
+
+        let past_line = format_expiry(Some(past), true, ExpirySource::Cached, now);
+        assert!(
+            past_line.contains("expired, run `mn auth login`"),
+            "{past_line}"
+        );
+
+        let rejected = format_expiry(Some(future), true, ExpirySource::Rejected, now);
+        assert!(
+            rejected.contains("no longer accepted by the server"),
+            "{rejected}"
+        );
+        assert!(rejected.contains("mn auth login"), "{rejected}");
+
+        let never = format_expiry(None, true, ExpirySource::Live, now);
+        assert_eq!(never, "never");
+        let never_cached = format_expiry(None, true, ExpirySource::Cached, now);
+        assert_eq!(never_cached, "never (cached)");
+
+        let unknown = format_expiry(None, false, ExpirySource::Live, now);
+        assert!(unknown.contains("unknown"), "{unknown}");
+        let offline = format_expiry(None, false, ExpirySource::Cached, now);
+        assert!(offline.contains("server not reached"), "{offline}");
+    }
+
+    #[test]
+    fn a_login_response_deadline_is_parsed_without_a_second_network_read() {
+        let token = ApprovedAccountKey {
+            api_key: "mn_live_test".into(),
+            account_id: "acct".into(),
+            email: "a@example.com".into(),
+            tier: "none".into(),
+            status: "active".into(),
+            expires_at: Some("2027-01-19T10:00:00Z".into()),
+        };
+        let (at, checked) = login_response_expiry(&token);
+        assert!(checked);
+        assert_eq!(at, parse_deadline("2027-01-19T10:00:00Z"));
+        assert!(at.is_some(), "the response itself supplies the deadline");
+
+        let old_server = ApprovedAccountKey {
+            expires_at: None,
+            ..token
+        };
+        assert_eq!(login_response_expiry(&old_server), (None, false));
     }
 
     #[test]

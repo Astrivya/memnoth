@@ -86,6 +86,11 @@ pub struct ApprovedAccountKey {
     /// Wire tier. `none` on a self-hosted deployment.
     pub tier: String,
     pub status: String,
+    /// RFC 3339 deadline the server will enforce on this key. Optional in the
+    /// client type so a new CLI can still talk to an older control plane; the
+    /// current server always sends it.
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 /// Device approval response (POST /auth/device/approve).
@@ -724,9 +729,14 @@ pub struct CreateKeyRequest {
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// Relative deadline, resolved server-side. May not be combined with `expires_at`.
+    /// Relative deadline, resolved server-side. Omission uses the server's
+    /// 90-day default. May not be combined with `expires_at` or `never_expires`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_in_days: Option<i64>,
+    /// Explicit opt-in to a key with no deadline. Never inferred from an
+    /// omitted `expires_in_days`.
+    #[serde(default)]
+    pub never_expires: bool,
 }
 
 /// `POST /api/v1/api-keys` response: the key, plus the plaintext once.

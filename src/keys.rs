@@ -55,6 +55,7 @@ fn create_key(ctx: &AppContext, args: &crate::cli::KeysCreateArgs) -> Result<Out
         scope: args.scope.clone(),
         project_id: args.project.clone(),
         expires_in_days: args.expires_in_days,
+        never_expires: args.never_expires,
     })?;
 
     let data = json!({
@@ -218,8 +219,9 @@ fn key_line(key: &ApiKeyInfo) -> String {
         Some(at) if !at.is_empty() => format!("last used {}", date(at)),
         _ => "never used".to_string(),
     });
-    if let Some(expires) = key.expires_at.as_deref().filter(|value| !value.is_empty()) {
-        parts.push(format!("expires {}", date(expires)));
+    match key.expires_at.as_deref().filter(|value| !value.is_empty()) {
+        Some(expires) => parts.push(format!("expires {}", date(expires))),
+        None => parts.push("never expires".to_string()),
     }
     if key.revoked_at.is_some() {
         parts.push("revoked".to_string());
@@ -267,8 +269,9 @@ fn render_created(response: &CreateKeyResponse) -> String {
         out.push_str(&format!("  scope   {}\n", key.scope));
     }
     out.push_str(&format!("  reaches {}\n", project_line(key)));
-    if let Some(expires) = key.expires_at.as_deref().filter(|value| !value.is_empty()) {
-        out.push_str(&format!("  expires {}\n", date(expires)));
+    match key.expires_at.as_deref().filter(|value| !value.is_empty()) {
+        Some(expires) => out.push_str(&format!("  expires {}\n", date(expires))),
+        None => out.push_str("  expires never\n"),
     }
 
     out

@@ -4539,6 +4539,7 @@ fn submit(
             scope,
             project,
             expires_in_days,
+            never_expires,
         } => {
             // The flags that were typed are the form's starting values: a typed
             // flag is never silently dropped on the way to another screen.
@@ -4549,6 +4550,7 @@ fn submit(
                     scope,
                     project,
                     expires_in_days,
+                    never_expires,
                 )),
             );
             None

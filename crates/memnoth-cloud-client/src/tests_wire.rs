@@ -13,9 +13,9 @@
 //! instead of through a glob that would pick the stale one.
 
 use crate::types::{
-    ApiKeyInfo, ApprovedAccountKey, BillingEntitlements, CreateKeyResponse, CreditGrant,
-    CreditLedgerEntry, CreditsResponse, Invite, InviteCreated, InvitesResponse, KeysResponse,
-    McpTokenResponse, Me, Member, MemberAdded, MembersResponse, OrgEnvelope, OrgInfo,
+    ApiKeyInfo, ApprovedAccountKey, BillingEntitlements, CreateKeyRequest, CreateKeyResponse,
+    CreditGrant, CreditLedgerEntry, CreditsResponse, Invite, InviteCreated, InvitesResponse,
+    KeysResponse, McpTokenResponse, Me, Member, MemberAdded, MembersResponse, OrgEnvelope, OrgInfo,
     OrganizationInfo, OrganizationsResponse, ProjectGraphSyncStatus, ProjectInfo, ProjectsResponse,
     Team, TeamDetail, TeamEnvelope, TeamsResponse,
 };
@@ -292,6 +292,60 @@ fn api_keys_never_carry_a_secret_and_allow_null_metadata() {
     assert_eq!(key.last_used_at, None);
     assert_eq!(key.revoked_at, None);
     assert_eq!(key.expires_at, None);
+}
+
+/// The device-token response reports the key's deadline directly. An older
+/// control plane omits the field; the client treats that as "not supplied"
+/// rather than refusing the sign-in.
+#[test]
+fn an_approved_device_key_carries_its_deadline_when_the_server_supplies_it() {
+    let body = r#"{
+        "api_key": "mn_live_0123456789abcdef0123456789abcdef0123456789abcdef",
+        "account_id": "acct_01",
+        "email": "a@example.com",
+        "tier": "none",
+        "status": "active",
+        "expires_at": "2027-01-19T10:00:00Z"
+    }"#;
+    let key: ApprovedAccountKey = serde_json::from_str(body).expect("token must parse");
+    assert_eq!(key.expires_at.as_deref(), Some("2027-01-19T10:00:00Z"));
+
+    let old_body = r#"{
+        "api_key": "mn_live_old",
+        "account_id": "acct_01",
+        "email": "a@example.com",
+        "tier": "none",
+        "status": "active"
+    }"#;
+    let old: ApprovedAccountKey = serde_json::from_str(old_body).expect("old token must parse");
+    assert_eq!(old.expires_at, None);
+}
+
+/// Omitting the expiry asks the server for its default; "never" has to be an
+/// explicit field so it can never be confused with an omitted deadline.
+#[test]
+fn create_key_sends_never_expires_only_when_chosen() {
+    let default = CreateKeyRequest {
+        name: Some("ci".into()),
+        scope: Some("read".into()),
+        project_id: None,
+        expires_in_days: Some(90),
+        never_expires: false,
+    };
+    let default_json = serde_json::to_value(&default).expect("serializes");
+    assert_eq!(default_json["expires_in_days"], 90);
+    assert_eq!(default_json["never_expires"], false);
+
+    let never = CreateKeyRequest {
+        name: Some("ci".into()),
+        scope: None,
+        project_id: None,
+        expires_in_days: None,
+        never_expires: true,
+    };
+    let never_json = serde_json::to_value(&never).expect("serializes");
+    assert!(never_json.get("expires_in_days").is_none());
+    assert_eq!(never_json["never_expires"], true);
 }
 
 /// `POST /api/v1/api-keys` is the one body that carries the plaintext.

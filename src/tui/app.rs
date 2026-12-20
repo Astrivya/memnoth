@@ -531,6 +531,7 @@ pub enum Parsed {
         scope: Option<String>,
         project: Option<String>,
         expires_in_days: Option<i64>,
+        never_expires: bool,
     },
     /// `/org invite`: the same, for the link and the code.
     Invite {
@@ -8040,7 +8041,7 @@ fn parse_projects(args: &[String]) -> Parsed {
 
 /// The key verbs, as `/keys --help` would write them.
 const KEYS_USAGE: &str = "usage: /keys <list | create [--name N] [--scope read|write|admin] \
-                       [--project ID] [--expires-in-days N] | revoke <id> | revoke-all --yes>";
+                       [--project ID] [--expires-in-days N | --never-expires] | revoke <id> | revoke-all --yes>";
 
 /// `/keys` — the org's API keys, from inside the session.
 ///
@@ -8063,6 +8064,12 @@ fn parse_keys(args: &[String]) -> Parsed {
             // session writes every answer to a file on disk. Whatever was typed
             // becomes the form's starting values, so no flag is dropped.
             let (flags, _) = split_flags(rest);
+            let never_expires = flags.contains_key("never-expires");
+            if never_expires && flags.contains_key("expires-in-days") {
+                return Parsed::Unknown(
+                    "--expires-in-days and --never-expires cannot be combined".to_string(),
+                );
+            }
             let expires_in_days = match flags.get("expires-in-days") {
                 Some(raw) => match raw.parse::<i64>() {
                     Ok(days) if days > 0 => Some(days),
@@ -8079,6 +8086,7 @@ fn parse_keys(args: &[String]) -> Parsed {
                 scope: flags.get("scope").cloned(),
                 project: flags.get("project").cloned(),
                 expires_in_days,
+                never_expires,
             }
         }
         "revoke" => match rest.first() {
@@ -10944,6 +10952,7 @@ mod tests {
                 scope: None,
                 project: None,
                 expires_in_days: None,
+                never_expires: false,
             } if name == "laptop"
         ));
         assert!(matches!(
@@ -10967,6 +10976,18 @@ mod tests {
         assert!(matches!(
             parse_line("/keys create --expires-in-days soon"),
             Parsed::Unknown(ref message) if message.contains("--expires-in-days")
+        ));
+        assert!(matches!(
+            parse_line("/keys create --never-expires"),
+            Parsed::KeyCreate {
+                never_expires: true,
+                expires_in_days: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_line("/keys create --never-expires --expires-in-days 30"),
+            Parsed::Unknown(ref message) if message.contains("cannot be combined")
         ));
         // The read-only siblings stay reachable.
         assert!(matches!(

@@ -1220,6 +1220,12 @@ impl CloudClient {
         Self::handle_response(self.get("api-keys")?)
     }
 
+    /// GET /api/v1/keys/current — the key that made this call, without its
+    /// secret. The server's `expires_at` here is the deadline it enforces.
+    pub fn current_key(&self) -> CloudResult<ApiKeyInfo> {
+        Self::handle_response(self.get("keys/current")?)
+    }
+
     /// POST /api/v1/api-keys — mint a key. The response carries it once.
     pub fn create_key(&self, request: CreateKeyRequest) -> CloudResult<CreateKeyResponse> {
         Self::handle_response(self.post("api-keys", &request)?)
@@ -1643,6 +1649,31 @@ mod tests {
 
         assert_eq!(ack.offset, 8);
         assert!(!ack.complete);
+        mock.assert();
+    }
+
+    #[test]
+    fn current_key_reads_the_enforced_deadline_from_the_keys_endpoint() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/api/v1/keys/current")
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(
+                r#"{
+                    "id":"key_01","name":"CLI sign-in 2026-12-20","prefix":"mn_live_abcd",
+                    "scope":"read+write","project_id":null,
+                    "created_at":"2026-12-20T10:00:00Z","last_used_at":null,"revoked_at":null,
+                    "expires_at":"2027-01-19T10:00:00Z"
+                }"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let key = client.current_key().unwrap();
+        assert_eq!(key.id, "key_01");
+        assert_eq!(key.expires_at.as_deref(), Some("2027-01-19T10:00:00Z"));
         mock.assert();
     }
 

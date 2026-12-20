@@ -259,12 +259,12 @@ const KEY_PLACEHOLDERS: &[&str] = &[
     "optional label, e.g. laptop",
     "optional: read, write or admin",
     "optional project id",
-    "optional days, e.g. 30",
+    "optional days (e.g. 30), or never",
 ];
 
 impl KeyCreateOverlay {
     pub fn new() -> Self {
-        Self::seeded(None, None, None, None)
+        Self::seeded(None, None, None, None, false)
     }
 
     /// Opened from `/keys create …`, with whatever flags were already typed.
@@ -273,6 +273,7 @@ impl KeyCreateOverlay {
         scope: Option<String>,
         project: Option<String>,
         expires_in_days: Option<i64>,
+        never_expires: bool,
     ) -> Self {
         Self {
             visible: false,
@@ -283,7 +284,9 @@ impl KeyCreateOverlay {
                     name,
                     scope,
                     project,
-                    expires_in_days.map(|days| days.to_string()),
+                    expires_in_days
+                        .map(|days| days.to_string())
+                        .or_else(|| never_expires.then(|| "never".to_string())),
                 ],
             ),
             stage: Stage::Form,
@@ -316,16 +319,22 @@ impl KeyCreateOverlay {
             );
         }
 
-        let expires_in_days = match self.form.trimmed(3) {
-            "" => None,
-            typed => Some(
-                typed
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|days| *days > 0)
-                    .ok_or_else(|| {
-                        format!("expires must be a positive whole number of days, not {typed:?}")
-                    })?,
+        let (expires_in_days, never_expires) = match self.form.trimmed(3) {
+            "" => (None, false),
+            typed if typed.eq_ignore_ascii_case("never") => (None, true),
+            typed => (
+                Some(
+                    typed
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|days| *days > 0)
+                        .ok_or_else(|| {
+                            format!(
+                                "expires must be a positive whole number of days or never, not {typed:?}"
+                            )
+                        })?,
+                ),
+                false,
             ),
         };
 
@@ -334,6 +343,7 @@ impl KeyCreateOverlay {
             scope: self.form.optional(1),
             project_id: self.form.optional(2),
             expires_in_days,
+            never_expires,
         })
     }
 
@@ -1160,6 +1170,7 @@ mod tests {
             Some("read".to_string()),
             None,
             Some(30),
+            false,
         );
         assert_eq!(overlay.form.value(0), "laptop", "trimmed, not re-asked");
         assert_eq!(overlay.form.value(1), "read");
@@ -1233,18 +1244,34 @@ mod tests {
 
     #[test]
     fn only_what_was_typed_is_sent_so_the_server_keeps_its_defaults() {
-        let overlay = KeyCreateOverlay::seeded(Some("laptop".to_string()), None, None, None);
+        let overlay = KeyCreateOverlay::seeded(Some("laptop".to_string()), None, None, None, false);
         let request = overlay.request().expect("an empty optional set is valid");
 
         assert_eq!(request.name.as_deref(), Some("laptop"));
         assert_eq!(request.scope, None, "no scope was invented");
         assert_eq!(request.project_id, None);
         assert_eq!(request.expires_in_days, None, "no deadline was invented");
+        assert!(!request.never_expires, "never must be chosen explicitly");
+    }
+
+    #[test]
+    fn typing_never_is_the_explicit_no_deadline_choice() {
+        let mut overlay =
+            KeyCreateOverlay::seeded(Some("laptop".to_string()), None, None, None, false);
+        overlay.form.set(3, "never");
+        let request = overlay.request().expect("never is explicit");
+        assert_eq!(request.expires_in_days, None);
+        assert!(request.never_expires);
+
+        let seeded = KeyCreateOverlay::seeded(None, None, None, None, true);
+        assert_eq!(seeded.form.value(3), "never");
+        assert!(seeded.request().expect("seeded never").never_expires);
     }
 
     #[test]
     fn an_unknown_scope_is_refused_rather_than_minted_as_written() {
-        let overlay = KeyCreateOverlay::seeded(None, Some("superuser".to_string()), None, None);
+        let overlay =
+            KeyCreateOverlay::seeded(None, Some("superuser".to_string()), None, None, false);
         let error = overlay
             .request()
             .expect_err("the scope is not one the server has");

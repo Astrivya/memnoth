@@ -4952,7 +4952,14 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "Bind the key to one project id instead of the whole org",
                     "",
                 ),
-                integer_flag("expires-in-days", "Stop working after this many days"),
+                integer_flag(
+                    "expires-in-days",
+                    "Stop working after this many days (server default: 90)",
+                ),
+                ParamSpec::bool(
+                    "never_expires",
+                    "Explicitly create a key with no deadline instead of the 90-day default",
+                ),
             ],
             DangerLevel::CloudWrite,
             AuthLevel::Cloud,

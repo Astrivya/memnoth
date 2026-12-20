@@ -3911,7 +3911,8 @@ memnoth keys create --name ci --scope write
 - `--name` (string) — A label so the key can be recognised later (default: "")
 - `--scope` (enum) — The key's authority; the server decides the default (default: "read")
 - `--project` (string) — Bind the key to one project id instead of the whole org (default: "")
-- `--expires-in-days` (integer) — Stop working after this many days
+- `--expires-in-days` (integer) — Stop working after this many days (server default: 90)
+- `--never_expires` (bool) — Explicitly create a key with no deadline instead of the 90-day default (default: false)
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
