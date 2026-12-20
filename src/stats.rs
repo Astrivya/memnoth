@@ -301,7 +301,17 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
 /// workspace, never the absolute path. Lets a session report count only the
 /// calls made against its own project.
 pub fn workspace_key(path: &Path) -> String {
-    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let mut normalized = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+    }
+    if normalized.len() >= 2 && normalized.as_bytes()[1] == b':' {
+        normalized.make_ascii_lowercase();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    let digest = Sha256::digest(normalized.as_bytes());
     let mut key = String::with_capacity(8);
     for byte in digest.iter().take(4) {
         key.push_str(&format!("{byte:02x}"));

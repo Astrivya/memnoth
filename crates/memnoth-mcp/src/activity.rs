@@ -95,16 +95,36 @@ pub fn path() -> Option<PathBuf> {
     home().map(|home| home.join("mcp-activity.jsonl"))
 }
 
+/// Normalize a workspace path before hashing so the same checkout reached as
+/// `E:\repo`, `\\?\E:\repo` or `e:\repo` produces one key. Hash the value; never
+/// persist the path itself.
+fn normalized_workspace(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+    }
+    if normalized.len() >= 2 && normalized.as_bytes()[1] == b':' {
+        normalized.make_ascii_lowercase();
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
 /// Short, stable key for the workspace this server was pinned to. The path
 /// itself never leaves the machine; a hash is enough to group calls by project.
 fn workspace_key() -> Option<String> {
     let path = std::env::var("MEMNOTH_MCP_WORKSPACE")
-        .or_else(|_| std::env::var("MEMNOTH_MCP_DB"))
-        .ok()?;
-    if path.trim().is_empty() {
-        return None;
-    }
-    let digest = Sha256::digest(path.as_bytes());
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|dir| dir.display().to_string())
+                .filter(|value| !value.trim().is_empty())
+        })?;
+    let digest = Sha256::digest(normalized_workspace(&path).as_bytes());
     let mut key = String::with_capacity(8);
     for byte in digest.iter().take(4) {
         key.push_str(&format!("{byte:02x}"));
@@ -115,6 +135,11 @@ fn workspace_key() -> Option<String> {
 /// Record one finished call. Failure to write is silent: observability must
 /// never be the reason a tool call fails.
 pub fn record(tool: &str, started: Instant, ok: bool) {
+    // Unit tests exercise dispatch without a real user home; never let them
+    // append fixture calls to the developer's real activity ledger.
+    if cfg!(test) && std::env::var_os("MEMNOTH_MCP_ALLOW_TEST_LEDGER").is_none() {
+        return;
+    }
     let Some(path) = path() else {
         return;
     };
@@ -456,6 +481,19 @@ fn compact(path: &std::path::Path, now: i64) {
     let tmp = path.with_extension("jsonl.tmp");
     if std::fs::write(&tmp, format!("{}\n", lines.join("\n"))).is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::normalized_workspace;
+
+    #[test]
+    fn workspace_normalization_equates_windows_spellings() {
+        assert_eq!(
+            normalized_workspace(r"\\?\E:\Repo\"),
+            normalized_workspace("e:/repo")
+        );
     }
 }
 
