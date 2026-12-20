@@ -584,7 +584,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 opt(
                     "max_checks",
                     "integer",
-                    "Cap on stat+hash comparisons (default 64)",
+                    "Cap on stat+hash comparisons (0 = every file; default 0)",
                 ),
             ],
             READ_ONLY,
@@ -644,7 +644,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 opt(
                     "max_checks",
                     "integer",
-                    "Cap on stat+hash comparisons for staleness (default 64)",
+                    "Cap on stat+hash comparisons for staleness (0 = every file; default 0)",
                 ),
             ],
             READ_ONLY,

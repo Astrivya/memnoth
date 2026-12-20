@@ -63,7 +63,7 @@
     "inputSchema": {
       "properties": {
         "max_checks": {
-          "description": "Cap on stat+hash comparisons for staleness (default 64)",
+          "description": "Cap on stat+hash comparisons for staleness (0 = every file; default 0)",
           "type": "integer"
         },
         "workspace": {
@@ -259,7 +259,7 @@
     "inputSchema": {
       "properties": {
         "max_checks": {
-          "description": "Cap on stat+hash comparisons (default 64)",
+          "description": "Cap on stat+hash comparisons (0 = every file; default 0)",
           "type": "integer"
         },
         "workspace": {

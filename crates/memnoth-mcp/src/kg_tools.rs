@@ -789,7 +789,11 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
         }
         "kg_status" => {
             let workspace = workspace_arg(args)?;
-            let max_checks = arg_usize(args, "max_checks", 64);
+            // Status answers "is this graph fresh?", so the default sweep must
+            // cover the workspace; a small default silently reported zero stale
+            // files whenever the changed path sorted past the cap. An explicit
+            // max_checks still caps the sweep (0 also means every row).
+            let max_checks = arg_usize(args, "max_checks", 0);
             let root = std::path::Path::new(&workspace);
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
                 let status = graph.status_with_checks(max_checks);
@@ -1051,7 +1055,9 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
         }
         "kg_coverage" => {
             let workspace = workspace_arg(args)?;
-            let max_checks = arg_usize(args, "max_checks", 64);
+            // Same default as kg_status: the two surfaces must not disagree
+            // about whether the same graph is fresh.
+            let max_checks = arg_usize(args, "max_checks", 0);
             let root = std::path::Path::new(&workspace);
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
                 return Ok(graph.coverage_with_checks(max_checks));
@@ -1674,6 +1680,50 @@ mod tests {
             capped["stale_files"], 1,
             "only the added file was seen: {capped}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The default status sweep must inspect the whole workspace, not only the
+    /// first alphabetical slice: otherwise a repo with more than 64 files reports
+    /// `stale_files: 0` while its edited source files sit past the cap.
+    #[test]
+    fn kg_status_default_checks_every_indexed_file_not_just_first_cap() {
+        use rusqlite::{Connection, params};
+
+        let root =
+            std::env::temp_dir().join(format!("memnoth-mcp-kg-status-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        crate::cli_graph::write_test_graph(&root);
+        let conn = Connection::open(root.join(".memnoth/graph.db")).unwrap();
+        for index in 0..80 {
+            let relative = format!("src/f{index:03}.rs");
+            let full = root.join(&relative);
+            std::fs::write(&full, format!("fn f{index}() {{}}\n")).unwrap();
+            let meta = std::fs::metadata(&full).unwrap();
+            let mtime = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            conn.execute(
+                "INSERT INTO files (path, language, bytes, mtime_ms, symbols) VALUES (?1, 'rust', ?2, ?3, 1)",
+                params![relative, meta.len() as i64, mtime],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        // Edit the last-sorted file after the index snapshot was taken.
+        std::fs::write(root.join("src/f079.rs"), "fn f79() { /* edited */ }\n").unwrap();
+
+        let workspace = root.display().to_string();
+        let status = call("kg_status", &json!({"workspace": workspace})).unwrap();
+        assert_eq!(
+            status["stale_files"], 1,
+            "the default sweep missed a change past the first 64 rows: {status}"
+        );
+        assert_eq!(status["truncated"], false, "{status}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
