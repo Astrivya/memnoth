@@ -8600,7 +8600,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__keys__subcmd__create)
-            opts="-h --name --scope --project --expires-in-days --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --name --scope --project --expires-in-days --never-expires --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
