@@ -11,7 +11,7 @@ use crate::types::{DeviceAuthorization, ApprovedAccountKey, ErrorBody};
 /// Configuration for the cloud client.
 #[derive(Debug, Clone)]
 pub struct CloudConfig {
-    /// Base URL for the cloud API (e.g., "https://api.memnoth.sh")
+    /// Base URL for the cloud API (e.g., "https://memnoth.astrivya.ai")
     pub base_url: String,
     /// Optional API key for authenticated requests.
     pub api_key: Option<String>,
