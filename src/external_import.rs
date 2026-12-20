@@ -182,6 +182,11 @@ fn api_budgets() -> Result<Budgets, ErrorOutcome> {
     ))
 }
 
+/// True when the wall-clock budget cannot admit a request.
+fn initial_budget_exhausted(max_time_ms: u64, elapsed: Duration) -> bool {
+    max_time_ms == 0 || elapsed > Duration::from_millis(max_time_ms)
+}
+
 fn api_key() -> Result<String, ErrorOutcome> {
     std::env::var(API_KEY_ENV)
         .ok()
@@ -605,9 +610,9 @@ fn run_api(
     let started = Instant::now();
 
     // A zero (or already spent) wall-clock budget admits no request at all.
-    // Explicitly check zero: Windows' clock resolution can report elapsed==0
-    // right after `Instant::now()`, which turned this gate into a flaky race.
-    if budgets.max_time_ms == 0 || started.elapsed() > Duration::from_millis(budgets.max_time_ms) {
+    // The helper checks zero explicitly: Windows' clock resolution can report
+    // elapsed==0 right after `Instant::now()`, which turned this gate into a flaky race.
+    if initial_budget_exhausted(budgets.max_time_ms, started.elapsed()) {
         return finish_api(
             ctx,
             ApiFinish {
@@ -2351,5 +2356,20 @@ mod tests {
         );
         let last = json!({ "memories": [] });
         assert_eq!(page_items_and_next(&last, "memories", "ns-a").1, None);
+    }
+
+    #[test]
+    fn zero_time_budget_is_exhausted_with_zero_elapsed() {
+        assert!(initial_budget_exhausted(0, Duration::ZERO));
+    }
+
+    #[test]
+    fn positive_time_budget_admits_zero_elapsed() {
+        assert!(!initial_budget_exhausted(1, Duration::ZERO));
+    }
+
+    #[test]
+    fn positive_time_budget_is_exhausted_after_the_deadline() {
+        assert!(initial_budget_exhausted(50, Duration::from_millis(51)));
     }
 }
