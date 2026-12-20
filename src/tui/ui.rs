@@ -2170,8 +2170,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                                 t.accent
                             } else if *role == EntryRole::ToolFailed {
                                 t.error
-                            } else if *role == EntryRole::ToolInterrupted {
-                                t.muted
                             } else {
                                 t.muted
                             };

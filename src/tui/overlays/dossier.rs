@@ -50,7 +50,7 @@ impl Overlay for DossierOverlay {
 
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         let t = tokens();
-        let width = area.width.saturating_sub(4).min(48).max(24);
+        let width = area.width.saturating_sub(4).clamp(24, 48);
         let height = area.height.saturating_sub(4).max(6);
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;

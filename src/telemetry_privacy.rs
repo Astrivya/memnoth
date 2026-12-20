@@ -91,8 +91,7 @@ pub fn redact_workspace(path: &str) -> String {
     let normalized = trimmed.replace('\\', "/");
     let basename = normalized
         .split('/')
-        .filter(|segment| !segment.is_empty())
-        .next_back()
+        .rfind(|segment| !segment.is_empty())
         .filter(|segment| !matches!(*segment, "." | ".." | "~") && !segment.ends_with(':'));
     match basename {
         Some(name) => {
