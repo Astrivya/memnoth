@@ -1463,7 +1463,7 @@ pub fn turn_stats(
     _input: u64,
     output: u64,
     _cost_micros: Option<u64>,
-    tools: usize,
+    _tools: usize,
 ) -> Option<String> {
     let elapsed = elapsed_ms.max(0) as f64 / 1000.0;
     let age = if elapsed < 10.0 {
@@ -1478,13 +1478,6 @@ pub fn turn_stats(
         )
     };
     let mut parts = vec![age];
-    if tools > 0 {
-        parts.push(format!(
-            "{} {}",
-            tools,
-            if tools == 1 { "tool" } else { "tools" }
-        ));
-    }
     if output > 0 && elapsed > 0.0 {
         let rate = output as f64 / elapsed;
         parts.push(format!("{} tok/s", rate.round() as u64));
@@ -5099,6 +5092,23 @@ impl App {
                 }
                 for line in shown {
                     out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
+                }
+                // One unbanded row of air between the last reasoning header
+                // and the answer it produced. Without it the answer glyph sits
+                // directly under the thinking glyph and the two read as one
+                // mixed block instead of reasoning followed by a response.
+                if self
+                    .entries
+                    .get(index + 1)
+                    .is_some_and(|next| next.role == EntryRole::Answer)
+                {
+                    out.push((
+                        EntryRole::Info,
+                        ratatui::text::Line::from(""),
+                        false,
+                        None,
+                        None,
+                    ));
                 }
                 continue;
             }
@@ -10091,6 +10101,45 @@ mod tests {
     }
 
     #[test]
+    fn one_blank_row_separates_reasoning_from_the_answer() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("inspect the transcript state machine\nmore detail");
+        let index = app.stream_think.expect("a live block");
+        app.entries[index].at_ms = crate::session::now_ms() - 1_800;
+        app.finish_reasoning();
+        app.push(
+            EntryRole::Answer,
+            "Not much - just hanging out in the terminal.",
+        );
+
+        let visual = app.visual_lines(96);
+        let text = |line: &ratatui::text::Line<'_>| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        let thinking = visual
+            .iter()
+            .position(|(role, _, header, _)| *role == EntryRole::Thinking && *header)
+            .expect("reasoning header");
+        let answer = visual
+            .iter()
+            .position(|(role, _, _, _)| *role == EntryRole::Answer)
+            .expect("answer row");
+        assert_eq!(
+            answer,
+            thinking + 2,
+            "reasoning and answer share no adjacent rows: {visual:?}"
+        );
+        assert_eq!(visual[thinking + 1].0, EntryRole::Info);
+        assert!(
+            text(&visual[thinking + 1].1).is_empty(),
+            "the separating row is blank"
+        );
+    }
+
+    #[test]
     fn a_delegated_child_joins_the_deck_and_reports_in_chat() {
         use crate::provider::{SubagentEvent, SubagentKind};
         use crate::tui::agents::AgentStatus;
@@ -10331,11 +10380,11 @@ mod tests {
     fn the_turn_summary_shows_time_tools_and_throughput_only() {
         assert_eq!(
             turn_stats(17_000, 24_000, 94, Some(1_700), 3).as_deref(),
-            Some("17s · 3 tools · 6 tok/s")
+            Some("17s · 6 tok/s")
         );
         assert_eq!(
             turn_stats(17_000, 24_000, 94, None, 3).as_deref(),
-            Some("17s · 3 tools · 6 tok/s")
+            Some("17s · 6 tok/s")
         );
         assert_eq!(
             turn_stats(17_000, 24_000, 94, None, 0).as_deref(),
@@ -10343,7 +10392,7 @@ mod tests {
         );
         assert_eq!(
             turn_stats(30_000, 5_000, 500, Some(120_000), 1).as_deref(),
-            Some("30s · 1 tool · 17 tok/s")
+            Some("30s · 17 tok/s")
         );
         assert_eq!(turn_stats(0, 0, 0, None, 0).as_deref(), Some("0.0s"));
         assert_eq!(

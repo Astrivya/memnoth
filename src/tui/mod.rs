@@ -5562,14 +5562,22 @@ fn settle(
             let cost = busy
                 .pricing
                 .map(|pricing| pricing.cost_micros(input, output));
-            let stats =
-                crate::tui::app::turn_stats(elapsed, input, output, cost, tools).map(|line| {
-                    if answer.truncated {
-                        format!("{line} · cut at token limit")
-                    } else {
-                        line
+            let total = input.saturating_add(output);
+            let evidence = format!(
+                "evidence · {} {} · {} tokens",
+                tools,
+                if tools == 1 { "tool" } else { "tools" },
+                human_count(total.min(usize::MAX as u64) as usize)
+            );
+            let stats = Some(
+                match crate::tui::app::turn_stats(elapsed, input, output, cost, tools) {
+                    Some(line) if answer.truncated => {
+                        format!("{line} · cut at token limit · {evidence}")
                     }
-                });
+                    Some(line) => format!("{line} · {evidence}"),
+                    None => evidence,
+                },
+            );
             // What was read is what was streamed: the finished turn replaces
             // the LAST answer segment with the authoritative answer. Tool and
             // thinking rows stay above it, so the transcript reads in the order
@@ -5714,19 +5722,6 @@ fn settle(
                 );
             }
             app.context_window_used = answer.context_window_used;
-            // What it cost and how it was reached, under the answer: the line
-            // that separates an answer from a claim. Both numbers are the
-            // settled tool count and usage for this turn, so neither is guessed.
-            let total = input.saturating_add(output);
-            app.push(
-                EntryRole::Info,
-                format!(
-                    "evidence · {} {} · {} tokens",
-                    tools,
-                    if tools == 1 { "tool" } else { "tools" },
-                    human_count(total.min(usize::MAX as u64) as usize)
-                ),
-            );
             persist(app, store, session, &busy.prompt, &answer.text);
         }
         Err(error) => {
@@ -8166,15 +8161,28 @@ mod tests {
                 Vec::new(),
             )),
         );
+        let stats = app
+            .entries
+            .iter()
+            .find_map(|entry| {
+                (entry.role == EntryRole::Answer)
+                    .then(|| entry.stats.clone())
+                    .flatten()
+            })
+            .expect("the answer carries the combined one-line turn summary");
         assert!(
-            app.entries.iter().any(|entry| {
-                entry.role == EntryRole::Info && entry.text == "evidence · 1 tool · 1.2k tokens"
+            stats.contains("evidence · 1 tool · 1.2k tokens"),
+            "combined stats line: {stats}"
+        );
+        assert!(
+            !stats.contains('\n'),
+            "turn summary stays on one line: {stats}"
+        );
+        assert!(
+            !app.entries.iter().any(|entry| {
+                entry.role == EntryRole::Info && entry.text.starts_with("evidence")
             }),
-            "entries: {:?}",
-            app.entries
-                .iter()
-                .map(|entry| &entry.text)
-                .collect::<Vec<_>>()
+            "the evidence line is folded into the answer stats, not a second bullet"
         );
         assert!(
             !app.overlay_stack.has_overlay(),
