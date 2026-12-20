@@ -463,6 +463,17 @@ pub fn serve(
     let child = command
         .spawn()
         .with_context(|| format!("cannot start the MCP server at {}", binary.display()))?;
+    // Sync any local MCP ledger activity accumulated since the last CLI run.
+    // Off-thread so a host launching the server never waits on the network;
+    // the child exit below syncs the calls made during this server's life.
+    {
+        let sync_ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("memnoth-mcp-sync".to_string())
+            .spawn(move || {
+                let _ = crate::report::sync_local_mcp(&sync_ctx);
+            });
+    }
     // Orphan guard: if this wrapper exits early (error return, panic unwind)
     // the server child must not outlive it holding the host's stdio pipes.
     // There is no Windows job-object pattern in this tree to inherit, so the
@@ -479,6 +490,7 @@ pub fn serve(
         .wait()
         .with_context(|| format!("cannot wait for {}", binary.display()))?;
     clear_pid(&pid_file, pid);
+    let _ = crate::report::sync_local_mcp(ctx);
     if !status.success() {
         match status.code() {
             Some(code) => bail!("the MCP server exited with code {code}"),

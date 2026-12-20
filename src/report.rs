@@ -92,6 +92,91 @@ pub fn finished(ctx: &AppContext, name: &str, session: &Session) {
     enqueue(ctx, name, session, Event::Finished);
 }
 
+/// Aggregate the local MCP activity ledger into UTC daily call counts for the
+/// current seven-day window. Content-free: only the day and count leave the
+/// machine. Malformed/truncated lines are skipped, matching `stats::read_mcp`.
+fn local_mcp_daily_counts(home: &std::path::Path, now_ms: i64) -> Vec<(String, i64)> {
+    use std::collections::BTreeMap;
+    let Ok(text) = std::fs::read_to_string(crate::stats::activity_path(home)) else {
+        return Vec::new();
+    };
+    let today = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|at| at.date_naive())
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let first = today - chrono::Duration::days(6);
+    let mut days: BTreeMap<chrono::NaiveDate, i64> = BTreeMap::new();
+    for line in text.lines() {
+        let Ok(call) = serde_json::from_str::<crate::stats::McpCall>(line) else {
+            continue;
+        };
+        let Some(at) = chrono::DateTime::from_timestamp_millis(call.at_ms) else {
+            continue;
+        };
+        let day = at.date_naive();
+        if day < first || day > today {
+            continue;
+        }
+        *days.entry(day).or_default() += 1;
+    }
+    days.into_iter()
+        .filter(|(_, calls)| *calls > 0)
+        .map(|(day, calls)| (day.format("%Y-%m-%d").to_string(), calls))
+        .collect()
+}
+
+/// Sync the local MCP activity ledger's daily counts to the control plane.
+///
+/// Runs in addition to session reports so calls made by external MCP hosts
+/// (OpenCode, Claude Code, Codex, Cursor, ...) are visible even when no TUI
+/// session is open. Idempotent: the server keeps a high-water mark per
+/// installation and UTC day, so re-sending the seven-day window cannot double
+/// count. Errors are logged to `report.log` like every other report.
+pub fn sync_local_mcp(ctx: &AppContext) -> usize {
+    if !ctx.config().telemetry_enabled() || !signed_in(ctx) {
+        return 0;
+    }
+    let now = memnoth_session::now_ms();
+    let counts = local_mcp_daily_counts(&ctx.home, now);
+    if counts.is_empty() {
+        return 0;
+    }
+    let client = match crate::sync::get_cloud_client(ctx) {
+        Ok(client) => client,
+        Err(error) => {
+            append_log(Some(ctx), &format!("no client for local MCP sync: {error}"));
+            return 0;
+        }
+    };
+    let reporter = instance_id(ctx);
+    let events = counts
+        .iter()
+        .map(|(day, calls)| {
+            let mut extra = serde_json::Map::new();
+            extra.insert("reporter_id".to_string(), json!(reporter));
+            extra.insert("day".to_string(), json!(day));
+            extra.insert("calls".to_string(), json!(calls));
+            IngestEvent {
+                event_id: format!("local-mcp-{reporter}-{day}-{calls}"),
+                kind: "local_mcp_daily".to_string(),
+                surface: "cli".to_string(),
+                session_id: None,
+                at_ms: now,
+                extra,
+            }
+        })
+        .collect::<Vec<_>>();
+    match client.ingest_batch(&BatchIngestRequest { events }) {
+        Ok(result) => result.accepted as usize,
+        Err(error) => {
+            append_log(
+                Some(ctx),
+                &format!("POST /api/v1/ingest/batch local MCP sync failed: {error}"),
+            );
+            0
+        }
+    }
+}
+
 /// Report the current aggregate graph snapshot after an explicit index. This
 /// keeps the dashboard current even when the user indexes without opening a
 /// model session. The same opt-in gate and tenant-bound account client apply.
@@ -234,6 +319,9 @@ fn send(job: &Job) {
 
     if job.event == Event::Finished {
         report_graph_snapshot(&job.ctx, &client);
+    }
+    if job.event != Event::Updated {
+        let _ = sync_local_mcp(&job.ctx);
     }
 
     // Liveness, alongside the row: the plane counts an instance only because it
@@ -405,7 +493,7 @@ pub(crate) fn workspace_label(root: &std::path::Path) -> String {
 /// from.
 fn body(
     root: &std::path::Path,
-    home: Option<&std::path::Path>,
+    _home: Option<&std::path::Path>,
     mode: SyncPrivacyMode,
     project: Option<&str>,
     name: &str,
@@ -422,28 +510,7 @@ fn body(
         .iter()
         .map(|message| (message.role, message.content.clone()))
         .collect();
-    let mut events = transcript(mode, &messages);
-    if let Some(home) = home {
-        // Content-free MCP counts are safe in every privacy mode, including
-        // the default: they name tools and numbers, never arguments or paths.
-        // The workspace key keeps a concurrent agent against another checkout
-        // from being attributed to this conversation.
-        let mcp = crate::stats::read_mcp_since_in(
-            home,
-            memnoth_session::now_ms(),
-            Some(session.created_ms),
-            Some(&crate::stats::workspace_key(root)),
-        );
-        let mcp = json!({
-            "calls": mcp.calls,
-            "errors": mcp.errors,
-            "top_tools": mcp.top_tools.iter().map(|(tool, count)| json!({
-                "tool": tool,
-                "calls": count,
-            })).collect::<Vec<_>>(),
-        });
-        events.get_or_insert_with(|| json!({}))["mcp"] = mcp;
-    }
+    let events = transcript(mode, &messages);
 
     SessionReport {
         id: session.id.clone(),
@@ -731,6 +798,37 @@ mod tests {
     use super::*;
     use memnoth_session::TurnReceipt;
 
+    #[test]
+    fn local_mcp_daily_counts_aggregates_utc_days_and_skips_outside_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let now: i64 = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let day = 86_400_000_i64;
+        let row = |at_ms: i64, client: &str| {
+            json!({
+                "schema": 2, "call_id": "c", "client": client, "workspace": null,
+                "at_ms": at_ms, "tool": "mem_search", "ok": true, "ms": 1
+            })
+            .to_string()
+        };
+        let text = [
+            row(now - 2 * day, "opencode"),
+            row(now - 2 * day, "claude"),
+            row(now, "opencode"),
+            row(now - 8 * day, "opencode"),
+            "not json".to_string(),
+        ]
+        .join("\n");
+        std::fs::write(home.join("mcp-activity.jsonl"), text).unwrap();
+        let counts = super::local_mcp_daily_counts(home, now);
+        assert_eq!(
+            counts,
+            vec![("2026-12-18".to_string(), 2), ("2026-12-20".to_string(), 1)]
+        );
+    }
+
     /// The row a session becomes: cumulative while it runs, closed when it ends.
     ///
     /// `ended_at` is the field that decides whether the plane ever counts the
@@ -822,43 +920,6 @@ mod tests {
             Event::Finished,
         );
         assert!(quiet.events.is_none());
-    }
-
-    #[test]
-    fn metadata_only_still_reports_content_free_mcp_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let root = dir.path().join("work");
-        std::fs::create_dir_all(&root).unwrap();
-        let mut session = Session::new("memnoth/auto");
-        session.user("fix the login redirect");
-        let now = session.created_ms + 1000;
-        let key = crate::stats::workspace_key(&root);
-        std::fs::write(
-            home.join("mcp-activity.jsonl"),
-            format!(
-                "{{\"schema\":2,\"workspace\":\"{key}\",\"at_ms\":{now},\"tool\":\"kg_search\",\"ok\":true,\"ms\":4}}\n"
-            ),
-        )
-        .unwrap();
-
-        let report = body(
-            &root,
-            Some(&home),
-            SyncPrivacyMode::MetadataOnly,
-            None,
-            "session",
-            &session,
-            Event::Finished,
-        );
-        let events = report.events.expect("metadata-only still has MCP counters");
-        assert!(
-            events.get("summary").is_none(),
-            "no transcript in this mode"
-        );
-        assert_eq!(events["mcp"]["calls"], 1);
-        assert_eq!(events["mcp"]["top_tools"][0]["tool"], "kg_search");
     }
 
     fn messages() -> Vec<(Role, String)> {

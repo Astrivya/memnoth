@@ -789,6 +789,7 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
 
     // Process queue
     let result = process_queue(ctx, &client, false)?;
+    let local_mcp_days = crate::report::sync_local_mcp(ctx);
     // Reloaded rather than reported from the snapshot taken before processing:
     // that snapshot says one item is pending after the run that queued and sent
     // it, which reads as a sync that did nothing.
@@ -813,6 +814,7 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
             "succeeded": result.succeeded,
             "failed": result.failed,
             "errors": result.errors,
+            "local_mcp_days": local_mcp_days,
             "queue_stats": queue_stats,
         }),
     ))
