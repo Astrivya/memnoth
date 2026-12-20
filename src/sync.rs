@@ -582,70 +582,115 @@ fn sync_pause(ctx: &AppContext) -> Result<Outcome> {
 }
 
 fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
-    let phrase = sync_phrase(phrase)?;
+    let phrase = phrase
+        .map(str::to_string)
+        .or_else(|| std::env::var("MEMNOTH_SYNC_PHRASE").ok())
+        .filter(|value| !value.trim().is_empty());
     let (client, org) = sync_identity(ctx)?;
-    let paths = crate::sync_engine::SyncPaths::from_context(ctx);
     let device = crate::report::instance_id(ctx);
-
-    // Pull first: on a second machine the remote manifest is newer than the
-    // local cursor, and pushing first would offer an empty or stale vault. A
-    // local edit is merged additively, never overwritten without `restore --force`.
-    let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, false)?;
-    let pushed = crate::sync_engine::push(&paths, &client, &phrase, &org, &device)?;
-    // The bound project, named in the answer: graph sync follows the stored
-    // `mn projects use` choice (or `MEMNOTH_PROJECT_ID`), and a reader should
-    // not have to guess which project's graph this run touched. No bound
-    // project means no graph lane ran — said in the text, not implied.
     let bound_project_id = crate::report::project_id(ctx);
-    let project_graph = bound_project_id
-        .as_deref()
-        .map(|project| {
-            crate::project_graph_sync::sync_project(ctx, &client, &phrase, &org, project)
-        })
-        .transpose()?;
 
-    Ok(Outcome::new(
-        "sync.now",
-        format!(
-            "sync complete: pulled generation {} ({} merged, {} conflicts), pushed generation {}{}",
-            pulled.generation,
-            pulled.merged_events,
-            pulled.conflicts,
-            pushed.generation,
-            project_graph
-                .as_ref()
-                .map(|graph| format!(
-                    "; graph for project {} {} v{}",
-                    bound_project_id.as_deref().unwrap_or("?"),
-                    graph.note,
-                    graph.version
-                ))
-                .unwrap_or_else(|| {
-                    if bound_project_id.is_some() {
-                        String::new()
-                    } else {
-                        "; no project bound (mn projects use <id>), graph sync skipped".to_string()
-                    }
-                })
-        ),
-        json!({
-            "project_id": bound_project_id,
-            "pulled": pulled.changed,
-            "merged_events": pulled.merged_events,
-            "conflicts": pulled.conflicts,
-            "pushed": pushed.changed,
-            "generation": pushed.generation,
-            "manifest_hash": pushed.manifest_hash,
-            "object_hash": pushed.object_hash,
-            "bytes_uploaded": pushed.bytes_uploaded,
-            "project_graph": project_graph.as_ref().map(|graph| json!({
-                "changed": graph.changed,
-                "version": graph.version,
-                "bytes": graph.bytes,
-                "note": graph.note,
-            })),
-        }),
-    ))
+    // The console-visible belief vault sync is explicit and does not need the
+    // encrypted-sync recovery phrase. Run it on every `sync now`, including on
+    // a machine that has not set up the encrypted vault snapshot.
+    let vault_sync = crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref())
+        .map_err(|error| anyhow::anyhow!("vault console sync failed: {}", error.message))?;
+
+    let encrypted = if let Some(phrase) = phrase.as_deref() {
+        let paths = crate::sync_engine::SyncPaths::from_context(ctx);
+        // Pull first: on a second machine the remote manifest is newer than the
+        // local cursor, and pushing first would offer an empty or stale vault. A
+        // local edit is merged additively, never overwritten without `restore --force`.
+        let pulled = crate::sync_engine::pull(&paths, &client, phrase, &org, false)?;
+        let pushed = crate::sync_engine::push(&paths, &client, phrase, &org, &device)?;
+        let project_graph = bound_project_id
+            .as_deref()
+            .map(|project| {
+                crate::project_graph_sync::sync_project(ctx, &client, phrase, &org, project)
+            })
+            .transpose()?;
+        Some((pulled, pushed, project_graph))
+    } else {
+        None
+    };
+
+    let (text, data) = if let Some((pulled, pushed, project_graph)) = encrypted {
+        (
+            format!(
+                "sync complete: pulled generation {} ({} merged, {} conflicts), pushed generation {}{}; {}",
+                pulled.generation,
+                pulled.merged_events,
+                pulled.conflicts,
+                pushed.generation,
+                project_graph
+                    .as_ref()
+                    .map(|graph| format!(
+                        "; graph for project {} {} v{}",
+                        bound_project_id.as_deref().unwrap_or("?"),
+                        graph.note,
+                        graph.version
+                    ))
+                    .unwrap_or_else(|| {
+                        if bound_project_id.is_some() {
+                            String::new()
+                        } else {
+                            "; no project bound (mn projects use <id>), graph sync skipped".to_string()
+                        }
+                    }),
+                vault_sync_text(&vault_sync.data)
+            ),
+            json!({
+                "project_id": bound_project_id,
+                "pulled": pulled.changed,
+                "merged_events": pulled.merged_events,
+                "conflicts": pulled.conflicts,
+                "pushed": pushed.changed,
+                "generation": pushed.generation,
+                "manifest_hash": pushed.manifest_hash,
+                "object_hash": pushed.object_hash,
+                "bytes_uploaded": pushed.bytes_uploaded,
+                "project_graph": project_graph.as_ref().map(|graph| json!({
+                    "changed": graph.changed,
+                    "version": graph.version,
+                    "bytes": graph.bytes,
+                    "note": graph.note,
+                })),
+                "vault_sync": vault_sync.data,
+            }),
+        )
+    } else {
+        (
+            format!(
+                "sync complete: encrypted vault sync skipped (no recovery phrase); {}",
+                vault_sync_text(&vault_sync.data)
+            ),
+            json!({
+                "project_id": bound_project_id,
+                "pulled": false,
+                "merged_events": 0,
+                "conflicts": 0,
+                "pushed": false,
+                "generation": 0,
+                "manifest_hash": null,
+                "object_hash": null,
+                "bytes_uploaded": 0,
+                "project_graph": null,
+                "encrypted_sync": "skipped: no recovery phrase or MEMNOTH_SYNC_PHRASE",
+                "vault_sync": vault_sync.data,
+            }),
+        )
+    };
+    Ok(Outcome::new("sync.now", text, data))
+}
+
+fn vault_sync_text(data: &serde_json::Value) -> String {
+    format!(
+        "vault beliefs pushed={} already_present={} pulled={} project={}",
+        data["pushed"].as_u64().unwrap_or(0),
+        data["duplicates"].as_u64().unwrap_or(0),
+        data["pull_applied"].as_u64().unwrap_or(0),
+        data["project_id"].as_str().unwrap_or("org-wide"),
+    )
 }
 
 fn sync_restore(ctx: &AppContext, phrase: Option<&str>, force: bool) -> Result<Outcome> {

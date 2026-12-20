@@ -20,6 +20,7 @@ use memnoth_engine::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -4534,6 +4535,201 @@ pub fn render_vault_summary_text(path: &Path, facts: usize, receipts: usize) -> 
         facts,
         receipts
     )
+}
+
+/// Push local vault facts into the cloud console projection, then pull cloud
+/// edits/new beliefs back into this local vault.
+///
+/// This is the explicit bridge between the local CLI vault and the console's
+/// `Vault` page. Local observations are deduplicated by a deterministic
+/// content key; cloud beliefs are applied locally by content hash so a browser
+/// edit becomes a new observation with cloud provenance while local history is
+/// kept. Nothing runs in the background and nothing leaves the machine unless
+/// the caller invokes `mn sync now` or another explicit cloud action.
+pub fn sync_cloud(
+    ctx: &AppContext,
+    project_override: Option<&str>,
+) -> Result<Outcome, ErrorOutcome> {
+    let client = crate::cloud::signed_in_client(ctx).map_err(|error| {
+        ErrorOutcome::new(ExitCode::Unexpected, "cannot sync the vault to the console")
+            .with_cause(error.to_string())
+            .with_fix("run `mn auth login` or set MEMNOTH_API_KEY")
+    })?;
+    sync_cloud_with_client(ctx, &client, project_override)
+}
+
+/// Same bridge with an already-authenticated client (`mn sync now` reuses one).
+pub fn sync_cloud_with_client(
+    ctx: &AppContext,
+    client: &memnoth_cloud_client::CloudClient,
+    project_override: Option<&str>,
+) -> Result<Outcome, ErrorOutcome> {
+    let project = project_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::report::project_id(ctx));
+    let engine = ctx.open_vault().map_err(|error| {
+        ErrorOutcome::new(ExitCode::Unexpected, "failed to open the local vault")
+            .with_cause(error.to_string())
+            .with_fix("run `memnoth vault init` first")
+    })?;
+    let now = now_ms();
+
+    // 1. Push every current local fact to the console projection.
+    let entities = read_entities(&engine, false)?;
+    let mut items = Vec::new();
+    for entity in &entities {
+        let observations = read_observation_values(&engine, entity.id, now, false)?;
+        for observation in observations {
+            let content = observation["content"].as_str().unwrap_or("").trim();
+            if content.is_empty() {
+                continue;
+            }
+            let kind = observation["kind"].as_str().unwrap_or("fact");
+            let key_input = format!("cli:{}:{}:{}:{}", ctx.namespace, entity.name, kind, content);
+            let digest = format!("{:x}", Sha256::digest(key_input.as_bytes()));
+            let key = format!("cli:{digest}");
+            items.push(memnoth_cloud_client::types::VaultImportItem {
+                entity_name: entity.name.clone(),
+                entity_kind: Some(entity.kind.as_str().to_string()),
+                content: content.to_string(),
+                kind: Some(kind.to_string()),
+                confidence: observation["confidence"].as_f64().or(Some(entity.confidence)),
+                provenance: Some(observation["provenance"].clone()),
+                idempotency_key: Some(key.clone()),
+                source: Some("cli".to_string()),
+                source_ref: Some(key),
+            });
+        }
+    }
+
+    let mut pushed = 0usize;
+    let mut duplicates = 0usize;
+    let mut invalid = 0usize;
+    let mut import_errors: Vec<String> = Vec::new();
+    for chunk in items.chunks(500) {
+        let result = client
+            .import_vault_beliefs(&memnoth_cloud_client::VaultImportRequest {
+                project_id: project.clone(),
+                dry_run: false,
+                items: chunk.to_vec(),
+            })
+            .map_err(|error| {
+                ErrorOutcome::new(ExitCode::Unexpected, "failed to push vault beliefs to cloud")
+                    .with_cause(error.to_string())
+                    .with_fix("check `mn auth status` and try `mn sync now` again")
+            })?;
+        pushed += result.created;
+        duplicates += result.duplicates;
+        invalid += result.invalid;
+        for error in result.errors {
+            import_errors.push(format!("item {}: {}", error.index, error.error));
+        }
+    }
+
+    // 2. Pull cloud beliefs and apply any fact this local vault does not already
+    //    hold as an open observation. The provenance names the cloud source and
+    //    belief id, so an edit made in the console is auditable locally too.
+    let list = client
+        .vault_beliefs(project.as_deref(), None, 5_000)
+        .map_err(|error| {
+            ErrorOutcome::new(ExitCode::Unexpected, "failed to pull vault beliefs from cloud")
+                .with_cause(error.to_string())
+                .with_fix("check `mn auth status` and try `mn sync now` again")
+        })?;
+    let mut pulled = 0usize;
+    let mut skipped = 0usize;
+    let mut retracted = 0usize;
+    for belief in list.beliefs {
+        if project.is_none() && belief.project_id.is_some() {
+            continue;
+        }
+        if belief.status != "open" {
+            retracted += 1;
+            continue;
+        }
+        let content = belief.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let entity = engine
+            .find_entities_by_name(&belief.entity_name, now)
+            .map_err(|error| vault_failure("sync", "failed to look up a belief entity", error))?
+            .into_iter()
+            .next();
+        let entity_id = match entity {
+            Some(entity) => entity.id,
+            None => engine
+                .add_entity(
+                    EntityKind::from_label(&belief.entity_kind),
+                    &belief.entity_name,
+                    belief.confidence,
+                    now,
+                )
+                .map_err(|error| {
+                    vault_failure("sync", "failed to create a cloud belief entity", error)
+                })?,
+        };
+        let existing = engine
+            .observations_for(entity_id, now)
+            .map_err(|error| vault_failure("sync", "failed to read local observations", error))?;
+        if existing
+            .iter()
+            .any(|observation| observation.content == content && observation.kind == belief.kind)
+        {
+            skipped += 1;
+            continue;
+        }
+        let provenance = json!({
+            "user": belief.updated_by_email.clone().or(belief.created_by_email.clone()).unwrap_or_else(|| "cloud".to_string()),
+            "agent": "cloud",
+            "source": "console",
+            "belief_id": belief.id,
+            "revision": belief.revision,
+            "source_kind": belief.source,
+        });
+        let valid_from = chrono::DateTime::parse_from_rfc3339(&belief.valid_from)
+            .map(|when| when.timestamp_millis())
+            .unwrap_or(now);
+        engine
+            .ingest_observation_attributed(
+                entity_id,
+                content,
+                &belief.kind,
+                belief.confidence,
+                valid_from,
+                &provenance.to_string(),
+                Some(now),
+            )
+            .map_err(|error| vault_failure("sync", "failed to apply a cloud belief locally", error))?;
+        pulled += 1;
+    }
+
+    let text = format!(
+        "vault sync complete\n  pushed     {} new ({} already present, {} invalid)\n  pulled     {} applied ({} already local, {} retracted skipped)\n  project    {}",
+        pushed,
+        duplicates,
+        invalid,
+        pulled,
+        skipped,
+        retracted,
+        project.as_deref().unwrap_or("org-wide"),
+    );
+    Ok(Outcome::new(
+        "vault.sync",
+        text,
+        json!({
+            "project_id": project,
+            "pushed": pushed,
+            "duplicates": duplicates,
+            "invalid": invalid,
+            "pull_applied": pulled,
+            "pull_skipped": skipped,
+            "retracted_skipped": retracted,
+            "errors": import_errors,
+        }),
+    ))
 }
 
 #[cfg(test)]
