@@ -1008,6 +1008,132 @@ pub struct ProjectGraphSyncRevision {
     pub revision: i64,
 }
 
+/// One belief in the tenant/org console vault projection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBelief {
+    pub id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    pub entity_name: String,
+    pub entity_kind: String,
+    pub content: String,
+    pub kind: String,
+    pub confidence: f64,
+    pub status: String,
+    pub revision: i64,
+    pub valid_from: String,
+    pub recorded_at: String,
+    pub updated_at: String,
+    pub source: String,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    pub content_hash: String,
+    #[serde(default)]
+    pub provenance: serde_json::Value,
+    #[serde(default)]
+    pub created_by_email: Option<String>,
+    #[serde(default)]
+    pub updated_by_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefList {
+    #[serde(default)]
+    pub beliefs: Vec<VaultBelief>,
+    #[serde(default)]
+    pub total: i64,
+    #[serde(default)]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefEnvelope {
+    pub belief: VaultBelief,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefRevision {
+    pub id: String,
+    pub belief_id: String,
+    pub revision: i64,
+    pub action: String,
+    pub entity_name: String,
+    pub entity_kind: String,
+    pub content: String,
+    pub kind: String,
+    pub confidence: f64,
+    pub status: String,
+    #[serde(default)]
+    pub provenance: serde_json::Value,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub actor_email: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefDetail {
+    pub belief: VaultBelief,
+    #[serde(default)]
+    pub revisions: Vec<VaultBeliefRevision>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultImportItem {
+    pub entity_name: String,
+    #[serde(default)]
+    pub entity_kind: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub provenance: Option<serde_json::Value>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultImportRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    pub items: Vec<VaultImportItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultImportError {
+    pub index: usize,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultImportResult {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub created: usize,
+    #[serde(default)]
+    pub duplicates: usize,
+    #[serde(default)]
+    pub invalid: usize,
+    #[serde(default)]
+    pub errors: Vec<VaultImportError>,
+    #[serde(default)]
+    pub beliefs: Vec<VaultBelief>,
+}
+
 /// Generic error response from the API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiErrorResponse {

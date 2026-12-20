@@ -18,7 +18,8 @@ pub use types::{
     ProjectGraphSyncStatus, ProjectInfo, ProjectSettings, ProjectUsage, ProjectsResponse,
     RevokeKeyResponse, SessionReport, SyncManifestAck, SyncManifestList, SyncManifestSummary,
     SyncObjectAck, Team, TeamDetail, TeamEnvelope, TeamMember, TeamProject, TeamsResponse,
-    UpdateItem, UpdatesResponse,
+    UpdateItem, UpdatesResponse, VaultBeliefDetail, VaultBeliefEnvelope, VaultBeliefList,
+    VaultImportRequest, VaultImportResult,
 };
 
 /// Response from GET /api/v1/models
@@ -1079,6 +1080,57 @@ impl CloudClient {
     pub fn assign_session(&self, id: &str, project: Option<&str>) -> CloudResult<OkResponse> {
         let body = serde_json::json!({ "project_id": project });
         Self::handle_response(self.patch(&format!("sessions/{id}"), &body)?)
+    }
+
+    /// GET /api/v1/vault/beliefs — the org's console-visible belief vault.
+    pub fn vault_beliefs(
+        &self,
+        project: Option<&str>,
+        query: Option<&str>,
+        limit: i64,
+    ) -> CloudResult<VaultBeliefList> {
+        let mut url = self
+            .base_url
+            .join("vault/beliefs")
+            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(project) = project {
+                pairs.append_pair("project", project);
+            }
+            if let Some(query) = query {
+                pairs.append_pair("q", query);
+            }
+            pairs.append_pair("limit", &limit.to_string());
+        }
+        let response = self
+            .client
+            .get(url)
+            .headers(self.headers())
+            .send()
+            .map_err(|e| CloudError::NetworkError(e.to_string()))?;
+        Self::handle_response(response)
+    }
+
+    /// GET /api/v1/vault/beliefs/{id} — one belief and its revision history.
+    pub fn vault_belief(&self, id: &str) -> CloudResult<VaultBeliefDetail> {
+        Self::handle_response(self.get(&format!("vault/beliefs/{id}"))?)
+    }
+
+    /// POST /api/v1/vault/beliefs/import — validate and idempotently push beliefs.
+    pub fn import_vault_beliefs(
+        &self,
+        request: &VaultImportRequest,
+    ) -> CloudResult<VaultImportResult> {
+        Self::handle_response(self.post("vault/beliefs/import", request)?)
+    }
+
+    /// POST /api/v1/vault/beliefs — create one belief from the CLI.
+    pub fn create_vault_belief(
+        &self,
+        request: &serde_json::Value,
+    ) -> CloudResult<VaultBeliefEnvelope> {
+        Self::handle_response(self.post("vault/beliefs", request)?)
     }
 
     /// POST /api/v1/instances/heartbeat - say this machine is alive.
