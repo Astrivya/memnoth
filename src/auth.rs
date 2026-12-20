@@ -706,6 +706,17 @@ fn login_response_expiry(token: &ApprovedAccountKey) -> (Option<i64>, bool) {
     }
 }
 
+/// Whether the server refused this key outright. `handle_response` maps every
+/// 401 to `CloudError::AuthError`, while a hand-built error can still carry
+/// `ClientError { status: 401 }`; both mean the credential is dead, not that
+/// the server was unreachable.
+fn is_rejected_key_error(error: &CloudError) -> bool {
+    matches!(
+        error,
+        CloudError::AuthError(_) | CloudError::ClientError { status: 401, .. }
+    )
+}
+
 /// Ask the server which deadline it enforces for this exact key.
 ///
 /// `/keys/current` is the authoritative read. If the deployment predates that
@@ -715,7 +726,7 @@ fn login_response_expiry(token: &ApprovedAccountKey) -> (Option<i64>, bool) {
 fn lookup_key_deadline(client: &CloudClient, api_key: &str) -> DeadlineLookup {
     match client.current_key() {
         Ok(key) => deadline_from_key(&key),
-        Err(CloudError::ClientError { status: 401, .. }) => DeadlineLookup::Rejected,
+        Err(error) if is_rejected_key_error(&error) => DeadlineLookup::Rejected,
         Err(_) => match client.api_keys() {
             Ok(keys) => keys
                 .keys
@@ -723,7 +734,7 @@ fn lookup_key_deadline(client: &CloudClient, api_key: &str) -> DeadlineLookup {
                 .find(|key| !key.prefix.is_empty() && api_key.starts_with(&key.prefix))
                 .map(deadline_from_key)
                 .unwrap_or(DeadlineLookup::Unknown),
-            Err(CloudError::ClientError { status: 401, .. }) => DeadlineLookup::Rejected,
+            Err(error) if is_rejected_key_error(&error) => DeadlineLookup::Rejected,
             Err(_) => DeadlineLookup::Unknown,
         },
     }
@@ -1467,6 +1478,19 @@ mod tests {
             ..token
         };
         assert_eq!(login_response_expiry(&old_server), (None, false));
+    }
+
+    #[test]
+    fn a_rejected_key_is_recognised_from_the_auth_error_shape() {
+        let auth = CloudError::AuthError("the API key is unknown, expired or revoked".into());
+        let client = CloudError::ClientError {
+            status: 401,
+            message: "unauthorized".into(),
+        };
+        let offline = CloudError::NetworkError("timed out".into());
+        assert!(is_rejected_key_error(&auth));
+        assert!(is_rejected_key_error(&client));
+        assert!(!is_rejected_key_error(&offline));
     }
 
     #[test]
