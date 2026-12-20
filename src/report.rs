@@ -200,9 +200,10 @@ fn worker() -> &'static Sender<Message> {
 
 /// Build and post one report. Runs on the worker thread.
 fn send(job: &Job) {
-    // Reporting a session *is* telemetry: it carries the workspace path and the
-    // model, and the switch in `privacy` is the only thing that may authorise
-    // it. Before this check the switch changed a status line and nothing else.
+    // Reporting a session *is* telemetry: it carries the workspace label and
+    // the model, and the switch in `privacy` is the only thing that may
+    // authorise it. Before this check the switch changed a status line and
+    // nothing else.
     if !job.ctx.config().telemetry_enabled() {
         return;
     }
@@ -239,7 +240,7 @@ fn send(job: &Job) {
     // beat, so a session that reports and never beats is a session the status
     // page shows as history from a machine that does not exist.
     let beat = HeartbeatRequest {
-        instance_id: instance_id(),
+        instance_id: instance_id(&job.ctx),
         surface: "tui".to_string(),
         version: VERSION.to_string(),
         sessions_live: i32::from(job.event != Event::Finished),
@@ -388,6 +389,15 @@ fn workspace_telemetry_id(
     }
 }
 
+/// The safe workspace label a session report carries.
+///
+/// Only the final directory component survives (`workspace/<name>`); the
+/// absolute directory prefix, and with it any user name or drive layout, never
+/// leaves the machine.
+pub(crate) fn workspace_label(root: &std::path::Path) -> String {
+    crate::telemetry_privacy::redact_workspace(&root.to_string_lossy())
+}
+
 /// The row this event describes.
 ///
 /// Takes the workspace root and the privacy mode rather than the whole context,
@@ -449,7 +459,7 @@ fn body(
         tokens: session.input_tokens.saturating_add(session.output_tokens) as i64,
         files: files.len() as i64,
         cost_micros: cost_micros as i64,
-        workspace: root.to_string_lossy().to_string(),
+        workspace: workspace_label(root),
         project_id: project.map(str::to_string),
         control_url: None,
         events,
@@ -576,21 +586,85 @@ pub(crate) fn env_project_id() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// A stable identity for this machine, for the heartbeat.
+/// An anonymous, stable identity for this installation.
 ///
-/// The hostname: the plane's instance row is about "which machine", and a random
-/// id per run would make every session a new instance and every count a new
-/// number. A machine with no hostname reports as `memnoth-cli`, which at least
-/// keeps the counts stable.
-pub(crate) fn instance_id() -> String {
-    for var in ["MEMNOTH_INSTANCE_ID", "HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(value) = std::env::var(var)
-            && !value.trim().is_empty()
-        {
-            return value.trim().to_string();
+/// Stored once under the local state directory as a random `mn-<uuid>` value.
+/// It deliberately never reads `HOSTNAME` or `COMPUTERNAME`: a machine label is
+/// personal data, and the plane only needs a stable way to count installs.
+/// `MEMNOTH_INSTANCE_ID` remains an explicit operator override.
+pub(crate) fn instance_id(ctx: &AppContext) -> String {
+    if let Ok(value) = std::env::var("MEMNOTH_INSTANCE_ID") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
-    "memnoth-cli".to_string()
+    instance_id_at(&ctx.home)
+}
+
+fn instance_id_at(state_dir: &std::path::Path) -> String {
+    static FALLBACK: OnceLock<String> = OnceLock::new();
+    let fallback = || {
+        FALLBACK
+            .get_or_init(|| format!("mn-{}", uuid::Uuid::new_v4().simple()))
+            .clone()
+    };
+    let path = state_dir.join("instance-id");
+    let read_existing = || -> std::io::Result<String> {
+        let raw = std::fs::read_to_string(&path)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "instance id is still being initialized",
+            ));
+        }
+        let valid_generated = trimmed.strip_prefix("mn-").is_some_and(|suffix| {
+            suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if !valid_generated {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid instance id",
+            ));
+        }
+        Ok(trimmed.to_string())
+    };
+    let wait_for_existing = || -> std::io::Result<String> {
+        for _ in 0..1_000 {
+            match read_existing() {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+        read_existing()
+    };
+    match wait_for_existing() {
+        Ok(id) => return id,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return fallback(),
+    }
+    let Some(parent) = path.parent() else {
+        return fallback();
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return fallback();
+    }
+    let id = format!("mn-{}", uuid::Uuid::new_v4().simple());
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            if file.write_all(id.as_bytes()).is_err() || file.sync_all().is_err() {
+                return fallback();
+            }
+            id
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            wait_for_existing().unwrap_or_else(|_| fallback())
+        }
+        Err(_) => fallback(),
+    }
 }
 
 /// Whether this machine holds a credential that could report.
@@ -712,6 +786,10 @@ mod tests {
         assert_eq!(running.status, "running");
         assert_eq!(running.tokens, 150);
         assert_eq!(running.cost_micros, 2_000);
+        assert_eq!(
+            running.workspace, "workspace/w",
+            "only the final directory component is reported"
+        );
         assert!(
             running.ended_at.is_none(),
             "a running session has not ended"
@@ -813,6 +891,51 @@ mod tests {
             workspace_telemetry_id(root.path(), state.path()).unwrap(),
             ids[0]
         );
+    }
+
+    #[test]
+    fn workspace_label_never_carries_the_absolute_prefix() {
+        assert_eq!(
+            workspace_label(std::path::Path::new(r"C:\Users\alice\secret-project")),
+            "workspace/secret-project"
+        );
+        assert_eq!(
+            workspace_label(std::path::Path::new("/home/alice/secret-project")),
+            "workspace/secret-project"
+        );
+        assert_eq!(
+            workspace_label(std::path::Path::new("workspace/secret-project")),
+            "workspace/secret-project"
+        );
+        assert_eq!(workspace_label(std::path::Path::new("/")), "workspace");
+        let labelled = workspace_label(std::path::Path::new("/home/alice/secret-project"));
+        assert!(!labelled.contains("alice"));
+        assert!(!labelled.contains("/home"));
+    }
+
+    #[test]
+    fn anonymous_instance_id_is_stable_and_never_a_machine_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = instance_id_at(dir.path());
+        assert!(first.starts_with("mn-"));
+        assert_eq!(first, instance_id_at(dir.path()));
+        for host in ["HOSTNAME", "COMPUTERNAME"] {
+            if let Ok(value) = std::env::var(host) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    assert_ne!(first, value, "{host} must not become the instance id");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_instance_id_falls_back_without_echoing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("instance-id"), "Alice-Laptop\n").unwrap();
+        let id = instance_id_at(dir.path());
+        assert!(id.starts_with("mn-"));
+        assert!(!id.contains("Alice"));
     }
 
     #[test]

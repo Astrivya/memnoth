@@ -27,7 +27,7 @@ fn telemetry_status(ctx: &AppContext) -> Result<Outcome> {
         .privacy
         .as_ref()
         .and_then(|p| p.mode.as_deref())
-        .unwrap_or("");
+        .unwrap_or("metadata-only");
     // Text is withheld in `metadata-only` mode, and nothing leaves at all when
     // the kill switch is off. Both facts come from the same config the senders
     // consult, never from a second source of truth.
@@ -115,11 +115,11 @@ fn get_telemetry_categories() -> Vec<(&'static str, &'static str)> {
     vec![
         (
             "session_reports",
-            "Session id, name, model, token/file/cost counts, status, start/end time, and project id. The absolute workspace path is included, as is the hostname on the paired heartbeat. In every mode: counts and ranked tool names for local MCP calls against this workspace since the session opened — no arguments, results or client identities. In `balanced` mode: the first user line, last assistant message (each capped at 2,000 characters), and message counts. In `open` mode: the conversation itself, capped at 200 messages and 200,000 characters; no file contents or diffs in either mode",
+            "Session id, name, model, token/file/cost counts, status, start/end time, project id, and a redacted workspace label (`workspace/<folder>`, never the full local path). In every mode: counts and ranked tool names for local MCP calls against this workspace since the session opened — no arguments, results or client identities. In `balanced` mode: the first user line, last assistant message (each capped at 2,000 characters), and message counts. In `open` mode: the conversation itself, capped at 200 messages and 200,000 characters; no file contents or diffs in either mode",
         ),
         (
             "liveness",
-            "Hostname-derived instance id, surface, version, and live-session count, sent beside each session report",
+            "Anonymous random install id, surface, version, and live-session count, sent beside each session report; never the machine hostname",
         ),
         (
             "knowledge_graph_size",
@@ -193,12 +193,14 @@ mod tests {
     }
 
     #[test]
-    fn the_session_category_names_the_workspace_path_and_mode_limited_text() {
+    fn the_session_category_names_the_workspace_label_and_mode_limited_text() {
         let (_, description) = get_telemetry_categories()
             .into_iter()
             .find(|(name, _)| *name == "session_reports")
             .expect("session category");
-        assert!(description.contains("absolute workspace path"));
+        assert!(description.contains("redacted workspace label"));
+        assert!(description.contains("never the full local path"));
+        assert!(!description.contains("absolute workspace path"));
         assert!(description.contains("balanced"));
         assert!(description.contains("no file contents or diffs"));
     }

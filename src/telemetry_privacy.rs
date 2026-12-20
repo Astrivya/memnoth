@@ -77,6 +77,40 @@ pub fn redact_path(path: &str) -> String {
     }
 }
 
+/// Map a local workspace root to a safe label for telemetry.
+///
+/// Unlike [`redact_path`], which keeps the last two components of a path, a
+/// workspace root keeps only its final component: `C:\Users\alice\project`
+/// becomes `workspace/project`, never `workspace/alice/project`. Inputs that
+/// are already labels are idempotent.
+pub fn redact_workspace(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let basename = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .next_back()
+        .filter(|segment| !matches!(*segment, "." | ".." | "~") && !segment.ends_with(':'));
+    match basename {
+        Some(name) => {
+            let cleaned: String = name
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(80)
+                .collect();
+            if cleaned.is_empty() {
+                "workspace".to_string()
+            } else {
+                format!("workspace/{cleaned}")
+            }
+        }
+        None => "workspace".to_string(),
+    }
+}
+
 /// Whether a `/`-normalized path is anchored outside the workspace.
 fn is_absolute(path: &str) -> bool {
     if path.starts_with('/') || path.starts_with('~') {

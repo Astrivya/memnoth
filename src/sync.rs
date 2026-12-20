@@ -276,7 +276,7 @@ pub(crate) fn get_sync_privacy_mode(ctx: &AppContext) -> SyncPrivacyMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPrivacyMode {
     /// Only session metadata (id, name, timestamps, model, token/file counts,
-    /// cost, project id, absolute workspace path). No conversation text.
+    /// cost, project id, redacted workspace label). No conversation text.
     MetadataOnly,
     /// The metadata plus a bounded transcript summary: the first user line and
     /// the last assistant message, each capped, and message counts. No file
@@ -370,7 +370,7 @@ fn collect_session_data(ctx: &AppContext, mode: SyncPrivacyMode) -> Result<Vec<S
             tokens: total_tokens as i64,
             files: files.len() as i64,
             cost_micros,
-            workspace: ctx.root.to_string_lossy().to_string(),
+            workspace: crate::report::workspace_label(&ctx.root),
             project_id: crate::report::project_id(ctx),
             control_url: None,
             events,
@@ -452,10 +452,10 @@ struct SyncResult {
 /// nothing it did not already know from the credential: `/api/v1/status` counts
 /// *instances*, and an instance exists because `POST /api/v1/instances/heartbeat`
 /// upserted one. A machine that only signed in therefore never appeared.
-fn send_heartbeat(client: &CloudClient) -> Result<()> {
+fn send_heartbeat(ctx: &AppContext, client: &CloudClient) -> Result<()> {
     client
         .heartbeat(&HeartbeatRequest {
-            instance_id: crate::report::instance_id(),
+            instance_id: crate::report::instance_id(ctx),
             surface: "cli".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             sessions_live: 0,
@@ -585,7 +585,7 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
     let phrase = sync_phrase(phrase)?;
     let (client, org) = sync_identity(ctx)?;
     let paths = crate::sync_engine::SyncPaths::from_context(ctx);
-    let device = crate::report::instance_id();
+    let device = crate::report::instance_id(ctx);
 
     // Pull first: on a second machine the remote manifest is newer than the
     // local cursor, and pushing first would offer an empty or stale vault. A
@@ -817,7 +817,7 @@ fn run_watch_mode(
         // Send heartbeat every 30 seconds while telemetry is enabled
         if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
             if ctx.config().telemetry_enabled()
-                && let Err(e) = send_heartbeat(&client)
+                && let Err(e) = send_heartbeat(ctx, &client)
             {
                 eprintln!("Heartbeat failed: {}", e);
             }
@@ -908,7 +908,7 @@ What leaves this machine (current mode: {}):
 fn describe_privacy_mode(mode: &str) -> String {
     match mode {
         "metadata-only" => {
-            "  • Session id and name, timestamps\n  • Model names used\n  • Token counts (input/output)\n  • File counts touched\n  • Cost estimates\n  • Project IDs (if set)\n  • Absolute workspace path\n  • NO prompt/response content\n  • NO touched file paths\n  • NO file contents"
+            "  • Session id and name, timestamps\n  • Model names used\n  • Token counts (input/output)\n  • File counts touched\n  • Cost estimates\n  • Project IDs (if set)\n  • Redacted workspace label (never the absolute path)\n  • NO prompt/response content\n  • NO touched file paths\n  • NO file contents"
         }
         "balanced" => {
             "  • All metadata-only data\n  • First user line and last assistant message, each capped at 2,000 chars\n  • Message counts by role\n  • NO touched file paths\n  • NO file contents or diffs"
@@ -1004,7 +1004,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         gate: "privacy.telemetry_enabled (on by default during the beta)",
         fields: &[
             "id",
-            "workspace (absolute path)",
+            "workspace (redacted label, never the local path)",
             "model",
             "tokens",
             "files",
@@ -1023,7 +1023,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         gate: "sync.enabled (off by default); an explicit `mn sync now` is the user's instruction",
         fields: &[
             "id",
-            "workspace (absolute path)",
+            "workspace (redacted label, never the local path)",
             "model",
             "tokens",
             "files",
@@ -1061,7 +1061,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         when: "beside every session report, and every 30s under `mn sync --watch`",
         gate: "privacy.telemetry_enabled (on by default during the beta)",
         fields: &[
-            "instance_id (hostname)",
+            "anonymous install id (random, not hostname)",
             "surface",
             "version",
             "sessions_live",
@@ -1179,10 +1179,11 @@ fn privacy_show_data(ctx: &AppContext) -> Result<Outcome> {
             item.cost_micros as f64 / 1_000_000.0,
             item.files,
             item.project_id.as_deref().unwrap_or("none"),
-            if item.events.is_some() {
-                "summary only"
-            } else {
-                "withheld by privacy mode"
+            match (mode, item.events.as_ref()) {
+                (_, None) => "withheld by privacy mode",
+                (SyncPrivacyMode::MetadataOnly, Some(_)) => "content-free local MCP counts only",
+                (SyncPrivacyMode::Balanced, Some(_)) => "bounded summary only",
+                (SyncPrivacyMode::Full, Some(_)) => "bounded conversation",
             },
         ));
     }

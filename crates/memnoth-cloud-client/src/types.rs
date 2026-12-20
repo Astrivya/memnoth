@@ -531,7 +531,7 @@ pub struct BatchIngestResponse {
 /// `POST /api/v1/instances/heartbeat` — one running surface saying it is alive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
-    /// Stable per-machine identity; the plane upserts on `(org, instance_id)`.
+    /// Anonymous stable install identity; the plane upserts on `(org, instance_id)`.
     pub instance_id: String,
     /// `cli`, `tui`, `mcp`, `web` or `api`.
     pub surface: String,
@@ -660,6 +660,7 @@ pub struct SessionReport {
     pub files: i64,
     #[serde(default)]
     pub cost_micros: i64,
+    /// Redacted workspace label (`workspace/<folder>`), never the local path.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
     /// The cloud project this session is filed under. Absent, the row is the

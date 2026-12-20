@@ -4502,7 +4502,7 @@ fn upload_receipt_for_harness(
         report,
         harness,
         crate::report::project_id(ctx),
-        &crate::report::instance_id(),
+        &crate::report::instance_id(ctx),
         chrono::Utc::now().to_rfc3339(),
     );
     Ok(client.upload_connection_receipt(&receipt)?)

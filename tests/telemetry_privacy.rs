@@ -4,7 +4,7 @@
 //! consent, and an absolute path is redacted to a workspace-relative id
 //! without echoing the absolute form.
 
-use memnoth::telemetry_privacy::{SCHEMA, allowed, inventory, redact_path, run};
+use memnoth::telemetry_privacy::{SCHEMA, allowed, inventory, redact_path, redact_workspace, run};
 use serde_json::json;
 
 #[test]
@@ -86,4 +86,24 @@ fn absolute_path_is_redacted_to_relative() {
         !rendered.contains(r"C:\Users"),
         "no receipt echoes the absolute path"
     );
+}
+
+#[test]
+fn a_workspace_root_keeps_only_its_final_component() {
+    assert_eq!(
+        redact_workspace(r"C:\Users\alice\secret-project"),
+        "workspace/secret-project"
+    );
+    assert_eq!(
+        redact_workspace("/home/alice/secret-project"),
+        "workspace/secret-project"
+    );
+    assert_eq!(
+        redact_workspace("workspace/secret-project"),
+        "workspace/secret-project"
+    );
+    assert_eq!(redact_workspace("/"), "workspace");
+    let redacted = redact_workspace(r"C:\Users\alice\secret-project");
+    assert!(!redacted.contains("alice"));
+    assert!(!redacted.contains("Users"));
 }
