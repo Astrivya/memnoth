@@ -15,7 +15,7 @@ use ratatui::widgets::{
 };
 
 use crate::output::ellipsize;
-use crate::tui::app::{App, EntryRole, Home, MentionRow};
+use crate::tui::app::{App, DetailTarget, EntryRole, Home, MentionRow};
 use crate::tui::slash::Row;
 use crate::tui::theme::tokens;
 
@@ -228,6 +228,7 @@ fn footer_hint(app: &App) -> String {
 /// Draw one frame.
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    app.screen_width = area.width;
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -1039,9 +1040,12 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     if context {
-        // The rail follows focus: transcript keeps the context glance, and
-        // ctrl-t / tab / ctrl-1..4 swap it for the work the person asked about.
-        if app.pane_layout == 1 {
+        // The Case File rail is optional: Ctrl+B turns it on and leaves the
+        // transcript as the focus. Explicit rail keys (tasks/diff) still win
+        // while they are active; the ordinary context glance is the default.
+        if app.dossier && app.active_pane == 0 && area.width >= 110 {
+            draw_dossier_rail(frame, columns[1], app);
+        } else if app.pane_layout == 1 {
             match app.active_pane {
                 2 => draw_tasks_rail(frame, columns[1], app),
                 3 => draw_diff_rail(frame, columns[1], app),
@@ -1089,6 +1093,45 @@ fn rail_title(title: &str) -> Line<'static> {
             .fg(tokens().muted)
             .add_modifier(Modifier::BOLD),
     ))
+}
+
+fn draw_dossier_rail(frame: &mut Frame, area: Rect, app: &mut App) {
+    let (block, inner) = rail_frame(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let t = tokens();
+    let mut lines = vec![Line::from(Span::styled(
+        "case file",
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+    ))];
+    let room = inner.width as usize;
+    for row in app.dossier_lines(room) {
+        let style = if row.contains(" · ") && !row.starts_with("  ") {
+            let (head, _) = row.split_once(" · ").unwrap_or((&row, ""));
+            if matches!(
+                head,
+                "Turn"
+                    | "Reasoning"
+                    | "Work"
+                    | "Files"
+                    | "Checks"
+                    | "Beliefs"
+                    | "Memory"
+                    | "Context"
+            ) {
+                Style::default().fg(t.text)
+            } else {
+                Style::default().fg(t.muted)
+            }
+        } else {
+            Style::default().fg(t.muted)
+        };
+        lines.push(Line::from(Span::styled(row, style)));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    cache_rail_selection(frame, inner, app);
 }
 
 fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -2022,7 +2065,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .enumerate()
         .map(
-            |(offset, (role, line, header, follow_index, entry_index))| {
+            |(offset, (role, line, header, follow_index, entry_index, row_target))| {
                 // A follow-up button is ink only: accent + BOLD when hovered,
                 // keyboard-focused or drag-selected, muted otherwise. There is no
                 // background fill at any point — an orange band under a prompt is
@@ -2087,83 +2130,139 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                     _ => style,
                 };
-                let (glyph, glyph_style) = match (*role, *header) {
-                    // The marker lives in the glyph column only: the header text
-                    // used to carry its own `▸`, so the row said "collapsed"
-                    // twice.
-                    (EntryRole::Thinking, true) => {
-                        let expanded = entry.is_some_and(|entry| entry.expanded);
-                        let live = entry.is_some_and(|entry| entry.live);
-                        let marker = if expanded {
-                            "▾"
-                        } else if live {
-                            app.motion.thinking_glyph(live_since.unwrap_or_default())
-                        } else {
-                            crate::motion::REASONING_GLYPH
-                        };
-                        (
-                            format!("{marker} "),
+                let group_header = matches!(
+                    row_target,
+                    Some(DetailTarget::ThinkingGroup(_) | DetailTarget::WorkGroup(_))
+                );
+                let (glyph, glyph_style) = if group_header {
+                    match row_target {
+                        Some(DetailTarget::ThinkingGroup(_)) => {
+                            let expanded = entry.is_some_and(|entry| entry.expanded)
+                                || app.detail_mode == crate::tui::app::DetailMode::Verbose;
+                            let live = entry.is_some_and(|entry| entry.live);
+                            let marker = if live {
+                                app.motion.thinking_glyph(live_since.unwrap_or_default())
+                            } else if expanded {
+                                "▾"
+                            } else {
+                                crate::motion::REASONING_GLYPH
+                            };
+                            (
+                                format!("{marker} "),
+                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                        _ => {
+                            let entry_live = entry.is_some_and(|entry| entry.live);
+                            let open = entry.is_some_and(|entry| entry.group_expanded)
+                                || app.detail_mode == crate::tui::app::DetailMode::Verbose;
+                            let marker = if entry_live {
+                                format!(
+                                    "{} ",
+                                    app.motion.live_glyph(live_since.unwrap_or_default())
+                                )
+                            } else if open {
+                                "▾ ".to_string()
+                            } else {
+                                "▸ ".to_string()
+                            };
+                            let color = if entry_live {
+                                t.accent
+                            } else if *role == EntryRole::ToolFailed {
+                                t.error
+                            } else if *role == EntryRole::ToolInterrupted {
+                                t.muted
+                            } else {
+                                t.muted
+                            };
+                            (
+                                marker,
+                                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                    }
+                } else {
+                    match (*role, *header) {
+                        // The marker lives in the glyph column only: the header text
+                        // used to carry its own `▸`, so the row said "collapsed"
+                        // twice.
+                        (EntryRole::Thinking, true) => {
+                            let expanded = entry.is_some_and(|entry| entry.expanded);
+                            let live = entry.is_some_and(|entry| entry.live);
+                            let marker = if expanded {
+                                "▾"
+                            } else if live {
+                                app.motion.thinking_glyph(live_since.unwrap_or_default())
+                            } else {
+                                crate::motion::REASONING_GLYPH
+                            };
+                            (
+                                format!("{marker} "),
+                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                        // One prompt, one marker. Only the first visual line of a
+                        // user turn carries `❯`; a marker on every wrapped row
+                        // reads as several prompts when there was only one.
+                        (EntryRole::User, true) => (
+                            "❯ ".to_string(),
+                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                        ),
+                        // Continuation rows keep a blank gutter the width of the
+                        // marker, so the text lines up under the first row.
+                        (EntryRole::User, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
+                        (EntryRole::Thinking, false) => {
+                            ("┃   ".to_string(), Style::default().fg(t.muted))
+                        }
+                        // The answer is a new fact, so it gets a glyph; its wrapped
+                        // continuation lines keep the gutter blank.
+                        (EntryRole::Answer, true) => (
+                            "◆ ".to_string(),
+                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                        ),
+                        (EntryRole::Answer, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
+                        // A folded run is the same success a single call is: the
+                        // glyph must not change because the row aggregates.
+                        (EntryRole::ToolDone, true) if tool_summary => (
+                            "✓ ".to_string(),
+                            Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+                        ),
+                        (EntryRole::Error, _) => (
+                            "✗ ".to_string(),
+                            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                        ),
+                        (EntryRole::Agent, _) => (
+                            "↳ ".to_string(),
                             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        )
+                        ),
+                        // Live work animates in the glyph column itself. The row
+                        // already says what it is doing; a braille frame prepended
+                        // to the text drew that same fact a second time.
+                        (EntryRole::Tool, true) => {
+                            let live = entry.is_some_and(|entry| entry.live);
+                            let marker = if live {
+                                format!(
+                                    "{} ",
+                                    app.motion.live_glyph(live_since.unwrap_or_default())
+                                )
+                            } else {
+                                glyph.to_string()
+                            };
+                            (
+                                marker,
+                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                        (EntryRole::ToolDone, _) => (
+                            glyph.to_string(),
+                            Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+                        ),
+                        (EntryRole::ToolFailed, _) => (
+                            glyph.to_string(),
+                            Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+                        ),
+                        _ => (glyph.to_string(), style.add_modifier(Modifier::BOLD)),
                     }
-                    // One prompt, one marker. Only the first visual line of a
-                    // user turn carries `❯`; a marker on every wrapped row
-                    // reads as several prompts when there was only one.
-                    (EntryRole::User, true) => (
-                        "❯ ".to_string(),
-                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                    ),
-                    // Continuation rows keep a blank gutter the width of the
-                    // marker, so the text lines up under the first row.
-                    (EntryRole::User, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
-                    (EntryRole::Thinking, false) => {
-                        ("┃   ".to_string(), Style::default().fg(t.muted))
-                    }
-                    // The answer is a new fact, so it gets a glyph; its wrapped
-                    // continuation lines keep the gutter blank.
-                    (EntryRole::Answer, true) => (
-                        "◆ ".to_string(),
-                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                    ),
-                    (EntryRole::Answer, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
-                    // A folded run is the same success a single call is: the
-                    // glyph must not change because the row aggregates.
-                    (EntryRole::ToolDone, true) if tool_summary => (
-                        "✓ ".to_string(),
-                        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
-                    ),
-                    (EntryRole::Error, _) => (
-                        "✗ ".to_string(),
-                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                    ),
-                    (EntryRole::Agent, _) => (
-                        "↳ ".to_string(),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    // Live work animates in the glyph column itself. The row
-                    // already says what it is doing; a braille frame prepended
-                    // to the text drew that same fact a second time.
-                    (EntryRole::Tool, true) => {
-                        let live = entry.is_some_and(|entry| entry.live);
-                        let marker = if live {
-                            format!("{} ", app.motion.live_glyph(live_since.unwrap_or_default()))
-                        } else {
-                            glyph.to_string()
-                        };
-                        (
-                            marker,
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        )
-                    }
-                    (EntryRole::ToolDone, _) => (
-                        glyph.to_string(),
-                        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
-                    ),
-                    (EntryRole::ToolFailed, _) => (
-                        glyph.to_string(),
-                        Style::default().fg(t.error).add_modifier(Modifier::BOLD),
-                    ),
-                    _ => (glyph.to_string(), style.add_modifier(Modifier::BOLD)),
                 };
                 // A case-file card row carries its kind glyph (claim,
                 // exhibit, run) on the first line, and the spine connector
@@ -2172,42 +2271,46 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 // The card body already arrived styled from the renderer;
                 // the glyph's one ember accent is spent here and nowhere
                 // else in the card.
-                let (glyph, mut glyph_style) = match entry.and_then(|entry| {
-                    (app.tool_cards
-                        && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed))
-                    .then_some(entry.card.as_ref())
-                    .flatten()
-                }) {
-                    Some(card) if *header => {
-                        let style = if plain_mode(app) {
-                            Style::default().add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-                        };
-                        (format!("{} ", card.glyph()), style)
-                    }
-                    Some(_) => {
-                        let adjacent_tool = entry_index.is_some_and(|index| {
-                            let toolish = |i: usize| {
-                                app.entries.get(i).is_some_and(|candidate| {
-                                    matches!(
-                                        candidate.role,
-                                        EntryRole::Tool
-                                            | EntryRole::ToolDone
-                                            | EntryRole::ToolFailed
-                                            | EntryRole::ToolInterrupted
-                                    )
-                                })
+                let (glyph, mut glyph_style) = if group_header {
+                    (glyph, glyph_style)
+                } else {
+                    match entry.and_then(|entry| {
+                        (app.tool_cards
+                            && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed))
+                        .then_some(entry.card.as_ref())
+                        .flatten()
+                    }) {
+                        Some(card) if *header => {
+                            let style = if plain_mode(app) {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
                             };
-                            (index > 0 && toolish(index - 1))
-                                || (index + 1 < app.entries.len() && toolish(index + 1))
-                        });
-                        (
-                            if adjacent_tool { "│ " } else { "  " }.to_string(),
-                            Style::default().fg(t.muted),
-                        )
+                            (format!("{} ", card.glyph()), style)
+                        }
+                        Some(_) => {
+                            let adjacent_tool = entry_index.is_some_and(|index| {
+                                let toolish = |i: usize| {
+                                    app.entries.get(i).is_some_and(|candidate| {
+                                        matches!(
+                                            candidate.role,
+                                            EntryRole::Tool
+                                                | EntryRole::ToolDone
+                                                | EntryRole::ToolFailed
+                                                | EntryRole::ToolInterrupted
+                                        )
+                                    })
+                                };
+                                (index > 0 && toolish(index - 1))
+                                    || (index + 1 < app.entries.len() && toolish(index + 1))
+                            });
+                            (
+                                if adjacent_tool { "│ " } else { "  " }.to_string(),
+                                Style::default().fg(t.muted),
+                            )
+                        }
+                        None => (glyph, glyph_style),
                     }
-                    None => (glyph, glyph_style),
                 };
                 if selected {
                     glyph_style = mouse_selection_style(glyph_style, t);
@@ -2230,19 +2333,23 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                     spans.push(Span::styled(span.content.clone(), patched));
                 }
-                let clickable = *header
-                    && entry_index.is_some()
-                    && matches!(
-                        role,
-                        EntryRole::Thinking
-                            | EntryRole::Agent
-                            | EntryRole::Tool
-                            | EntryRole::ToolDone
-                            | EntryRole::ToolFailed
-                            | EntryRole::ToolInterrupted
-                    );
-                if clickable && let Some(entry) = entry_index {
-                    detail_rows.push((inner.y + offset as u16, *entry));
+                let clickable = row_target.is_some()
+                    || (*header
+                        && entry_index.is_some()
+                        && matches!(
+                            role,
+                            EntryRole::Thinking
+                                | EntryRole::Agent
+                                | EntryRole::Tool
+                                | EntryRole::ToolDone
+                                | EntryRole::ToolFailed
+                                | EntryRole::ToolInterrupted
+                        ));
+                if clickable
+                    && let Some(target) =
+                        row_target.or_else(|| entry_index.map(DetailTarget::Entry))
+                {
+                    detail_rows.push((inner.y + offset as u16, target));
                 }
                 let mut drawn = Line::from(spans);
                 // Your messages sit on an ash-toned band. It is one semantic
@@ -2280,6 +2387,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 {
                     text.content.to_mut().push_str(" · click");
                 }
+
                 drawn
             },
         )
@@ -2290,7 +2398,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     // follow-up rows by `visual_lines`, so this can never capture a normal row.
     let mut follow_rows = Vec::new();
     let mut follow_line_indices = Vec::new();
-    for (offset, (_, _, _, follow_index, _)) in visual[start..end].iter().enumerate() {
+    for (offset, (_, _, _, follow_index, _, _)) in visual[start..end].iter().enumerate() {
         if let Some(button) = follow_index {
             follow_rows.push((inner.y + offset as u16, *button));
             follow_line_indices.push((start + offset, *button));
@@ -3751,7 +3859,10 @@ mod tests {
 
         app.resolve_tools(from);
         let done = screen(&mut app, 100, 24);
-        assert!(done.contains("interrupted (result not observed)"), "{done}");
+        assert!(
+            done.contains("1 interrupted"),
+            "the summary names the interrupted call honestly: {done}"
+        );
         assert!(
             !crate::motion::SPINNER_FRAMES
                 .iter()
@@ -4436,6 +4547,98 @@ mod tests {
             active.spans[0].style.fg,
             Some(Color::Reset),
             "NO_COLOR spends no ink"
+        );
+    }
+
+    #[test]
+    fn turn_summaries_show_expanders_and_expand_on_click() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "whats the codebase about?");
+        app.append_reasoning_delta("Inspecting the workspace layout first.");
+        app.finish_reasoning();
+        app.start_tool_call("c1", "read_file");
+        app.append_tool_input("c1", r#"{"path":"package.json"}"#);
+        app.finish_tool_call("c1", "ok", None);
+        app.push(EntryRole::Answer, "It is a workspace.");
+
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("Thought for"), "{text}");
+        assert!(text.contains("Work · 1 step"), "{text}");
+        assert!(
+            text.contains("▸ Work"),
+            "collapsed summary shows its expander: {text}"
+        );
+        assert!(!text.contains("Exhibit A"), "{text}");
+        let thinking = app
+            .detail_rows
+            .iter()
+            .find_map(|(_, target)| match target {
+                DetailTarget::ThinkingGroup(_) => Some(*target),
+                _ => None,
+            })
+            .expect("the thinking summary is clickable");
+        let work = app
+            .detail_rows
+            .iter()
+            .find_map(|(_, target)| match target {
+                DetailTarget::WorkGroup(_) => Some(*target),
+                _ => None,
+            })
+            .expect("the Work summary is clickable");
+        assert!(app.activate_detail_target(thinking));
+        assert!(app.activate_detail_target(work));
+        let opened = screen(&mut app, 110, 30);
+        assert!(
+            opened.contains("Inspecting the workspace layout"),
+            "{opened}"
+        );
+        assert!(opened.contains("Exhibit A — package.json"), "{opened}");
+    }
+
+    #[test]
+    fn evidence_footer_is_clickable_and_opens_the_evidence_overlay() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "inspect the workspace");
+        app.push(EntryRole::Answer, "The answer.");
+        let answer = app.entries.len() - 1;
+        app.entries[answer].stats =
+            Some("2.4s · 6 tok/s · evidence · 1 tool · 1.2k tokens · receipt ▸".to_string());
+        app.touch_visual();
+        let text = screen(&mut app, 110, 26);
+        assert!(text.contains("receipt ▸"), "{text}");
+        let target = app
+            .detail_rows
+            .iter()
+            .find_map(|(_, target)| match target {
+                DetailTarget::Evidence(_) => Some(*target),
+                _ => None,
+            })
+            .expect("the receipt footer is clickable");
+        assert!(app.activate_detail_target(target));
+        assert!(
+            app.overlay_stack
+                .top_is(crate::tui::overlays::OverlayKind::Evidence),
+            "clicking the footer opens the evidence surface"
+        );
+    }
+
+    #[test]
+    fn case_file_rail_is_opt_in_and_only_draws_wide() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "fix it");
+        app.start_tool_call("c1", "run_command");
+        app.append_tool_input("c1", r#"{"command":"cargo test"}"#);
+        app.finish_tool_call("c1", "ok", None);
+        app.push(EntryRole::Answer, "Done.");
+        app.dossier = true;
+        let wide = screen(&mut app, 150, 32);
+        assert!(wide.contains("case file"), "{wide}");
+        assert!(wide.contains("Turn · settled"), "{wide}");
+        assert!(wide.contains("Checks · 1 passed"), "{wide}");
+        let narrow = screen(&mut app, 100, 32);
+        assert!(
+            !narrow.contains("case file"),
+            "under 110 cols the rail falls back to the overlay path: {narrow}"
         );
     }
 

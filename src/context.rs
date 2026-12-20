@@ -360,6 +360,13 @@ pub struct UiConfig {
     /// states nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_cards: Option<bool>,
+    /// `calm`, `focus` or `verbose`: how much turn structure the default
+    /// screen carries. `None` is `calm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Whether the optional Case File rail is toggled on. `None` is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dossier: Option<bool>,
     /// `ask`, `plan`, `build`, `debug` or `review`: what the next turn is for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,

@@ -1357,6 +1357,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             app.tool_cards = cards;
             app.touch_visual();
         }
+        if let Some(detail) = ui.detail.as_deref() {
+            app.detail_mode = crate::tui::app::DetailMode::parse(detail).unwrap_or_default();
+            app.touch_visual();
+        }
+        if let Some(dossier) = ui.dossier {
+            app.dossier = dossier;
+        }
         if let Some(mode) = ui.mode.as_deref() {
             app.mode = crate::mode::Mode::parse(mode).unwrap_or_default();
         }
@@ -2014,29 +2021,33 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                             // with that prompt as an editable draft and focuses
                             // it. Nothing is sent, and `scroll`/`follow` are not
                             // touched — the view stays exactly where it was.
-                            if let Some(index) = app
+                            if let Some(target) = app
                                 .detail_rows
                                 .iter()
                                 .find(|(row, _)| *row == mouse.row)
-                                .map(|(_, index)| *index)
+                                .map(|(_, target)| *target)
                             {
-                                // A historical reasoning/tool header opens
-                                // itself; `ctrl-r` remains the newest-row
-                                // shortcut for keyboard-only use. A delegation
-                                // row is the bridge to the fleet: it opens the
-                                // Agent Deck on the run it names.
-                                if app
-                                    .entries
-                                    .get(index)
-                                    .is_some_and(|entry| entry.role == EntryRole::Agent)
-                                {
-                                    app.focus_agent = app
-                                        .entries
-                                        .get(index)
-                                        .and_then(|entry| entry.tool_call_id.clone());
-                                    open_overlay(&mut app, crate::tui::overlays::OverlayKind::Deck);
-                                } else {
-                                    app.toggle_detail(index);
+                                // A historical summary header opens its group;
+                                // a delegation row is the bridge to the fleet
+                                // and opens the Agent Deck on the run it names.
+                                match target {
+                                    crate::tui::app::DetailTarget::Entry(index)
+                                        if app.entries.get(index).is_some_and(|entry| {
+                                            entry.role == EntryRole::Agent
+                                        }) =>
+                                    {
+                                        app.focus_agent = app
+                                            .entries
+                                            .get(index)
+                                            .and_then(|entry| entry.tool_call_id.clone());
+                                        open_overlay(
+                                            &mut app,
+                                            crate::tui::overlays::OverlayKind::Deck,
+                                        );
+                                    }
+                                    _ => {
+                                        app.activate_detail_target(target);
+                                    }
                                 }
                             } else if let Some(button) = app
                                 .follow_up_rows
@@ -3461,6 +3472,11 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                         format!("could not open a browser ({error}); select the link above"),
                     ),
                 }
+            } else if !app.overlay_stack.has_overlay() {
+                crate::tui::overlays::present(
+                    app,
+                    Box::new(crate::tui::overlays::TranscriptOverlay::new()),
+                );
             }
         }
         KeyCode::Char('l') if ctrl => app.clear(),
@@ -3468,6 +3484,13 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Char('e') if ctrl => app.move_end(),
         // The newest thinking block, opened or tucked away.
         KeyCode::Char('r') if ctrl => app.toggle_thinking(),
+        KeyCode::Char('b') if ctrl => {
+            if app.screen_width >= 110 {
+                app.toggle_dossier();
+            } else {
+                open_overlay(app, crate::tui::overlays::OverlayKind::Dossier);
+            }
+        }
         // Every detail in the transcript. This is the keyboard path to
         // historical reasoning and tool output that `ctrl-r` cannot reach.
         KeyCode::Char('e') if alt => app.toggle_all_details(),
@@ -4713,6 +4736,50 @@ fn submit(
             );
             None
         }
+        Parsed::Detail(mode) => {
+            let mode = mode.unwrap_or_else(|| app.detail_mode.cycle());
+            let saved = app.set_detail_mode(mode);
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "Transcript detail: {}{}",
+                    mode.label(),
+                    if saved {
+                        " — saved"
+                    } else {
+                        " — this session only"
+                    }
+                ),
+            );
+            None
+        }
+        Parsed::Dossier(open) => {
+            let next = open.unwrap_or(!app.dossier);
+            if next && app.screen_width < 110 {
+                open_overlay(app, crate::tui::overlays::OverlayKind::Dossier);
+                return None;
+            }
+            let saved = if next {
+                app.active_pane = 0;
+                app.pane_layout = 0;
+                app.set_dossier(true)
+            } else {
+                app.set_dossier(false)
+            };
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "Case File rail: {}{}",
+                    if next { "on" } else { "off" },
+                    if saved {
+                        " — saved"
+                    } else {
+                        " — this session only"
+                    }
+                ),
+            );
+            None
+        }
         Parsed::ThemePalette(palette) => {
             crate::tui::theme::init_palette(palette);
             app.theme = match palette {
@@ -5563,12 +5630,35 @@ fn settle(
                 .pricing
                 .map(|pricing| pricing.cost_micros(input, output));
             let total = input.saturating_add(output);
-            let evidence = format!(
+            let beliefs = app
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.at_ms >= app.turn_started_ms
+                        && entry.tool_name.as_deref().is_some_and(|name| {
+                            let name = name.to_ascii_lowercase();
+                            name.starts_with("vault_")
+                                && (name.contains("remember")
+                                    || name.contains("add_fact")
+                                    || name.contains("supersede")
+                                    || name.contains("forget")
+                                    || name.contains("correct"))
+                        })
+                })
+                .count();
+            let mut evidence = format!(
                 "evidence · {} {} · {} tokens",
                 tools,
                 if tools == 1 { "tool" } else { "tools" },
                 human_count(total.min(usize::MAX as u64) as usize)
             );
+            if beliefs > 0 {
+                evidence.push_str(&format!(
+                    " · +{beliefs} {}",
+                    if beliefs == 1 { "belief" } else { "beliefs" }
+                ));
+            }
+            evidence.push_str(" · receipt ▸");
             let stats = Some(
                 match crate::tui::app::turn_stats(elapsed, input, output, cost, tools) {
                     Some(line) if answer.truncated => {

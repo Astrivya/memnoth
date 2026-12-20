@@ -425,6 +425,18 @@ pub fn render_read_exhibits(
     tokens: &Tokens,
     plain: bool,
 ) -> Vec<Line<'static>> {
+    render_read_exhibits_from(items, 0, width, tokens, plain)
+}
+
+/// The same exhibit rows starting at a caller-owned letter offset, so a
+/// turn's Work group can keep A, B, C across interleaved read calls.
+pub fn render_read_exhibits_from(
+    items: &[(String, Option<(u32, u32)>)],
+    start: usize,
+    width: usize,
+    tokens: &Tokens,
+    plain: bool,
+) -> Vec<Line<'static>> {
     let width = width.max(1);
     let style = ink(plain, tokens.text, Modifier::empty());
     items
@@ -435,7 +447,10 @@ pub fn render_read_exhibits(
                 range.map_or_else(String::new, |(start, end)| format!(":{start}-{end}"));
             clip_line(
                 Line::from(Span::styled(
-                    format!("Exhibit {} — {path}{range_text}", exhibit_letter(index)),
+                    format!(
+                        "Exhibit {} — {path}{range_text}",
+                        exhibit_letter(start + index)
+                    ),
                     style,
                 )),
                 width,

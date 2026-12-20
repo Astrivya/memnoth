@@ -97,6 +97,10 @@ pub enum OverlayKind {
     Plan,
     /// `/evidence`: the five-page mn-evidence/1 chain on the memory surface.
     Evidence,
+    /// Ctrl+B on a narrow terminal: the Case File rail as a modal.
+    Dossier,
+    /// Ctrl+O: the full unfurled transcript with search.
+    Transcript,
     /// Palette browser with live preview and a saved choice.
     ThemePicker,
     /// `/stats`: vault, graph and MCP activity on one page.
@@ -399,6 +403,8 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Goal => Box::new(crate::tui::agents::goal::GoalOverlay::new()),
         OverlayKind::Plan => Box::new(crate::tui::agents::plan::PlanOverlay::new()),
         OverlayKind::Evidence => Box::new(EvidenceOverlay::new()),
+        OverlayKind::Dossier => Box::new(DossierOverlay::new()),
+        OverlayKind::Transcript => Box::new(TranscriptOverlay::new()),
         OverlayKind::ThemePicker => Box::new(theme_picker::ThemePickerOverlay::new()),
         // `/stats` opens with a collected snapshot through `present`, never
         // bare: an empty page would claim there is nothing to measure.
@@ -447,6 +453,7 @@ mod directory;
 pub(crate) mod directory_actions;
 mod directory_chips;
 mod directory_form;
+mod dossier;
 mod dreaming;
 mod evidence;
 mod exit_ramp;
@@ -460,6 +467,7 @@ pub(crate) mod onboarding;
 mod organization;
 mod permissions;
 mod questions;
+mod transcript;
 pub use questions::QuestionOverlay;
 mod vault;
 pub use vault::VaultOverlay;
@@ -483,6 +491,7 @@ pub use context::ContextOverlay;
 pub use context_verify::ContextVerifyOverlay;
 pub use diff::DiffOverlay;
 pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
+pub use dossier::DossierOverlay;
 pub use evidence::EvidenceOverlay;
 pub use exit_ramp::ExitRampOverlay;
 pub use help::HelpOverlay;
@@ -498,6 +507,7 @@ pub use rewind::RewindOverlay;
 pub use search::SearchOverlay;
 pub use sessions::SessionsOverlay;
 pub use teams::TeamsOverlay;
+pub use transcript::TranscriptOverlay;
 
 #[cfg(test)]
 mod reachability {
@@ -538,6 +548,8 @@ mod reachability {
         OverlayKind::Goal,
         OverlayKind::Plan,
         OverlayKind::Evidence,
+        OverlayKind::Dossier,
+        OverlayKind::Transcript,
         OverlayKind::ThemePicker,
         OverlayKind::Stats,
         OverlayKind::ContextVerify,

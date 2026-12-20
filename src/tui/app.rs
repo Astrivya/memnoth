@@ -133,6 +133,56 @@ impl ThinkingView {
     }
 }
 
+/// How much transcript detail the default screen carries.
+///
+/// `Calm` is the Ledger: one Thinking and one Work summary per turn, opened on
+/// demand. `Focus` collapses the turn to one line of activity and leaves the
+/// answer in front. `Verbose` starts every group open for debugging a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailMode {
+    #[default]
+    Calm,
+    Focus,
+    Verbose,
+}
+
+impl DetailMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Calm => "calm",
+            Self::Focus => "focus",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "calm" | "normal" | "ledger" => Ok(Self::Calm),
+            "focus" | "wire" | "minimal" => Ok(Self::Focus),
+            "verbose" | "detailed" | "debug" => Ok(Self::Verbose),
+            other => Err(format!(
+                "unknown detail mode `{other}`; use calm, focus or verbose"
+            )),
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Calm => Self::Focus,
+            Self::Focus => Self::Verbose,
+            Self::Verbose => Self::Calm,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Calm => "calm — one Thinking and Work summary per turn, opened on demand",
+            Self::Focus => "focus — one activity line per turn; details on demand",
+            Self::Verbose => "verbose — every group starts open",
+        }
+    }
+}
+
 impl Theme {
     /// The spelling `mn set-theme` and `[ui] theme` accept, and the one saved.
     pub fn as_str(self) -> &'static str {
@@ -456,6 +506,11 @@ pub enum Parsed {
     /// `/thinking [auto|always|never]`: how much reasoning the transcript
     /// shows. `None` cycles, so the bare command is one keystroke.
     Thinking(Option<ThinkingView>),
+    /// `/detail [calm|focus|verbose]`: how much turn structure the default
+    /// screen carries. `/focus` is the one-word door to `focus`.
+    Detail(Option<DetailMode>),
+    /// `/dossier [on|off]`: the optional Case File rail.
+    Dossier(Option<bool>),
     /// `/tasks`: the background-task rail and the jobs behind it.
     Tasks(TasksCommand),
     /// `/connect`: open provider connections overlay.
@@ -1324,17 +1379,53 @@ pub fn derive_followups(facts: &TurnFacts) -> Vec<FollowUp> {
     out
 }
 
+/// Which turn-level group a summary row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnGroupKind {
+    Thinking,
+    Work,
+}
+
+/// What a click on a transcript row opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailTarget {
+    /// One entry's own detail or case-file card.
+    Entry(usize),
+    /// All reasoning phases in one turn, keyed by the first thinking entry.
+    ThinkingGroup(usize),
+    /// All tool calls in one turn, keyed by the first tool entry.
+    WorkGroup(usize),
+    /// The evidence/receipt footer under an answer, keyed by the answer entry.
+    Evidence(usize),
+}
+
 /// One drawn transcript row, with the entry it came from when there is one.
+///
+/// The sixth field is the click target when a summary row opens a turn-level
+/// group instead of one entry's own detail.
 type VisualLine = (
     EntryRole,
     ratatui::text::Line<'static>,
     bool,
     Option<usize>,
     Option<usize>,
+    Option<DetailTarget>,
 );
 
 /// Wrapped rows cached across frames: `(fingerprint, width, rows)`.
 type VisualCache = std::cell::RefCell<Option<(u64, usize, std::rc::Rc<Vec<VisualLine>>)>>;
+
+/// One unbanded row of air between transcript groups.
+fn push_air(out: &mut Vec<VisualLine>) {
+    out.push((
+        EntryRole::Info,
+        ratatui::text::Line::from(""),
+        false,
+        None,
+        None,
+        None,
+    ));
+}
 
 /// The structured payload behind a finished tool row, when the provider's
 /// call carried enough to draw a case-file card: what was claimed, where,
@@ -1614,7 +1705,7 @@ pub struct App {
     /// Screen row of every visible detail header, paired with its entry index.
     /// Filled by the drawer so a click can open a historical reasoning or tool
     /// block, not only the newest one `ctrl-r` can reach.
-    pub detail_rows: Vec<(u16, usize)>,
+    pub detail_rows: Vec<(u16, DetailTarget)>,
     /// Visual-line indices (into the last `visual_lines` result) that are
     /// follow-up buttons, paired with their flat button index. Refreshed on
     /// every `visual_lines` call so the drawer and the hit-test agree.
@@ -1784,6 +1875,14 @@ pub struct App {
     /// `[ui] tool_cards` key, default on. Off, a tool row renders as the
     /// plain text it always was.
     pub tool_cards: bool,
+    /// How much turn structure the default screen carries: calm, focus or
+    /// verbose. Persisted under `[ui] detail`.
+    pub detail_mode: DetailMode,
+    /// Whether the optional Case File rail is toggled on for this session.
+    pub dossier: bool,
+    /// Terminal width measured on the last frame, used to choose the rail
+    /// versus its narrow overlay fallback before a frame is drawn.
+    pub screen_width: u16,
     /// Entry indices whose tool card is currently opened. Membership is
     /// the card's expanded state; a card is inserted at finish when its
     /// kind starts opened (claims and creations do, failed runs do,
@@ -2054,8 +2153,8 @@ impl CallKind {
     }
 }
 
-/// The counts a finished run earned, in one order for every fold path.
-fn fold_parts(run: &[Entry]) -> Vec<String> {
+/// The counts a finished turn earned, in one order for every fold path.
+fn fold_parts(run: &[&Entry]) -> Vec<String> {
     let count = |kind: CallKind| {
         run.iter()
             .filter(|entry| CallKind::of(entry) == kind)
@@ -2118,23 +2217,15 @@ fn live_call_label(entry: &Entry) -> String {
     }
 }
 
-/// Render a burst of tool activity as one calm transcript row. Individual
-/// calls remain available in the trace overlay; the conversation keeps its
-/// attention on the answer.
-///
-/// One function for both providers: a call with a correlation id and a call
-/// without one describe the same event, so they must not read differently.
-fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
-    if run.is_empty() {
+/// One Work summary for a turn. Live work names what is running and its age;
+/// finished work counts what happened, so ten calls occupy one calm row.
+/// Failures and interrupted calls are named rather than folded into success.
+fn work_group_summary(entries: &[&Entry], width: usize, live_entry: Option<&Entry>) -> String {
+    if entries.is_empty() {
         return String::new();
     }
-    let calls = run.len();
-    if running {
-        let current = run
-            .iter()
-            .rev()
-            .find(|entry| entry.role == EntryRole::Tool)
-            .unwrap_or(&run[run.len() - 1]);
+    let calls = entries.len();
+    if let Some(current) = live_entry {
         let elapsed = (crate::session::now_ms() - current.at_ms).max(0) / 1000;
         let age = if elapsed < 60 {
             format!("{elapsed}s")
@@ -2144,16 +2235,34 @@ fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
         let label = live_call_label(current);
         let more = calls.saturating_sub(1);
         let activity = if more == 0 {
-            format!("{label} · {age}")
+            format!("Working · {label} · {age}")
         } else {
-            format!("{label} · +{more} {} · {age}", plural(more, "step"))
+            format!(
+                "Working · {label} · +{more} {} · {age}",
+                plural(more, "step")
+            )
         };
         return crate::output::ellipsize(&activity, width);
     }
 
     let mut parts = vec![format!("{calls} {}", plural(calls, "step"))];
-    parts.extend(fold_parts(run));
-    crate::output::ellipsize(&parts.join(" · "), width)
+    parts.extend(fold_parts(entries));
+    let failed = entries
+        .iter()
+        .filter(|entry| entry.role == EntryRole::ToolFailed)
+        .count();
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    let interrupted = entries
+        .iter()
+        .filter(|entry| entry.role == EntryRole::ToolInterrupted)
+        .count();
+    if interrupted > 0 {
+        parts.push(format!("{interrupted} interrupted"));
+    }
+    let body = parts.join(" · ");
+    crate::output::ellipsize(&format!("Work · {body}"), width)
 }
 
 /// Compact token count for a single row: `840`, `2.1k`, `1.3m`.
@@ -2401,20 +2510,6 @@ fn thinking_duration(elapsed: i64) -> String {
     }
 }
 
-/// Display-only key for a settled reasoning header: rounded duration plus the
-/// opening clause it quotes. A new reasoning phase after every tool used to
-/// print the same `Thought for 6.6s · …` again and again; consecutive headers
-/// with this key collapse to one row. Live headers are progress and are never
-/// deduped — they change every frame. Nothing here touches the stored entries.
-fn thinking_signature(entry: &Entry) -> Option<String> {
-    if entry.live {
-        return None;
-    }
-    let elapsed = entry.duration_ms?;
-    let gist = reasoning_gist(&entry.text).unwrap_or_default();
-    Some(format!("{}\u{1f}{gist}", thinking_duration(elapsed)))
-}
-
 /// A failure row names the host, not an API path. A URL is an endpoint to copy
 /// by mistake and a string that tells a person nothing about what to do next;
 /// the host alone still says which provider failed.
@@ -2597,6 +2692,250 @@ impl App {
         self.config.save(&self.config_path).is_ok()
     }
 
+    /// Set the default transcript detail and persist it under `[ui] detail`.
+    pub fn set_detail_mode(&mut self, mode: DetailMode) -> bool {
+        self.detail_mode = mode;
+        self.touch_visual();
+        self.config.ui.get_or_insert_default().detail = Some(mode.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// Set the optional Case File rail preference under `[ui] dossier`.
+    pub fn set_dossier(&mut self, enabled: bool) -> bool {
+        self.dossier = enabled;
+        self.touch_visual();
+        self.config.ui.get_or_insert_default().dossier = Some(enabled);
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// Toggle the Case File rail: on focuses the transcript column, off
+    /// returns to the ordinary context glance.
+    pub fn toggle_dossier(&mut self) -> bool {
+        let next = !self.dossier;
+        if next {
+            self.active_pane = 0;
+            self.pane_layout = 0;
+        }
+        self.set_dossier(next)
+    }
+
+    /// The current turn's evidence summary for the Case File rail. Only real
+    /// facts from this turn's entries are printed; an absent section is omitted
+    /// rather than rendered as a zero.
+    pub fn dossier_lines(&self, width: usize) -> Vec<String> {
+        if self.entries.is_empty() {
+            return vec!["no turn yet".to_string()];
+        }
+        let (start, end) = self.turn_range(self.entries.len() - 1);
+        let turn_entries = &self.entries[start..end];
+        let thinking: Vec<&Entry> = turn_entries
+            .iter()
+            .filter(|entry| entry.role == EntryRole::Thinking)
+            .collect();
+        let work: Vec<&Entry> = turn_entries
+            .iter()
+            .filter(|entry| Self::is_work_role(entry.role))
+            .collect();
+        let live = turn_entries
+            .iter()
+            .any(|entry| entry.live || entry.role == EntryRole::Tool);
+        let mut lines = Vec::new();
+        let turn_line = if live || self.busy {
+            let started = if self.turn_started_ms > 0 {
+                self.turn_started_ms
+            } else {
+                turn_entries
+                    .iter()
+                    .filter(|entry| entry.at_ms > 0)
+                    .map(|entry| entry.at_ms)
+                    .min()
+                    .unwrap_or_else(crate::session::now_ms)
+            };
+            let elapsed = (crate::session::now_ms() - started).max(0);
+            format!("Turn · working · {}", thinking_duration(elapsed))
+        } else {
+            "Turn · settled".to_string()
+        };
+        lines.push(turn_line);
+        if !thinking.is_empty() {
+            let live_mark = if thinking.iter().any(|entry| entry.live) {
+                " · live"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Reasoning · {} {}{live_mark}",
+                thinking.len(),
+                plural(thinking.len(), "phase")
+            ));
+        }
+        if !work.is_empty() {
+            let failed = work
+                .iter()
+                .filter(|entry| entry.role == EntryRole::ToolFailed)
+                .count();
+            let interrupted = work
+                .iter()
+                .filter(|entry| entry.role == EntryRole::ToolInterrupted)
+                .count();
+            let mut detail = format!("Work · {} {}", work.len(), plural(work.len(), "step"));
+            if failed > 0 {
+                detail.push_str(&format!(" · {failed} failed"));
+            }
+            if interrupted > 0 {
+                detail.push_str(&format!(" · {interrupted} interrupted"));
+            }
+            lines.push(detail);
+        }
+        // Files touched in this turn, with honest added/removed line counts
+        // from the payload the calls carried.
+        let mut files: Vec<(String, usize, usize)> = Vec::new();
+        for entry in &work {
+            let Some(card) = &entry.card else { continue };
+            match card {
+                ToolCard::Edit { path, old, new, .. } => {
+                    let added = new.lines().count();
+                    let removed = old.lines().count();
+                    if let Some(row) = files.iter_mut().find(|(known, _, _)| known == path) {
+                        row.1 += added;
+                        row.2 += removed;
+                    } else {
+                        files.push((path.clone(), added, removed));
+                    }
+                }
+                ToolCard::Write { path, new } => {
+                    let added = new.lines().count();
+                    if let Some(row) = files.iter_mut().find(|(known, _, _)| known == path) {
+                        row.1 += added;
+                    } else {
+                        files.push((path.clone(), added, 0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !files.is_empty() {
+            lines.push(format!("Files · {} changed", files.len()));
+            for (path, added, removed) in files.iter().take(4) {
+                let shown = crate::output::ellipsize(path, width.saturating_sub(10).max(8));
+                lines.push(format!("  {shown} +{added} -{removed}"));
+            }
+            if files.len() > 4 {
+                lines.push(format!("  +{} more files", files.len() - 4));
+            }
+        }
+        let shell: Vec<&ToolCard> = work
+            .iter()
+            .filter_map(|entry| match &entry.card {
+                Some(card @ ToolCard::Shell { .. }) => Some(card),
+                _ => None,
+            })
+            .collect();
+        if !shell.is_empty() {
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            for card in &shell {
+                if let ToolCard::Shell { ok, .. } = card {
+                    if *ok {
+                        passed += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+            let mut text = format!("Checks · {passed} passed");
+            if failed > 0 {
+                text.push_str(&format!(" · {failed} failed"));
+            }
+            lines.push(text);
+        }
+        // Vault / memory calls are named only when they happened.
+        let mut memory_total = 0usize;
+        let mut beliefs = 0usize;
+        for entry in &work {
+            let name = entry
+                .tool_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if name.starts_with("vault_") || name.starts_with("mem_") {
+                memory_total += 1;
+                if name.contains("remember")
+                    || name.contains("add_fact")
+                    || name.contains("supersede")
+                    || name.contains("forget")
+                    || name.contains("correct")
+                {
+                    beliefs += 1;
+                }
+            }
+        }
+        if beliefs > 0 {
+            lines.push(format!("Beliefs · {beliefs} updated"));
+        }
+        let lookups = memory_total.saturating_sub(beliefs);
+        if lookups > 0 {
+            lines.push(format!("Memory · {lookups} lookups"));
+        }
+        if let (Some(used), Some(window)) = (self.context_window_used, self.context_window_size)
+            && window > 0
+        {
+            let pct = ((used as f64 / window as f64) * 100.0).round().min(100.0) as usize;
+            lines.push(format!(
+                "Context · {pct}% · {}/{}",
+                compact_tokens(used),
+                compact_tokens(window)
+            ));
+        } else if let Some(used) = self.context_window_used {
+            lines.push(format!("Context · {} used", compact_tokens(used)));
+        }
+        lines
+            .into_iter()
+            .map(|line| crate::output::ellipsize(&line, width.max(1)))
+            .collect()
+    }
+
+    /// The full unfurled transcript for the pager: every entry's text, tool
+    /// detail, reasoning body and evidence footer, regardless of collapse.
+    pub fn transcript_pager_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            let marker = match entry.role {
+                EntryRole::User => "›",
+                EntryRole::Answer => "◆",
+                EntryRole::Thinking => "◇",
+                EntryRole::Error => "✗",
+                EntryRole::Info => "·",
+                EntryRole::Agent => "↳",
+                EntryRole::Tool
+                | EntryRole::ToolDone
+                | EntryRole::ToolFailed
+                | EntryRole::ToolInterrupted => "•",
+            };
+            let mut first = true;
+            for line in entry.text.lines() {
+                if first {
+                    out.push(format!("{marker} {line}"));
+                    first = false;
+                } else {
+                    out.push(format!("  {line}"));
+                }
+            }
+            if entry.text.is_empty() {
+                out.push(marker.to_string());
+            }
+            if let Some(detail) = &entry.tool_detail {
+                for line in detail.lines() {
+                    out.push(format!("  │ {line}"));
+                }
+            }
+            if let Some(stats) = &entry.stats {
+                out.push(format!("  {stats}"));
+            }
+        }
+        out
+    }
+
     /// Set the mode and persist it, so a restart does not silently drop the
     /// person back into Build while they believe they are in Review.
     pub fn set_mode(&mut self, mode: crate::mode::Mode) -> bool {
@@ -2752,6 +3091,9 @@ impl App {
             screen_reader: ScreenReaderMode::Off,
             thinking_view: ThinkingView::Auto,
             tool_cards: true,
+            detail_mode: DetailMode::Calm,
+            dossier: false,
+            screen_width: 80,
             expanded_tools: std::collections::HashSet::new(),
             fold_pos: std::collections::HashMap::new(),
             motion: crate::motion::MotionPolicy::default(),
@@ -3205,26 +3547,165 @@ impl App {
                 ))
     }
 
-    /// How many finished calls a summary at `index` stands for. A live call or
-    /// a lone call is one row, not a group.
-    fn finished_group_len(&self, index: usize) -> usize {
-        let run: Vec<&Entry> = self.entries[index..]
+    /// Tool rows that belong to a turn's Work summary.
+    pub fn is_work_role(role: EntryRole) -> bool {
+        matches!(
+            role,
+            EntryRole::Tool
+                | EntryRole::ToolDone
+                | EntryRole::ToolFailed
+                | EntryRole::ToolInterrupted
+        )
+    }
+
+    /// The half-open entry range of the turn containing `index`.
+    ///
+    /// A turn starts at a user prompt and runs to the next prompt. Entries
+    /// before the first prompt share the opening range, which keeps ad-hoc
+    /// transcripts and resumed sessions grouped without inventing a user row.
+    fn turn_range(&self, index: usize) -> (usize, usize) {
+        let len = self.entries.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        let index = index.min(len - 1);
+        let start = self.entries[..=index]
             .iter()
-            .take_while(|candidate| {
-                candidate.tool_call_id.is_some()
-                    && matches!(
-                        candidate.role,
-                        EntryRole::Tool
-                            | EntryRole::ToolDone
-                            | EntryRole::ToolFailed
-                            | EntryRole::ToolInterrupted
-                    )
+            .rposition(|entry| entry.role == EntryRole::User)
+            .unwrap_or(0);
+        let skip = usize::from(self.entries[start].role == EntryRole::User);
+        let end = self.entries[start..]
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .find(|(_, entry)| entry.role == EntryRole::User)
+            .map(|(offset, _)| start + offset)
+            .unwrap_or(len);
+        (start, end)
+    }
+
+    /// Every entry of one group kind in the turn that contains `index`, in
+    /// chronological order. Grouping by turn rather than by adjacency is what
+    /// folds interleaved reasoning and tool calls into one summary each.
+    fn turn_group_indices(&self, index: usize, kind: TurnGroupKind) -> Vec<usize> {
+        let (start, end) = self.turn_range(index);
+        (start..end)
+            .filter(|&i| {
+                let entry = &self.entries[i];
+                match kind {
+                    TurnGroupKind::Thinking => entry.role == EntryRole::Thinking,
+                    TurnGroupKind::Work => Self::is_work_role(entry.role),
+                }
             })
-            .collect();
-        if run.len() > 1 && run.iter().all(|item| item.role != EntryRole::Tool) {
-            run.len()
-        } else {
-            1
+            .collect()
+    }
+
+    fn thinking_group_open(&self, first: usize) -> bool {
+        self.entries.get(first).is_some_and(|entry| entry.expanded)
+    }
+
+    fn work_group_open(&self, first: usize) -> bool {
+        self.entries
+            .get(first)
+            .is_some_and(|entry| entry.group_expanded)
+    }
+
+    /// Open or fold every reasoning phase in the turn containing `index`.
+    pub fn toggle_thinking_group(&mut self, index: usize) {
+        let indices = self.turn_group_indices(index, TurnGroupKind::Thinking);
+        let Some(&first) = indices.first() else {
+            return;
+        };
+        let open = self.entries[first].expanded;
+        for entry_index in indices {
+            if let Some(entry) = self.entries.get_mut(entry_index) {
+                entry.expanded = !open;
+            }
+        }
+        self.touch_visual();
+    }
+
+    /// Open or fold every tool call in the turn containing `index`.
+    pub fn toggle_work_group(&mut self, index: usize) {
+        let indices = self.turn_group_indices(index, TurnGroupKind::Work);
+        let Some(&first) = indices.first() else {
+            return;
+        };
+        let open = self.entries[first].group_expanded;
+        for entry_index in indices {
+            if let Some(entry) = self.entries.get_mut(entry_index) {
+                entry.group_expanded = !open;
+            }
+        }
+        self.touch_visual();
+    }
+
+    /// Activate a click target recorded by the drawer.
+    pub fn activate_detail_target(&mut self, target: DetailTarget) -> bool {
+        if self.detail_mode == DetailMode::Focus {
+            match target {
+                DetailTarget::ThinkingGroup(index) => {
+                    self.detail_mode = DetailMode::Calm;
+                    for entry_index in self.turn_group_indices(index, TurnGroupKind::Thinking) {
+                        if let Some(entry) = self.entries.get_mut(entry_index) {
+                            entry.expanded = true;
+                        }
+                    }
+                    self.touch_visual();
+                    return true;
+                }
+                DetailTarget::WorkGroup(index) => {
+                    self.detail_mode = DetailMode::Calm;
+                    for entry_index in self.turn_group_indices(index, TurnGroupKind::Work) {
+                        if let Some(entry) = self.entries.get_mut(entry_index) {
+                            entry.group_expanded = true;
+                        }
+                    }
+                    self.touch_visual();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match target {
+            DetailTarget::Entry(index) => self.toggle_detail(index),
+            DetailTarget::ThinkingGroup(index) => {
+                self.toggle_thinking_group(index);
+                true
+            }
+            DetailTarget::WorkGroup(index) => {
+                self.toggle_work_group(index);
+                true
+            }
+            DetailTarget::Evidence(index) => {
+                let subject = self.turn_subject(index);
+                crate::tui::overlays::present(
+                    self,
+                    Box::new(crate::tui::overlays::EvidenceOverlay::with_subject(subject)),
+                );
+                true
+            }
+        }
+    }
+
+    /// A plain-language subject for the receipt footer: the turn's prompt,
+    /// clipped to one line, or `session` when the transcript has no prompt.
+    fn turn_subject(&self, index: usize) -> String {
+        let (start, end) = self.turn_range(index);
+        let prompt = self.entries[start..end]
+            .iter()
+            .find(|entry| entry.role == EntryRole::User)
+            .map(|entry| entry.text.trim())
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                self.entries.iter().rev().find_map(|entry| {
+                    (entry.role == EntryRole::User && !entry.text.trim().is_empty())
+                        .then_some(entry.text.trim())
+                })
+            });
+        match prompt {
+            Some(text) => clip_plain(text.lines().next().unwrap_or(text), 64),
+            None => "session".to_string(),
         }
     }
 
@@ -3232,36 +3713,45 @@ impl App {
     /// what a click on a historical header uses; `toggle_thinking` is only the
     /// keyboard shortcut for the newest one.
     pub fn toggle_detail(&mut self, index: usize) -> bool {
-        // A tool card opens itself, not the run it travelled with: a click
-        // on a card row folds the card, while a click on a folded run's
-        // summary still unfolds the run below.
-        if self.tool_cards
-            && self
-                .entries
-                .get(index)
-                .is_some_and(|entry| entry.card.is_some())
-        {
-            self.toggle_tool_card(index);
-            return true;
-        }
-        if self.finished_group_len(index) > 1 {
-            if let Some(entry) = self.entries.get_mut(index) {
-                entry.group_expanded = !entry.group_expanded;
-                self.touch_visual();
-                return true;
-            }
-            return false;
-        }
-        let Some(entry) = self
-            .entries
-            .get_mut(index)
-            .filter(|entry| Self::is_detail(entry))
-        else {
+        let Some(role) = self.entries.get(index).map(|entry| entry.role) else {
             return false;
         };
-        entry.expanded = !entry.expanded;
-        self.touch_visual();
-        true
+        if role == EntryRole::Thinking {
+            self.toggle_thinking_group(index);
+            return true;
+        }
+        if Self::is_work_role(role) {
+            let group = self.turn_group_indices(index, TurnGroupKind::Work);
+            let Some(&first) = group.first() else {
+                return false;
+            };
+            // A collapsed turn summary opens the whole group first; once it
+            // is open, a click on a row opens that row's own detail/card.
+            if !self.entries[first].group_expanded {
+                self.toggle_work_group(first);
+                return true;
+            }
+            if self.tool_cards
+                && self
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| entry.card.is_some())
+            {
+                self.toggle_tool_card(index);
+                return true;
+            }
+            let Some(entry) = self
+                .entries
+                .get_mut(index)
+                .filter(|entry| Self::is_detail(entry))
+            else {
+                return true;
+            };
+            entry.expanded = !entry.expanded;
+            self.touch_visual();
+            return true;
+        }
+        false
     }
 
     /// Flip one tool card's opened state. Membership in `expanded_tools`
@@ -3308,7 +3798,11 @@ impl App {
 
     /// Expand or collapse the newest reasoning block or tool detail.
     pub fn toggle_thinking(&mut self) {
-        let index = self.entries.iter().rposition(Self::is_detail);
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.role == EntryRole::Thinking)
+            .or_else(|| self.entries.iter().rposition(Self::is_detail));
         if let Some(index) = index {
             self.toggle_detail(index);
         }
@@ -3318,26 +3812,25 @@ impl App {
     /// least one is already open. This is the keyboard path to history that
     /// the newest-row shortcut cannot reach.
     pub fn toggle_all_details(&mut self) {
-        let indexes: Vec<usize> = self
+        let open = self
             .entries
             .iter()
-            .enumerate()
-            .filter(|(_, entry)| Self::is_detail(entry))
-            .map(|(index, _)| index)
-            .collect();
-        if indexes.is_empty() {
-            return;
-        }
-        let open = indexes
-            .iter()
-            .any(|index| self.entries.get(*index).is_some_and(|entry| entry.expanded));
-        for index in indexes {
-            if let Some(entry) = self.entries.get_mut(index) {
+            .any(|entry| entry.expanded || entry.group_expanded);
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.role == EntryRole::Thinking
+                || Self::is_detail(entry)
+                || Self::is_work_role(entry.role)
+                || entry.card.is_some()
+            {
                 entry.expanded = !open;
                 entry.group_expanded = !open;
+                changed = true;
             }
         }
-        self.touch_visual();
+        if changed {
+            self.touch_visual();
+        }
     }
 
     /// Reasoning has stopped. Freeze its real duration and stop the live tail;
@@ -3381,9 +3874,13 @@ impl App {
             .entries
             .iter()
             .rposition(|entry| entry.role == EntryRole::Thinking && entry.at_ms >= from)
-            && let Some(entry) = self.entries.get_mut(index)
         {
-            entry.expanded = true;
+            let indices = self.turn_group_indices(index, TurnGroupKind::Thinking);
+            for entry_index in indices {
+                if let Some(entry) = self.entries.get_mut(entry_index) {
+                    entry.expanded = true;
+                }
+            }
             self.touch_visual();
         }
     }
@@ -4456,7 +4953,7 @@ impl App {
         self.selection_anchor = None;
         let text = rows[first.min(last)..=first.max(last)]
             .iter()
-            .map(|(_, line, _, _, _)| {
+            .map(|(_, line, _, _, _, _)| {
                 line.spans
                     .iter()
                     .map(|span| span.content.as_ref())
@@ -4632,7 +5129,9 @@ impl App {
     ) -> Vec<(EntryRole, ratatui::text::Line<'static>, bool, Option<usize>)> {
         self.visual_rows_cached(width)
             .iter()
-            .map(|(role, line, header, follow, _entry)| (*role, line.clone(), *header, *follow))
+            .map(|(role, line, header, follow, _entry, _target)| {
+                (*role, line.clone(), *header, *follow)
+            })
             .collect()
     }
 
@@ -4652,6 +5151,7 @@ impl App {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         self.visual_revision.hash(&mut hash);
         (self.thinking_view as u8).hash(&mut hash);
+        (self.detail_mode as u8).hash(&mut hash);
         self.tool_cards.hash(&mut hash);
         // Set/map iteration order is not stable, so fold contents in as a
         // xor of per-item hashes: order-free, and a changed card state
@@ -4761,45 +5261,49 @@ impl App {
         rows
     }
 
-    /// The one-row reasoning header: live duration while it streams, then a
-    /// settled `Thought for 4.2s`, plus the opening clause of the block when
-    /// the block itself is not on screen.
+    /// The one-row reasoning summary for a turn: all phases share one header.
+    /// Live streams show elapsed reasoning; settled turns show total duration
+    /// and the opening clause of the latest block when its body is not shown.
     ///
     /// `body_shown` is what keeps the row honest: when the reasoning is already
     /// visible under it, a preview would print the same block twice and the
     /// header would be spending a line to say nothing.
-    fn thinking_header(entry: &Entry, width: usize, body_shown: bool) -> String {
-        let elapsed = entry.duration_ms.unwrap_or_else(|| {
-            if entry.live {
-                crate::session::now_ms().saturating_sub(entry.at_ms)
+    fn thinking_group_header(
+        &self,
+        entries: &[&Entry],
+        width: usize,
+        body_shown: bool,
+        total_ms: i64,
+        live: bool,
+        phases: usize,
+    ) -> String {
+        let duration = thinking_duration(total_ms);
+        if live {
+            return if phases > 1 {
+                format!("Thinking · {duration} · {phases} phases")
             } else {
-                0
-            }
-        });
-        let duration = thinking_duration(elapsed);
-        // The marker is the drawer's glyph, not part of the words: one state,
-        // one glyph. Sentence case in both tenses, because the header is a
-        // sentence about the turn rather than a field label.
-        if entry.live {
-            return format!("Thinking · {duration}");
+                format!("Thinking · {duration}")
+            };
         }
-        let head = if entry.duration_ms.is_some() {
+        let settled = entries.iter().any(|entry| entry.duration_ms.is_some());
+        let mut head = if settled {
             format!("Thought for {duration}")
         } else {
             "Thinking".to_string()
         };
-        // One row has to earn itself. A duration says what the reasoning cost;
-        // the opening clause says whether opening it is worth anything at all.
-        // It is quoted from the block, never summarised, because the block
-        // itself is not persisted: this line is the only surviving trace of it
-        // after a resume, and a generated summary here would be an invention
-        // wearing the clothes of evidence.
-        if entry.expanded || body_shown {
+        if phases > 1 {
+            head.push_str(&format!(" · {phases} phases"));
+        }
+        if body_shown {
             return head;
         }
-        // A preview only when there is more to see. When the reasoning is a
-        // single clause, quoting it here would print the whole block twice —
-        // which is how a helpful header becomes a wall.
+        let Some(entry) = entries
+            .iter()
+            .rev()
+            .find(|entry| !entry.text.trim().is_empty())
+        else {
+            return head;
+        };
         let body_chars = entry.text.trim().chars().count();
         match reasoning_gist(&entry.text) {
             Some(gist) if body_chars >= gist.chars().count().saturating_mul(2) => {
@@ -4829,26 +5333,35 @@ impl App {
         // terminal re-wrap the last word onto a line of its own.
         let width = width.saturating_sub(GUTTER).max(1);
         let mut out = Vec::new();
-        let mut tool_group_end = 0;
-        // Only for drawing: a reasoning phase that settles at the same time and
-        // says the same thing as the one before it gets one header. Tool rows
-        // between the two phases do not break the run; a real answer or a new
-        // user turn does. The stored entries never change.
-        let mut last_thinking_signature: Option<String> = None;
+        let mut seen_thinking: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
+        let mut seen_work: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
+        let mut seen_focus: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
         for (index, entry) in self.entries.iter().enumerate() {
-            if index < tool_group_end {
+            let turn = self.turn_range(index);
+            if self.detail_mode == DetailMode::Focus
+                && (entry.role == EntryRole::Thinking || Self::is_work_role(entry.role))
+            {
+                if seen_focus.insert(turn) {
+                    self.push_focus_group(&mut out, width, index);
+                }
                 continue;
             }
-            if entry.role != EntryRole::Thinking
-                && !matches!(
-                    entry.role,
-                    EntryRole::Tool
-                        | EntryRole::ToolDone
-                        | EntryRole::ToolFailed
-                        | EntryRole::ToolInterrupted
-                )
-            {
-                last_thinking_signature = None;
+            if entry.role == EntryRole::Thinking {
+                if seen_thinking.insert(turn) {
+                    let indices = self.turn_group_indices(index, TurnGroupKind::Thinking);
+                    self.push_thinking_group(&mut out, width, &indices);
+                }
+                continue;
+            }
+            if Self::is_work_role(entry.role) {
+                if seen_work.insert(turn) {
+                    let indices = self.turn_group_indices(index, TurnGroupKind::Work);
+                    self.push_work_group(&mut out, width, &indices);
+                }
+                continue;
             }
             // A user turn opens with a blank visual line. It is the top padding
             // of the ash card, not a rule and not a glyph: a `❯` on an empty
@@ -4864,13 +5377,7 @@ impl App {
                 // top pad itself is unconditional, so even the first card of
                 // a transcript is padded instead of sitting flush at the top.
                 if index > 0 && self.entries[index - 1].role != EntryRole::User {
-                    out.push((
-                        EntryRole::Info,
-                        ratatui::text::Line::from(""),
-                        false,
-                        None,
-                        None,
-                    ));
+                    push_air(&mut out);
                 }
                 out.push((
                     EntryRole::User,
@@ -4878,254 +5385,50 @@ impl App {
                     false,
                     None,
                     None,
-                ));
-            }
-            // A finished tool row carrying a card payload draws as a
-            // case-file card instead of joining the run folds below: the
-            // card is the row. Consecutive read cards group into one
-            // exhibits block; every other card stands on its own entry,
-            // and the spine prefix the drawer adds is what ties
-            // neighbouring cards into one memory spine.
-            if self.tool_cards
-                && entry.card.is_some()
-                && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed)
-            {
-                let tokens = crate::tui::theme::tokens();
-                let plain = self.screen_reader == ScreenReaderMode::Plain
-                    || tokens.accent == ratatui::style::Color::Reset;
-                if matches!(entry.card, Some(ToolCard::Read { .. })) {
-                    let mut items = Vec::new();
-                    let mut end = index;
-                    while end < self.entries.len() {
-                        match &self.entries[end].card {
-                            Some(ToolCard::Read { items: more })
-                                if matches!(
-                                    self.entries[end].role,
-                                    EntryRole::ToolDone | EntryRole::ToolFailed
-                                ) =>
-                            {
-                                items.extend(more.iter().cloned());
-                                end += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                    let lines =
-                        crate::tui::tool_card::render_read_exhibits(&items, width, &tokens, plain);
-                    for (position, line) in lines.into_iter().enumerate() {
-                        out.push((entry.role, line, position == 0, None, Some(index)));
-                    }
-                    tool_group_end = end;
-                    continue;
-                }
-                let card = entry.card.clone().expect("checked above");
-                let history = card.path().map_or_else(Vec::new, |path| {
-                    crate::tui::tool_card::history_before(&self.entries, index, path)
-                });
-                let expanded = self.expanded_tools.contains(&index);
-                let fold = self.fold_pos.get(&index).copied().unwrap_or(1.0);
-                let lines = crate::tui::tool_card::render_card(
-                    &card, width, expanded, fold, &history, &tokens, plain,
-                );
-                for (position, line) in lines.into_iter().enumerate() {
-                    out.push((entry.role, line, position == 0, None, Some(index)));
-                }
-                continue;
-            }
-            // Correlated calls retain their own status and evidence row. Once
-            // a run of them is finished, the whole run folds into one summary
-            // (`5 steps · 3 reads`); opening it restores the individual rows,
-            // and each of those still opens its own evidence.
-            if entry.tool_call_id.is_some() {
-                let end = self.entries[index..]
-                    .iter()
-                    .position(|candidate| {
-                        candidate.tool_call_id.is_none()
-                            || !matches!(
-                                candidate.role,
-                                EntryRole::Tool
-                                    | EntryRole::ToolDone
-                                    | EntryRole::ToolFailed
-                                    | EntryRole::ToolInterrupted
-                            )
-                    })
-                    .map_or(self.entries.len(), |offset| index + offset);
-                let run = &self.entries[index..end];
-                let finished = run.iter().all(|item| item.role != EntryRole::Tool);
-                // A run holding a card is not folded: its carded rows draw
-                // above, and folding would bury exactly the rows the cards
-                // exist to show. Non-carded rows in such a run keep their
-                // individual text rows.
-                let holds_card = self.tool_cards && run.iter().any(|item| item.card.is_some());
-                if run.len() > 1 && finished && !holds_card {
-                    tool_group_end = end;
-                    if !run[0].group_expanded {
-                        out.push((
-                            EntryRole::ToolDone,
-                            ratatui::text::Line::from(tool_run_summary(run, width, false)),
-                            true,
-                            None,
-                            Some(index),
-                        ));
-                        continue;
-                    }
-                    for (offset, item) in run.iter().enumerate() {
-                        out.push((
-                            item.role,
-                            ratatui::text::Line::from(item.text.clone()),
-                            true,
-                            None,
-                            Some(index + offset),
-                        ));
-                        if item.expanded
-                            && let Some(detail) = &item.tool_detail
-                        {
-                            for line in crate::tui::markdown::lines(detail, width.saturating_sub(2))
-                            {
-                                out.push((item.role, line, false, None, Some(index + offset)));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // The row's glyph is the live marker and the drawer animates
-                // it, so the text never carries a second one.
-                let text = entry.text.clone();
-                out.push((
-                    entry.role,
-                    ratatui::text::Line::from(text),
-                    true,
                     None,
-                    Some(index),
                 ));
-                if entry.expanded
-                    && let Some(detail) = &entry.tool_detail
-                {
-                    for line in crate::tui::markdown::lines(detail, width.saturating_sub(2)) {
-                        out.push((entry.role, line, false, None, Some(index)));
-                    }
-                }
-                continue;
-            }
-            if matches!(entry.role, EntryRole::Tool | EntryRole::ToolDone) {
-                let end = self.entries[index..]
-                    .iter()
-                    .position(|candidate| {
-                        !matches!(candidate.role, EntryRole::Tool | EntryRole::ToolDone)
-                    })
-                    .map_or(self.entries.len(), |offset| index + offset);
-                let run = &self.entries[index..end];
-                // A burst holding a finished card stands row by row (the
-                // cards draw above), for the same reason as the correlated
-                // fold: burying a card in a summary buries the evidence.
-                let holds_card = self.tool_cards
-                    && run.iter().any(|item| {
-                        item.card.is_some()
-                            && matches!(item.role, EntryRole::ToolDone | EntryRole::ToolFailed)
-                    });
-                if !holds_card {
-                    tool_group_end = end;
-                    let running = run.iter().any(|item| item.role == EntryRole::Tool);
-                    let summary = tool_run_summary(run, width, running);
-                    out.push((
-                        if running {
-                            EntryRole::Tool
-                        } else {
-                            EntryRole::ToolDone
-                        },
-                        ratatui::text::Line::from(summary),
-                        true,
-                        None,
-                        Some(index),
-                    ));
-                    // A whole burst of calls is one transcript event. The trace
-                    // overlay remains the place for individual calls and details.
-                    continue;
-                }
-            }
-            if entry.role == EntryRole::Thinking {
-                // One compact header row for a collapsed block, whatever the
-                // view: the duration says what reasoning cost, and the opening
-                // clause says whether opening it is worth anything. Raw partial
-                // reasoning is not a live preview — a tail that grows and
-                // shrinks with every chunk made the whole screen jump, and a
-                // failed turn left half-written prose on the screen. `auto`
-                // therefore keeps only the header; `always` still shows the
-                // three-line tail, and an expanded block keeps all of it.
-                // The body indents two columns deeper than the rail, so the
-                // wrap budget comes off the same two: nested reasoning under
-                // an accent rail cannot be mistaken for answer text at a
-                // glance, which is the entire point of the indent. The body is
-                // markdown, like the answer: reasoning that sketches a table
-                // renders as structure, not as pipes the reader must decode.
-                let wrapped: Vec<ratatui::text::Line<'static>> = if entry.text.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    crate::tui::markdown::lines(&entry.text, width.saturating_sub(2))
-                };
-                let tail = &wrapped[wrapped.len().saturating_sub(3)..];
-                let shown: &[ratatui::text::Line<'static>] = if entry.expanded {
-                    &wrapped
-                } else if self.thinking_view == ThinkingView::Always {
-                    tail
-                } else {
-                    &[][..]
-                };
-                // The header is built after the body, because whether the body
-                // is visible decides whether a preview would be a duplicate.
-                let header = ratatui::text::Line::from(Self::thinking_header(
-                    entry,
-                    width,
-                    !shown.is_empty(),
-                ));
-                // A new reasoning phase after each tool often settles at the
-                // same rounded duration with the same opening clause. That is
-                // one fact written twice on screen; compare the display key and
-                // draw one header. The entries themselves are untouched, so the
-                // detail/ctrl-r path still reaches every block.
-                let signature = thinking_signature(entry);
-                if last_thinking_signature.as_ref() != signature.as_ref() || signature.is_none() {
-                    out.push((EntryRole::Thinking, header, true, None, Some(index)));
-                }
-                if let Some(signature) = signature {
-                    last_thinking_signature = Some(signature);
-                }
-                for line in shown {
-                    out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
-                }
-                // One unbanded row of air between the last reasoning header
-                // and the answer it produced. Without it the answer glyph sits
-                // directly under the thinking glyph and the two read as one
-                // mixed block instead of reasoning followed by a response.
-                if self
-                    .entries
-                    .get(index + 1)
-                    .is_some_and(|next| next.role == EntryRole::Answer)
-                {
-                    out.push((
-                        EntryRole::Info,
-                        ratatui::text::Line::from(""),
-                        false,
-                        None,
-                        None,
-                    ));
-                }
-                continue;
             }
             if entry.role == EntryRole::Error {
                 // A compact notice, not a stack trace: the host it failed on,
                 // then the next action. No URL path reaches the screen.
                 let lines = error_display_lines(&entry.text, width);
                 for (position, line) in lines.into_iter().enumerate() {
-                    out.push((EntryRole::Error, line, position == 0, None, Some(index)));
+                    out.push((
+                        EntryRole::Error,
+                        line,
+                        position == 0,
+                        None,
+                        Some(index),
+                        None,
+                    ));
                 }
                 continue;
+            }
+            // One unbanded row of air between the activity stack and the
+            // answer it produced. Thinking and Work are metadata; the reply is
+            // the artifact and starts after a breath, never on its glyph.
+            if entry.role == EntryRole::Answer
+                && out.last().is_some_and(|row| row.1.width() > 0)
+                && out.last().is_some_and(|row| {
+                    matches!(
+                        row.0,
+                        EntryRole::Thinking
+                            | EntryRole::Tool
+                            | EntryRole::ToolDone
+                            | EntryRole::ToolFailed
+                            | EntryRole::ToolInterrupted
+                            | EntryRole::Agent
+                            | EntryRole::Error
+                    )
+                })
+            {
+                push_air(&mut out);
             }
             let text = entry.text.clone();
             // An answer is markdown and is rendered as such: headings without
             // their hashes, bullets with a hanging indent, code without its
-            // backticks. A prompt or a tool row is text the person typed or the
-            // tool printed, so it is wrapped and never reinterpreted.
+            // backticks. A prompt or an info row is text the person typed or
+            // the session printed, so it is wrapped and never reinterpreted.
             let rendered: Vec<ratatui::text::Line<'static>> = match entry.role {
                 EntryRole::Answer | EntryRole::Info => crate::tui::markdown::lines(&text, width),
                 _ => wrap_text(&text, width)
@@ -5144,7 +5447,7 @@ impl App {
                 // as a stray block at the end of the person's text, and if a
                 // live flag ever outlives its turn it stays there forever.
                 // Motion lives in the gutter glyphs instead.
-                out.push((entry.role, line, position == 0, None, Some(index)));
+                out.push((entry.role, line, position == 0, None, Some(index), None));
             }
             // Close the user's card with the same blank padded row that opened
             // it. It carries no glyph and no author word — only space inside
@@ -5154,6 +5457,7 @@ impl App {
                     EntryRole::User,
                     ratatui::text::Line::from(""),
                     false,
+                    None,
                     None,
                     None,
                 ));
@@ -5169,32 +5473,21 @@ impl App {
                 .get(index + 1)
                 .is_some_and(|next| next.role == EntryRole::User);
             if entry.role == EntryRole::User && !next_is_user {
-                out.push((
-                    EntryRole::Info,
-                    ratatui::text::Line::from(""),
-                    false,
-                    None,
-                    None,
-                ));
+                push_air(&mut out);
             }
             // The pace line belongs to the answer, not to the session. Give it
             // its own row of air so the answer is not followed immediately by
             // a second line of numbers. The next user's leading blank closes
             // the gap before their card.
             if is_answer && let Some(stats) = stats {
-                out.push((
-                    EntryRole::Info,
-                    ratatui::text::Line::from(""),
-                    false,
-                    None,
-                    None,
-                ));
+                push_air(&mut out);
                 out.push((
                     EntryRole::Info,
                     ratatui::text::Line::from(stats),
                     false,
                     None,
                     None,
+                    Some(DetailTarget::Evidence(index)),
                 ));
             }
             // Concrete follow-ups live in the transcript flow, directly under
@@ -5207,17 +5500,11 @@ impl App {
                 if !items.is_empty() {
                     // One row of air before the buttons so they read as a
                     // separate offer, not as more answer text.
-                    out.push((
-                        EntryRole::Info,
-                        ratatui::text::Line::from(""),
-                        false,
-                        None,
-                        None,
-                    ));
+                    push_air(&mut out);
                 }
                 for (position, item) in items.iter().enumerate() {
                     let focused = self.follow_up_focus == Some(position);
-                    let marker = if focused { "›" } else { " " };
+                    let marker = if focused { "▸" } else { " " };
                     let prefix = format!("{marker} [{}] ", position + 1);
                     let avail = width.saturating_sub(prefix.chars().count()).max(1);
                     // Long labels wrap under the label text instead of
@@ -5230,12 +5517,274 @@ impl App {
                             " ".repeat(prefix.chars().count())
                         };
                         let text = ratatui::text::Line::from(format!("{indent}{chunk}"));
-                        out.push((EntryRole::Info, text, false, Some(position), None));
+                        out.push((EntryRole::Info, text, false, Some(position), None, None));
                     }
                 }
             }
         }
         out
+    }
+
+    /// One Thinking summary for a turn, followed by its bodies when opened or
+    /// when the reasoning view asks for the tail. All phases in the turn fold
+    /// here even when tool calls sat between them.
+    fn push_thinking_group(&self, out: &mut Vec<VisualLine>, width: usize, indices: &[usize]) {
+        let Some(&first) = indices.first() else {
+            return;
+        };
+        let entries: Vec<&Entry> = indices
+            .iter()
+            .filter_map(|&i| self.entries.get(i))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let open = self.detail_mode == DetailMode::Verbose || self.thinking_group_open(first);
+        let live_index = indices
+            .iter()
+            .copied()
+            .rev()
+            .find(|&i| self.entries[i].live);
+        let live = live_index.is_some();
+        let representative = live_index.unwrap_or(first);
+        let phases = indices.len();
+        let now = crate::session::now_ms();
+        let total_ms: i64 = indices
+            .iter()
+            .map(|&i| {
+                let entry = &self.entries[i];
+                entry.duration_ms.unwrap_or_else(|| {
+                    if entry.live {
+                        now.saturating_sub(entry.at_ms).max(0)
+                    } else {
+                        0
+                    }
+                })
+            })
+            .sum();
+        let body_shown = open || self.thinking_view == ThinkingView::Always;
+        let header =
+            self.thinking_group_header(&entries, width, body_shown, total_ms, live, phases);
+        out.push((
+            EntryRole::Thinking,
+            ratatui::text::Line::from(header),
+            true,
+            None,
+            Some(representative),
+            Some(DetailTarget::ThinkingGroup(first)),
+        ));
+        if !body_shown {
+            return;
+        }
+        for &i in indices {
+            let entry = &self.entries[i];
+            if entry.text.trim().is_empty() {
+                continue;
+            }
+            let wrapped = crate::tui::markdown::lines(&entry.text, width.saturating_sub(2));
+            if open {
+                for line in wrapped {
+                    out.push((EntryRole::Thinking, line, false, None, Some(i), None));
+                }
+            } else {
+                let tail = &wrapped[wrapped.len().saturating_sub(3)..];
+                for line in tail {
+                    out.push((
+                        EntryRole::Thinking,
+                        line.clone(),
+                        false,
+                        None,
+                        Some(i),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Focus mode's single activity line for a turn: counts only, with the
+    /// answer left in front. Clicking it returns to the Ledger and opens the
+    /// group it names.
+    fn push_focus_group(&self, out: &mut Vec<VisualLine>, width: usize, index: usize) {
+        let thinking = self.turn_group_indices(index, TurnGroupKind::Thinking);
+        let work = self.turn_group_indices(index, TurnGroupKind::Work);
+        let work_entries: Vec<&Entry> = work.iter().filter_map(|&i| self.entries.get(i)).collect();
+        let live_work = work
+            .iter()
+            .copied()
+            .rev()
+            .find(|&i| self.entries[i].role == EntryRole::Tool);
+        let live_think = thinking
+            .iter()
+            .copied()
+            .rev()
+            .find(|&i| self.entries[i].live);
+        let failed = work_entries
+            .iter()
+            .filter(|entry| entry.role == EntryRole::ToolFailed)
+            .count();
+        let interrupted = work_entries
+            .iter()
+            .filter(|entry| entry.role == EntryRole::ToolInterrupted)
+            .count();
+        let mut text = if !work_entries.is_empty() {
+            work_group_summary(&work_entries, width, live_work.map(|i| &self.entries[i]))
+        } else if live_think.is_some() {
+            "Working · reasoning".to_string()
+        } else {
+            format!(
+                "Thought · {} {}",
+                thinking.len().max(1),
+                plural(thinking.len().max(1), "phase")
+            )
+        };
+        if !work_entries.is_empty() && !thinking.is_empty() && live_work.is_none() {
+            text.push_str(&format!(
+                " · {} {}",
+                thinking.len(),
+                plural(thinking.len(), "thought")
+            ));
+        }
+        let text = crate::output::ellipsize(&text, width);
+        let role = if live_work.is_some() {
+            EntryRole::Tool
+        } else if live_think.is_some() {
+            EntryRole::Thinking
+        } else if failed > 0 {
+            EntryRole::ToolFailed
+        } else if interrupted > 0 {
+            EntryRole::ToolInterrupted
+        } else if !work_entries.is_empty() {
+            EntryRole::ToolDone
+        } else {
+            EntryRole::Thinking
+        };
+        let representative = work
+            .first()
+            .copied()
+            .or_else(|| thinking.first().copied())
+            .unwrap_or(index);
+        let target = if work.is_empty() {
+            DetailTarget::ThinkingGroup(representative)
+        } else {
+            DetailTarget::WorkGroup(representative)
+        };
+        out.push((
+            role,
+            ratatui::text::Line::from(text),
+            true,
+            None,
+            Some(representative),
+            Some(target),
+        ));
+    }
+
+    /// One Work summary for a turn, followed by the call rows/cards in the
+    /// order they ran when opened.
+    fn push_work_group(&self, out: &mut Vec<VisualLine>, width: usize, indices: &[usize]) {
+        let Some(&first) = indices.first() else {
+            return;
+        };
+        let entries: Vec<&Entry> = indices
+            .iter()
+            .filter_map(|&i| self.entries.get(i))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let open = self.detail_mode == DetailMode::Verbose || self.work_group_open(first);
+        let live_index = indices
+            .iter()
+            .copied()
+            .rev()
+            .find(|&i| self.entries[i].role == EntryRole::Tool);
+        let live = live_index.is_some();
+        let representative = live_index.unwrap_or(first);
+        let failed = entries
+            .iter()
+            .filter(|entry| entry.role == EntryRole::ToolFailed)
+            .count();
+        let interrupted = entries
+            .iter()
+            .filter(|entry| entry.role == EntryRole::ToolInterrupted)
+            .count();
+        let role = if live {
+            EntryRole::Tool
+        } else if failed > 0 {
+            EntryRole::ToolFailed
+        } else if interrupted > 0 {
+            EntryRole::ToolInterrupted
+        } else {
+            EntryRole::ToolDone
+        };
+        let live_entry = live_index.map(|i| &self.entries[i]);
+        let summary = work_group_summary(&entries, width, live_entry);
+        out.push((
+            role,
+            ratatui::text::Line::from(summary),
+            true,
+            None,
+            Some(representative),
+            Some(DetailTarget::WorkGroup(first)),
+        ));
+        if !open {
+            return;
+        }
+        let tokens = crate::tui::theme::tokens();
+        let plain = self.screen_reader == ScreenReaderMode::Plain
+            || tokens.accent == ratatui::style::Color::Reset;
+        let mut read_count = 0usize;
+        for &i in indices {
+            let entry = &self.entries[i];
+            if self.tool_cards
+                && matches!(entry.role, EntryRole::ToolDone | EntryRole::ToolFailed)
+                && let Some(card) = &entry.card
+            {
+                let lines: Vec<ratatui::text::Line<'static>> = match card {
+                    ToolCard::Read { items } => {
+                        let lines = crate::tui::tool_card::render_read_exhibits_from(
+                            items, read_count, width, &tokens, plain,
+                        );
+                        read_count += items.len();
+                        lines
+                    }
+                    _ => {
+                        let history = card.path().map_or_else(Vec::new, |path| {
+                            crate::tui::tool_card::history_before(&self.entries, i, path)
+                        });
+                        let expanded = self.expanded_tools.contains(&i);
+                        let fold = self.fold_pos.get(&i).copied().unwrap_or(1.0);
+                        crate::tui::tool_card::render_card(
+                            card, width, expanded, fold, &history, &tokens, plain,
+                        )
+                    }
+                };
+                for (position, line) in lines.into_iter().enumerate() {
+                    out.push((entry.role, line, position == 0, None, Some(i), None));
+                }
+                continue;
+            }
+            let text = if entry.text.is_empty() {
+                live_call_label(entry)
+            } else {
+                entry.text.clone()
+            };
+            out.push((
+                entry.role,
+                ratatui::text::Line::from(text),
+                true,
+                None,
+                Some(i),
+                None,
+            ));
+            if entry.expanded
+                && let Some(detail) = &entry.tool_detail
+            {
+                for line in crate::tui::markdown::lines(detail, width.saturating_sub(2)) {
+                    out.push((entry.role, line, false, None, Some(i), None));
+                }
+            }
+        }
     }
 
     fn cursor_byte(&self) -> usize {
@@ -6158,6 +6707,29 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 match ThinkingView::parse(&args[0]) {
                     Ok(view) => Parsed::Thinking(Some(view)),
                     Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
+        "detail" | "focus" => {
+            if head == "focus" && args.is_empty() {
+                Parsed::Detail(Some(DetailMode::Focus))
+            } else if args.is_empty() {
+                Parsed::Detail(None)
+            } else {
+                match DetailMode::parse(&args[0]) {
+                    Ok(mode) => Parsed::Detail(Some(mode)),
+                    Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
+        "dossier" => {
+            if args.is_empty() {
+                Parsed::Dossier(None)
+            } else {
+                match args[0].to_ascii_lowercase().as_str() {
+                    "on" | "true" | "yes" | "1" | "show" => Parsed::Dossier(Some(true)),
+                    "off" | "false" | "no" | "0" | "hide" => Parsed::Dossier(Some(false)),
+                    _ => Parsed::Usage("usage: /dossier [on|off]".to_string()),
                 }
             }
         }
@@ -9987,8 +10559,8 @@ mod tests {
             "the same duration and gist are drawn once: {visual:?}"
         );
         assert!(
-            headers[0].contains("Thought for 6.6s"),
-            "the compact header carries the duration: {:?}",
+            headers[0].contains("Thought for 13s") && headers[0].contains("2 phases"),
+            "one compact header carries the summed turn duration and phase count: {:?}",
             headers[0]
         );
         assert!(
@@ -10256,11 +10828,11 @@ mod tests {
         );
         assert!(app.entries[first].expanded);
         assert!(
-            !app.entries
+            app.entries
                 .iter()
-                .skip(first + 1)
-                .any(|e| e.role == EntryRole::Thinking && e.expanded),
-            "opening one block must not open the others"
+                .filter(|e| e.role == EntryRole::Thinking)
+                .all(|e| e.expanded),
+            "one turn summary opens every reasoning phase in its turn at once"
         );
     }
 
@@ -10622,14 +11194,24 @@ mod tests {
 
         app.resolve_tools(0);
         let done = app.visual_lines(96);
-        assert_eq!(done.len(), 3, "each unresolved call remains visible");
+        assert_eq!(done.len(), 1, "finished work stays one calm summary row");
+        assert!(
+            done[0].1.to_string().contains("3 interrupted"),
+            "interrupted calls are named, never marked success: {}",
+            done[0].1
+        );
         assert!(
             app.entries
                 .iter()
                 .all(|entry| entry.role == EntryRole::ToolInterrupted)
         );
+        assert!(app.toggle_detail(0), "opening the summary restores rows");
+        let opened = app.visual_lines(96);
+        assert_eq!(opened.len(), 4, "summary plus each unresolved call");
         assert!(
-            done.iter()
+            opened
+                .iter()
+                .skip(1)
                 .all(|(_, line, _, _)| line.to_string().contains("result not observed"))
         );
     }
@@ -10654,7 +11236,7 @@ mod tests {
         );
         assert!(app.toggle_detail(0), "the summary is addressable");
         let opened = app.visual_lines(120);
-        assert_eq!(opened.len(), 2, "opening the summary restores each call");
+        assert_eq!(opened.len(), 3, "summary header plus each call row");
     }
 
     #[test]
@@ -11529,7 +12111,7 @@ mod tests {
         let rows = app.visual_rows_cached(40);
         let padding = rows
             .iter()
-            .filter(|(_, _, _, _, entry)| entry.is_none())
+            .filter(|(_, _, _, _, entry, _)| entry.is_none())
             .count();
         // Ending air + both card pads + the gap after the card + the answer's
         // air row and pace row. All six are drawn and all six count towards
@@ -11709,15 +12291,31 @@ mod tests {
             })
             .collect();
         let joined = body.join("\n");
-        assert!(joined.contains("Exhibit A — a.rs:1-9"), "{joined}");
-        assert!(joined.contains("Exhibit B — b.rs"), "{joined}");
-        assert!(joined.contains("edit a.rs · claim #1"), "{joined}");
         assert!(
-            !joined.contains("steps"),
-            "the run fold did not bury the cards: {joined}"
+            joined.contains("Work · 3 steps · 2 reads · 1 edit"),
+            "a turn collapses to one Work summary: {joined}"
         );
+        assert!(
+            !joined.contains("Exhibit A"),
+            "cards stay inside the expanded Work group: {joined}"
+        );
+        assert!(app.toggle_detail(0), "the Work summary opens the group");
+        let opened: Vec<String> = app
+            .visual_lines(80)
+            .iter()
+            .map(|(_, line, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let opened = opened.join("\n");
+        assert!(opened.contains("Exhibit A — a.rs:1-9"), "{opened}");
+        assert!(opened.contains("Exhibit B — b.rs"), "{opened}");
+        assert!(opened.contains("edit a.rs · claim #1"), "{opened}");
 
-        // With cards off, the same run folds back to its summary row.
+        // With cards off, the opened group falls back to plain text rows.
         app.set_tool_cards(false);
         let folded: Vec<String> = app
             .visual_lines(80)
@@ -11731,8 +12329,180 @@ mod tests {
             .collect();
         assert!(
             folded.join("\n").contains("steps"),
-            "cards off restores today's rendering"
+            "the Work summary still stands"
         );
+    }
+
+    fn visual_texts(app: &App, width: usize) -> Vec<String> {
+        app.visual_lines(width)
+            .iter()
+            .map(|(_, line, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_reasoning_and_tools_fold_by_turn_phase() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "whats the codebase about?");
+        app.append_reasoning_delta("First thought about the workspace layout and files.");
+        app.finish_reasoning();
+        app.start_tool_call("c1", "read_file");
+        app.append_tool_input("c1", r#"{"path":"package.json"}"#);
+        app.finish_tool_call("c1", "ok", None);
+        app.append_reasoning_delta("Second thought after the read.");
+        app.finish_reasoning();
+        app.start_tool_call("c2", "run_command");
+        app.append_tool_input("c2", r#"{"command":"dir"}"#);
+        app.finish_tool_call("c2", "files", None);
+        app.push(EntryRole::Answer, "This is the workspace.");
+
+        let rows = visual_texts(&app, 96);
+        let joined = rows.join("\n");
+        let thinking: Vec<&String> = rows
+            .iter()
+            .filter(|row| row.contains("Thought for"))
+            .collect();
+        assert_eq!(
+            thinking.len(),
+            1,
+            "one reasoning summary per turn: {joined}"
+        );
+        assert!(thinking[0].contains("2 phases"), "{}", thinking[0]);
+        let work: Vec<&String> = rows.iter().filter(|row| row.contains("Work ·")).collect();
+        assert_eq!(work.len(), 1, "one work summary per turn: {joined}");
+        assert!(work[0].contains("2 steps"), "{}", work[0]);
+        assert!(
+            !joined.contains("First thought") && !joined.contains("Exhibit A"),
+            "collapsed summaries hide bodies and cards: {joined}"
+        );
+        let answer = rows
+            .iter()
+            .position(|row| row.contains("This is the workspace."))
+            .expect("answer row");
+        assert!(
+            rows[answer - 1].trim().is_empty(),
+            "one blank row separates the activity stack from the answer: {joined}"
+        );
+
+        app.toggle_thinking();
+        let opened = visual_texts(&app, 96).join("\n");
+        assert!(opened.contains("First thought"), "{opened}");
+        assert!(opened.contains("Second thought"), "{opened}");
+        app.toggle_thinking();
+        assert!(app.toggle_detail(2), "the Work summary opens the group");
+        let opened = visual_texts(&app, 96).join("\n");
+        assert!(opened.contains("Exhibit A — package.json"), "{opened}");
+        assert!(opened.contains("ran dir"), "{opened}");
+    }
+
+    #[test]
+    fn focus_combines_activity_and_verbose_opens_groups() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "what is here?");
+        app.append_reasoning_delta("Looking around the workspace first.");
+        app.finish_reasoning();
+        app.start_tool_call("c1", "read_file");
+        app.append_tool_input("c1", r#"{"path":"README.md"}"#);
+        app.finish_tool_call("c1", "ok", None);
+        app.push(EntryRole::Answer, "A README.");
+
+        app.detail_mode = DetailMode::Focus;
+        let focus = visual_texts(&app, 96).join("\n");
+        assert!(focus.contains("Work · 1 step"), "{focus}");
+        assert!(focus.contains("1 thought"), "{focus}");
+        assert!(!focus.contains("Thought for"), "{focus}");
+        assert!(!focus.contains("Exhibit A"), "{focus}");
+
+        app.detail_mode = DetailMode::Verbose;
+        let verbose = visual_texts(&app, 96).join("\n");
+        assert!(verbose.contains("Thought for"), "{verbose}");
+        assert!(verbose.contains("Exhibit A — README.md"), "{verbose}");
+        assert!(verbose.contains("Looking around"), "{verbose}");
+    }
+
+    #[test]
+    fn dossier_lines_name_only_real_turn_facts() {
+        let mut app = App::new("s", false);
+        assert_eq!(app.dossier_lines(40), vec!["no turn yet".to_string()]);
+        app.push(EntryRole::User, "fix it");
+        app.append_reasoning_delta("Inspecting the file and running a check.");
+        app.finish_reasoning();
+        app.start_tool_call("c1", "read_file");
+        app.append_tool_input("c1", r#"{"path":"src/lib.rs","start":1,"end":3}"#);
+        app.finish_tool_call("c1", "ok", None);
+        app.start_tool_call("c2", "edit_file");
+        app.append_tool_input(
+            "c2",
+            r#"{"path":"src/lib.rs","old":"one","new":"two\nthree"}"#,
+        );
+        app.finish_tool_call("c2", "edited src/lib.rs", None);
+        app.start_tool_call("c3", "run_command");
+        app.append_tool_input("c3", r#"{"command":"cargo test"}"#);
+        app.finish_tool_call("c3", "ok", None);
+        app.push(EntryRole::Answer, "Done.");
+        app.context_window_used = Some(40_000);
+        app.context_window_size = Some(100_000);
+
+        let joined = app.dossier_lines(80).join("\n");
+        assert!(joined.contains("Turn · settled"), "{joined}");
+        assert!(joined.contains("Work · 3 steps"), "{joined}");
+        assert!(joined.contains("Files · 1 changed"), "{joined}");
+        assert!(joined.contains("src/lib.rs +2 -1"), "{joined}");
+        assert!(joined.contains("Checks · 1 passed"), "{joined}");
+        assert!(joined.contains("Context · 40% · 40.0k/100.0k"), "{joined}");
+        assert!(
+            !joined.contains("Beliefs · 0"),
+            "an absent section is omitted, not rendered as a zero: {joined}"
+        );
+    }
+
+    #[test]
+    fn detail_and_dossier_preferences_persist_and_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new("s", false);
+        app.config_path = dir.path().join("config.toml");
+        assert!(app.set_detail_mode(DetailMode::Focus));
+        assert!(app.set_dossier(true));
+        let saved = crate::Config::load(&app.config_path).expect("preferences saved");
+        let ui = saved.ui.expect("[ui] table");
+        assert_eq!(ui.detail.as_deref(), Some("focus"));
+        assert_eq!(ui.dossier, Some(true));
+
+        assert!(matches!(
+            parse_line("/focus"),
+            Parsed::Detail(Some(DetailMode::Focus))
+        ));
+        assert!(matches!(
+            parse_line("/detail calm"),
+            Parsed::Detail(Some(DetailMode::Calm))
+        ));
+        assert!(matches!(parse_line("/dossier"), Parsed::Dossier(None)));
+        assert!(matches!(
+            parse_line("/dossier off"),
+            Parsed::Dossier(Some(false))
+        ));
+    }
+
+    #[test]
+    fn transcript_pager_includes_folded_bodies_and_details() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "inspect");
+        app.append_reasoning_delta("A private reasoning body.");
+        app.finish_reasoning();
+        app.start_tool_call("c1", "read_file");
+        app.append_tool_input("c1", r#"{"path":"src/lib.rs"}"#);
+        app.finish_tool_call("c1", "file contents here", None);
+        app.push(EntryRole::Answer, "The answer.");
+        let joined = app.transcript_pager_lines().join("\n");
+        assert!(joined.contains("› inspect"), "{joined}");
+        assert!(joined.contains("A private reasoning body."), "{joined}");
+        assert!(joined.contains("file contents here"), "{joined}");
+        assert!(joined.contains("◆ The answer."), "{joined}");
     }
 
     #[test]
@@ -11745,13 +12515,13 @@ mod tests {
         let rows = app.visual_rows_cached(20);
         let first = rows
             .iter()
-            .position(|(_, line, _, _, _)| {
+            .position(|(_, line, _, _, _, _)| {
                 line.spans.iter().any(|span| span.content.contains("alpha"))
             })
             .expect("alpha is drawn");
         let last = rows
             .iter()
-            .position(|(_, line, _, _, _)| {
+            .position(|(_, line, _, _, _, _)| {
                 line.spans.iter().any(|span| span.content.contains("omega"))
             })
             .expect("omega is drawn");
@@ -11768,7 +12538,7 @@ mod tests {
         let (start, end) = app.selection.expect("the drag is still active");
         let selected: String = rows[start..=end]
             .iter()
-            .map(|(_, line, _, _, _)| {
+            .map(|(_, line, _, _, _, _)| {
                 line.spans
                     .iter()
                     .map(|span| span.content.as_ref())
