@@ -593,8 +593,9 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
     // The console-visible belief vault sync is explicit and does not need the
     // encrypted-sync recovery phrase. Run it on every `sync now`, including on
     // a machine that has not set up the encrypted vault snapshot.
-    let vault_sync = crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref())
-        .map_err(|error| anyhow::anyhow!("vault console sync failed: {}", error.message))?;
+    let vault_sync =
+        crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref())
+            .map_err(|error| anyhow::anyhow!("vault console sync failed: {}", error.message))?;
 
     let encrypted = if let Some(phrase) = phrase.as_deref() {
         let paths = crate::sync_engine::SyncPaths::from_context(ctx);
@@ -634,7 +635,8 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
                         if bound_project_id.is_some() {
                             String::new()
                         } else {
-                            "; no project bound (mn projects use <id>), graph sync skipped".to_string()
+                            "; no project bound (mn projects use <id>), graph sync skipped"
+                                .to_string()
                         }
                     }),
                 vault_sync_text(&vault_sync.data)

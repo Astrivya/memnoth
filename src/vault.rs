@@ -4595,7 +4595,9 @@ pub fn sync_cloud_with_client(
                 entity_kind: Some(entity.kind.as_str().to_string()),
                 content: content.to_string(),
                 kind: Some(kind.to_string()),
-                confidence: observation["confidence"].as_f64().or(Some(entity.confidence)),
+                confidence: observation["confidence"]
+                    .as_f64()
+                    .or(Some(entity.confidence)),
                 provenance: Some(observation["provenance"].clone()),
                 idempotency_key: Some(key.clone()),
                 source: Some("cli".to_string()),
@@ -4616,9 +4618,12 @@ pub fn sync_cloud_with_client(
                 items: chunk.to_vec(),
             })
             .map_err(|error| {
-                ErrorOutcome::new(ExitCode::Unexpected, "failed to push vault beliefs to cloud")
-                    .with_cause(error.to_string())
-                    .with_fix("check `mn auth status` and try `mn sync now` again")
+                ErrorOutcome::new(
+                    ExitCode::Unexpected,
+                    "failed to push vault beliefs to cloud",
+                )
+                .with_cause(error.to_string())
+                .with_fix("check `mn auth status` and try `mn sync now` again")
             })?;
         pushed += result.created;
         duplicates += result.duplicates;
@@ -4634,9 +4639,12 @@ pub fn sync_cloud_with_client(
     let list = client
         .vault_beliefs(project.as_deref(), None, 5_000)
         .map_err(|error| {
-            ErrorOutcome::new(ExitCode::Unexpected, "failed to pull vault beliefs from cloud")
-                .with_cause(error.to_string())
-                .with_fix("check `mn auth status` and try `mn sync now` again")
+            ErrorOutcome::new(
+                ExitCode::Unexpected,
+                "failed to pull vault beliefs from cloud",
+            )
+            .with_cause(error.to_string())
+            .with_fix("check `mn auth status` and try `mn sync now` again")
         })?;
     let mut pulled = 0usize;
     let mut skipped = 0usize;
@@ -4702,7 +4710,9 @@ pub fn sync_cloud_with_client(
                 &provenance.to_string(),
                 Some(now),
             )
-            .map_err(|error| vault_failure("sync", "failed to apply a cloud belief locally", error))?;
+            .map_err(|error| {
+                vault_failure("sync", "failed to apply a cloud belief locally", error)
+            })?;
         pulled += 1;
     }
 
