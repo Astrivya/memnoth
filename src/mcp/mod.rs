@@ -4300,17 +4300,11 @@ pub fn test_registered_client(
         bail!("registered {} entry has no command", kind.name());
     };
     let args = &launch.argv[1..];
-    let transport = match StdioTransport::spawn_in(
-        program,
-        args,
-        &launch.env,
-        Some(cwd.as_path()),
-    ) {
+    let transport = match StdioTransport::spawn_in(program, args, &launch.env, Some(cwd.as_path()))
+    {
         Ok(transport) => transport,
         Err(error) => {
-            return Ok(host(failed(format!(
-                "cannot start `{program}`: {error:#}"
-            ))));
+            return Ok(host(failed(format!("cannot start `{program}`: {error:#}"))));
         }
     };
     let mut client = match Client::connect(Box::new(transport), CALL_TIMEOUT) {

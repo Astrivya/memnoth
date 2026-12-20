@@ -3494,10 +3494,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                                 host_text.push_str(&format!("  project    {project}\n"));
                             }
                             if let Some(object) = host_data.as_object_mut() {
-                                object.insert(
-                                    "receipt".to_string(),
-                                    serde_json::json!(receipt),
-                                );
+                                object.insert("receipt".to_string(), serde_json::json!(receipt));
                             }
                         }
                         if !text.is_empty() {

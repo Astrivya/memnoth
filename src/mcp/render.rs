@@ -320,10 +320,7 @@ pub fn render_host_test(host: &HostTestReport) -> String {
     let title = format!("mcp test · {} · {}", host.client, host.config_path);
     let mut text = render_test_with_title(&host.report, &title);
     if let Some(pos) = text.find('\n') {
-        let detail = format!(
-            "  command    {}\n",
-            ellipsize(&host.command, 100)
-        );
+        let detail = format!("  command    {}\n", ellipsize(&host.command, 100));
         text.insert_str(pos + 1, &detail);
     }
     text
