@@ -3437,8 +3437,85 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 tool,
                 profile,
                 allow_writes,
+                clients,
                 upload,
             } => {
+                if !clients.is_empty() {
+                    if profile.is_some() {
+                        return Err(ErrorOutcome::new(
+                            ExitCode::Usage,
+                            "--profile cannot be combined with --clients".to_string(),
+                        )
+                        .with_fix(
+                            "the registered client config supplies the profile; verify the CLI itself without --clients",
+                        ));
+                    }
+                    if *allow_writes {
+                        return Err(ErrorOutcome::new(
+                            ExitCode::Usage,
+                            "--allow-writes cannot be combined with --clients".to_string(),
+                        )
+                        .with_fix(
+                            "host verification launches the registered client config unchanged",
+                        ));
+                    }
+                    let kinds = mcp::parse_host_clients(clients)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                    let mut text = String::new();
+                    let mut data_clients = Vec::new();
+                    let mut any_failed = false;
+                    for kind in kinds {
+                        let host = mcp::test_registered_client(ctx, kind, tool.as_deref())
+                            .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                        let report = &host.report;
+                        let denial_failed = report
+                            .expected_denial
+                            .as_ref()
+                            .is_some_and(|denial| !denial.denied);
+                        if !report.tools_list_ok || !report.call_ok || denial_failed {
+                            any_failed = true;
+                        }
+                        let mut host_text = mcp::render_host_test(&host);
+                        let mut host_data = serde_json::to_value(&host)
+                            .context("serialize mcp host test report")
+                            .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                        if *upload {
+                            let receipt = mcp::upload_receipt_for_client(ctx, &host).map_err(|e| {
+                                let error = e.context(
+                                    "could not upload the connection receipt; run `mn auth login` if signed out",
+                                );
+                                ErrorOutcome::from_anyhow(&error)
+                            })?;
+                            host_text.push_str(&format!(
+                                "  receipt    uploaded {} ({})\n",
+                                receipt.id, receipt.handshake.status
+                            ));
+                            if let Some(project) = &receipt.project {
+                                host_text.push_str(&format!("  project    {project}\n"));
+                            }
+                            if let Some(object) = host_data.as_object_mut() {
+                                object.insert(
+                                    "receipt".to_string(),
+                                    serde_json::json!(receipt),
+                                );
+                            }
+                        }
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&host_text);
+                        data_clients.push(host_data);
+                    }
+                    let mut outcome = Outcome::new(
+                        "mcp.test",
+                        text,
+                        serde_json::json!({ "clients": data_clients }),
+                    );
+                    if any_failed {
+                        outcome.exit_code = ExitCode::Unexpected as u8;
+                    }
+                    return Ok(outcome);
+                }
                 let profile_opt = mcp_profile(profile)?;
                 let report = mcp::test(ctx, tool.as_deref(), profile_opt, *allow_writes)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -10487,7 +10564,7 @@ fn parse_watchdog_proposal(row: &serde_json::Value) -> Result<crate::watchdog::W
 
 /// `mn exit-ramp <path>` — receipt a code-index export. Secret values are
 /// never copied into the outcome; only field names travel in `secret_fields`.
-fn exit_ramp_run(args: &crate::cli::ExitRampArgs) -> Result<Outcome> {
+pub(crate) fn exit_ramp_run(args: &crate::cli::ExitRampArgs) -> Result<Outcome> {
     let report = crate::exit_ramp_import::import_file(&args.path)?;
     let items: Vec<serde_json::Value> = report
         .items

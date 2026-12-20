@@ -464,6 +464,47 @@ fn mcp_onboarding_lifecycle_is_grounded_in_a_real_local_handshake() {
         );
     }
 
+    // ── 2b. Verify the host's own registered config (not just the CLI self-check) ──
+    let host = sandbox.run(&[
+        "mcp",
+        "test",
+        "--clients",
+        "opencode",
+        "--tool",
+        SAFE_TOOL,
+        "--json",
+    ]);
+    assert_eq!(
+        host.status.code(),
+        Some(0),
+        "host config verification: {}",
+        combined(&host)
+    );
+    let host_data = data_of(&host);
+    let host_client = &host_data["clients"][0];
+    assert_eq!(host_client["client"], "opencode", "{host_data}");
+    assert_eq!(host_client["harness"], "opencode", "{host_data}");
+    assert!(
+        host_client["config_path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("opencode.json")),
+        "the verification must name the host config file: {host_data}"
+    );
+    assert!(
+        host_client["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("mcp serve")),
+        "the verification must launch the stored argv: {host_data}"
+    );
+    let host_report = &host_client["report"];
+    assert_eq!(host_report["tools_list_ok"], true, "{host_data}");
+    assert_eq!(host_report["call_ok"], true, "{host_data}");
+    assert_eq!(host_report["tool_called"], SAFE_TOOL, "{host_data}");
+    assert_eq!(
+        host_report["expected_denial"]["denied"], true,
+        "the registered read-only config must still refuse the mutating probe: {host_data}"
+    );
+
     let wire = sandbox.wire();
     assert!(
         wire_has(&wire, "tools/list", None),

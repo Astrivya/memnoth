@@ -1419,7 +1419,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     // still leaving `esc` with something to show.
     app.home_visible = true;
     app.home = Some(Home {
-        identity: identity_line(None, name, resumed),
+        identity: identity_line(None, name),
         // One fact, resolved from the context we already hold: the first
         // frame says where it opened. The rest arrive with `finish_launch`.
         facts: vec![Fact {
@@ -4440,6 +4440,22 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::Checkpoints);
             None
         }
+        Parsed::ContextVerifyOverlay { path, turn } => {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::ContextVerifyOverlay::with_request(
+                    path, turn,
+                )),
+            );
+            None
+        }
+        Parsed::ExitRampOverlay { path } => {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::ExitRampOverlay::with_request(path)),
+            );
+            None
+        }
         // The JSON surfaces open on the line they were typed with: the
         // tranche cores are stateless, so the overlay renders the receipt
         // for exactly that JSON and says nothing is stored behind it.
@@ -4790,9 +4806,7 @@ fn submit(
         Parsed::TerminalVerb(verb) => {
             app.push(
                 EntryRole::Info,
-                format!(
-                    "`mn {verb}` could not be run from that line — run it in a terminal:\n  memnoth {verb} …"
-                ),
+                crate::tui::app::terminal_verb_message(&verb),
             );
             None
         }
@@ -5928,7 +5942,7 @@ fn home(
     }
 
     Home {
-        identity: identity_line(identity.as_ref(), name, false),
+        identity: identity_line(identity.as_ref(), name),
         facts,
         steps,
         // The board reports itself on every rebuild: a local read, no network,
@@ -6164,26 +6178,47 @@ fn fetch_team_updates(ctx: &AppContext, app: &mut App) {
     });
 }
 
-/// `session "payments" · local`, or the org and role a team account adds
-/// after it. The version rides on the line above.
+/// A generated conversation id (`chat-12`, or the exhausted fallback `chat`)
+/// is a filename, not something a person named. It stays on disk for
+/// `--resume`; the home caption stays quiet for it.
+fn is_generated_chat_name(name: &str) -> bool {
+    if name == "chat" {
+        return true;
+    }
+    name.strip_prefix("chat-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Account context for the home caption, without leaking placeholder values
+/// such as the default org's literal name `Default` into the UI.
+fn account_caption(identity: Option<&crate::auth::Identity>) -> String {
+    match identity {
+        None => "local workspace".to_string(),
+        Some(id) => {
+            let org = id.org_name.trim();
+            if org.is_empty() || org.eq_ignore_ascii_case("default") {
+                "signed in".to_string()
+            } else if org.eq_ignore_ascii_case("personal") {
+                "personal account".to_string()
+            } else {
+                format!("signed in · {org}")
+            }
+        }
+    }
+}
+
+/// `session "payments" · signed in · Astrivya`, or a quiet empty string for
+/// any auto-generated conversation. The version rides on the line above.
 ///
-/// The session comes first because it is the thing the person is in, and it is
-/// the segment that survives when a narrow window has to cut the caption.
-fn identity_line(identity: Option<&crate::auth::Identity>, name: &str, _resumed: bool) -> String {
-    // The default conversation says nothing here — signed in or not. The
-    // caption exists for the one case that changes what the screen means:
-    // a session someone chose by name. `session "main" · <org>` on every
-    // launch was pure noise (reported as such), and the account itself is
-    // one `/whoami` away. The role was dropped earlier for the same reason.
-    if name == crate::session::DEFAULT_SESSION {
+/// Auto-generated ids (`chat-12`) and the first prompt are not an identity;
+/// the home already shows the turn count, and the prompt is in the transcript.
+/// Only a name a person chose belongs here. Account details stay one `/whoami`
+/// away.
+fn identity_line(identity: Option<&crate::auth::Identity>, name: &str) -> String {
+    if name == crate::session::DEFAULT_SESSION || is_generated_chat_name(name) {
         return String::new();
     }
-    let who = match identity {
-        Some(id) if id.in_team() => id.org_name.trim().to_string(),
-        Some(_) => "personal".to_string(),
-        None => "local".to_string(),
-    };
-    format!("session \"{name}\" · {who}")
+    format!("session \"{name}\" · {}", account_caption(identity))
 }
 
 /// The vault row: counters when it exists, the word `missing` when it does not.
@@ -7598,32 +7633,46 @@ mod tests {
         assert!(app.quit, "the paired press quits in either case");
     }
 
-    /// The home identity caption is for chosen session names only: the
-    /// default session stays silent even when signed in (`session "main" ·
-    /// <org>` on every launch was reported as pure noise).
     #[test]
-    fn identity_caption_only_names_chosen_sessions() {
-        let identity = crate::auth::Identity {
+    fn identity_caption_only_names_chosen_sessions_and_hides_placeholder_org_names() {
+        let default_org = crate::auth::Identity {
             email: "dev@example.com".to_string(),
             org_name: "Default".to_string(),
             role: "owner".to_string(),
         };
+        let team = crate::auth::Identity {
+            email: "dev@example.com".to_string(),
+            org_name: "Astrivya".to_string(),
+            role: "owner".to_string(),
+        };
+        let personal = crate::auth::Identity {
+            email: "dev@example.com".to_string(),
+            org_name: "personal".to_string(),
+            role: "owner".to_string(),
+        };
+
+        // Auto-generated conversations and the default stay quiet.
+        for name in [crate::session::DEFAULT_SESSION, "chat-35", "chat"] {
+            assert_eq!(identity_line(Some(&default_org), name), "", "{name}");
+            assert_eq!(identity_line(None, name), "", "{name}");
+        }
+
+        // Chosen names keep their identity, with clear account wording.
         assert_eq!(
-            identity_line(Some(&identity), crate::session::DEFAULT_SESSION, false),
-            "",
-            "the default session never captions, signed in or not"
+            identity_line(Some(&default_org), "payments"),
+            "session \"payments\" · signed in"
         );
         assert_eq!(
-            identity_line(None, crate::session::DEFAULT_SESSION, false),
-            ""
+            identity_line(Some(&team), "payments"),
+            "session \"payments\" · signed in · Astrivya"
         );
         assert_eq!(
-            identity_line(Some(&identity), "payments", false),
-            "session \"payments\" · Default"
+            identity_line(Some(&personal), "payments"),
+            "session \"payments\" · personal account"
         );
         assert_eq!(
-            identity_line(None, "payments", false),
-            "session \"payments\" · local"
+            identity_line(None, "payments"),
+            "session \"payments\" · local workspace"
         );
     }
 

@@ -9,8 +9,9 @@ use crate::output::{ellipsize, rfc3339};
 
 use super::clients::ClientKind;
 use super::{
-    AddReport, DoctorReport, ExposesReport, ListReport, LogsReport, ProfileSetReport,
-    ProfileShowReport, RemoveReport, RestartReport, SelftestReport, TestReport, TokenReport,
+    AddReport, DoctorReport, ExposesReport, HostTestReport, ListReport, LogsReport,
+    ProfileSetReport, ProfileShowReport, RemoveReport, RestartReport, SelftestReport, TestReport,
+    TokenReport,
 };
 
 /// `memnoth mcp doctor`.
@@ -311,8 +312,27 @@ pub fn render_list(report: &ListReport) -> String {
 
 /// `memnoth mcp test`.
 pub fn render_test(report: &TestReport) -> String {
+    render_test_with_title(report, "mcp test")
+}
+
+/// One host-config verification, headed with the client and config it used.
+pub fn render_host_test(host: &HostTestReport) -> String {
+    let title = format!("mcp test · {} · {}", host.client, host.config_path);
+    let mut text = render_test_with_title(&host.report, &title);
+    if let Some(pos) = text.find('\n') {
+        let detail = format!(
+            "  command    {}\n",
+            ellipsize(&host.command, 100)
+        );
+        text.insert_str(pos + 1, &detail);
+    }
+    text
+}
+
+fn render_test_with_title(report: &TestReport, title: &str) -> String {
     let mut text = String::new();
-    text.push_str("mcp test\n");
+    text.push_str(title);
+    text.push('\n');
     text.push_str(&format!("  server     {}\n", report.server));
     text.push_str(&format!("  profile    {}\n", report.profile));
     text.push_str(&format!(

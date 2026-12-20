@@ -819,7 +819,7 @@ mod tests {
 
     fn home() -> Home {
         Home {
-            identity: "session \"hi\" · Default · owner".into(),
+            identity: "session \"payments\" · signed in · Acme".into(),
             facts: vec![
                 Fact {
                     label: "workspace",

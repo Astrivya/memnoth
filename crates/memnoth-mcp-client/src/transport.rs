@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -207,12 +208,31 @@ impl StdioTransport {
     /// `env` is additive: the child inherits the parent's environment, and a configured key wins.
     /// That is what lets a user keep `PATH` and still point one server at a different store.
     pub fn spawn(command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<Self> {
-        let mut child = command_for(command)
+        Self::spawn_in(command, args, env, None)
+    }
+
+    /// Start `command` in `cwd` and wire its streams.
+    ///
+    /// Passing the directory a host entry names is how a verification launches
+    /// the same configuration a host would instead of substituting the CLI's
+    /// current directory. `None` inherits the parent's working directory.
+    pub fn spawn_in(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
+        let mut process = command_for(command);
+        process
             .args(args)
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = cwd {
+            process.current_dir(cwd);
+        }
+        let mut child = process
             .spawn()
             .with_context(|| format!("cannot start `{command}`"))?;
 

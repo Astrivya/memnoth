@@ -500,6 +500,18 @@ pub enum Parsed {
     RewindOverlay,
     /// `/checkpoints`: the rows `/checkpoint` wrote, and the one to restore.
     CheckpointsOverlay,
+    /// `/context-verify [<session>] [--turn N]`: pick a saved conversation and
+    /// re-derive its latest settled turn's context receipt; a typed path opens
+    /// directly on that report.
+    ContextVerifyOverlay {
+        path: Option<PathBuf>,
+        turn: Option<usize>,
+    },
+    /// `/exit-ramp [<path>]`: pick a code-index export in the workspace and
+    /// show its reconciled receipt; a typed path opens directly on that receipt.
+    ExitRampOverlay {
+        path: Option<PathBuf>,
+    },
     /// The review hub: `/inbox [tab] [json]` and `/dreaming [json]` (the
     /// Drafts tab). `/inbox` opens Memories, `/inbox dreams|drafts [json]`
     /// Drafts, `/inbox consents [json]` Consents. `None` is the bare
@@ -5517,6 +5529,61 @@ fn is_registered_verb_head(head: &str) -> bool {
         .contains(head)
 }
 
+/// Required argument placeholders for a registered CLI head, from the registry
+/// row. The bare head is what the session parser sees; the required parameters
+/// are what the person has not supplied yet.
+fn required_arguments_for_head(head: &str) -> Vec<String> {
+    static REQUIRED: std::sync::OnceLock<BTreeMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    let required = REQUIRED.get_or_init(|| {
+        let registry = memnoth_command::build_p0_registry().build();
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for spec in registry.all() {
+            let Some(first) = spec.cli_path.first() else {
+                continue;
+            };
+            let placeholders: Vec<String> = spec
+                .slash
+                .params
+                .iter()
+                .filter(|param| param.required && !param.hidden)
+                .map(|param| format!("<{}>", param.name))
+                .collect();
+            if placeholders.is_empty() {
+                continue;
+            }
+            match map.entry(first.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    // A row whose whole CLI path is this head names what the
+                    // bare head is missing better than a subcommand row does.
+                    if spec.cli_path.len() == 1 {
+                        slot.insert(placeholders);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(placeholders);
+                }
+            }
+        }
+        map
+    });
+    required.get(head).cloned().unwrap_or_default()
+}
+
+/// The transcript pointer for a registered verb the session line could not
+/// build. Names the required arguments from the registry when it can, so the
+/// answer says what is missing instead of only pointing at a terminal.
+pub(crate) fn terminal_verb_message(verb: &str) -> String {
+    let missing = required_arguments_for_head(verb);
+    if missing.is_empty() {
+        return format!(
+            "`mn {verb}` could not be run from that line — run it in a terminal:\n  memnoth {verb} …"
+        );
+    }
+    let args = missing.join(" ");
+    format!("`mn {verb}` needs {args} — run it in a terminal:\n  memnoth {verb} {args}")
+}
+
 /// One matching pair of surrounding quotes, removed.
 fn strip_one_quote_layer(text: &str) -> &str {
     let bytes = text.as_bytes();
@@ -5667,6 +5734,32 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "rewind" => Parsed::RewindOverlay,
         "context" => Parsed::ContextOverlay,
         "checkpoints" => Parsed::CheckpointsOverlay,
+        // The screen-backed receipt verbs: bare opens the picker (sessions for
+        // context-verify, workspace files for exit-ramp); a typed path runs the
+        // same verifier/import the terminal verb runs and shows its report.
+        "context-verify" => {
+            let (flags, positionals) = split_flags(&args);
+            let turn = match flags.get("turn") {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(turn) => Some(turn),
+                    Err(_) => {
+                        return Parsed::Usage(
+                            "usage: /context-verify [<session>] [--turn N]".to_string(),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let path = (!positionals.is_empty())
+                .then(|| PathBuf::from(strip_one_quote_layer(&positionals.join(" "))));
+            Parsed::ContextVerifyOverlay { path, turn }
+        }
+        "exit-ramp" => {
+            let (_, positionals) = split_flags(&args);
+            let path = (!positionals.is_empty())
+                .then(|| PathBuf::from(strip_one_quote_layer(&positionals.join(" "))));
+            Parsed::ExitRampOverlay { path }
+        }
         // The JSON surfaces join every remaining word: the argument is one
         // JSON value typed with spaces, and the overlay strips one
         // surrounding quote layer before parsing it.
@@ -7854,6 +7947,17 @@ fn parse_mcp(args: &[String]) -> Parsed {
                 action: McpCommand::Test {
                     tool: flags.get("tool").cloned(),
                     profile: flags.get("profile").cloned(),
+                    clients: flags
+                        .get("clients")
+                        .map(|value| {
+                            value
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|client| !client.is_empty())
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     allow_writes: args[1..].iter().any(|arg| arg == "--allow-writes"),
                     upload: args[1..].iter().any(|arg| arg == "--upload"),
                 },
@@ -8643,6 +8747,19 @@ fn nearby_files(workspace_root: &Path, limit: usize) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+/// Files in the workspace for a picker: a bounded tree sample when the query is
+/// empty, fuzzy path matches when it is not. Relative to `workspace_root`, the
+/// same rows the `@` file picker draws.
+pub(crate) fn workspace_files(workspace_root: &Path, query: &str, limit: usize) -> Vec<PathBuf> {
+    if query.trim().is_empty() {
+        nearby_files(workspace_root, limit)
+    } else {
+        let mut matches = fuzzy_find_paths(workspace_root, query);
+        matches.truncate(limit);
+        matches
+    }
 }
 
 /// Build all three groups of the unified picker from their real sources.
@@ -11679,6 +11796,51 @@ fn every_registry_command_without_arguments_resolves() {
             spec.cli_path
         );
     }
+}
+
+#[test]
+fn context_verify_and_exit_ramp_open_their_screens() {
+    assert!(matches!(
+        parse_line("/context-verify"),
+        Parsed::ContextVerifyOverlay {
+            path: None,
+            turn: None
+        }
+    ));
+    match parse_line("/context-verify sessions/one.jsonl --turn 2") {
+        Parsed::ContextVerifyOverlay { path, turn } => {
+            assert_eq!(path, Some(PathBuf::from("sessions/one.jsonl")));
+            assert_eq!(turn, Some(2));
+        }
+        other => panic!("expected the context-verify screen, got {other:?}"),
+    }
+    assert!(matches!(
+        parse_line("/context-verify one.jsonl --turn nope"),
+        Parsed::Usage(ref message) if message.contains("--turn N")
+    ));
+
+    assert!(matches!(
+        parse_line("/exit-ramp"),
+        Parsed::ExitRampOverlay { path: None }
+    ));
+    match parse_line("/exit-ramp exports/graph.json") {
+        Parsed::ExitRampOverlay { path } => {
+            assert_eq!(path, Some(PathBuf::from("exports/graph.json")));
+        }
+        other => panic!("expected the exit-ramp screen, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_terminal_pointer_names_the_missing_arguments() {
+    let message = terminal_verb_message("team-rules");
+    assert!(message.contains("needs <rules>"), "{message}");
+    assert!(message.contains("memnoth team-rules <rules>"), "{message}");
+    let generic = terminal_verb_message("no-such-verb");
+    assert!(
+        generic.contains("could not be run from that line"),
+        "{generic}"
+    );
 }
 
 #[test]

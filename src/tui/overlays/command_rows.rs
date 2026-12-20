@@ -11,8 +11,13 @@
 //! answer with a pointer to a terminal — is dropped rather than shown: a
 //! dropdown entry that cannot run is a promise the screen cannot keep, and
 //! the parser is the only test of "can run" that cannot drift from itself.
-//! Every dropped candidate is recorded in [`skipped_rows`] with the reason
-//! it was dropped, so offered plus skipped accounts for the whole walk.
+//! The line tested is the one a pick actually inserts (the command head, with
+//! any usage placeholder removed), not the registry's placeholder line: a
+//! placeholder like `<JSON>` parses when clap receives it as an argument, but
+//! the person never types it — the pick strips it, leaving a bare verb that can
+//! only point at a terminal. Every dropped candidate is recorded in
+//! [`skipped_rows`] with the reason it was dropped, so offered plus skipped
+//! accounts for the whole walk.
 
 use std::collections::HashSet;
 
@@ -320,6 +325,12 @@ fn build_projection() -> Projection {
 ///   because the arguments it carries are missing or do not parse.
 /// - `Parsed::Unknown` — the parser does not know the line at all.
 ///
+/// The line is first reduced to what a dropdown pick inserts, with its usage
+/// placeholder stripped. Testing the full registry line is not enough:
+/// `/team-rules <rules>` parses only because clap accepts the literal
+/// `<rules>` as the required string argument, while a pick leaves
+/// `/team-rules ` in the prompt, which can only point at a terminal.
+///
 /// `Parsed::Usage` stays offered: it is the in-session answer of a known
 /// command that is waiting for the arguments a pick leaves the person to
 /// type, the same completion the placeholder rows ask for. It never points
@@ -335,7 +346,8 @@ fn offer_skip_reason(command: &str) -> Option<&'static str> {
     if crate::cd::is_session_verb(command) {
         return None;
     }
-    match crate::tui::app::parse_line_quietly(command) {
+    let picked = insertable(command);
+    match crate::tui::app::parse_line_quietly(&picked) {
         Parsed::Unknown(_) => Some(REASON_PARSER_UNKNOWN),
         Parsed::TerminalVerb(_) => Some(REASON_NEEDS_ARGUMENTS),
         Parsed::Info(_) => Some(REASON_TERMINAL_ONLY),
@@ -776,6 +788,52 @@ mod tests {
                         && matches!(row.reason, REASON_TERMINAL_ONLY | REASON_NEEDS_ARGUMENTS)
                 }),
                 "shortlist head /{head} was skipped as terminal-bound"
+            );
+        }
+    }
+
+    /// A pick strips the usage placeholder (`/team-rules <rules>` becomes
+    /// `/team-rules`) before it reaches the prompt. That inserted line must be
+    /// answerable by the session: a placeholder line that only parsed because
+    /// clap accepted the literal `<rules>` is a dead dropdown entry.
+    #[test]
+    fn every_offered_row_inserts_a_runnable_line() {
+        use crate::tui::app::Parsed;
+        let dead: Vec<(String, String)> = rows()
+            .iter()
+            .filter_map(|row| {
+                let picked = insertable(&row.command);
+                matches!(
+                    crate::tui::app::parse_line_quietly(&picked),
+                    Parsed::TerminalVerb(_) | Parsed::Info(_) | Parsed::Unknown(_)
+                )
+                .then(|| (row.command.clone(), picked))
+            })
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "these rows would be offered but their picked line cannot run: {dead:?}"
+        );
+    }
+
+    /// Commands whose pick opens an existing screen stay offered even when
+    /// their registry line carries a placeholder argument.
+    #[test]
+    fn screen_backed_rows_stay_offered() {
+        let projected = rows();
+        for command in [
+            "/dreaming <JSON>",
+            "/mission-board <JSON>",
+            "/set-theme default",
+            "/set-screen-reader off",
+            "/context-verify <session>",
+            "/exit-ramp <path>",
+        ] {
+            assert!(
+                projected
+                    .iter()
+                    .any(|row| row.command.eq_ignore_ascii_case(command)),
+                "{command} opens or applies through a session surface, so it must stay offered"
             );
         }
     }

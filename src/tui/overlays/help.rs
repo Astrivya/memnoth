@@ -122,6 +122,8 @@ const OVERLAY_KINDS: &[OverlayKind] = &[
     OverlayKind::Evidence,
     OverlayKind::ThemePicker,
     OverlayKind::Stats,
+    OverlayKind::ContextVerify,
+    OverlayKind::ExitRamp,
 ];
 
 /// The group name an overlay's help rows sit under.
@@ -162,6 +164,8 @@ fn overlay_label(kind: OverlayKind) -> &'static str {
         OverlayKind::Evidence => "Evidence",
         OverlayKind::ThemePicker => "Theme Picker",
         OverlayKind::Stats => "Stats",
+        OverlayKind::ContextVerify => "Context Verify",
+        OverlayKind::ExitRamp => "Exit Ramp",
     }
 }
 

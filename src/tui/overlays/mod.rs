@@ -101,6 +101,12 @@ pub enum OverlayKind {
     ThemePicker,
     /// `/stats`: vault, graph and MCP activity on one page.
     Stats,
+    /// `/context-verify [<session>] [--turn N]`: pick a conversation and
+    /// re-derive its latest settled turn's context receipt.
+    ContextVerify,
+    /// `/exit-ramp [<path>]`: pick a code-index export in the workspace and
+    /// show its reconciled import receipt.
+    ExitRamp,
 }
 
 /// Trait for all overlays.
@@ -397,6 +403,8 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         // `/stats` opens with a collected snapshot through `present`, never
         // bare: an empty page would claim there is nothing to measure.
         OverlayKind::Stats => Box::new(stats::StatsOverlay::new(crate::stats::Snapshot::default())),
+        OverlayKind::ContextVerify => Box::new(context_verify::ContextVerifyOverlay::new()),
+        OverlayKind::ExitRamp => Box::new(exit_ramp::ExitRampOverlay::new()),
     }
 }
 
@@ -433,6 +441,7 @@ mod checkpoints;
 mod cloud_form;
 mod connect;
 mod context;
+mod context_verify;
 mod diff;
 mod directory;
 pub(crate) mod directory_actions;
@@ -440,6 +449,7 @@ mod directory_chips;
 mod directory_form;
 mod dreaming;
 mod evidence;
+mod exit_ramp;
 mod help;
 mod inbox;
 mod mcps;
@@ -470,9 +480,11 @@ pub use audit::AuditOverlay;
 pub use cloud_form::{InviteOverlay, KeyCreateOverlay};
 pub use connect::ConnectOverlay;
 pub use context::ContextOverlay;
+pub use context_verify::ContextVerifyOverlay;
 pub use diff::DiffOverlay;
 pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
 pub use evidence::EvidenceOverlay;
+pub use exit_ramp::ExitRampOverlay;
 pub use help::HelpOverlay;
 pub use inbox::{ReviewOverlay, ReviewTab};
 pub use mcps::McpsOverlay;
@@ -528,6 +540,8 @@ mod reachability {
         OverlayKind::Evidence,
         OverlayKind::ThemePicker,
         OverlayKind::Stats,
+        OverlayKind::ContextVerify,
+        OverlayKind::ExitRamp,
     ];
 
     #[test]

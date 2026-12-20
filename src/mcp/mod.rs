@@ -45,12 +45,12 @@ use memnoth_mcp_client::{Client, StdioTransport};
 
 use crate::context::AppContext;
 
-pub use clients::ClientStatus;
-use clients::{ClientKind, Entry, Registration, SERVER_NAME};
+pub use clients::{ClientKind, ClientStatus};
+use clients::{Entry, Registration, SERVER_NAME};
 pub use render::{
-    render_add, render_call, render_doctor, render_exposes, render_list, render_logs,
-    render_profile_set, render_profile_show, render_remove, render_restart, render_selftest,
-    render_test, render_token,
+    render_add, render_call, render_doctor, render_exposes, render_host_test, render_list,
+    render_logs, render_profile_set, render_profile_show, render_remove, render_restart,
+    render_selftest, render_test, render_token,
 };
 
 /// MCP Apps declarations owned by [`apps`]. The live tool catalogue belongs to
@@ -283,6 +283,24 @@ pub struct TestReport {
     pub profile: String,
     /// Expected-denial probe under a read-only registration, when one was run.
     pub expected_denial: Option<DenialReport>,
+}
+
+/// Verification of one client's actually registered local MCP entry.
+///
+/// The CLI launches the argv, env and cwd stored in that client's own config,
+/// not a reconstructed default, and labels the receipt with that harness.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostTestReport {
+    /// Canonical client name (`claude`, `codex`, ...).
+    pub client: String,
+    /// Receipt harness label (`claude-code`, `codex`, ...).
+    pub harness: String,
+    /// Config file that holds the registered entry.
+    pub config_path: String,
+    /// Registered command and arguments (env values are not printed).
+    pub command: String,
+    /// The probe report from launching that stored configuration.
+    pub report: TestReport,
 }
 
 /// What `mcp selftest` found.
@@ -4175,6 +4193,248 @@ pub fn test(
     })
 }
 
+/// Parse `mcp test --clients` values into unique host kinds.
+pub fn parse_host_clients(values: &[String]) -> Result<Vec<ClientKind>> {
+    let mut out = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let kind = ClientKind::from_name(part).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown client {part:?}; use claude, cursor, codex, zed, opencode, vscode, gemini"
+                )
+            })?;
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!(
+            "`--clients` needs at least one client name: claude, cursor, codex, zed, opencode, vscode, gemini"
+        );
+    }
+    Ok(out)
+}
+
+/// The harness label a receipt from this host carries.
+pub fn harness_label(kind: ClientKind) -> &'static str {
+    match kind {
+        ClientKind::Claude => "claude-code",
+        kind => kind.name(),
+    }
+}
+
+/// Verify the local MCP entry a host actually has in its own config.
+///
+/// This launches the stored argv, environment and working directory verbatim —
+/// never a reconstructed default — so a receipt can attest what that host's
+/// configuration does. The CLI must be registered for the client first; a
+/// missing registration is a usage error, not a fabricated failed receipt.
+pub fn test_registered_client(
+    ctx: &AppContext,
+    kind: ClientKind,
+    tool: Option<&str>,
+) -> Result<HostTestReport> {
+    let home = clients::home_dir()
+        .context("cannot determine the home directory that holds client configs")?;
+    let config_path = kind.config_path_for(&home, Some(&ctx.root));
+    let launch = clients::registered_launch(kind, &home, Some(&ctx.root)).with_context(|| {
+        format!(
+            "no local stdio `memnoth` registration found for {} in {}; register it with `mn mcp add --local --clients {}`",
+            kind.name(),
+            config_path.display(),
+            kind.name()
+        )
+    })?;
+    let harness = harness_label(kind).to_string();
+    let command = launch.argv.join(" ");
+    let cwd = clients::launch_cwd_for(&launch, &ctx.root);
+    let requested = tool.unwrap_or_default().to_string();
+    let profile_name = launch
+        .env
+        .get("MEMNOTH_MCP_PROFILE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(32).collect::<String>())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ctx.profile());
+    let profile_name = profile_name.chars().take(32).collect::<String>();
+    let read_only = launch
+        .env
+        .get("MEMNOTH_MCP_READ_ONLY")
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"));
+    let url = format!("stdio://{}", kind.name());
+    let server_label = format!(
+        "{} registered config · {}",
+        kind.name(),
+        config_path.display()
+    );
+    let failed = |error: String| TestReport {
+        tools_list_ok: false,
+        tool_count: 0,
+        tools: Vec::new(),
+        server_name: String::new(),
+        server_version: String::new(),
+        protocol_version: String::new(),
+        call_ok: false,
+        tool_called: requested.clone(),
+        call_result: json!({ "error": error }),
+        url: url.clone(),
+        server: server_label.clone(),
+        profile: profile_name.clone(),
+        expected_denial: None,
+    };
+    let host = |report: TestReport| HostTestReport {
+        client: kind.name().to_string(),
+        harness: harness.clone(),
+        config_path: config_path.display().to_string(),
+        command: command.clone(),
+        report,
+    };
+
+    let Some(program) = launch.argv.first() else {
+        bail!("registered {} entry has no command", kind.name());
+    };
+    let args = &launch.argv[1..];
+    let transport = match StdioTransport::spawn_in(
+        program,
+        args,
+        &launch.env,
+        Some(cwd.as_path()),
+    ) {
+        Ok(transport) => transport,
+        Err(error) => {
+            return Ok(host(failed(format!(
+                "cannot start `{program}`: {error:#}"
+            ))));
+        }
+    };
+    let mut client = match Client::connect(Box::new(transport), CALL_TIMEOUT) {
+        Ok(client) => client,
+        Err(error) => return Ok(host(failed(format!("{error:#}")))),
+    };
+    let server = client.server().clone();
+    let advertised = match client.refresh_tools() {
+        Ok(tools) => tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name.clone(),
+                    takes_no_arguments(&tool.input_schema),
+                    tool.read_only_hint,
+                )
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return Ok(host(failed(format!("tools/list failed: {error:#}"))));
+        }
+    };
+    let tool_count = advertised.len();
+    let tool_names: Vec<String> = advertised.iter().map(|(name, _, _)| name.clone()).collect();
+    let base = |call_ok: bool,
+                tool_called: String,
+                call_result: Value,
+                expected_denial: Option<DenialReport>| {
+        TestReport {
+            tools_list_ok: true,
+            tool_count,
+            tools: tool_names.clone(),
+            server_name: server.name.clone(),
+            server_version: server.version.clone(),
+            protocol_version: server.protocol.clone(),
+            call_ok,
+            tool_called,
+            call_result,
+            url: url.clone(),
+            server: server_label.clone(),
+            profile: profile_name.clone(),
+            expected_denial,
+        }
+    };
+    let Some(tool_name) = probe_tool(&requested, &advertised, read_only) else {
+        return Ok(host(base(
+            false,
+            String::new(),
+            json!({
+                "error": if read_only {
+                    format!(
+                        "profile `{profile_name}` advertises no tool that is safe to probe under the registered read-only server"
+                    )
+                } else {
+                    format!("profile `{profile_name}` advertises no tools")
+                }
+            }),
+            None,
+        )));
+    };
+    if read_only {
+        let hint = advertised
+            .iter()
+            .find(|(name, _, _)| name == &tool_name)
+            .and_then(|(_, _, hint)| *hint);
+        if hint == Some(false) {
+            return Ok(host(base(
+                false,
+                tool_name.clone(),
+                json!({
+                    "error": format!(
+                        "tool `{tool_name}` is mutating (readOnlyHint=false) and the registered config is read-only (scope `mcp:write`); refusing to call it"
+                    )
+                }),
+                None,
+            )));
+        }
+    }
+    let (call_ok, call_result) = match client.call(&tool_name, json!({})) {
+        Ok(outcome) => {
+            let call_ok = !outcome.is_error;
+            let text = outcome.text();
+            (call_ok, decode_content(outcome.content, text))
+        }
+        Err(error) => (
+            false,
+            json!({ "error": format!("tools/call failed: {error:#}") }),
+        ),
+    };
+    let expected_denial = if read_only {
+        advertised
+            .iter()
+            .find(|(_, _, hint)| *hint == Some(false))
+            .map(|(denial_tool, _, _)| {
+                let tool = denial_tool.clone();
+                match client.call(&tool, json!({})) {
+                    Ok(outcome) if outcome.is_error => DenialReport {
+                        tool,
+                        denied: true,
+                        reason: cap_text(&outcome.text(), MAX_RECEIPT_DETAIL_BYTES),
+                    },
+                    Ok(_) => DenialReport {
+                        tool,
+                        denied: false,
+                        reason:
+                            "read-only policy did not refuse the mutating probe; the call executed"
+                                .to_string(),
+                    },
+                    Err(error) => DenialReport {
+                        tool,
+                        reason: cap_text(
+                            &format!("denial probe could not complete: {error}"),
+                            MAX_RECEIPT_DETAIL_BYTES,
+                        ),
+                        denied: false,
+                    },
+                }
+            })
+    } else {
+        None
+    };
+    Ok(host(base(call_ok, tool_name, call_result, expected_denial)))
+}
+
 /// Cap one receipt free-text field without uploading tool content or breaking
 /// the server's byte bound. UTF-8 safe: never cuts inside a code point.
 fn cap_text(text: &str, max_bytes: usize) -> String {
@@ -4206,10 +4466,10 @@ const MAX_RECEIPT_DETAIL_BYTES: usize = 480;
 /// same project would otherwise overwrite each other's receipt. The machine
 /// identity is hashed so the wire id carries no hostname, while re-verifying on
 /// one machine updates its own row.
-fn receipt_id(profile: &str, project: Option<&str>, machine: &str) -> String {
+fn receipt_id(harness: &str, profile: &str, project: Option<&str>, machine: &str) -> String {
     let digest = blake3::hash(machine.as_bytes()).to_hex().to_string();
     format!(
-        "memnoth-cli:{profile}:{}:{}",
+        "{harness}:{profile}:{}:{}",
         project.unwrap_or("org"),
         &digest[..12]
     )
@@ -4227,9 +4487,26 @@ pub fn upload_receipt(
     ctx: &AppContext,
     report: &TestReport,
 ) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
+    upload_receipt_for_harness(ctx, report, "memnoth-cli")
+}
+
+/// Upload one verified host-config probe as a receipt labeled with that host.
+pub fn upload_receipt_for_client(
+    ctx: &AppContext,
+    host: &HostTestReport,
+) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
+    upload_receipt_for_harness(ctx, &host.report, &host.harness)
+}
+
+fn upload_receipt_for_harness(
+    ctx: &AppContext,
+    report: &TestReport,
+    harness: &str,
+) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
     let client = crate::cloud::signed_in_client(ctx)?;
     let receipt = build_receipt_upload(
         report,
+        harness,
         crate::report::project_id(ctx),
         &crate::report::instance_id(),
         chrono::Utc::now().to_rfc3339(),
@@ -4245,12 +4522,12 @@ pub fn upload_receipt(
 /// never copied into the upload.
 fn build_receipt_upload(
     report: &TestReport,
+    harness: &str,
     project: Option<String>,
     machine: &str,
     now: String,
 ) -> memnoth_cloud_client::types::ConnectionReceiptUpload {
-    let harness = "memnoth-cli";
-    let id = receipt_id(&report.profile, project.as_deref(), machine);
+    let id = receipt_id(harness, &report.profile, project.as_deref(), machine);
     // The handshake verdict is about negotiation and tools/list. A failed probe
     // call travels in safe_retrieval instead of mislabeling the handshake.
     let status = if report.tools_list_ok {
@@ -5295,10 +5572,23 @@ mod tests {
 
     #[test]
     fn a_receipt_id_is_stable_per_machine_and_profile_without_the_hostname() {
-        let first = receipt_id("memory", Some("memnoth"), "laptop-a");
-        assert_eq!(first, receipt_id("memory", Some("memnoth"), "laptop-a"));
-        assert_ne!(first, receipt_id("memory", Some("memnoth"), "laptop-b"));
-        assert_ne!(first, receipt_id("code", Some("memnoth"), "laptop-a"));
+        let first = receipt_id("memnoth-cli", "memory", Some("memnoth"), "laptop-a");
+        assert_eq!(
+            first,
+            receipt_id("memnoth-cli", "memory", Some("memnoth"), "laptop-a")
+        );
+        assert_ne!(
+            first,
+            receipt_id("memnoth-cli", "memory", Some("memnoth"), "laptop-b")
+        );
+        assert_ne!(
+            first,
+            receipt_id("memnoth-cli", "code", Some("memnoth"), "laptop-a")
+        );
+        assert_ne!(
+            first,
+            receipt_id("claude-code", "memory", Some("memnoth"), "laptop-a")
+        );
         assert!(
             !first.contains("laptop-a"),
             "the hostname must not be on the wire"
@@ -6003,6 +6293,7 @@ mod receipt_upload_tests {
         });
         let receipt = build_receipt_upload(
             &source,
+            "memnoth-cli",
             Some("project-a".into()),
             "machine-a",
             "2026-12-20T12:00:00Z".into(),
@@ -6029,7 +6320,7 @@ mod receipt_upload_tests {
         assert_eq!(receipt.project.as_deref(), Some("project-a"));
         assert_eq!(
             receipt.id,
-            receipt_id("memory", Some("project-a"), "machine-a")
+            receipt_id("memnoth-cli", "memory", Some("project-a"), "machine-a")
         );
     }
 
@@ -6043,7 +6334,7 @@ mod receipt_upload_tests {
         source.call_ok = false;
         source.call_result = json!({ "error": "cannot start server" });
         source.expected_denial = None;
-        let receipt = build_receipt_upload(&source, None, "machine-a", "now".into());
+        let receipt = build_receipt_upload(&source, "memnoth-cli", None, "machine-a", "now".into());
         assert_eq!(receipt.handshake.status, "failed");
         assert!(receipt.handshake.detail.contains("did not complete"));
         assert!(receipt.safe_retrieval.is_none());

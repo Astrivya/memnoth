@@ -7338,6 +7338,12 @@ pub enum McpCommand {
         /// Profile to use for the test.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
+        /// Verify the registered local config of these host clients instead of
+        /// the CLI self-check: claude, cursor, codex, zed, opencode, vscode,
+        /// gemini. Comma-separated, or repeat the flag. Cannot be combined with
+        /// --profile or --allow-writes.
+        #[arg(long, value_delimiter = ',', value_name = "CLIENT")]
+        clients: Vec<String>,
         /// Upload the result as a connection receipt after the local probe.
         #[arg(long)]
         upload: bool,
