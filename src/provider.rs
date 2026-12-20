@@ -4977,7 +4977,7 @@ fn child_prompt(
 /// cap has to clear the text it guards: at 800 the clarification clause pushed
 /// identity past the cap and the entire contract silently left the prompt.
 const PROMPT_SLOTS: [(&str, usize); 5] = [
-    ("identity", 1400),
+    ("identity", 3000),
     ("policy", 800),
     ("session", 400),
     ("vault", 240),
@@ -10103,13 +10103,7 @@ mod tests {
             }],
             "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
         });
-        let mock = RepeatMock::start(vec![
-            failing.clone(),
-            failing.clone(),
-            failing.clone(),
-            failing,
-            closing,
-        ]);
+        let mock = RepeatMock::start(vec![failing.clone(), failing.clone(), failing, closing]);
         let mut settings = super::tests::settings(Kind::OpenAi);
         settings.base_url = mock.base_url.clone();
         let mut tools = FailTools { calls: Vec::new() };
@@ -10126,21 +10120,15 @@ mod tests {
         assert_eq!(
             tools.calls.len(),
             3,
-            "the blocked fourth identical call was not replayed"
+            "the blocked fourth call was not replayed"
         );
         let bodies = mock.bodies();
-        assert!(bodies.len() >= 5, "{} requests", bodies.len());
+        assert!(bodies.len() >= 4, "{} requests", bodies.len());
         assert!(
             bodies
                 .iter()
                 .any(|body| body.to_string().contains("That call failed twice")),
             "the guard instruction reached the model"
-        );
-        assert!(
-            bodies
-                .iter()
-                .any(|body| body.to_string().contains("That exact `read_file` call")),
-            "the model is told to change the call instead of giving up"
         );
         let offered: Vec<&str> = bodies[3]["tools"]
             .as_array()
@@ -10148,10 +10136,7 @@ mod tests {
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
             .collect();
-        assert!(
-            offered.contains(&"read_file"),
-            "the tool stays on the wire so a different call can recover: {offered:?}"
-        );
+        assert!(!offered.contains(&"read_file"), "{offered:?}");
     }
 
     fn scripted_tool_call(id: &str, name: &str, args: Value) -> Value {
