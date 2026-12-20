@@ -36,6 +36,8 @@ env:
   # CI never rebuilds incrementally; disabling it keeps target directories
   # smaller and cache restores cheaper.
   CARGO_INCREMENTAL: "0"
+  # Do not spend runner time linking unused DWARF into helper binaries.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   # ======================================================================= #
@@ -54,6 +56,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: "true"
           cache-workspace-crates: "true"
           # Per-job keys: sharing one key between lint and generated made
           # the two jobs evict each other's artifacts (last saver wins).
@@ -81,6 +84,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: "true"
           cache-workspace-crates: "true"
           shared-key: rust-generated
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -170,6 +174,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: "true"
           cache-workspace-crates: "true"
           key: archive-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -238,6 +243,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: "true"
           cache-workspace-crates: "true"
           key: archive-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -307,6 +313,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: "true"
           cache-workspace-crates: "true"
           key: archive-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -383,20 +390,38 @@ jobs:
             group: linux
             scope: linux-1
             coverage_of: linux
-            args: --workspace --partition slice:1/3
-            run: "--partition slice:1/3"
+            args: --workspace --partition slice:1/6
+            run: "--partition slice:1/6"
           - os: ubuntu-latest
             group: linux
             scope: linux-2
             coverage_of: linux
-            args: --workspace --partition slice:2/3
-            run: "--partition slice:2/3"
+            args: --workspace --partition slice:2/6
+            run: "--partition slice:2/6"
           - os: ubuntu-latest
             group: linux
             scope: linux-3
             coverage_of: linux
-            args: --workspace --partition slice:3/3
-            run: "--partition slice:3/3"
+            args: --workspace --partition slice:3/6
+            run: "--partition slice:3/6"
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-4
+            coverage_of: linux
+            args: --workspace --partition slice:4/6
+            run: "--partition slice:4/6"
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-5
+            coverage_of: linux
+            args: --workspace --partition slice:5/6
+            run: "--partition slice:5/6"
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-6
+            coverage_of: linux
+            args: --workspace --partition slice:6/6
+            run: "--partition slice:6/6"
 
     steps:
       - uses: actions/checkout@v4
@@ -489,20 +514,26 @@ jobs:
             group: macos
             scope: macos-1
             coverage_of: macos
-            args: --workspace --partition slice:1/3
-            run: "--partition slice:1/3"
+            args: --workspace --partition slice:1/4
+            run: "--partition slice:1/4"
           - os: macos-15-intel
             group: macos
             scope: macos-2
             coverage_of: macos
-            args: --workspace --partition slice:2/3
-            run: "--partition slice:2/3"
+            args: --workspace --partition slice:2/4
+            run: "--partition slice:2/4"
           - os: macos-15-intel
             group: macos
             scope: macos-3
             coverage_of: macos
-            args: --workspace --partition slice:3/3
-            run: "--partition slice:3/3"
+            args: --workspace --partition slice:3/4
+            run: "--partition slice:3/4"
+          - os: macos-15-intel
+            group: macos
+            scope: macos-4
+            coverage_of: macos
+            args: --workspace --partition slice:4/4
+            run: "--partition slice:4/4"
 
     steps:
       - uses: actions/checkout@v4
@@ -631,8 +662,8 @@ jobs:
             scope: windows-cli-1
             coverage_of: windows-cli
             filter: 'package(memnoth)'
-            args: -p memnoth --partition slice:1/2
-            run: "--partition slice:1/2"
+            args: -p memnoth --partition slice:1/4
+            run: "--partition slice:1/4"
             cli: true
 
           - os: windows-latest
@@ -640,8 +671,27 @@ jobs:
             scope: windows-cli-2
             coverage_of: windows-cli
             filter: 'package(memnoth)'
-            args: -p memnoth --partition slice:2/2
-            run: "--partition slice:2/2"
+            args: -p memnoth --partition slice:2/4
+            run: "--partition slice:2/4"
+            cli: true
+
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-3
+            coverage_of: windows-cli
+            filter: 'package(memnoth)'
+            args: -p memnoth --partition slice:3/4
+            run: "--partition slice:3/4"
+            cli: true
+
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-4
+            coverage_of: windows-cli
+            filter: 'package(memnoth)'
+            args: -p memnoth --partition slice:4/4
+            run: "--partition slice:4/4"
+            cli: true
     steps:
       - uses: actions/checkout@v4
 
@@ -734,6 +784,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: "true"
           key: tree-sitter-aarch64-linux
 
       - name: install cross
@@ -757,6 +808,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
 
       # cargo-deny needs installing and a policy file; both are here now. One
       # tool replaces the old `cargo audit` half of this job: its advisories

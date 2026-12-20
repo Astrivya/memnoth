@@ -605,7 +605,9 @@ fn run_api(
     let started = Instant::now();
 
     // A zero (or already spent) wall-clock budget admits no request at all.
-    if started.elapsed() > Duration::from_millis(budgets.max_time_ms) {
+    // Explicitly check zero: Windows' clock resolution can report elapsed==0
+    // right after `Instant::now()`, which turned this gate into a flaky race.
+    if budgets.max_time_ms == 0 || started.elapsed() > Duration::from_millis(budgets.max_time_ms) {
         return finish_api(
             ctx,
             ApiFinish {
