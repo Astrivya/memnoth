@@ -327,6 +327,20 @@ pub fn render_test(report: &TestReport) -> String {
             if report.call_ok { "ok" } else { "failed" }
         ));
     }
+    if let Some(denial) = &report.expected_denial {
+        text.push_str(&format!(
+            "  denial     {} {}\n",
+            denial.tool,
+            if denial.denied {
+                "denied as expected"
+            } else {
+                "NOT denied"
+            }
+        ));
+        if !denial.denied {
+            text.push_str(&format!("  reason     {}\n", denial.reason));
+        }
+    }
 
     // A failed probe that prints no reason is the worst of both: the server is
     // blamed and nothing says why. A tool-level failure carries its text, not an
@@ -461,6 +475,7 @@ mod tests {
             url: "https://memnoth.astrivya.ai/mcp".into(),
             server: "local stdio · /bin/memnoth-mcp".into(),
             profile: "memory".into(),
+            expected_denial: None,
         };
         let text = render_test(&report);
         assert!(

@@ -3447,17 +3447,32 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     .context("serialize mcp test report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 if *upload {
-                    let receipt = mcp::upload_receipt(ctx, &report)
-                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                    text.push_str("  receipt    uploaded\n");
+                    let receipt = mcp::upload_receipt(ctx, &report).map_err(|e| {
+                        let error = e.context(
+                            "could not upload the connection receipt; run `mn auth login` if signed out",
+                        );
+                        ErrorOutcome::from_anyhow(&error)
+                    })?;
+                    text.push_str(&format!(
+                        "  receipt    uploaded {} ({})\n",
+                        receipt.id, receipt.handshake.status
+                    ));
+                    if let Some(project) = &receipt.project {
+                        text.push_str(&format!("  project    {project}\n"));
+                    }
                     if let Some(object) = data.as_object_mut() {
                         object.insert("receipt".to_string(), serde_json::json!(receipt));
                     }
                 }
                 let mut outcome = Outcome::new("mcp.test", text, data);
                 // A test that prints `failed` and still exits 0 cannot gate a
-                // script or a CI step.
-                if !report.tools_list_ok || !report.call_ok {
+                // script or a CI step. An unexpected successful write under a
+                // read-only registration is a failed policy check too.
+                let denial_failed = report
+                    .expected_denial
+                    .as_ref()
+                    .is_some_and(|denial| !denial.denied);
+                if !report.tools_list_ok || !report.call_ok || denial_failed {
                     outcome.exit_code = ExitCode::Unexpected as u8;
                 }
                 Ok(outcome)

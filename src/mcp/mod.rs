@@ -237,6 +237,18 @@ pub struct ListReport {
     pub registrations: std::collections::BTreeMap<String, Registration>,
 }
 
+/// The verdict of one expected-denial probe: a mutating tool called against
+/// a read-only registration, where policy is supposed to refuse it.
+#[derive(Debug, Clone, Serialize)]
+pub struct DenialReport {
+    /// The mutating tool the probe attempted.
+    pub tool: String,
+    /// True when the server refused the call as expected.
+    pub denied: bool,
+    /// The rule that refused it, or why the expectation did not hold.
+    pub reason: String,
+}
+
 /// What `mcp test` found.
 #[derive(Debug, Clone, Serialize)]
 pub struct TestReport {
@@ -269,6 +281,8 @@ pub struct TestReport {
     pub server: String,
     /// Profile used.
     pub profile: String,
+    /// Expected-denial probe under a read-only registration, when one was run.
+    pub expected_denial: Option<DenialReport>,
 }
 
 /// What `mcp selftest` found.
@@ -3919,6 +3933,7 @@ pub fn test(
             url,
             server: "local stdio (no `memnoth-mcp` binary found)".to_string(),
             profile: profile.name().to_string(),
+            expected_denial: None,
         });
     };
 
@@ -3968,6 +3983,7 @@ pub fn test(
                 url,
                 server: tested_server.clone(),
                 profile: profile.name().to_string(),
+                expected_denial: None,
             });
         }
     };
@@ -3989,6 +4005,7 @@ pub fn test(
                 url,
                 server: tested_server.clone(),
                 profile: profile.name().to_string(),
+                expected_denial: None,
             });
         }
     };
@@ -4026,6 +4043,7 @@ pub fn test(
                 url,
                 server: tested_server.clone(),
                 profile: profile.name().to_string(),
+                expected_denial: None,
             });
         }
     };
@@ -4054,6 +4072,7 @@ pub fn test(
             url,
             server: tested_server.clone(),
             profile: profile.name().to_string(),
+            expected_denial: None,
         });
     };
 
@@ -4084,47 +4103,102 @@ pub fn test(
                 url,
                 server: tested_server.clone(),
                 profile: profile.name().to_string(),
+                expected_denial: None,
             });
         }
     }
 
     // Call the probe. A tool that answers "no such file" is a working wire and a
     // failed question, which is exactly what `call_ok` distinguishes.
-    match client.call(&tool_name, json!({})) {
+    let (call_ok, call_result) = match client.call(&tool_name, json!({})) {
         Ok(outcome) => {
             let call_ok = !outcome.is_error;
             let text = outcome.text();
-            Ok(TestReport {
-                tools_list_ok: true,
-                tool_count,
-                tools: advertised.iter().map(|(name, _, _)| name.clone()).collect(),
-                server_name: server.name.clone(),
-                server_version: server.version.clone(),
-                protocol_version: server.protocol.clone(),
-                call_ok,
-                tool_called: tool_name.clone(),
-                call_result: decode_content(outcome.content, text),
-                url,
-                server: tested_server.clone(),
-                profile: profile.name().to_string(),
-            })
+            (call_ok, decode_content(outcome.content, text))
         }
-        Err(error) => Ok(TestReport {
-            tools_list_ok: true,
-            tool_count,
-            tools: advertised.iter().map(|(name, _, _)| name.clone()).collect(),
-            server_name: server.name.clone(),
-            server_version: server.version.clone(),
-            protocol_version: server.protocol.clone(),
-            call_ok: false,
-            tool_called: tool_name.clone(),
-            call_result: json!({ "error": format!("tools/call failed: {error:#}") }),
-            url,
-            server: tested_server.clone(),
-            profile: profile.name().to_string(),
-        }),
-    }
+        Err(error) => (
+            false,
+            json!({ "error": format!("tools/call failed: {error:#}") }),
+        ),
+    };
+
+    // Expected-denial probe: only under a read-only registration, so a mutating
+    // tool cannot change data even if policy is broken. The server's refusal is
+    // the evidence; a successful call is recorded as a failed expectation.
+    let expected_denial = if read_only {
+        advertised
+            .iter()
+            .find(|(_, _, hint)| *hint == Some(false))
+            .map(|(denial_tool, _, _)| {
+                let tool = denial_tool.clone();
+                match client.call(&tool, json!({})) {
+                    Ok(outcome) if outcome.is_error => DenialReport {
+                        tool,
+                        denied: true,
+                        reason: cap_text(&outcome.text(), MAX_RECEIPT_DETAIL_BYTES),
+                    },
+                    Ok(_) => DenialReport {
+                        tool,
+                        denied: false,
+                        reason:
+                            "read-only policy did not refuse the mutating probe; the call executed"
+                                .to_string(),
+                    },
+                    Err(error) => DenialReport {
+                        tool,
+                        reason: cap_text(
+                            &format!("denial probe could not complete: {error}"),
+                            MAX_RECEIPT_DETAIL_BYTES,
+                        ),
+                        denied: false,
+                    },
+                }
+            })
+    } else {
+        None
+    };
+
+    Ok(TestReport {
+        tools_list_ok: true,
+        tool_count,
+        tools: advertised.iter().map(|(name, _, _)| name.clone()).collect(),
+        server_name: server.name.clone(),
+        server_version: server.version.clone(),
+        protocol_version: server.protocol.clone(),
+        call_ok,
+        tool_called: tool_name,
+        call_result,
+        url,
+        server: tested_server.clone(),
+        profile: profile.name().to_string(),
+        expected_denial,
+    })
 }
+
+/// Cap one receipt free-text field without uploading tool content or breaking
+/// the server's byte bound. UTF-8 safe: never cuts inside a code point.
+fn cap_text(text: &str, max_bytes: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return "server refused the mutating probe under read-only policy".to_string();
+    }
+    if flat.len() <= max_bytes {
+        return flat;
+    }
+    let keep = max_bytes.saturating_sub(3);
+    let mut cut = String::new();
+    for ch in flat.chars() {
+        if cut.len() + ch.len_utf8() > keep {
+            break;
+        }
+        cut.push(ch);
+    }
+    cut.push('…');
+    cut
+}
+
+/// Maximum bytes for server-safe receipt free-text fields (matches the plane).
+const MAX_RECEIPT_DETAIL_BYTES: usize = 480;
 
 /// Stable id for one machine's receipt of one profile/project.
 ///
@@ -4154,46 +4228,85 @@ pub fn upload_receipt(
     report: &TestReport,
 ) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
     let client = crate::cloud::signed_in_client(ctx)?;
-    let now = chrono::Utc::now().to_rfc3339();
-    let harness = "memnoth-cli";
-    let project = ctx.config.project.clone();
-    let id = receipt_id(
-        &report.profile,
-        project.as_deref(),
+    let receipt = build_receipt_upload(
+        report,
+        crate::report::project_id(ctx),
         &crate::report::instance_id(),
+        chrono::Utc::now().to_rfc3339(),
     );
-    let status = if report.tools_list_ok && report.call_ok {
+    Ok(client.upload_connection_receipt(&receipt)?)
+}
+
+/// Build the server-safe upload payload from one local verification report.
+///
+/// Pure over its inputs so the mapping can be tested without a signed-in
+/// client or network: a failed probe after a good handshake stays a failed
+/// probe, a failed handshake is never labeled verified, and error details are
+/// never copied into the upload.
+fn build_receipt_upload(
+    report: &TestReport,
+    project: Option<String>,
+    machine: &str,
+    now: String,
+) -> memnoth_cloud_client::types::ConnectionReceiptUpload {
+    let harness = "memnoth-cli";
+    let id = receipt_id(&report.profile, project.as_deref(), machine);
+    // The handshake verdict is about negotiation and tools/list. A failed probe
+    // call travels in safe_retrieval instead of mislabeling the handshake.
+    let status = if report.tools_list_ok {
         "verified"
     } else {
         "failed"
     };
     let detail = if report.tools_list_ok {
-        format!(
-            "server/discover answered; tools/list returned {} tools for the {} profile; the probe call {}",
-            report.tool_count,
-            report.profile,
-            if report.call_ok {
-                "succeeded"
-            } else {
-                "failed"
+        let probe = if report.tool_called.is_empty() {
+            "no safe probe tool was available".to_string()
+        } else if report.call_ok {
+            format!("the probe call to {} succeeded", report.tool_called)
+        } else {
+            format!("the probe call to {} failed", report.tool_called)
+        };
+        let denial = match &report.expected_denial {
+            Some(denial) if denial.denied => {
+                format!("; expected denial of {} held", denial.tool)
             }
+            Some(denial) => format!("; expected denial of {} did NOT hold", denial.tool),
+            None => String::new(),
+        };
+        cap_text(
+            &format!(
+                "server/discover answered; tools/list returned {} tools for the {} profile; {probe}{denial}",
+                report.tool_count, report.profile
+            ),
+            MAX_RECEIPT_DETAIL_BYTES,
         )
     } else {
         "server/discover or tools/list did not complete".to_string()
     };
-    let safe_retrieval = report.call_ok.then(|| {
+    // A failed probe is still evidence: keep the attempt as ok=false with a
+    // safe sentence instead of dropping it into "no retrieval recorded".
+    let safe_retrieval = (!report.tool_called.is_empty()).then(|| {
         let bytes = serde_json::to_vec(&report.call_result)
             .map(|bytes| bytes.len())
             .unwrap_or(0);
         memnoth_cloud_client::types::SafeRetrievalUpload {
             tool: report.tool_called.clone(),
-            ok: true,
-            summary: format!(
-                "returned a result ({bytes} bytes of JSON); contents are not uploaded"
-            ),
+            ok: report.call_ok,
+            summary: if report.call_ok {
+                format!("returned a result ({bytes} bytes of JSON); contents are not uploaded")
+            } else {
+                "probe call failed; error details stayed on this machine".to_string()
+            },
         }
     });
-    let receipt = memnoth_cloud_client::types::ConnectionReceiptUpload {
+    let expected_denial = report.expected_denial.as_ref().map(|denial| {
+        memnoth_cloud_client::types::ExpectedDenialUpload {
+            tool: denial.tool.clone(),
+            denied: denial.denied,
+            reason: cap_text(&denial.reason, MAX_RECEIPT_DETAIL_BYTES),
+        }
+    });
+    memnoth_cloud_client::types::ConnectionReceiptUpload {
         id,
         harness: harness.to_string(),
         client_version: format!("mn {}", env!("CARGO_PKG_VERSION")),
@@ -4211,16 +4324,17 @@ pub fn upload_receipt(
         handshake: memnoth_cloud_client::types::ReceiptHandshakeUpload {
             status: status.to_string(),
             detail,
-            verified_at: Some(now.clone()),
+            verified_at: Some(now),
             protocol_version: (!report.protocol_version.is_empty())
                 .then(|| report.protocol_version.clone()),
         },
         discovered_tools: report.tools.clone(),
         safe_retrieval,
-        expected_denial: None,
-        last_seen_at: Some(now),
-    };
-    Ok(client.upload_connection_receipt(&receipt)?)
+        expected_denial,
+        // A receipt upload is not a telemetry check-in. Leaving this absent is
+        // more honest than duplicating verified_at and implying live presence.
+        last_seen_at: None,
+    }
 }
 
 /// Epoch milliseconds the given RFC 3339 instant names (0 when unparseable).
@@ -5833,5 +5947,109 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).expect("make the fake claude executable");
         script
+    }
+}
+
+#[cfg(test)]
+mod receipt_text_tests {
+    use super::cap_text;
+
+    #[test]
+    fn receipt_text_is_bounded_and_utf8_safe() {
+        let long = "read-only refusal — ".repeat(80);
+        let capped = cap_text(&long, 64);
+        assert!(capped.len() <= 64, "{} bytes", capped.len());
+        assert!(capped.ends_with('…'));
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
+        assert_eq!(cap_text("  short  rule ", 64), "short rule");
+        assert_eq!(
+            cap_text("   ", 64),
+            "server refused the mutating probe under read-only policy"
+        );
+    }
+}
+
+#[cfg(test)]
+mod receipt_upload_tests {
+    use super::*;
+
+    fn report() -> TestReport {
+        TestReport {
+            tools_list_ok: true,
+            tool_count: 1,
+            tools: vec!["mem_search".into()],
+            server_name: "memnoth-mcp".into(),
+            server_version: "0.3.0".into(),
+            protocol_version: "2025-06-18".into(),
+            call_ok: true,
+            tool_called: "mem_search".into(),
+            call_result: json!({ "text": "ok" }),
+            url: "stdio://memnoth-mcp".into(),
+            server: "local stdio · memnoth-mcp".into(),
+            profile: "memory".into(),
+            expected_denial: None,
+        }
+    }
+
+    #[test]
+    fn failed_probe_stays_failed_without_mislabeling_the_handshake_or_leaking_error() {
+        let mut source = report();
+        source.call_ok = false;
+        source.call_result = json!({ "error": "secret server detail" });
+        source.expected_denial = Some(DenialReport {
+            tool: "mem_add_fact".into(),
+            denied: false,
+            reason: "read-only policy did not refuse the mutating probe".into(),
+        });
+        let receipt = build_receipt_upload(
+            &source,
+            Some("project-a".into()),
+            "machine-a",
+            "2026-12-20T12:00:00Z".into(),
+        );
+        assert_eq!(receipt.handshake.status, "verified");
+        let handshake = &receipt.handshake.detail;
+        assert!(
+            handshake.contains("probe call to mem_search failed"),
+            "{handshake}"
+        );
+        assert!(handshake.contains("did NOT hold"), "{handshake}");
+        let read = receipt
+            .safe_retrieval
+            .expect("failed probe is still evidence");
+        assert_eq!(read.tool, "mem_search");
+        assert!(!read.ok);
+        assert!(!read.summary.contains("secret"));
+        assert!(read.summary.contains("stayed on this machine"));
+        let denial = receipt.expected_denial.expect("denial verdict travels");
+        assert_eq!(denial.tool, "mem_add_fact");
+        assert!(!denial.denied);
+        assert!(receipt.last_seen_at.is_none());
+        assert_eq!(receipt.harness, "memnoth-cli");
+        assert_eq!(receipt.project.as_deref(), Some("project-a"));
+        assert_eq!(
+            receipt.id,
+            receipt_id("memory", Some("project-a"), "machine-a")
+        );
+    }
+
+    #[test]
+    fn failed_handshake_is_failed_and_omits_unattempted_probes() {
+        let mut source = report();
+        source.tools_list_ok = false;
+        source.tools.clear();
+        source.tool_count = 0;
+        source.tool_called.clear();
+        source.call_ok = false;
+        source.call_result = json!({ "error": "cannot start server" });
+        source.expected_denial = None;
+        let receipt = build_receipt_upload(&source, None, "machine-a", "now".into());
+        assert_eq!(receipt.handshake.status, "failed");
+        assert!(receipt.handshake.detail.contains("did not complete"));
+        assert!(receipt.safe_retrieval.is_none());
+        assert!(receipt.expected_denial.is_none());
+        assert!(receipt.discovered_tools.is_empty());
+        assert!(receipt.project.is_none());
+        assert!(receipt.id.starts_with("memnoth-cli:memory:org:"));
     }
 }

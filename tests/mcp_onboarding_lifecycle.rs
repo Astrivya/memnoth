@@ -103,9 +103,11 @@ for raw in sys.stdin:
         out = reply(ident, {"tools": [
             {"name": SAFE, "description": "read one memory fact",
              "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}},
-                             "required": ["query"]}},
+                             "required": ["query"]},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False}},
             {"name": DENIED, "description": "write one memory fact",
-             "inputSchema": {"type": "object", "properties": {}, "required": []}},
+             "inputSchema": {"type": "object", "properties": {}, "required": []},
+             "annotations": {"readOnlyHint": False, "destructiveHint": True}},
         ]})
     elif method == "tools/call":
         if name == DENIED:
@@ -416,6 +418,23 @@ fn mcp_onboarding_lifecycle_is_grounded_in_a_real_local_handshake() {
     assert_eq!(safe_data["tool_called"], SAFE_TOOL, "{}", safe_data);
     let safe_text = result_text(&safe_data);
     assert!(safe_text.contains("one safe retrieval"), "{safe_text}");
+    // A read-only registration also runs one expected-denial probe against an
+    // advertised mutating tool, and records the server's refusal as evidence.
+    let probe_denial = &safe_data["expected_denial"];
+    assert!(
+        !probe_denial.is_null(),
+        "mcp test must record the expected denial probe: {safe_data}"
+    );
+    assert_eq!(probe_denial["tool"], DENIED_TOOL, "{safe_data}");
+    assert_eq!(probe_denial["denied"], true, "{safe_data}");
+    assert!(
+        probe_denial["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("read-only"),
+        "the denial must name its rule: {probe_denial}"
+    );
 
     // ── 3. One expected denial, from the read-only config of step 1 ──
     let denied = sandbox.run(&[
@@ -477,11 +496,7 @@ fn mcp_onboarding_lifecycle_is_grounded_in_a_real_local_handshake() {
             "ok": safe_data["call_ok"].clone(),
             "summary": safe_text,
         },
-        "expected_denial": {
-            "tool": DENIED_TOOL,
-            "denied": denied_data["call_ok"] == false,
-            "reason": denial_text,
-        },
+        "expected_denial": safe_data["expected_denial"].clone(),
         "last_seen_at": Value::Null,
     });
     let receipt = native_receipt(&add_data).unwrap_or(&assembled);
