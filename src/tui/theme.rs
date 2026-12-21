@@ -723,11 +723,17 @@ fn readable_pair(fg: Color, bg: Color, ratio: f64) -> (Color, Color) {
     (ink, lift(bg, ink, away, ratio))
 }
 
+/// Harmonised tokens are a pure function of the immutable registry. Cache them
+/// once: a debug frame calls `tokens()` dozens of times, and re-running the
+/// contrast lift (floating-point powf loops) on every call was a measurable
+/// per-frame cost on slow runners.
+static HARMONIZED_PALETTES: std::sync::OnceLock<[Tokens; 19]> = std::sync::OnceLock::new();
+
 impl Tokens {
     pub fn for_palette(palette: Palette) -> Self {
-        PALETTES[palette_index(palette) as usize]
-            .tokens
-            .harmonized()
+        let all = HARMONIZED_PALETTES
+            .get_or_init(|| std::array::from_fn(|index| PALETTES[index].tokens.harmonized()));
+        all[palette_index(palette) as usize]
     }
 
     /// The same palette, with every role lifted until it is readable on both
