@@ -55,6 +55,11 @@ const GLYPH_GUTTER: usize = 2;
 /// than not having it: the transcript takes the whole frame instead.
 const CONTEXT_MIN_WIDTH: u16 = 88;
 
+/// At or above this height a narrow terminal gives the context meter its own
+/// one-row strip above the composer; below it the percentage joins the footer
+/// so no transcript row is spent on it.
+const CONTEXT_STRIP_MIN_HEIGHT: u16 = 30;
+
 /// Plain (screen-reader) mode: words carry what glyphs and rules carry
 /// elsewhere. The one helper every surface drawn here asks, so "plain" cannot
 /// mean one thing in the header and another in the brief.
@@ -209,12 +214,16 @@ fn footer_hint(app: &App) -> String {
         && let Some(card) = app.entries[card_index].card.as_ref()
     {
         // The newest card's own keys, named only while a card stands to
-        // answer them: `o` opens or folds it, and an edit claim also
-        // scrubs its Time-Fold with ←/→. Five keys is still the budget.
-        if matches!(card, crate::tui::app::ToolCard::Edit { .. }) {
-            "type message · o expand · ←→ fold · / commands · ? help".to_string()
+        // answer them: `o` opens or folds its full code preview.
+        let toggle = if app.expanded_tools.contains(&card_index) {
+            "o fold"
         } else {
-            "type message · o expand · / commands · ↓ activity · ? help".to_string()
+            "o expand"
+        };
+        if matches!(card, crate::tui::app::ToolCard::Edit { .. }) {
+            format!("type message · {toggle} · / commands · ? help")
+        } else {
+            format!("type message · {toggle} · / commands · ↓ activity · ? help")
         }
     } else {
         // The idle row names the two discovery keys as well as the work keys:
@@ -228,6 +237,7 @@ fn footer_hint(app: &App) -> String {
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.screen_width = area.width;
+    app.context_hit = None;
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -271,6 +281,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // a turn runs, so an idle screen keeps the space it had; the footer below
     // the composer is chrome and stays one row tall.
     let live_row = u16::from(app.busy && !splash && !work_docked);
+    let strip_row = if work_docked {
+        0
+    } else {
+        context_strip_row(app, area.width, area.height)
+    };
     let band = if questions_docked {
         // Question, answers, custom row, then the key row. Sized from the
         // card's own content when it can report a height, so a two-option
@@ -293,8 +308,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         // Top rule, a breathing row above the draft, the draft, one below it,
         // the bottom rule, then the one key row. The two breathing rows are
-        // what keep the caret from sitting on a frame edge.
-        composer_band_height(app, area.width, live_row)
+        // what keep the caret from sitting on a frame edge. A tall narrow
+        // screen also reserves the context strip above the composer.
+        composer_band_height(app, area.width, area.height, live_row)
     };
     let rows = Layout::vertical([
         // The workspace and session/state anchors survive every drawable
@@ -318,14 +334,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if !work_docked {
         let footer_band = Rect::new(
             rows[2].x,
-            rows[2].y.saturating_add(live_row),
+            rows[2].y.saturating_add(live_row).saturating_add(strip_row),
             rows[2].width,
-            rows[2].height.saturating_sub(live_row),
+            rows[2]
+                .height
+                .saturating_sub(live_row)
+                .saturating_sub(strip_row),
         );
         if live_row == 1 {
             draw_turn_status(
                 frame,
                 Rect::new(area.x + 2, rows[2].y, area.width.saturating_sub(4), 1),
+                app,
+            );
+        }
+        if strip_row == 1 {
+            draw_context_strip(
+                frame,
+                Rect::new(
+                    area.x + 2,
+                    rows[2].y.saturating_add(live_row),
+                    area.width.saturating_sub(4),
+                    1,
+                ),
                 app,
             );
         }
@@ -336,15 +367,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
         // The list sits directly above the prompt it belongs to and is drawn
         // before the prompt, so the prompt can carry the position in it. It
-        // covers transcript rows, never the line being typed.
-        let position = draw_completions(frame, area, footer_band, app);
+        // covers transcript rows, never the line being typed, and stops above
+        // the context strip so the meter stays visible while typing `/`.
+        let completion_anchor = Rect {
+            y: footer_band.y.saturating_sub(strip_row),
+            ..footer_band
+        };
+        let position = draw_completions(frame, area, completion_anchor, app);
         // An open overlay owns the frame, and that includes the caret. The
         // prompt line still exists underneath, so its cursor used to blink on
         // top of the overlay's footer — a stray block sitting on the status
         // text, looking like a broken pointer. An overlay that wants a caret
         // sets its own position.
         let caret = !app.overlay_stack.has_overlay();
-        draw_footer(frame, footer_band, app, position, caret);
+        let compact_context = if area.width < CONTEXT_MIN_WIDTH
+            && area.height < CONTEXT_STRIP_MIN_HEIGHT
+            && !app.overlay_stack.has_overlay()
+        {
+            context_footer_chip(app)
+        } else {
+            None
+        };
+        draw_footer(frame, footer_band, app, position, caret, compact_context);
     }
 
     // Progress is a transient, dismissible layer over the finished frame —
@@ -474,15 +518,19 @@ fn draw_decision_banner(frame: &mut Frame, area: Rect, app: &App) {
 /// Rows the normal (non-docked) composer band takes, including the live-turn
 /// row and the hint row. The theme picker reserves this band so its preview
 /// never covers the mode title it is changing.
-pub(crate) fn composer_band_height(app: &App, width: u16, live_row: u16) -> u16 {
-    composer_rows(&app.input, width) + u16::from(!app.attachments.is_empty()) + 5 + live_row
+pub(crate) fn composer_band_height(app: &App, width: u16, height: u16, live_row: u16) -> u16 {
+    composer_rows(&app.input, width)
+        + u16::from(!app.attachments.is_empty())
+        + 5
+        + live_row
+        + context_strip_row(app, width, height)
 }
 
 /// Height of the footer band drawn by `draw` for the current app state.
 /// Overlays use this to avoid covering the composer they are previewing.
-pub(crate) fn footer_band_height(app: &App, width: u16) -> u16 {
+pub(crate) fn footer_band_height(app: &App, width: u16, height: u16) -> u16 {
     let live_row = u16::from(app.busy && !app.home_showing());
-    composer_band_height(app, width, live_row)
+    composer_band_height(app, width, height, live_row)
 }
 
 /// Most rows the composer takes before the text scrolls inside it.
@@ -1290,27 +1338,88 @@ fn runtime_facts(app: &App, room: usize) -> Option<String> {
 }
 
 /// The widest the usage meter may draw, in cells. Narrow rails shrink it
-/// before they drop the percentage.
-const METER_CELLS: usize = 8;
+/// before they drop the percentage. Five cells is the compact bar the strip
+/// and the rail share; the percentage is always text beside it.
+const METER_CELLS: usize = 5;
+const METER_MIN_CELLS: usize = 3;
+
+/// How urgent a context occupancy reading is. The bar and percentage may use
+/// warning/error ink, but the text (`75%`, `93% !`) carries the same meaning
+/// under NO_COLOR and for a screen reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextMark {
+    Calm,
+    Warn,
+    High,
+}
+
+impl ContextMark {
+    fn for_percent(pct: usize) -> Self {
+        if pct >= 90 {
+            Self::High
+        } else if pct >= 70 {
+            Self::Warn
+        } else {
+            Self::Calm
+        }
+    }
+
+    fn bar_style(self, t: crate::tui::theme::Tokens) -> Style {
+        let fg = match self {
+            Self::High => t.error,
+            Self::Warn => t.warning,
+            Self::Calm => t.accent,
+        };
+        Style::default().fg(fg)
+    }
+
+    fn value_style(self, t: crate::tui::theme::Tokens) -> Style {
+        match self {
+            Self::High => Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+            Self::Warn => Style::default().fg(t.warning),
+            Self::Calm => Style::default().fg(t.text),
+        }
+    }
+}
+
+fn context_percent(used: u64, window: u64) -> usize {
+    ((used as f64 / window as f64) * 100.0).round().min(100.0) as usize
+}
+
+fn context_has_data(app: &App) -> bool {
+    app.context_window_used.is_some() || app.context_window_size.is_some_and(|window| window > 0)
+}
+
+/// Whether the narrow layout has room for the dedicated context strip.
+fn context_strip_row(app: &App, width: u16, height: u16) -> u16 {
+    u16::from(
+        width < CONTEXT_MIN_WIDTH && height >= CONTEXT_STRIP_MIN_HEIGHT && context_has_data(app),
+    )
+}
 
 /// Used versus window: a bar and a percentage when both are known.
 ///
 /// A ratio is the only honest meter. With one half missing there is nothing to
 /// divide, so the row says `12.4k used` or `1.0m window` instead of drawing a
-/// bar against an unknown total. With neither, it prints nothing at all — the
-/// old `ctx —/1.0m` was a fact-shaped hole on the composer border.
+/// bar against an unknown total. With neither, it prints nothing at all - the
+/// old `ctx -/1.0m` was a fact-shaped hole on the composer border.
 fn context_meter(app: &App, room: usize) -> Option<Line<'static>> {
     let t = tokens();
     let lane = Style::default().fg(t.muted);
     match (app.context_window_used, app.context_window_size) {
         (Some(used), Some(window)) if window > 0 => {
-            let pct = ((used as f64 / window as f64) * 100.0).round().min(100.0) as usize;
-            let pct_text = format!("{pct}%");
+            let pct = context_percent(used, window);
+            let mark = ContextMark::for_percent(pct);
+            let pct_text = if mark == ContextMark::High {
+                format!("{pct}% !")
+            } else {
+                format!("{pct}%")
+            };
             let numbers = format!("{}/{}", compact_tokens(used), compact_tokens(window));
             // Cells go before the absolute counts do: `25%` still answers the
             // question the meter exists for when the rail is narrow.
             let numbers =
-                if 4 + METER_CELLS + 1 + pct_text.chars().count() + 1 + numbers.chars().count()
+                if 4 + METER_CELLS + 1 + pct_text.chars().count() + 3 + numbers.chars().count()
                     <= room
                 {
                     Some(numbers)
@@ -1321,26 +1430,28 @@ fn context_meter(app: &App, room: usize) -> Option<Line<'static>> {
             let fixed = 4
                 + 1
                 + pct_text.chars().count()
-                + numbers.as_ref().map_or(0, |n| n.chars().count() + 1);
-            while cells > 4 && fixed + cells > room {
+                + numbers.as_ref().map_or(0, |n| n.chars().count() + 3);
+            while cells > METER_MIN_CELLS && fixed + cells > room {
                 cells -= 1;
             }
             if fixed + cells > room {
-                return Some(Line::from(Span::styled(
-                    format!("ctx {pct_text}"),
-                    Style::default().fg(t.text),
-                )));
+                return Some(Line::from(vec![
+                    Span::styled("ctx ", lane),
+                    Span::styled(pct_text, mark.value_style(t)),
+                ]));
             }
-            let filled = (pct * cells).div_ceil(100);
-            let ink = if pct >= 85 { t.warning } else { t.accent };
+            let filled = (pct * cells).div_ceil(100).min(cells);
             let mut spans = vec![
                 Span::styled("ctx ", lane),
-                Span::styled("▰".repeat(filled), Style::default().fg(ink)),
-                Span::styled("▱".repeat(cells - filled), Style::default().fg(t.border)),
-                Span::styled(format!(" {pct_text}"), Style::default().fg(t.text)),
+                Span::styled("\u{25b0}".repeat(filled), mark.bar_style(t)),
+                Span::styled(
+                    "\u{25b1}".repeat(cells - filled),
+                    Style::default().fg(t.border),
+                ),
+                Span::styled(format!(" {pct_text}"), mark.value_style(t)),
             ];
             if let Some(numbers) = numbers {
-                spans.push(Span::styled(format!(" {numbers}"), lane));
+                spans.push(Span::styled(format!(" · {numbers}"), lane));
             }
             Some(Line::from(spans))
         }
@@ -1360,6 +1471,156 @@ fn context_meter(app: &App, room: usize) -> Option<Line<'static>> {
         ])),
         _ => None,
     }
+}
+
+/// The compact footer chip: percentage only, so it fits the key row without
+/// stealing a line from the transcript.
+fn context_footer_chip(app: &App) -> Option<(String, ContextMark)> {
+    match (app.context_window_used, app.context_window_size) {
+        (Some(used), Some(window)) if window > 0 => {
+            let pct = context_percent(used, window);
+            let mark = ContextMark::for_percent(pct);
+            let text = if mark == ContextMark::High {
+                format!("ctx {pct}% !")
+            } else {
+                format!("ctx {pct}%")
+            };
+            Some((text, mark))
+        }
+        (Some(used), _) => Some((
+            format!("ctx {} used", compact_tokens(used)),
+            ContextMark::Calm,
+        )),
+        (_, Some(window)) if window > 0 => Some((
+            format!("ctx {} window", compact_tokens(window)),
+            ContextMark::Calm,
+        )),
+        _ => None,
+    }
+}
+
+fn draw_context_strip(frame: &mut Frame, area: Rect, app: &mut App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(meter) = context_meter(app, area.width as usize) else {
+        return;
+    };
+    let used: usize = meter
+        .spans
+        .iter()
+        .map(|span| span.content.chars().count())
+        .sum();
+    let width = used.min(area.width as usize) as u16;
+    // Right-aligned against the composer's right inset: the meter is a quiet
+    // edge reading, not a second title competing with the mode on the left.
+    let x = area.x.saturating_add(area.width.saturating_sub(width));
+    app.context_hit = Some((area.y, x, x.saturating_add(width)));
+    frame.render_widget(
+        Paragraph::new(meter),
+        Rect::new(x, area.y, width, area.height),
+    );
+}
+
+/// One piece of the compact footer row. The context chip is a first-class
+/// piece so trimming keeps it while shedding lower-priority key hints.
+#[derive(Debug, Clone)]
+enum FooterPiece {
+    Hint(String),
+    Context { text: String, mark: ContextMark },
+}
+
+impl FooterPiece {
+    fn text(&self) -> &str {
+        match self {
+            Self::Hint(text) => text,
+            Self::Context { text, .. } => text,
+        }
+    }
+}
+
+fn footer_pieces(base: &str, chip: Option<(&str, ContextMark)>) -> Vec<FooterPiece> {
+    let mut pieces: Vec<FooterPiece> = base
+        .split(" · ")
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| FooterPiece::Hint(part.to_string()))
+        .collect();
+    if let Some((text, mark)) = chip {
+        let insert_at = pieces
+            .iter()
+            .position(|piece| matches!(piece, FooterPiece::Hint(s) if s.starts_with("? ")))
+            .or_else(|| {
+                pieces.len().checked_sub(1).filter(|&index| {
+                    matches!(&pieces[index], FooterPiece::Hint(s) if s.starts_with("alt+m"))
+                })
+            })
+            .unwrap_or(pieces.len());
+        pieces.insert(
+            insert_at,
+            FooterPiece::Context {
+                text: text.to_string(),
+                mark,
+            },
+        );
+    }
+    pieces
+}
+
+fn footer_pieces_width(pieces: &[FooterPiece]) -> usize {
+    pieces
+        .iter()
+        .map(|piece| piece.text().chars().count())
+        .sum::<usize>()
+        + 3 * pieces.len().saturating_sub(1)
+}
+
+fn trim_footer_pieces(pieces: &mut Vec<FooterPiece>, room: usize) {
+    while footer_pieces_width(pieces) > room {
+        let Some(index) = pieces
+            .iter()
+            .rposition(|piece| matches!(piece, FooterPiece::Hint(text) if !text.starts_with("? ")))
+        else {
+            break;
+        };
+        pieces.remove(index);
+    }
+}
+
+fn footer_pieces_line(
+    pieces: &[FooterPiece],
+    t: crate::tui::theme::Tokens,
+) -> (Line<'static>, Option<(usize, usize)>) {
+    let muted = Style::default().fg(t.muted);
+    let mut spans = Vec::new();
+    let mut col = 0usize;
+    let mut ctx_span = None;
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", muted));
+            col += 3;
+        }
+        match piece {
+            FooterPiece::Hint(text) => {
+                spans.push(Span::styled(text.clone(), muted));
+                col += text.chars().count();
+            }
+            FooterPiece::Context { text, mark } => {
+                let start = col;
+                let label_len = if text.starts_with("ctx ") { 4 } else { 0 };
+                let label: String = text.chars().take(label_len).collect();
+                let value: String = text.chars().skip(label_len).collect();
+                if !label.is_empty() {
+                    spans.push(Span::styled(label, muted));
+                }
+                if !value.is_empty() {
+                    spans.push(Span::styled(value, mark.value_style(t)));
+                }
+                col += text.chars().count();
+                ctx_span = Some((start, col));
+            }
+        }
+    }
+    (Line::from(spans), ctx_span)
 }
 
 fn cache_rail_selection(frame: &mut Frame, inner: Rect, app: &mut App) {
@@ -2456,7 +2717,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 .begin_symbol(None)
                 .end_symbol(None)
                 .track_symbol(Some(" "))
-                .thumb_symbol("▏")
+                .thumb_symbol("▕")
                 .thumb_style(Style::default().fg(t.accent).add_modifier(Modifier::DIM)),
             track,
             &mut state,
@@ -2573,6 +2834,7 @@ fn draw_footer(
     app: &mut App,
     position: Option<(usize, usize)>,
     caret: bool,
+    compact_context: Option<(String, ContextMark)>,
 ) {
     if area.width == 0 || area.height <= 1 {
         return;
@@ -2596,6 +2858,13 @@ fn draw_footer(
     let hint_text = notice
         .map(|(message, _)| message.clone())
         .unwrap_or_else(|| footer_hint(app));
+    // A transient notice owns the row while it lasts; otherwise a compact
+    // screen folds the context chip into the same key row.
+    let compact_context = if notice.is_some() {
+        None
+    } else {
+        compact_context
+    };
     // One key row under the composer, always muted: the keys are stable chrome,
     // and a bright colour here would pull the eye off the answer above it. A
     // notice borrows the row for a moment but does not change its weight.
@@ -2603,17 +2872,28 @@ fn draw_footer(
     // The runtime rides at the right edge of that same row. It used to be a
     // caption of its own, which put two lines of small print under the draft;
     // the footnote costs no row when it shares the line the keys already own.
-    let runtime = runtime_facts(
-        app,
-        (area.width as usize).saturating_sub(hint_text.chars().count() + 2),
-    );
+    let runtime_room = if let Some((chip, _)) = &compact_context {
+        (area.width as usize).saturating_sub(hint_text.chars().count() + chip.chars().count() + 5)
+    } else {
+        (area.width as usize).saturating_sub(hint_text.chars().count() + 2)
+    };
+    let runtime = runtime_facts(app, runtime_room);
     let hint_room = runtime.as_ref().map_or(area.width as usize, |text| {
         (area.width as usize).saturating_sub(text.chars().count() + 2)
     });
-    let hint = Line::from(Span::styled(
-        ellipsize(&hint_text, hint_room),
-        Style::default().fg(t.muted),
-    ));
+    let mut context_span = None;
+    let hint = if let Some((chip, mark)) = &compact_context {
+        let mut pieces = footer_pieces(&hint_text, Some((chip.as_str(), *mark)));
+        trim_footer_pieces(&mut pieces, hint_room);
+        let (line, span) = footer_pieces_line(&pieces, t);
+        context_span = span;
+        line
+    } else {
+        Line::from(Span::styled(
+            ellipsize(&hint_text, hint_room),
+            Style::default().fg(t.muted),
+        ))
+    };
 
     // The active draft is the only framed box in the conversation. Its interior
     // stays on the page canvas (pure black in dark palettes); the mode-colored
@@ -2626,7 +2906,8 @@ fn draw_footer(
     // and how much it may do unasked. The signal is derived from mode and
     // autonomy in one theme helper; interaction ink (prompt glyph, attachment
     // chips) deliberately stays the palette's accent. Model and effort sit
-    // below the composer; context lives in the rail.
+    // below the composer; context lives in the rail, or in the strip/footer
+    // when the rail is not drawn.
     // The border names the mode this turn actually runs under. A switch made
     // while a turn is busy applies from the next prompt, so the border keeps
     // naming the captured turn mode instead of jumping ahead. Autonomy stays
@@ -2752,10 +3033,18 @@ fn draw_footer(
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), editor);
+    let footer_row = area.y + area.height - 1;
     frame.render_widget(
         Paragraph::new(hint),
-        Rect::new(area.x, area.y + area.height - 1, area.width, 1),
+        Rect::new(area.x, footer_row, area.width, 1),
     );
+    if let Some((start, end)) = context_span {
+        app.context_hit = Some((
+            footer_row,
+            area.x.saturating_add(start as u16),
+            area.x.saturating_add(end as u16),
+        ));
+    }
     // What will answer the next turn, and how hard it will think: a footnote to
     // the draft, right-aligned on the key row rather than a line of its own.
     if let Some(runtime) = runtime {
@@ -3003,6 +3292,128 @@ mod tests {
     }
 
     #[test]
+    fn tall_narrow_screen_draws_a_dedicated_context_strip() {
+        let mut app = App::new("s", false);
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
+        let text = screen(&mut app, 55, 45);
+        let lines: Vec<&str> = text.lines().collect();
+        let strip = lines
+            .iter()
+            .find(|line| line.contains("ctx") && line.contains("250k/1.0m"))
+            .unwrap_or_else(|| panic!("the metered strip is missing:\n{text}"));
+        assert!(strip.contains("25%"), "{strip}");
+        assert!(
+            strip.contains('▰') && strip.contains('▱'),
+            "the bar is drawn beside the percentage: {strip}"
+        );
+        assert!(
+            strip.starts_with("  ") && strip.trim_end().ends_with("250k/1.0m"),
+            "the strip hugs the right inset instead of the title: {strip:?}"
+        );
+        let last = lines.last().expect("the key row");
+        assert!(
+            !last.contains("ctx"),
+            "the footer does not duplicate the strip: {last}"
+        );
+        let (row, start, end) = app.context_hit.expect("the strip is clickable");
+        assert!(start > 8 && end > start, "the hit span is on the right");
+        assert!(
+            lines[row as usize].contains("ctx"),
+            "the hit row is the strip: {}",
+            lines[row as usize]
+        );
+    }
+
+    #[test]
+    fn compact_narrow_screen_moves_context_percent_into_footer() {
+        let mut app = App::new("s", false);
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
+        let text = screen(&mut app, 55, 24);
+        let lines: Vec<&str> = text.lines().collect();
+        let last = lines.last().expect("the key row");
+        assert!(
+            last.contains("type message · / commands · ctx 25% · ? help"),
+            "{last}"
+        );
+        assert!(
+            !last.contains("250k/1.0m"),
+            "tokens wait for a tall or wide screen: {last}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("ctx")).count(),
+            1,
+            "no second context row on a short terminal:\n{text}"
+        );
+        let (row, start, end) = app.context_hit.expect("the footer chip is clickable");
+        assert_eq!(row as usize, lines.len() - 1);
+        assert!(end > start);
+
+        // Even at the minimum width the percentage survives while lower
+        // priority hints are shed.
+        let tight = screen(&mut app, 40, 24);
+        let last = tight.lines().last().expect("the key row");
+        assert!(last.contains("ctx 25%"), "{last}");
+        assert!(last.contains("? help"), "{last}");
+    }
+
+    #[test]
+    fn wide_screens_keep_context_in_the_rail_without_duplicating_it() {
+        let mut app = App::new("s", false);
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
+        let text = screen(&mut app, 100, 40);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("ctx") && line.contains('▰') && line.contains("25%")),
+            "{text}"
+        );
+        let last = lines.last().expect("the key row");
+        assert!(!last.contains("ctx"), "{last}");
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("25%")).count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn context_footer_sheds_hints_before_the_percentage() {
+        let mut app = App::new("s", false);
+        app.context_window_used = Some(930_000);
+        app.context_window_size = Some(1_000_000);
+        let foot = screen(&mut app, 55, 24);
+        let last = foot.lines().last().expect("the key row");
+        assert!(last.contains("ctx 93% !"), "{last}");
+        assert!(last.contains("? help"), "{last}");
+
+        // The dedicated strip carries the same alert and the exact counts.
+        let tall = screen(&mut app, 55, 45);
+        let strip = tall
+            .lines()
+            .find(|line| line.contains("ctx") && line.contains("930k/1.0m"))
+            .expect("the metered strip");
+        assert!(strip.contains("93% !"), "{strip}");
+
+        // Warning band drops the bang; a missing total never invents a ratio.
+        app.context_window_used = Some(750_000);
+        let warning = screen(&mut app, 55, 45);
+        let strip = warning
+            .lines()
+            .find(|line| line.contains("750k/1.0m"))
+            .expect("the warning strip");
+        assert!(strip.contains("75%") && !strip.contains("75% !"), "{strip}");
+        app.context_window_used = None;
+        app.context_window_size = Some(128_000);
+        let window_only = screen(&mut app, 55, 45);
+        assert!(window_only.contains("128k window"), "{window_only}");
+        assert!(!window_only.contains("%"), "{window_only}");
+    }
+
+    #[test]
     fn the_composer_border_names_only_the_mode() {
         // The defect this covers: the model id, effort and context rode on the
         // composer border, where the id was cut mid-name and a `ctx —/1.0m`
@@ -3220,7 +3631,7 @@ mod tests {
                 t.canvas,
                 "{p:?}: the frame paints the palette canvas"
             );
-            let band = footer_band_height(&app, width);
+            let band = footer_band_height(&app, width, height);
             let top = height - band;
             let signal = mode_signal(app.mode, app.autonomy, t);
             assert_eq!(
@@ -3285,7 +3696,7 @@ mod tests {
             app.mode = mode;
             app.autonomy = autonomy;
             let buf = buffer_for(&mut app, width, height);
-            let band = footer_band_height(&app, width);
+            let band = footer_band_height(&app, width, height);
             let top = height - band;
             assert_eq!(
                 buf[(0, top)].fg,
@@ -4923,7 +5334,7 @@ mod tests {
         let thumb_rows = |terminal: &Terminal<TestBackend>| -> Vec<u16> {
             let buffer = terminal.backend().buffer();
             (0..buffer.area.height)
-                .filter(|y| buffer[(buffer.area.width - 1, *y)].symbol() == "▏")
+                .filter(|y| buffer[(buffer.area.width - 1, *y)].symbol() == "▕")
                 .collect()
         };
 

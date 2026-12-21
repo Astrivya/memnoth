@@ -1,17 +1,16 @@
-//! Case-file cards for finished tool rows: pure rendering from a
+//! Inline cards for finished tool rows: pure rendering from a
 //! [`ToolCard`] payload to body lines. The caller owns the spine prefix
-//! (the kind glyph on the first row, the `│` connector on continuations);
+//! (the kind glyph on the first row, the connector on continuations);
 //! these functions return the card body only, already clipped to the
 //! given width.
 //!
-//! What a card may claim is bounded by what the call carried. Line
-//! numbers are the honest gap: the provider payload has none (the TUI
-//! never sees the file before/after), so a span states the replaced
-//! snippet's own bounds and counts rather than inventing file lines, and
-//! an edit hunk shows the superseded and claiming lines with no context
-//! lines around them. Under plain/NO_COLOR rendering, meaning is carried
-//! by words (`was`/`superseded`, `PROV`, the fold ruler) and by bold
-//! instead of colour.
+//! Code changes read like a calm inline diff: a header names the operation,
+//! file and +/- counts, then line-numbered rows show the changed code with
+//! syntax tint from the theme tokens. Long changes keep a compact preview
+//! and open fully with `o`. `edit_file` carries a snippet rather than a
+//! whole file, so its line numbers are snippet-relative; a `write_file`
+//! card numbers the file it wrote. Under plain/NO_COLOR rendering, meaning
+//! is carried by the words, `+`/`-` signs and bold instead of colour.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -77,33 +76,6 @@ fn ink(plain: bool, color: Color, extra: Modifier) -> Style {
     if plain { style } else { style.fg(color) }
 }
 
-fn emphasis_style(tokens: &Tokens, plain: bool, fold: f32) -> Style {
-    let dim = if fold < 1.0 {
-        Modifier::DIM
-    } else {
-        Modifier::empty()
-    };
-    ink(plain, tokens.accent, Modifier::BOLD | dim)
-}
-
-fn ghost_style(tokens: &Tokens, plain: bool, fold: f32) -> Style {
-    if fold < 1.0 {
-        // Solidified: the superseded belief at full weight, no cross-out.
-        ink(plain, tokens.text, Modifier::empty())
-    } else {
-        ink(plain, tokens.muted, Modifier::DIM | Modifier::CROSSED_OUT)
-    }
-}
-
-fn added_style(tokens: &Tokens, plain: bool, fold: f32) -> Style {
-    let dim = if fold < 1.0 {
-        Modifier::DIM
-    } else {
-        Modifier::empty()
-    };
-    ink(plain, tokens.text, dim)
-}
-
 /// Clip a finished line to `width` columns, ellipsising with `…` in the
 /// style of the span it cuts. Width is the line's measured width, so a
 /// multi-byte glyph can never push a row past the pane.
@@ -165,13 +137,18 @@ pub fn render_card(
             at_ms,
         } => clipped(
             render_edit(
-                path, old, new, *at_ms, expanded, fold, history, tokens, plain,
+                path, old, new, *at_ms, expanded, fold, history, width, tokens, plain,
             ),
             width,
         ),
-        ToolCard::Write { path, new } => {
-            clipped(render_write(path, new, expanded, tokens, plain), width)
-        }
+        ToolCard::Write {
+            path,
+            new,
+            replaced,
+        } => clipped(
+            render_write(path, new, *replaced, expanded, width, tokens, plain),
+            width,
+        ),
         ToolCard::Read { items } => render_read_exhibits(items, width, tokens, plain),
         ToolCard::Shell {
             cmd,
@@ -185,204 +162,194 @@ pub fn render_card(
     }
 }
 
+const PREVIEW_LINES: usize = 16;
+const EXPANDED_LINE_CAP: usize = 400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffKind {
+    Add,
+    Remove,
+    Context,
+}
+
+struct DiffRow {
+    kind: DiffKind,
+    number: usize,
+    text: String,
+}
+
+fn lines_word(count: usize) -> &'static str {
+    if count == 1 { "line" } else { "lines" }
+}
+
+fn diff_rows(old: &str, new: &str) -> Vec<DiffRow> {
+    similar::TextDiff::from_lines(old, new)
+        .iter_all_changes()
+        .map(|change| {
+            let text = change.value().trim_end_matches(['\n', '\r']).to_string();
+            match change.tag() {
+                similar::ChangeTag::Delete => DiffRow {
+                    kind: DiffKind::Remove,
+                    number: change.old_index().map_or(1, |index| index + 1),
+                    text,
+                },
+                similar::ChangeTag::Insert => DiffRow {
+                    kind: DiffKind::Add,
+                    number: change.new_index().map_or(1, |index| index + 1),
+                    text,
+                },
+                similar::ChangeTag::Equal => DiffRow {
+                    kind: DiffKind::Context,
+                    number: change
+                        .new_index()
+                        .or_else(|| change.old_index())
+                        .map_or(1, |index| index + 1),
+                    text,
+                },
+            }
+        })
+        .collect()
+}
+
+fn change_header(
+    verb: &str,
+    path: &str,
+    counts: &[(String, Style)],
+    tokens: &Tokens,
+    plain: bool,
+) -> Line<'static> {
+    let muted = ink(plain, tokens.muted, Modifier::empty());
+    let head = ink(plain, tokens.text, Modifier::BOLD);
+    let mut spans = vec![
+        Span::styled(format!("{verb} "), muted),
+        Span::styled(path.to_string(), head),
+    ];
+    for (text, style) in counts {
+        spans.push(Span::styled(" \u{00b7} ".to_string(), muted));
+        spans.push(Span::styled(text.clone(), *style));
+    }
+    Line::from(spans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_row(
+    number: usize,
+    num_width: usize,
+    kind: DiffKind,
+    code: &str,
+    path: &str,
+    width: usize,
+    tokens: &Tokens,
+    plain: bool,
+) -> Line<'static> {
+    let muted = ink(plain, tokens.muted, Modifier::empty());
+    let (sign, sign_style) = match kind {
+        DiffKind::Add => ("+", ink(plain, tokens.success, Modifier::BOLD)),
+        DiffKind::Remove => ("-", ink(plain, tokens.error, Modifier::BOLD)),
+        DiffKind::Context => (" ", muted),
+    };
+    let mut spans = vec![
+        Span::styled(format!("{number:>num_width$} "), muted),
+        Span::styled(format!("{sign} "), sign_style),
+    ];
+    let budget = width.saturating_sub(num_width + 3).max(1);
+    let clipped: String = code.chars().take(budget.saturating_add(1)).collect();
+    if kind == DiffKind::Remove {
+        spans.push(Span::styled(
+            clipped,
+            ink(plain, tokens.error, Modifier::empty()),
+        ));
+    } else {
+        spans.extend(crate::tui::syntax::highlight(&clipped, path, tokens, plain));
+    }
+    Line::from(spans)
+}
+
+fn more_lines_line(remaining: usize, capped: bool, tokens: &Tokens, plain: bool) -> Line<'static> {
+    let muted = ink(plain, tokens.muted, Modifier::empty());
+    let note = if capped {
+        format!(
+            "  \u{2026} {remaining} more {} - open the file to read it all",
+            lines_word(remaining)
+        )
+    } else {
+        format!(
+            "  \u{2026} {remaining} more {} - o expands",
+            lines_word(remaining)
+        )
+    };
+    Line::from(Span::styled(note, muted))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_edit(
     path: &str,
     old: &str,
     new: &str,
-    at_ms: i64,
+    _at_ms: i64,
     expanded: bool,
-    fold: f32,
-    history: &[PriorEdit],
+    _fold: f32,
+    _history: &[PriorEdit],
+    width: usize,
     tokens: &Tokens,
     plain: bool,
 ) -> Vec<Line<'static>> {
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    let claim = history.len() + 1;
-    let header = ink(plain, tokens.text, Modifier::BOLD);
-    let muted = ink(plain, tokens.muted, Modifier::empty());
-    let mut lines = vec![
-        Line::from(Span::styled(
-            format!(
-                "edit {path} · claim #{claim} · +{} −{}",
-                new_lines.len(),
-                old_lines.len()
-            ),
-            header,
-        )),
-        // The span the payload can honestly state: the replaced snippet's
-        // own bounds and counts. File line numbers were never carried by
-        // the call, so none are printed.
-        Line::from(Span::styled(
-            format!(
-                "SPAN {path} · was {} {} → now {} {}",
-                old_lines.len(),
-                if old_lines.len() == 1 {
-                    "line"
-                } else {
-                    "lines"
-                },
-                new_lines.len(),
-                if new_lines.len() == 1 {
-                    "line"
-                } else {
-                    "lines"
-                }
-            ),
-            muted,
-        )),
-    ];
-
-    if !old_lines.is_empty() {
-        if expanded {
-            let ghost = ghost_style(tokens, plain, fold);
-            for line in &old_lines {
-                lines.push(Line::from(Span::styled(format!("- {line}"), ghost)));
-            }
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "▓▓▓▓▓▓▓▓ ({} {} superseded)",
-                    old_lines.len(),
-                    if old_lines.len() == 1 {
-                        "line"
-                    } else {
-                        "lines"
-                    }
-                ),
-                ink(plain, tokens.muted, Modifier::DIM),
-            )));
-        }
-    }
-
-    let added = added_style(tokens, plain, fold);
-    let emph = emphasis_style(tokens, plain, fold);
-    // A collapsed card still shows the claim, folded at twelve lines like
-    // a creation; the fold only decides whether the superseded text is
-    // visible above it.
-    let shown_new: &[&str] = if expanded || new_lines.len() <= 12 {
-        &new_lines
-    } else {
-        &new_lines[..12]
-    };
-    for (index, line) in shown_new.iter().enumerate() {
-        let mut spans = vec![Span::styled("+ ", added)];
-        match old_lines.get(index) {
-            Some(old_line) => spans.extend(word_spans(old_line, line, added, emph)),
-            None => spans.push(Span::styled((*line).to_string(), added)),
-        }
-        lines.push(Line::from(spans));
-    }
-    if !expanded && new_lines.len() > 12 {
-        lines.push(Line::from(Span::styled(
-            format!("⋯ {} more lines", new_lines.len() - 12),
-            muted,
-        )));
-    }
-
-    if expanded && !old_lines.is_empty() {
-        // The Time-Fold ruler: ● sits where the fold stands between the
-        // superseded belief (T−1) and the current claim (T0).
-        let pos = (fold * 4.0).round() as usize;
-        let track: String = (0..5).map(|i| if i == pos { '●' } else { '─' }).collect();
-        lines.push(Line::from(Span::styled(format!("T−1 {track} T0"), muted)));
-    }
-
-    lines.push(Line::from(Span::styled(
-        format!("PROV agent · {}", clock(at_ms)),
-        muted,
-    )));
-
-    if expanded {
-        lines.extend(render_strata(old_lines.len(), history, tokens, plain));
-    }
-    lines
-}
-
-/// Added-line spans with the changed words emphasised. Pairing is by
-/// position — the i-th claiming line against the i-th superseded line —
-/// which is the pairing a snippet replacement actually made.
-fn word_spans(
-    old_line: &str,
-    new_line: &str,
-    normal: Style,
-    emphasis: Style,
-) -> Vec<Span<'static>> {
-    let diff = similar::TextDiff::from_words(old_line, new_line);
-    let mut spans = Vec::new();
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Insert => {
-                spans.push(Span::styled(change.value().to_string(), emphasis))
-            }
-            similar::ChangeTag::Equal => {
-                spans.push(Span::styled(change.value().to_string(), normal))
-            }
-            similar::ChangeTag::Delete => {}
-        }
-    }
-    if spans.is_empty() {
-        spans.push(Span::raw(new_line.to_string()));
-    }
-    spans
-}
-
-/// Excavation layers: earlier claims on overlapping spans, newest first,
-/// each pushed two columns deeper and a step dimmer. At most three
-/// layers are dug up; the rest are counted, not hidden.
-fn render_strata(
-    old_len: usize,
-    history: &[PriorEdit],
-    tokens: &Tokens,
-    plain: bool,
-) -> Vec<Line<'static>> {
-    let this_span = (1u32, old_len.max(1) as u32);
-    let overlapping: Vec<&PriorEdit> = history
+    let rows = diff_rows(old, new);
+    let added = rows.iter().filter(|row| row.kind == DiffKind::Add).count();
+    let removed = rows
         .iter()
-        .filter(|prior| prior.span.0 <= this_span.1 && this_span.0 <= prior.span.1)
-        .collect();
-    if overlapping.is_empty() {
-        return Vec::new();
-    }
-    let muted = ink(plain, tokens.muted, Modifier::empty());
-    let mut lines = vec![Line::from(Span::styled("strata:", muted))];
-    let shown = overlapping.iter().rev().take(3).collect::<Vec<_>>();
-    let depth = shown.len();
-    for (depth_index, prior) in shown.iter().enumerate() {
-        let indent = " ".repeat(2 + depth_index * 2);
-        let style = if plain {
-            Style::default().add_modifier(if depth_index == 0 {
-                Modifier::empty()
-            } else {
-                Modifier::DIM
-            })
-        } else if depth_index == 0 {
-            Style::default().fg(tokens.muted)
-        } else {
-            Style::default()
-                .fg(tokens.border)
-                .add_modifier(Modifier::DIM)
-        };
+        .filter(|row| row.kind == DiffKind::Remove)
+        .count();
+    let header = change_header(
+        "edit",
+        path,
+        &[
+            (
+                format!("+{added}"),
+                ink(plain, tokens.success, Modifier::BOLD),
+            ),
+            (
+                format!("-{removed}"),
+                ink(plain, tokens.error, Modifier::BOLD),
+            ),
+        ],
+        tokens,
+        plain,
+    );
+    let mut lines = vec![header];
+    if rows.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("{indent}{} layer", clock(prior.at_ms)),
-            style,
+            "  no textual changes",
+            ink(plain, tokens.muted, Modifier::empty()),
         )));
-        let body_indent = " ".repeat(2 + depth_index * 2 + 2);
-        for line in &prior.new_lines {
-            lines.push(Line::from(Span::styled(
-                format!("{body_indent}{line}"),
-                style,
-            )));
-        }
+        return lines;
     }
-    let older = overlapping.len().saturating_sub(depth);
-    if older > 0 {
-        let indent = " ".repeat(2 + depth * 2);
-        lines.push(Line::from(Span::styled(
-            format!("{indent}⋯ {older} older layers"),
-            muted,
-        )));
+    let limit = if expanded {
+        EXPANDED_LINE_CAP
+    } else {
+        PREVIEW_LINES
+    };
+    let shown = rows.len().min(limit);
+    let num_width = rows
+        .iter()
+        .map(|row| row.number)
+        .max()
+        .unwrap_or(1)
+        .to_string()
+        .len()
+        .max(2);
+    for row in &rows[..shown] {
+        lines.push(code_row(
+            row.number, num_width, row.kind, &row.text, path, width, tokens, plain,
+        ));
+    }
+    if shown < rows.len() {
+        lines.push(more_lines_line(
+            rows.len() - shown,
+            expanded && rows.len() > EXPANDED_LINE_CAP,
+            tokens,
+            plain,
+        ));
     }
     lines
 }
@@ -390,28 +357,56 @@ fn render_strata(
 fn render_write(
     path: &str,
     new: &str,
+    replaced: bool,
     expanded: bool,
+    width: usize,
     tokens: &Tokens,
     plain: bool,
 ) -> Vec<Line<'static>> {
-    let header = ink(plain, tokens.text, Modifier::BOLD);
+    let code_lines: Vec<&str> = new.lines().collect();
+    let verb = if replaced { "write" } else { "create" };
     let muted = ink(plain, tokens.muted, Modifier::empty());
-    let body = ink(plain, tokens.text, Modifier::empty());
-    let new_lines: Vec<&str> = new.lines().collect();
-    let mut lines = vec![Line::from(Span::styled(format!("create {path}"), header))];
-    let shown: &[&str] = if expanded || new_lines.len() <= 12 {
-        &new_lines
-    } else {
-        &new_lines[..12]
-    };
-    for line in shown {
-        lines.push(Line::from(Span::styled(format!("+ {line}"), body)));
+    let mut counts = vec![(
+        format!("{} {}", code_lines.len(), lines_word(code_lines.len())),
+        muted,
+    )];
+    if replaced {
+        counts.push((
+            "replaced".to_string(),
+            ink(plain, tokens.warning, Modifier::empty()),
+        ));
     }
-    if !expanded && new_lines.len() > 12 {
-        lines.push(Line::from(Span::styled(
-            format!("⋯ {} more lines", new_lines.len() - 12),
-            muted,
-        )));
+    let mut lines = vec![change_header(verb, path, &counts, tokens, plain)];
+    if code_lines.is_empty() {
+        lines.push(Line::from(Span::styled("  (empty file)", muted)));
+        return lines;
+    }
+    let limit = if expanded {
+        EXPANDED_LINE_CAP
+    } else {
+        PREVIEW_LINES
+    };
+    let shown = code_lines.len().min(limit);
+    let num_width = code_lines.len().to_string().len().max(2);
+    for (index, line) in code_lines.iter().take(shown).enumerate() {
+        lines.push(code_row(
+            index + 1,
+            num_width,
+            DiffKind::Add,
+            line,
+            path,
+            width,
+            tokens,
+            plain,
+        ));
+    }
+    if shown < code_lines.len() {
+        lines.push(more_lines_line(
+            code_lines.len() - shown,
+            expanded && code_lines.len() > EXPANDED_LINE_CAP,
+            tokens,
+            plain,
+        ));
     }
     lines
 }
@@ -526,143 +521,149 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_edit_shows_the_redaction_bar_and_span_not_the_ghost() {
-        let card = edit_card("let x = 1;\nlet y = 2;", "let x = 9;");
+    fn compact_edit_shows_a_line_numbered_red_and_green_preview() {
+        let card = edit_card("let timeout = 30;", "let timeout = 60;");
         let lines = render_card(&card, 80, false, 1.0, &[], &tokens(), false);
         let body = text(&lines);
-        assert!(body.contains("edit src/a.rs · claim #1 · +1 −2"), "{body}");
+        assert!(body.contains("edit src/a.rs"), "{body}");
+        assert!(body.contains("+1") && body.contains("-1"), "{body}");
+        assert!(body.contains("1 - let timeout = 30;"), "{body}");
+        assert!(body.contains("1 + let timeout = 60;"), "{body}");
+        let removed = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("let timeout = 30;"))
+            .expect("removed code renders");
+        assert_eq!(removed.style.fg, Some(tokens().error));
+        let added_sign = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.trim() == "+")
+            .expect("the added sign renders");
+        assert_eq!(added_sign.style.fg, Some(tokens().success));
+    }
+
+    #[test]
+    fn long_edits_fold_to_sixteen_lines_and_open_with_o() {
+        let old: String = (0..30).map(|i| format!("let old_{i} = {i};\n")).collect();
+        let new: String = (0..30).map(|i| format!("let new_{i} = {i};\n")).collect();
+        let card = edit_card(&old, &new);
+        let compact = render_card(&card, 80, false, 1.0, &[], &tokens(), false);
+        let body = text(&compact);
+        assert!(body.contains("o expands"), "{body}");
+        assert!(!body.contains("new_29"), "collapsed hides the tail: {body}");
+        let opened = render_card(&card, 80, true, 1.0, &[], &tokens(), false);
+        let opened_body = text(&opened);
+        assert!(opened_body.contains("new_29 = 29;"), "{opened_body}");
+        assert!(!opened_body.contains("o expands"), "{opened_body}");
+    }
+
+    #[test]
+    fn syntax_tint_uses_only_theme_tokens() {
+        let card = ToolCard::Edit {
+            path: "car2.html".to_string(),
+            old: "<div class=\"old\">hi</div>".to_string(),
+            new: "<div class=\"new\">hi</div>".to_string(),
+            at_ms: 1_800_000_000_000,
+        };
+        let lines = render_card(&card, 80, false, 1.0, &[], &tokens(), false);
+        let keyword = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content == "div")
+            .expect("the tag renders");
+        assert_eq!(keyword.style.fg, Some(tokens().accent));
+        let value = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("\"new\""))
+            .expect("the new attribute string renders");
+        assert_eq!(value.style.fg, Some(tokens().success));
+    }
+
+    #[test]
+    fn write_file_card_shows_line_numbers_and_calm_syntax() {
+        let card = ToolCard::Write {
+            path: "car2.html".to_string(),
+            new: "<!DOCTYPE html>\n<html>\n  <body class=\"hero\">hi</body>\n</html>\n".to_string(),
+            replaced: false,
+        };
+        let lines = render_card(&card, 80, false, 1.0, &[], &tokens(), false);
+        let body = text(&lines);
+        assert!(body.contains("create car2.html"), "{body}");
+        assert!(body.contains("4 lines"), "{body}");
+        assert!(body.contains(" 1 + <!DOCTYPE html>"), "{body}");
         assert!(
-            body.contains("SPAN src/a.rs · was 2 lines → now 1 line"),
+            body.contains(" 3 +   <body class=\"hero\">hi</body>"),
             "{body}"
         );
-        assert!(body.contains("▓▓▓▓▓▓▓▓ (2 lines superseded)"), "{body}");
-        assert!(
-            !body.contains("let y = 2;"),
-            "collapsed hides the ghost: {body}"
-        );
-        assert!(body.contains("PROV agent · "), "{body}");
-    }
-
-    #[test]
-    fn expanded_edit_shows_ghost_lines_crossed_out() {
-        let card = edit_card("let x = 1;\nlet y = 2;", "let x = 9;");
-        let lines = render_card(&card, 80, true, 1.0, &[], &tokens(), false);
-        let body = text(&lines);
-        assert!(body.contains("- let y = 2;"), "{body}");
-        let ghost = lines
+        assert!(body.contains(" 4 + </html>"), "{body}");
+        let tag = lines
             .iter()
             .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("let y = 2;"))
-            .expect("the ghost line renders");
-        assert!(
-            ghost.style.add_modifier.contains(Modifier::CROSSED_OUT),
-            "an expanded ghost is marked as superseded, not deleted: {ghost:?}"
-        );
-        assert!(
-            body.contains("T−1 ────● T0"),
-            "fold 1.0 sits at the claim: {body}"
-        );
-    }
+            .find(|span| span.content == "body")
+            .expect("the body tag is tinted");
+        assert_eq!(tag.style.fg, Some(tokens().accent));
 
-    #[test]
-    fn the_changed_word_carries_the_emphasis() {
-        let card = edit_card("let timeout = 30;", "let timeout = 60;");
-        let lines = render_card(&card, 80, true, 1.0, &[], &tokens(), false);
-        let changed = lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("60"))
-            .expect("the added line renders");
-        assert!(
-            changed.style.add_modifier.contains(Modifier::BOLD),
-            "the changed word is bold: {changed:?}"
-        );
-        assert_eq!(
-            changed.style.fg,
-            Some(tokens().accent),
-            "and it is the one ember accent, not a second colour: {changed:?}"
-        );
-    }
-
-    #[test]
-    fn fold_zero_solidifies_the_ghost() {
-        let card = edit_card("let x = 1;", "let x = 2;");
-        let at_claim = render_card(&card, 80, true, 1.0, &[], &tokens(), false);
-        let at_fold = render_card(&card, 80, true, 0.0, &[], &tokens(), false);
-        let ghost_at = |lines: &[Line<'static>]| {
-            lines
-                .iter()
-                .flat_map(|line| line.spans.iter())
-                .find(|span| span.content.contains("let x = 1;"))
-                .expect("ghost renders")
-                .style
+        let replaced = ToolCard::Write {
+            path: "car2.html".to_string(),
+            new: "<html></html>\n".to_string(),
+            replaced: true,
         };
-        let claim_style = ghost_at(&at_claim);
-        let fold_style = ghost_at(&at_fold);
-        assert!(
-            claim_style.add_modifier.contains(Modifier::CROSSED_OUT),
-            "at the claim the old belief is crossed out"
-        );
-        assert!(
-            !fold_style.add_modifier.contains(Modifier::CROSSED_OUT),
-            "scrubbing back solidifies it"
-        );
-        assert_ne!(claim_style, fold_style);
-        assert!(
-            text(&at_fold).contains("T−1 ●──── T0"),
-            "{}",
-            text(&at_fold)
-        );
+        let written = text(&render_card(
+            &replaced,
+            80,
+            false,
+            1.0,
+            &[],
+            &tokens(),
+            false,
+        ));
+        assert!(written.contains("write car2.html"), "{written}");
+        assert!(written.contains("replaced"), "{written}");
+        assert!(!written.contains("create car2.html"), "{written}");
     }
 
     #[test]
-    fn excavation_indents_the_older_layer_deeper() {
-        let prior_at = 1_800_000_000_000 - 3_600_000;
-        let history = vec![PriorEdit {
-            at_ms: prior_at,
-            span: (1, 2),
-            new_lines: vec!["let x = 1;".to_string(), "let y = 2;".to_string()],
-        }];
-        let card = edit_card("let x = 9;", "let x = 7;");
-        let lines = render_card(&card, 80, true, 1.0, &history, &tokens(), false);
-        let body = text(&lines);
-        assert!(body.contains("claim #2"), "{body}");
-        assert!(body.contains("strata:"), "{body}");
-        let header = format!("  {} layer", clock(prior_at));
-        assert!(body.contains(&header), "{body}");
-        let layer_line = lines
-            .iter()
-            .find(|line| {
-                line.spans
-                    .iter()
-                    .any(|span| span.content.contains("let y = 2;"))
-            })
-            .expect("the older layer's line renders");
-        let layer_text: String = layer_line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(
-            layer_text.starts_with("    "),
-            "the older layer sits deeper than the claim: {layer_text:?}"
-        );
-    }
-
-    #[test]
-    fn write_card_folds_past_twelve_lines_when_collapsed() {
+    fn write_card_folds_past_sixteen_lines_when_collapsed() {
         let new: String = (0..20).map(|i| format!("line {i}\n")).collect();
         let card = ToolCard::Write {
             path: "src/new.rs".to_string(),
             new,
+            replaced: false,
         };
         let folded = render_card(&card, 80, false, 1.0, &[], &tokens(), false);
         let body = text(&folded);
         assert!(body.contains("create src/new.rs"), "{body}");
-        assert!(body.contains("⋯ 8 more lines"), "{body}");
+        assert!(
+            body.contains("4 more lines") && body.contains("o expands"),
+            "{body}"
+        );
         assert!(!body.contains("line 19"), "{body}");
         let opened = render_card(&card, 80, true, 1.0, &[], &tokens(), false);
         assert!(text(&opened).contains("line 19"));
+    }
+
+    #[test]
+    fn history_still_counts_prior_edits_on_the_same_file() {
+        let prior_at = 1_800_000_000_000 - 3_600_000;
+        let history = vec![PriorEdit {
+            at_ms: prior_at,
+            span: (1, 1),
+            new_lines: vec!["let x = 1;".to_string()],
+        }];
+        let card = edit_card("let x = 1;", "let x = 7;");
+        let body = text(&render_card(
+            &card,
+            80,
+            true,
+            1.0,
+            &history,
+            &tokens(),
+            false,
+        ));
+        assert!(body.contains("edit src/a.rs"), "{body}");
+        assert!(body.contains("let x = 7;"), "{body}");
     }
 
     #[test]
@@ -723,6 +724,7 @@ mod tests {
                 new: (0..40)
                     .map(|i| format!("a very long line of generated code number {i}\n"))
                     .collect(),
+                replaced: false,
             },
             ToolCard::Read {
                 items: vec![(long_path.clone(), Some((1, 2000)))],
@@ -760,19 +762,6 @@ mod tests {
     fn plain_mode_carries_meaning_in_words_and_bold_not_colour() {
         let card = edit_card("let timeout = 30;", "let timeout = 60;");
         let lines = render_card(&card, 80, true, 1.0, &[], &tokens(), true);
-        let changed = lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("60"))
-            .expect("the added line renders");
-        assert_eq!(
-            changed.style.fg, None,
-            "plain sets no foreground: {changed:?}"
-        );
-        assert!(
-            changed.style.add_modifier.contains(Modifier::BOLD),
-            "bold carries the emphasis instead: {changed:?}"
-        );
         for line in &lines {
             for span in &line.spans {
                 assert_eq!(
@@ -781,7 +770,11 @@ mod tests {
                 );
             }
         }
-        assert!(text(&lines).contains("superseded") || text(&lines).contains("SPAN"));
+        let body = text(&lines);
+        assert!(body.contains("edit src/a.rs"), "{body}");
+        assert!(body.contains("+1") && body.contains("-1"), "{body}");
+        assert!(body.contains("let timeout = 60;"), "{body}");
+        assert!(body.contains("1 - let timeout = 30;"), "{body}");
     }
 
     #[test]

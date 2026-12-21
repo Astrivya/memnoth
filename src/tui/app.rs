@@ -1446,10 +1446,15 @@ pub enum ToolCard {
         new: String,
         at_ms: i64,
     },
-    /// A creation: `edit_file` with an empty `old` is the schema's create
-    /// form (there is no separate write tool), so the card claims nothing
-    /// superseded.
-    Write { path: String, new: String },
+    /// A whole-file write: `write_file`, or `edit_file` with an empty `old`.
+    /// `replaced` starts false and is refined at finish when the result says
+    /// the file already existed, so the card can name create vs replace
+    /// without guessing.
+    Write {
+        path: String,
+        new: String,
+        replaced: bool,
+    },
     /// `read_file`: an exhibit. One entry per call; consecutive reads are
     /// grouped into one exhibits block at render time. The range is the
     /// 1-based inclusive range the call asked for, when it asked for both
@@ -1487,12 +1492,13 @@ impl ToolCard {
         }
     }
 
-    /// Whether a fresh card starts opened: claims and creations are the
-    /// change itself, so they show; a run shows its tail only when it
-    /// failed; exhibits stay shut until asked.
+    /// Whether a fresh card starts showing its full body. Code changes start
+    /// on a compact preview (the card itself still shows the first lines);
+    /// `o` opens the whole change. A failed shell run opens so its tail shows;
+    /// exhibits stay shut until asked.
     pub fn default_expanded(&self, failed: bool) -> bool {
         match self {
-            ToolCard::Edit { .. } | ToolCard::Write { .. } => true,
+            ToolCard::Edit { .. } | ToolCard::Write { .. } => false,
             ToolCard::Read { .. } => false,
             ToolCard::Shell { .. } => failed,
         }
@@ -2012,6 +2018,9 @@ pub struct App {
     /// Terminal width measured on the last frame, used to choose the rail
     /// versus its narrow overlay fallback before a frame is drawn.
     pub screen_width: u16,
+    /// Screen row and horizontal span of the context meter when drawn outside
+    /// the rail, so a click can open the context surface.
+    pub context_hit: Option<(u16, u16, u16)>,
     /// Entry indices whose tool card is currently opened. Membership is
     /// the card's expanded state; a card is inserted at finish when its
     /// kind starts opened (claims and creations do, failed runs do,
@@ -2423,6 +2432,9 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
         "edit_file" if !text("path").is_empty() => {
             format!("Edit {}", clip_plain(text("path"), 72))
         }
+        "write_file" if !text("path").is_empty() => {
+            format!("Write {}", clip_plain(text("path"), 72))
+        }
         "create_dir" if !text("path").is_empty() => {
             format!("Create {}/", clip_plain(text("path"), 72))
         }
@@ -2491,6 +2503,18 @@ fn tool_card_from_input(name: &str, input: &serde_json::Value, at_ms: i64) -> Op
                 items: vec![(path, range)],
             })
         }
+        "write_file" => {
+            let path = text("path");
+            if path.is_empty() {
+                return None;
+            }
+            let new = input["content"].as_str().unwrap_or_default().to_string();
+            Some(ToolCard::Write {
+                path,
+                new,
+                replaced: false,
+            })
+        }
         "edit_file" | "fs_write" | "write" => {
             let path = text("path");
             if path.is_empty() {
@@ -2499,7 +2523,11 @@ fn tool_card_from_input(name: &str, input: &serde_json::Value, at_ms: i64) -> Op
             let new = input["new"].as_str().unwrap_or_default().to_string();
             let old = input["old"].as_str().unwrap_or_default();
             if old.is_empty() {
-                Some(ToolCard::Write { path, new })
+                Some(ToolCard::Write {
+                    path,
+                    new,
+                    replaced: false,
+                })
             } else {
                 Some(ToolCard::Edit {
                     path,
@@ -2932,7 +2960,7 @@ impl App {
                         files.push((path.clone(), added, removed));
                     }
                 }
-                ToolCard::Write { path, new } => {
+                ToolCard::Write { path, new, .. } => {
                     let added = new.lines().count();
                     if let Some(row) = files.iter_mut().find(|(known, _, _)| known == path) {
                         row.1 += added;
@@ -3145,6 +3173,7 @@ impl App {
             scroll: 0,
             follow: true,
             mouse_row: None,
+            context_hit: None,
             transcript_origin_y: 0,
             visual_revision: 0,
             visual_cache: std::cell::RefCell::new(None),
@@ -4311,16 +4340,22 @@ impl App {
         // Complete the card the input delta began. Edit/Write/Read carry
         // their payload whole from the arguments; a shell card learns its
         // tail, outcome and pace only now, from the result that landed.
-        if let Some(entry) = self.entries.get_mut(index)
-            && let Some(ToolCard::Shell { tail, ok, secs, .. }) = &mut entry.card
-        {
-            *tail = shell_tail(if failed {
-                error.unwrap_or_default()
-            } else {
-                output
-            });
-            *ok = !failed;
-            *secs = Some((crate::session::now_ms() - at_ms).max(0) as f64 / 1000.0);
+        if let Some(entry) = self.entries.get_mut(index) {
+            match &mut entry.card {
+                Some(ToolCard::Shell { tail, ok, secs, .. }) => {
+                    *tail = shell_tail(if failed {
+                        error.unwrap_or_default()
+                    } else {
+                        output
+                    });
+                    *ok = !failed;
+                    *secs = Some((crate::session::now_ms() - at_ms).max(0) as f64 / 1000.0);
+                }
+                Some(ToolCard::Write { replaced, .. }) if !failed => {
+                    *replaced = output.trim_start().starts_with("edited ");
+                }
+                _ => {}
+            }
         }
         if let Some(card) = self.entries[index].card.clone()
             && card.default_expanded(failed)
@@ -5804,10 +5839,15 @@ impl App {
                     new.len().hash(&mut hash);
                     at_ms.hash(&mut hash);
                 }
-                Some(ToolCard::Write { path, new }) => {
+                Some(ToolCard::Write {
+                    path,
+                    new,
+                    replaced,
+                }) => {
                     2u8.hash(&mut hash);
                     path.len().hash(&mut hash);
                     new.len().hash(&mut hash);
+                    replaced.hash(&mut hash);
                 }
                 Some(ToolCard::Read { items }) => {
                     3u8.hash(&mut hash);
@@ -12931,7 +12971,10 @@ mod tests {
                 at_ms: entry.at_ms,
             })
         );
-        assert!(app.expanded_tools.contains(&0), "a claim starts opened");
+        assert!(
+            !app.expanded_tools.contains(&0),
+            "a claim starts on its compact preview; o opens the rest"
+        );
     }
 
     #[test]
@@ -12944,6 +12987,46 @@ mod tests {
         );
         app.finish_tool_call("c1", "created src/new.rs (1 lines)", None);
         assert!(matches!(app.entries[0].card, Some(ToolCard::Write { .. })));
+    }
+
+    #[test]
+    fn write_file_becomes_a_code_card_with_create_or_replace_wording() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("c1", "write_file");
+        app.append_tool_input(
+            "c1",
+            r#"{"path":"car2.html","content":"<!DOCTYPE html>\n<html></html>\n"}"#,
+        );
+        assert_eq!(app.entries[0].text, "Write car2.html");
+        app.finish_tool_call(
+            "c1",
+            "created car2.html (2 lines). The code graph is stale",
+            None,
+        );
+        match &app.entries[0].card {
+            Some(ToolCard::Write {
+                path,
+                new,
+                replaced,
+            }) => {
+                assert_eq!(path, "car2.html");
+                assert!(new.contains("<!DOCTYPE html>"));
+                assert!(!replaced, "created is not a replacement");
+            }
+            other => panic!("expected a write card, got {other:?}"),
+        }
+        app.toggle_detail(0);
+        let rendered = visual_texts(&app, 90).join("\n");
+        assert!(rendered.contains("create car2.html"), "{rendered}");
+        assert!(rendered.contains("1 + <!DOCTYPE html>"), "{rendered}");
+
+        app.start_tool_call("c2", "write_file");
+        app.append_tool_input("c2", r#"{"path":"car2.html","content":"<html></html>"}"#);
+        app.finish_tool_call("c2", "edited car2.html (1 lines)", None);
+        match &app.entries[1].card {
+            Some(ToolCard::Write { replaced, .. }) => assert!(replaced),
+            other => panic!("expected a replaced write card, got {other:?}"),
+        }
     }
 
     #[test]
@@ -12991,9 +13074,9 @@ mod tests {
         app.start_tool_call("c1", "edit_file");
         app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
         app.finish_tool_call("c1", "edited a.rs", None);
-        assert!(app.expanded_tools.contains(&0));
-        assert!(app.toggle_latest_tool_card());
         assert!(!app.expanded_tools.contains(&0));
+        assert!(app.toggle_latest_tool_card());
+        assert!(app.expanded_tools.contains(&0));
         assert!(app.adjust_latest_edit_fold(-0.25));
         assert_eq!(app.fold_pos.get(&0), Some(&0.75));
         assert!(app.adjust_latest_edit_fold(-5.0));
@@ -13046,7 +13129,11 @@ mod tests {
         let opened = opened.join("\n");
         assert!(opened.contains("Exhibit A — a.rs:1-9"), "{opened}");
         assert!(opened.contains("Exhibit B — b.rs"), "{opened}");
-        assert!(opened.contains("edit a.rs · claim #1"), "{opened}");
+        assert!(opened.contains("edit a.rs"), "{opened}");
+        assert!(
+            opened.contains("1 - x") && opened.contains("1 + y"),
+            "the diff is inline on the chat screen: {opened}"
+        );
 
         // With cards off, the opened group falls back to plain text rows.
         app.set_tool_cards(false);

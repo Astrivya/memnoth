@@ -41,6 +41,7 @@ pub mod perf;
 pub mod rail;
 pub mod slash;
 pub mod surface;
+pub mod syntax;
 pub mod theme;
 pub mod tool_card;
 pub mod ui;
@@ -1998,6 +1999,15 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     }
                 }
                 Event::Resize(_, _) => {}
+                Event::Mouse(mouse)
+                    if !app.overlay_stack.has_overlay()
+                        && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                        && app.context_hit.is_some_and(|(row, start, end)| {
+                            mouse.row == row && mouse.column >= start && mouse.column < end
+                        }) =>
+                {
+                    open_overlay(&mut app, crate::tui::overlays::OverlayKind::Context);
+                }
                 Event::Mouse(mouse) if !app.overlay_stack.has_overlay() && app.home_showing() => {
                     if handle_composer_mouse(&mut app, mouse) {
                         // Composer selection owns pointer drags over the prompt.
@@ -3445,13 +3455,11 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         return;
     }
 
-    // Case-file cards own two keys on an empty prompt, where both are
-    // otherwise no-ops: `o` opens or folds the newest tool card (`ctrl-o`
-    // attaches a file by path, so it cannot be the toggle), and ←/→ scrub
-    // the newest edit's Time-Fold instead of moving a cursor that has no
-    // line to move in. With text in the prompt both keys keep their
-    // typing and cursor meanings, and with no card standing they fall
-    // through unchanged — an `o` with nothing to open is a letter.
+    // Card preview owns one key on an empty prompt, where it is otherwise a
+    // no-op: `o` opens or folds the newest tool card (`ctrl-o` attaches a
+    // file by path, so it cannot be the toggle). With text in the prompt the
+    // key keeps its typing meaning, and with no card standing it falls
+    // through unchanged - an `o` with nothing to open is a letter.
     if app.input.is_empty()
         && !ctrl
         && !alt
@@ -3459,15 +3467,11 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         && !app.overlay_stack.has_overlay()
         && !app.home_showing()
         && !app.slash.is_open()
+        && key.code == KeyCode::Char('o')
+        && app.toggle_latest_tool_card()
     {
-        match key.code {
-            KeyCode::Char('o') if app.toggle_latest_tool_card() => return,
-            KeyCode::Left if app.adjust_latest_edit_fold(-0.1) => return,
-            KeyCode::Right if app.adjust_latest_edit_fold(0.1) => return,
-            _ => {}
-        }
+        return;
     }
-
     match key.code {
         KeyCode::Char('c' | 'C') if ctrl => {
             // A selected composer range copies instead of discarding the
@@ -10274,12 +10278,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_prompt_o_toggles_the_newest_card_and_arrows_scrub_its_fold() {
+    fn empty_prompt_o_toggles_the_newest_card() {
         let mut app = App::new("s", false);
         app.start_tool_call("c1", "edit_file");
         app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
         app.finish_tool_call("c1", "edited a.rs", None);
-        assert!(app.expanded_tools.contains(&0), "a claim starts opened");
+        assert!(!app.expanded_tools.contains(&0), "a card starts compact");
         let root = std::path::Path::new(".");
 
         handle_key(
@@ -10287,23 +10291,16 @@ mod tests {
             KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
             root,
         );
-        assert!(!app.expanded_tools.contains(&0), "o folds the newest card");
+        assert!(app.expanded_tools.contains(&0), "o opens the newest card");
         assert!(app.input.is_empty(), "o did not type");
-
         handle_key(
             &mut app,
-            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
             root,
         );
-        assert_eq!(app.fold_pos.get(&0), Some(&0.9), "← scrubs the fold back");
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            root,
-        );
-        assert_eq!(app.fold_pos.get(&0), Some(&1.0), "→ scrubs it forward");
+        assert!(!app.expanded_tools.contains(&0), "o folds it back");
 
-        // With a draft standing, both keys mean what they always meant.
+        // With a draft standing, o means what it always meant.
         app.input = "draft".to_string();
         app.cursor = 5;
         handle_key(

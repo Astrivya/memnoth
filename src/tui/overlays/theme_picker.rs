@@ -495,7 +495,7 @@ impl Overlay for ThemePickerOverlay {
         // colours it changes, so covering the mode title made the preview
         // impossible to judge. The bottom band stays reserved and the popup is
         // centred in the space above it.
-        let reserved = crate::tui::ui::footer_band_height(app, area.width);
+        let reserved = crate::tui::ui::footer_band_height(app, area.width, area.height);
         let popup = popup_rect(area, reserved);
         if popup.width == 0 || popup.height == 0 {
             return;
@@ -857,7 +857,7 @@ mod tests {
             "the picker must preview the mode signal:\n{text}"
         );
         let view = Tokens::for_palette(overlay.selected().unwrap_or(Palette::CatppuccinMocha));
-        let reserved = crate::tui::ui::footer_band_height(&app, 80);
+        let reserved = crate::tui::ui::footer_band_height(&app, 80, 24);
         let composer_top = 24 - reserved;
         let mut saw_surface = false;
         for y in 0..composer_top {
