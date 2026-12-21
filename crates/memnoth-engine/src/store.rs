@@ -138,6 +138,18 @@ pub fn normalize_instant(at: i64) -> i64 {
     }
 }
 
+/// The `created_at` stamp for a row whose window opens at `valid_from`.
+///
+/// Wall-clock now, but never later than the instant the row describes. Callers
+/// take `now` once and stamp both the row's `valid_from` and its first fact's
+/// `recorded_at` with it; reading the clock again here made the row look
+/// created a millisecond after its own fact, which failed MI-8 ("a fact is
+/// never recorded before its belief existed") whenever the clock ticked in
+/// between. `created_at` is read by nothing else.
+pub fn created_at_for(valid_from: i64) -> i64 {
+    now_ms().min(valid_from)
+}
+
 /// Half-open interval overlap guard: [a_from, a_to) ∩ [b_from, b_to) ≠ ∅.
 /// `None` upper bound = open (∞). Used before any expiry staging.
 pub fn intervals_overlap(a_from: i64, a_to: Option<i64>, b_from: i64, b_to: Option<i64>) -> bool {
@@ -601,7 +613,7 @@ impl MemoryEngine {
                 crate::consolidation::canonical_name(name),
                 confidence,
                 valid_from,
-                now_ms(),
+                created_at_for(valid_from),
                 hash
             ],
         )?;
@@ -647,7 +659,7 @@ impl MemoryEngine {
                 valid_from,
                 valid_to,
                 metadata,
-                now_ms(),
+                created_at_for(valid_from),
                 hash,
             ],
         )?;
@@ -733,7 +745,7 @@ impl MemoryEngine {
                 summary,
                 confidence,
                 valid_from,
-                now_ms(),
+                created_at_for(valid_from),
                 hash
             ],
         )?;
@@ -1170,6 +1182,20 @@ impl MemoryEngine {
                 copied += 1;
             }
         }
+
+        // A revision continues the same belief, so it keeps the belief's
+        // creation instant. The copied facts carry their original `recorded_at`
+        // (their provenance), and a successor stamped "created now" made each of
+        // them read as recorded before its belief existed: MI-8 failed after
+        // every revision. Nothing else reads `entities.created_at`.
+        self.conn.execute(
+            "UPDATE entities SET created_at = MIN( \
+                 created_at, \
+                 COALESCE((SELECT created_at FROM entities WHERE id = ?2), created_at), \
+                 COALESCE((SELECT MIN(recorded_at) FROM observations WHERE entity_id = ?1), created_at)) \
+             WHERE id = ?1",
+            params![successor_id, target.id],
+        )?;
 
         // The chain edge. Without it, `entity_chain` can only find revisions by a
         // name both rows happen to share, so `entity_history(new_name)` listed one

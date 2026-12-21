@@ -104,7 +104,7 @@ impl MemoryEngine {
                     fallback_conf,
                     at,
                     serde_json::json!({"supersedes": entity_id, "degraded_add": true}).to_string(),
-                    now_ms(),
+                    created_at_for(at),
                     hash
                 ],
             )?;
@@ -186,7 +186,7 @@ impl MemoryEngine {
                 new_confidence,
                 at,
                 meta_json,
-                now_ms(),
+                created_at_for(at),
                 new_hash,
                 old_proof,
                 old_gen + 1
@@ -407,7 +407,7 @@ impl MemoryEngine {
                 old.confidence,
                 at,
                 new_meta,
-                now_ms(),
+                created_at_for(at),
                 new_hash,
                 old_proof,
                 old_gen + 1

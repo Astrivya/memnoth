@@ -1991,10 +1991,15 @@ pub fn correct(
         );
     }
 
-    let new_id = engine
-        .supersede_entity(
-            entity.id,
-            None,
+    // `mem_supersede`, not the bare `supersede_entity`: the bare call closes the
+    // old row and opens an empty successor, so a corrected belief came back with
+    // no facts and no graph edges while its history still showed them. The
+    // engine's revision copies the facts that are believed now, moves the live
+    // edges by closing and reopening them (the past graph keeps its shape), and
+    // writes the `supersedes` chain edge, the same path the MCP tool takes.
+    let (new_id, facts_copied, relations_rewired) = engine
+        .mem_supersede(
+            &entity.name,
             Some(new_name),
             summary,
             Some(confidence),
@@ -2009,7 +2014,7 @@ pub fn correct(
         })?;
 
     let text = format!(
-        "corrected\n  old     {name} (#{})\n  new     {new_name} (#{new_id})\n  reason  {reason}\n\n`memnoth vault history {new_name}` shows the full chain; `memnoth vault asof --name {new_name}` returns the corrected belief.",
+        "corrected\n  old     {name} (#{})\n  new     {new_name} (#{new_id})\n  kept    {facts_copied} fact(s), {relations_rewired} relation(s)\n  reason  {reason}\n\n`memnoth vault history {new_name}` shows the full chain; `memnoth vault asof --name {new_name}` returns the corrected belief.",
         entity.id
     );
 
@@ -2021,6 +2026,8 @@ pub fn correct(
             "old_entity_id": entity.id,
             "new_entity": new_name,
             "new_entity_id": new_id,
+            "facts_copied": facts_copied,
+            "relations_rewired": relations_rewired,
             "reason": reason,
             "at": now,
             "next_commands": [
@@ -4802,6 +4809,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_correction_keeps_the_beliefs_facts_and_edges() {
+        let dir = temp("correct-keeps");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        for (entity, fact) in [
+            ("payments", "uses Stripe"),
+            ("payments", "retries failed charges 3 times"),
+            ("billing", "invoices monthly"),
+        ] {
+            remember(&ctx, entity, "fact", None, "concept", &[fact.into()], None).unwrap();
+        }
+        let engine = ctx.open_vault().unwrap();
+        let now = now_ms();
+        let payments = engine.find_entities_by_name("payments", now).unwrap()[0].id;
+        let billing = engine.find_entities_by_name("billing", now).unwrap()[0].id;
+        engine
+            .add_relation(payments, billing, "depends_on", 1.0, now - 10)
+            .unwrap();
+        drop(engine);
+
+        let outcome = correct(
+            &ctx,
+            "payments",
+            None,
+            Some("uses Stripe for cards"),
+            None,
+            "clarify",
+        )
+        .unwrap();
+        assert_eq!(outcome.data["facts_copied"], 2, "{}", outcome.data);
+        assert_eq!(outcome.data["relations_rewired"], 1, "{}", outcome.data);
+
+        let engine = ctx.open_vault().unwrap();
+        let later = now_ms() + 1;
+        let current = engine.find_entities_by_name("payments", later).unwrap()[0].clone();
+        assert_ne!(current.id, payments, "a correction opens a successor");
+        assert_eq!(current.summary.as_deref(), Some("uses Stripe for cards"));
+        let mut facts: Vec<String> = engine
+            .observations_for(current.id, later)
+            .unwrap()
+            .into_iter()
+            .map(|fact| fact.content)
+            .collect();
+        facts.sort();
+        assert_eq!(facts, vec!["retries failed charges 3 times", "uses Stripe"]);
+        let edges = engine.outgoing_relations(current.id, later).unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge.kind == "depends_on" && edge.target_id == billing),
+            "{edges:?}"
+        );
+        let report = memnoth_engine::store::invariants::check_invariants(engine.connection());
+        assert!(
+            !report.has_violations(),
+            "a correction must keep every memory invariant: {:?}",
+            report.violations()
+        );
+        // The past keeps its shape: the old revision still has its own edge.
+        let before = engine.outgoing_relations(payments, now - 5).unwrap();
+        assert!(
+            before.iter().any(|edge| edge.kind == "depends_on"),
+            "{before:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
