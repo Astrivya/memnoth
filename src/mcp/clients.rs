@@ -715,6 +715,11 @@ pub fn status_named_with_registration(
     };
     let path_text = path.display().to_string();
     if !path.exists() {
+        let detail = if is_parked(kind, home, workspace, name) {
+            format!("disabled (parked; no config file) — enable to restore `{name}`")
+        } else {
+            "no config file".to_string()
+        };
         return (
             ClientStatus {
                 client: kind.name().to_string(),
@@ -723,7 +728,7 @@ pub fn status_named_with_registration(
                 registered: false,
                 found: false,
                 ok: true,
-                detail: "no config file".to_string(),
+                detail,
             },
             None,
         );
@@ -800,7 +805,11 @@ pub fn status_named_with_registration(
                 registered: false,
                 found: false,
                 ok: true,
-                detail: format!("no `{name}` entry{note}"),
+                detail: if is_parked(kind, home, workspace, name) {
+                    format!("disabled (parked{note}) — enable to restore `{name}`")
+                } else {
+                    format!("no `{name}` entry{note}")
+                },
             },
             None,
         ),
@@ -1048,7 +1057,15 @@ pub fn enabled_state(kind: ClientKind, home: &Path, workspace: Option<&Path>) ->
                 .is_some_and(|list| list.iter().any(|name| name.as_str() == Some(SERVER_NAME)));
             Some(!disabled)
         }
-        _ => None,
+        ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode | ClientKind::Gemini => {
+            if is_parked(kind, home, workspace, SERVER_NAME) {
+                return Some(false);
+            }
+            let path = kind.config_path_for(home, workspace);
+            let text = std::fs::read_to_string(path).ok()?;
+            let root = parse_jsonc_value(&text).ok()?;
+            entry_in_container(&root, kind.container_key(), SERVER_NAME).map(|_| true)
+        }
     }
 }
 
@@ -1227,76 +1244,6 @@ fn opencode_find_entry<'a>(root: &'a Value, name: &str) -> Option<&'a Value> {
         .map(|(_, value)| value)
 }
 
-fn opencode_entry_mut<'a>(
-    root: &'a mut Value,
-    name: &str,
-) -> Option<(&'a mut serde_json::Map<String, Value>, OpenCodeShape)> {
-    let mcp = root.get_mut("mcp")?.as_object_mut()?;
-    let nested_container = mcp
-        .get("servers")
-        .and_then(Value::as_object)
-        .is_some_and(|servers| {
-            servers.is_empty() || servers.values().all(opencode_is_server_entry)
-        });
-    if nested_container {
-        let servers = mcp.get_mut("servers")?.as_object_mut()?;
-        let key = servers
-            .keys()
-            .find(|key| key.eq_ignore_ascii_case(name))
-            .cloned()?;
-        if let Some(map) = servers.get_mut(&key).and_then(Value::as_object_mut) {
-            return Some((map, OpenCodeShape::Nested));
-        }
-        return None;
-    }
-    let key = mcp
-        .keys()
-        .find(|key| key.eq_ignore_ascii_case(name) && key.as_str() != "servers")
-        .cloned()?;
-    mcp.get_mut(&key)
-        .and_then(Value::as_object_mut)
-        .map(|map| (map, OpenCodeShape::TopLevel))
-}
-
-/// Remove every `name` entry from both OpenCode shapes. Returns whether one
-/// existed in either nested `mcp.servers` or top-level `mcp`.
-fn opencode_remove_entry(root: &mut Value, name: &str) -> bool {
-    let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) else {
-        return false;
-    };
-    let nested_container = mcp
-        .get("servers")
-        .and_then(Value::as_object)
-        .is_some_and(|servers| {
-            servers.is_empty() || servers.values().all(opencode_is_server_entry)
-        });
-    let mut removed = false;
-    if nested_container && let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut)
-    {
-        let keys: Vec<String> = servers
-            .keys()
-            .filter(|key| key.eq_ignore_ascii_case(name))
-            .cloned()
-            .collect();
-        for key in keys {
-            servers.remove(&key);
-            removed = true;
-        }
-    }
-    let keys: Vec<String> = mcp
-        .keys()
-        .filter(|key| {
-            !(key.as_str() == "servers" && nested_container) && key.eq_ignore_ascii_case(name)
-        })
-        .cloned()
-        .collect();
-    for key in keys {
-        mcp.remove(&key);
-        removed = true;
-    }
-    removed
-}
-
 /// The existing file that carries `name`, preferring `opencode.json` (where
 /// the CLI writes) and falling back to the primary path when none does.
 fn opencode_path_with_entry(home: &Path, workspace: Option<&Path>, name: &str) -> PathBuf {
@@ -1412,11 +1359,358 @@ pub fn set_server_enabled(
         ClientKind::OpenCode => set_opencode_enabled(home, workspace, name, enabled),
         ClientKind::Claude => set_claude_enabled(home, workspace, name, enabled),
         ClientKind::Codex => set_codex_enabled(kind.config_path(home), name, enabled),
-        _ => anyhow::bail!(
-            "{} has no config-level switch for a server; turn it off in the host's own UI",
-            kind.name()
-        ),
+        ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode | ClientKind::Gemini => {
+            park_json_server(kind, home, workspace, name, enabled)
+        }
     }
+}
+
+/// Where a host's entry sits while it is switched off.
+///
+/// Only hosts without a documented config-level switch use this: Cursor, Zed,
+/// VS Code and Gemini. The entry is removed from the host config (so the host
+/// really cannot offer it) and the exact JSON value is kept under Memnoth's
+/// home so `enable` restores the same command, headers and environment.
+fn park_store_path(home: &Path) -> PathBuf {
+    home.join(".memnoth").join("mcp-parked.json")
+}
+
+fn parked_scope(kind: ClientKind, workspace: Option<&Path>) -> String {
+    if kind.supports_project_scope() {
+        workspace
+            .map(|workspace| normalize_project_key(&workspace.display().to_string()))
+            .unwrap_or_else(|| "user".to_string())
+    } else {
+        "user".to_string()
+    }
+}
+
+fn parked_key(kind: ClientKind, workspace: Option<&Path>, name: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        kind.name(),
+        parked_scope(kind, workspace),
+        name.to_ascii_lowercase()
+    )
+}
+
+fn read_parked(home: &Path) -> BTreeMap<String, Value> {
+    let Ok(text) = std::fs::read_to_string(park_store_path(home)) else {
+        return BTreeMap::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return BTreeMap::new();
+    };
+    root.get("entries")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_parked(home: &Path, entries: &BTreeMap<String, Value>) -> Result<()> {
+    let path = park_store_path(home);
+    let root = json!({ "version": 1, "entries": entries });
+    let mut text = serde_json::to_string_pretty(&root).context("cannot serialize parked entry")?;
+    text.push('\n');
+    atomic_write(&path, &text, false)
+}
+
+/// Whether `name` is currently switched off by the parked-entry mechanism.
+pub fn is_parked(kind: ClientKind, home: &Path, workspace: Option<&Path>, name: &str) -> bool {
+    read_parked(home).contains_key(&parked_key(kind, workspace, name))
+}
+
+fn park_json_server(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    enabled: bool,
+) -> Result<String> {
+    let path = kind.config_path_for(home, workspace);
+    let key = parked_key(kind, workspace, name);
+    let container = kind.container_key();
+    let mut entries = read_parked(home);
+    if enabled {
+        let raw = entries
+            .remove(&key)
+            .with_context(|| format!("{name} is not switched off in {}", kind.name()))?;
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let edited = json_upsert_raw_entry(&text, container, name, &raw, &path)?;
+        atomic_write(&path, &edited, true)?;
+        write_parked(home, &entries)?;
+        return Ok(path.display().to_string());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let root = parse_jsonc_value(&text)?;
+    let servers = root
+        .get(container)
+        .and_then(Value::as_object)
+        .with_context(|| format!("{} has no `{container}` object", path.display()))?;
+    let actual = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()
+        .with_context(|| format!("{} has no `{name}` entry", path.display()))?;
+    let raw = servers
+        .get(&actual)
+        .cloned()
+        .context("server entry is not a JSON value")?;
+    let edited = json_remove_member_preserving(&text, &[container], &actual, &path)?;
+    atomic_write(&path, &edited, true)?;
+    entries.insert(key, raw);
+    write_parked(home, &entries)?;
+    Ok(path.display().to_string())
+}
+
+/// Byte offset of the object/value at a dotted key path in masked JSONC.
+fn jsonc_value_span(masked: &str, path: &[&str]) -> Option<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let root_open = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    if bytes.get(root_open) != Some(&b'{') {
+        return None;
+    }
+    let mut object_open = root_open;
+    let mut depth = 1usize;
+    let mut value_start = root_open;
+    let mut value_end = root_open;
+    for (index, key) in path.iter().enumerate() {
+        let close = super::matching_close(bytes, object_open)?;
+        let value = super::find_member_value(masked, key, object_open + 1, close, depth)?;
+        value_start = value;
+        if index + 1 < path.len() {
+            if bytes.get(value) != Some(&b'{') {
+                return None;
+            }
+            object_open = value;
+            depth += 1;
+        } else {
+            let end = super::json_value_end(bytes, value)?;
+            value_end = end;
+        }
+    }
+    if path.is_empty() {
+        value_end = super::json_value_end(bytes, root_open)?;
+    }
+    let mut trimmed = value_end;
+    while trimmed > value_start && bytes[trimmed - 1].is_ascii_whitespace() {
+        trimmed -= 1;
+    }
+    Some((value_start, trimmed))
+}
+
+/// Human key path for a value inside a JSONC object, to splice only that value.
+fn replace_jsonc_value(
+    text: &str,
+    path: &[&str],
+    replacement: &Value,
+    display_path: &Path,
+) -> Result<String> {
+    let masked = super::mask_jsonc(text);
+    let (start, end) = jsonc_value_span(&masked, path).with_context(|| {
+        format!(
+            "cannot locate `{}` in {}; refusing to rewrite it",
+            path.join("."),
+            display_path.display()
+        )
+    })?;
+    let indent = super::line_indent(masked.as_bytes(), start);
+    let pretty = super::indent_pretty(replacement, &indent);
+    let mut edited = String::with_capacity(text.len() + pretty.len());
+    edited.push_str(&text[..start]);
+    edited.push_str(&pretty);
+    edited.push_str(&text[end..]);
+    parse_jsonc_value(&edited).with_context(|| {
+        format!(
+            "the edited {} is not valid JSONC; refusing to write it",
+            display_path.display()
+        )
+    })?;
+    Ok(edited)
+}
+
+/// Remove one member from an object in a JSONC (or plain JSON) file by
+/// splicing byte ranges into the original text, keeping every other byte.
+fn json_remove_member_preserving(
+    text: &str,
+    object_path: &[&str],
+    name: &str,
+    display_path: &Path,
+) -> Result<String> {
+    let masked = super::mask_jsonc(text);
+    let bytes = masked.as_bytes();
+    let root_open = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .filter(|at| bytes[*at] == b'{')
+        .with_context(|| format!("{} does not hold a JSON object", display_path.display()))?;
+    let mut object_open = root_open;
+    let mut depth = 1usize;
+    for key in object_path {
+        let close = super::matching_close(bytes, object_open)
+            .with_context(|| format!("{} has an unbalanced object", display_path.display()))?;
+        let value = super::find_member_value(&masked, key, object_open + 1, close, depth)
+            .with_context(|| format!("{} has no `{key}` object", display_path.display()))?;
+        if bytes.get(value) != Some(&b'{') {
+            bail!("`{key}` in {} is not an object", display_path.display());
+        }
+        object_open = value;
+        depth += 1;
+    }
+    let object_close = super::matching_close(bytes, object_open)
+        .with_context(|| format!("{} has an unbalanced object", display_path.display()))?;
+    let needle = format!("\"{name}\"");
+    let mut search = object_open + 1;
+    let mut found = None;
+    while search < object_close {
+        let Some(relative) = masked
+            .get(search..object_close)
+            .and_then(|slice| slice.find(&needle))
+        else {
+            break;
+        };
+        let key_start = search + relative;
+        let mut at = key_start + needle.len();
+        while at < object_close && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b':') && super::jsonc_depth_at(bytes, key_start) == depth {
+            at += 1;
+            while at < object_close && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            found = Some((key_start, at));
+            break;
+        }
+        search = key_start + needle.len();
+    }
+    let (key_start, value_start) = found
+        .with_context(|| format!("{} has no `{name}` entry to switch", display_path.display()))?;
+    let value_end_index = super::json_value_end(bytes, value_start).with_context(|| {
+        format!(
+            "cannot find the end of `{name}` in {}",
+            display_path.display()
+        )
+    })?;
+    let mut value_end = value_end_index;
+    while value_end > value_start && bytes[value_end - 1].is_ascii_whitespace() {
+        value_end -= 1;
+    }
+    let mut range_start = key_start;
+    let mut range_end = value_end;
+    let mut after = value_end;
+    while after < object_close && bytes[after].is_ascii_whitespace() {
+        after += 1;
+    }
+    if bytes.get(after) == Some(&b',') {
+        range_end = after + 1;
+        while range_end < object_close && (bytes[range_end] == b' ' || bytes[range_end] == b'\t') {
+            range_end += 1;
+        }
+    } else {
+        let mut before = key_start;
+        while before > object_open + 1 && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before > object_open + 1 && bytes[before - 1] == b',' {
+            range_start = before - 1;
+        }
+    }
+    let mut edited = String::with_capacity(text.len());
+    edited.push_str(&text[..range_start]);
+    edited.push_str(&text[range_end..]);
+    parse_jsonc_value(&edited).with_context(|| {
+        format!(
+            "the edited {} is not valid JSONC; refusing to write it",
+            display_path.display()
+        )
+    })?;
+    Ok(edited)
+}
+
+/// Put a raw JSON entry back into a host container, preserving JSONC comments.
+fn json_upsert_raw_entry(
+    text: &str,
+    container: &str,
+    name: &str,
+    raw: &Value,
+    display_path: &Path,
+) -> Result<String> {
+    let base = if text.trim().is_empty() { "{}" } else { text };
+    if serde_json::from_str::<Value>(&super::mask_jsonc(base)).is_err() {
+        bail!(
+            "{} is not valid JSONC; refusing to rewrite it",
+            display_path.display()
+        );
+    }
+    let masked = super::mask_jsonc(base);
+    let parsed: Value = serde_json::from_str(&masked).context("config is not valid JSON")?;
+    if let Some(existing) = parsed.get(container).and_then(Value::as_object)
+        && let Some(actual) = existing
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(name))
+            .cloned()
+    {
+        return replace_jsonc_value(base, &[container, &actual], raw, display_path);
+    }
+    if parsed.get(container).is_none() {
+        let mut object = Map::new();
+        object.insert(name.to_string(), raw.clone());
+        return insert_jsonc_member(base, &[], container, &Value::Object(object), display_path);
+    }
+    insert_jsonc_member(base, &[container], name, raw, display_path)
+}
+
+/// Insert a new member at the top of an existing JSONC object.
+fn insert_jsonc_member(
+    text: &str,
+    object_path: &[&str],
+    name: &str,
+    value: &Value,
+    display_path: &Path,
+) -> Result<String> {
+    let masked = super::mask_jsonc(text);
+    let bytes = masked.as_bytes();
+    let root_open = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .filter(|at| bytes[*at] == b'{')
+        .with_context(|| format!("{} does not hold a JSON object", display_path.display()))?;
+    let mut object_open = root_open;
+    for (depth, key) in (1usize..).zip(object_path.iter()) {
+        let close = super::matching_close(bytes, object_open)
+            .with_context(|| format!("{} has an unbalanced object", display_path.display()))?;
+        let found = super::find_member_value(&masked, key, object_open + 1, close, depth)
+            .with_context(|| format!("{} has no `{key}` object", display_path.display()))?;
+        if bytes.get(found) != Some(&b'{') {
+            bail!("`{key}` in {} is not an object", display_path.display());
+        }
+        object_open = found;
+    }
+    let object_close = super::matching_close(bytes, object_open)
+        .with_context(|| format!("{} has an unbalanced object", display_path.display()))?;
+    let empty = masked[object_open + 1..object_close].trim().is_empty();
+    let base_indent = super::line_indent(bytes, object_open);
+    let child_indent = format!("{base_indent}  ");
+    let pretty = super::indent_pretty(value, &child_indent);
+    let comma = if empty { "" } else { "," };
+    let insertion = format!("\n{child_indent}\"{name}\": {pretty}{comma}");
+    let mut edited = String::with_capacity(text.len() + insertion.len());
+    edited.push_str(&text[..object_open + 1]);
+    edited.push_str(&insertion);
+    edited.push_str(&text[object_open + 1..]);
+    parse_jsonc_value(&edited).with_context(|| {
+        format!(
+            "the edited {} is not valid JSONC; refusing to write it",
+            display_path.display()
+        )
+    })?;
+    Ok(edited)
 }
 
 /// The project directory a per-project record is keyed by: the caller's
@@ -1450,37 +1744,68 @@ fn set_opencode_enabled(
     let path = opencode_path_with_entry(home, workspace, name);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
-    let mut root: Value = serde_json::from_str(&text).with_context(|| {
-        format!(
-            "{} is not strict JSON; OpenCode comments are preserved by `opencode mcp add`, so this writer will not rewrite it",
-            path.display()
-        )
-    })?;
-    let (server, shape) = opencode_entry_mut(&mut root, name).with_context(|| {
+    let root = parse_jsonc_value(&text)?;
+    let (server, shape) = opencode_find_entry_with_shape(&root, name).with_context(|| {
         format!(
             "{} has no `{name}` entry in mcp.servers or top-level mcp",
             path.display()
         )
     })?;
+    let (shape, actual_key) = match shape {
+        OpenCodeShape::Nested => {
+            let key = root
+                .get("mcp")
+                .and_then(|mcp| mcp.get("servers"))
+                .and_then(Value::as_object)
+                .and_then(|servers| {
+                    servers
+                        .keys()
+                        .find(|key| key.eq_ignore_ascii_case(name))
+                        .cloned()
+                })
+                .unwrap_or_else(|| name.to_string());
+            (shape, key)
+        }
+        OpenCodeShape::TopLevel => {
+            let key = root
+                .get("mcp")
+                .and_then(Value::as_object)
+                .and_then(|mcp| {
+                    mcp.keys()
+                        .find(|key| key.as_str() != "servers" && key.eq_ignore_ascii_case(name))
+                        .cloned()
+                })
+                .unwrap_or_else(|| name.to_string());
+            (shape, key)
+        }
+    };
+    let mut updated = server;
+    let updated = updated
+        .as_object_mut()
+        .context("OpenCode server entry is not an object")?;
     match shape {
         // Nested v2 entries take the inverse field; legacy top-level entries
         // take `enabled`. Each shape ignores the other field.
         OpenCodeShape::Nested => {
-            server.remove("enabled");
+            updated.remove("enabled");
             if enabled {
-                server.remove("disabled");
+                updated.remove("disabled");
             } else {
-                server.insert("disabled".to_string(), json!(true));
+                updated.insert("disabled".to_string(), json!(true));
             }
         }
         OpenCodeShape::TopLevel => {
-            server.remove("disabled");
-            server.insert("enabled".to_string(), json!(enabled));
+            updated.remove("disabled");
+            updated.insert("enabled".to_string(), json!(enabled));
         }
     }
-    let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
-    text.push('\n');
-    atomic_write(&path, &text, false)?;
+    let updated = Value::Object(updated.clone());
+    let keys: Vec<&str> = match shape {
+        OpenCodeShape::Nested => vec!["mcp", "servers", actual_key.as_str()],
+        OpenCodeShape::TopLevel => vec!["mcp", actual_key.as_str()],
+    };
+    let edited = replace_jsonc_value(&text, &keys, &updated, &path)?;
+    atomic_write(&path, &edited, false)?;
     Ok(path.display().to_string())
 }
 
@@ -2620,51 +2945,61 @@ fn remove_opencode_at(home: &Path, workspace: Option<&Path>, dry_run: bool) -> C
         if original.trim().is_empty() {
             continue;
         }
-        let (mut root, strict) = match serde_json::from_str::<Value>(&original) {
-            Ok(root) => (root, true),
-            Err(error) => match parse_jsonc_value(&original) {
-                Ok(root) => (root, false),
-                Err(_) => {
-                    return status_for(
-                        &path,
-                        false,
-                        false,
-                        format!("cannot parse config: {error}"),
-                    );
-                }
-            },
+        let root = match parse_jsonc_value(&original) {
+            Ok(root) => root,
+            Err(error) => {
+                return status_for(&path, false, false, format!("cannot parse config: {error}"));
+            }
         };
         if opencode_find_entry_with_shape(&root, SERVER_NAME).is_none() {
             continue;
         }
-        if !strict {
-            return status_for(
-                &path,
-                false,
-                true,
-                format!(
-                    "not removed: {} is OpenCode JSONC; remove the memnoth entry manually to preserve comments",
-                    path.display()
-                ),
-            );
-        }
-        if !opencode_remove_entry(&mut root, SERVER_NAME) {
-            continue;
-        }
         if !dry_run {
-            let mut output = match serde_json::to_string_pretty(&root) {
-                Ok(output) => output,
-                Err(error) => {
-                    return status_for(
-                        &path,
-                        false,
-                        true,
-                        format!("cannot serialize config: {error}"),
-                    );
+            let mut text = original.clone();
+            loop {
+                let Ok(root) = parse_jsonc_value(&text) else {
+                    break;
+                };
+                let Some((_, shape)) = opencode_find_entry_with_shape(&root, SERVER_NAME) else {
+                    break;
+                };
+                let key = match shape {
+                    OpenCodeShape::Nested => root
+                        .get("mcp")
+                        .and_then(|mcp| mcp.get("servers"))
+                        .and_then(Value::as_object)
+                        .and_then(|servers| {
+                            servers
+                                .keys()
+                                .find(|key| key.eq_ignore_ascii_case(SERVER_NAME))
+                                .cloned()
+                        }),
+                    OpenCodeShape::TopLevel => {
+                        root.get("mcp").and_then(Value::as_object).and_then(|mcp| {
+                            mcp.keys()
+                                .find(|key| {
+                                    key.as_str() != "servers"
+                                        && key.eq_ignore_ascii_case(SERVER_NAME)
+                                })
+                                .cloned()
+                        })
+                    }
+                };
+                let Some(key) = key else {
+                    break;
+                };
+                let object_path: Vec<&str> = match shape {
+                    OpenCodeShape::Nested => vec!["mcp", "servers"],
+                    OpenCodeShape::TopLevel => vec!["mcp"],
+                };
+                match json_remove_member_preserving(&text, &object_path, &key, &path) {
+                    Ok(edited) => text = edited,
+                    Err(error) => {
+                        return status_for(&path, false, true, format!("not removed: {error:#}"));
+                    }
                 }
-            };
-            output.push('\n');
-            if let Err(error) = atomic_write(&path, &output, false) {
+            }
+            if let Err(error) = atomic_write(&path, &text, false) {
                 return status_for(
                     &path,
                     false,
@@ -2789,28 +3124,13 @@ fn remove_json_entry(path: &Path, container: &str, name: &str, dry_run: bool) ->
     if text.trim().is_empty() {
         return Ok(false);
     }
-    let mut root: Value = match serde_json::from_str(&text) {
-        Ok(root) => root,
-        Err(error) => {
-            if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
-                bail!(
-                    "{} is JSON with comments; refusing to rewrite it to remove `{name}` (use the host's surgical writer)",
-                    path.display()
-                );
-            }
-            return Err(error).with_context(|| {
-                format!(
-                    "{} is not valid JSON; refusing to rewrite it",
-                    path.display()
-                )
-            });
-        }
-    };
-    let servers = root
-        .as_object_mut()
-        .with_context(|| format!("{} does not hold a JSON object", path.display()))?
-        .get_mut(container)
-        .and_then(Value::as_object_mut);
+    let root = parse_jsonc_value(&text).with_context(|| {
+        format!(
+            "{} is not valid JSONC; refusing to rewrite it",
+            path.display()
+        )
+    })?;
+    let servers = root.get(container).and_then(Value::as_object);
     let Some(servers) = servers else {
         return Ok(false);
     };
@@ -2821,19 +3141,17 @@ fn remove_json_entry(path: &Path, container: &str, name: &str, dry_run: bool) ->
     let Some(key) = key else {
         return Ok(false);
     };
-    servers.remove(&key);
     if dry_run {
         return Ok(true);
     }
-    let mut out = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
-    out.push('\n');
-    atomic_write(path, &out, false)?;
+    let edited = json_remove_member_preserving(&text, &[container], &key, path)?;
+    atomic_write(path, &edited, false)?;
     Ok(true)
 }
 
-/// OpenCode removal for a strict-JSON file, for any entry name.
+/// OpenCode removal for either JSON or JSONC, preserving comments and peers.
 fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool> {
-    let text = match std::fs::read_to_string(path) {
+    let mut text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
@@ -2841,32 +3159,52 @@ fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool>
     if text.trim().is_empty() {
         return Ok(false);
     }
-    let mut root: Value = match serde_json::from_str(&text) {
-        Ok(root) => root,
-        Err(error) => {
-            if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
-                bail!(
-                    "{} is JSONC; remove the `{name}` entry manually to preserve comments",
-                    path.display()
-                );
-            }
-            return Err(error).with_context(|| {
-                format!(
-                    "{} is not valid JSON; refusing to rewrite it",
-                    path.display()
-                )
-            });
+    let mut removed = false;
+    loop {
+        let root = parse_jsonc_value(&text).with_context(|| {
+            format!(
+                "{} is not valid JSONC; refusing to rewrite it",
+                path.display()
+            )
+        })?;
+        let (shape, key) = if let Some(key) = root
+            .get("mcp")
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(Value::as_object)
+            .and_then(|servers| {
+                servers
+                    .keys()
+                    .find(|key| key.eq_ignore_ascii_case(name))
+                    .cloned()
+            }) {
+            (OpenCodeShape::Nested, key)
+        } else if let Some(key) = root.get("mcp").and_then(Value::as_object).and_then(|mcp| {
+            mcp.keys()
+                .find(|key| {
+                    key.as_str() != "servers"
+                        && key.eq_ignore_ascii_case(name)
+                        && mcp.get(*key).is_some_and(opencode_is_server_entry)
+                })
+                .cloned()
+        }) {
+            (OpenCodeShape::TopLevel, key)
+        } else {
+            break;
+        };
+        removed = true;
+        if dry_run {
+            return Ok(true);
         }
-    };
-    if !opencode_remove_entry(&mut root, name) {
-        return Ok(false);
+        let keys: Vec<&str> = match shape {
+            OpenCodeShape::Nested => vec!["mcp", "servers", key.as_str()],
+            OpenCodeShape::TopLevel => vec!["mcp", key.as_str()],
+        };
+        text = json_remove_member_preserving(&text, &keys[..keys.len() - 1], &key, path)?;
     }
-    if dry_run {
-        return Ok(true);
+    if !removed || dry_run {
+        return Ok(removed);
     }
-    let mut out = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
-    out.push('\n');
-    atomic_write(path, &out, false)?;
+    atomic_write(path, &text, false)?;
     Ok(true)
 }
 
@@ -3599,16 +3937,18 @@ mod tests {
     }
 
     #[test]
-    fn opencode_remove_refuses_to_rewrite_jsonc() {
+    fn opencode_remove_splices_jsonc_preserving_comments() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.jsonc");
         let original = "{\n  // keep comment\n  \"mcp\": {\"servers\": {\"memnoth\": {\"type\": \"local\"}}}\n}\n";
         std::fs::write(&path, original).unwrap();
         let status = remove_opencode_for_workspace(dir.path(), dir.path(), false);
-        assert!(!status.ok);
-        assert!(status.registered);
-        assert!(status.detail.contains("JSONC"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        assert!(status.ok, "{status:?}");
+        assert!(!status.registered);
+        let edited = std::fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("// keep comment"), "{edited}");
+        let root = parse_jsonc_value(&edited).unwrap();
+        assert!(root["mcp"]["servers"].get("memnoth").is_none(), "{edited}");
     }
 
     #[test]
@@ -3835,8 +4175,16 @@ mod tests {
         )
         .unwrap();
         let status = remove_for_workspace(ClientKind::OpenCode, dir.path(), Some(workspace), false);
-        assert!(!status.ok, "commented JSONC is not rewritten: {status:?}");
-        assert!(status.detail.contains("JSONC"), "{}", status.detail);
+        assert!(status.ok, "commented JSONC is spliced safely: {status:?}");
+        assert!(!status.registered);
+        let edited = std::fs::read_to_string(&jsonc).unwrap();
+        assert!(edited.contains("// keep me"), "{edited}");
+        assert!(
+            parse_jsonc_value(&edited).unwrap()["mcp"]
+                .get("memnoth")
+                .is_none(),
+            "{edited}"
+        );
         assert_eq!(
             std::fs::read_to_string(&json).unwrap(),
             "{}\n",
@@ -3946,14 +4294,186 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_a_switch_reports_none_and_refuses_to_write() {
+    fn a_host_without_a_native_switch_parks_and_restores_the_entry() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("mcp.json"), "{\"mcpServers\":{}}").unwrap();
-        assert_eq!(enabled_state(ClientKind::Cursor, dir.path(), None), None);
-        let error = set_enabled(ClientKind::Cursor, dir.path(), None, false).unwrap_err();
-        assert!(
-            error.to_string().contains("no config-level switch"),
-            "{error}"
+        let path = dir.path().join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"memnoth":{"command":"mn","args":["mcp","serve"],"env":{"MEMNOTH_MCP_PROFILE":"code"}},"other":{"command":"other"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            enabled_state(ClientKind::Cursor, dir.path(), None),
+            Some(true)
+        );
+        set_enabled(ClientKind::Cursor, dir.path(), None, false).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root["mcpServers"].get("memnoth").is_none(), "{root}");
+        assert_eq!(root["mcpServers"]["other"]["command"], "other");
+        assert_eq!(
+            enabled_state(ClientKind::Cursor, dir.path(), None),
+            Some(false)
+        );
+        let status = status_for_workspace(ClientKind::Cursor, dir.path(), None, "");
+        assert!(status.detail.starts_with("disabled"), "{}", status.detail);
+        set_enabled(ClientKind::Cursor, dir.path(), None, true).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcpServers"]["memnoth"]["command"], "mn", "{root}");
+        assert_eq!(
+            root["mcpServers"]["memnoth"]["env"]["MEMNOTH_MCP_PROFILE"],
+            "code"
+        );
+        assert_eq!(
+            enabled_state(ClientKind::Cursor, dir.path(), None),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn every_supported_host_can_disable_and_enable_memnoth() {
+        for kind in ClientKind::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let workspace = dir.path().join("repo");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&workspace).unwrap();
+            let workspace_arg = Some(workspace.as_path());
+            let entry = local_entry();
+            match kind {
+                ClientKind::Claude => {
+                    write_for_workspace(kind, &home, workspace_arg, &entry, false).unwrap();
+                    let claude_path = kind.config_path(&home);
+                    let mut root: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap())
+                            .unwrap();
+                    root.as_object_mut().unwrap().insert(
+                        "projects".into(),
+                        json!({
+                            workspace.display().to_string(): { "allowedTools": [] }
+                        }),
+                    );
+                    std::fs::write(&claude_path, serde_json::to_string_pretty(&root).unwrap())
+                        .unwrap();
+                }
+                _ => {
+                    // OpenCode needs its project config; Zed is JSONC by
+                    // default on some platforms but a strict file is valid too.
+                    write_for_workspace(kind, &home, workspace_arg, &entry, false).unwrap();
+                }
+            }
+            let before = status_for_workspace(kind, &home, workspace_arg, "");
+            assert!(before.registered, "{} setup: {before:?}", kind.name());
+            set_enabled(kind, &home, workspace_arg, false).unwrap();
+            assert_eq!(
+                enabled_state(kind, &home, workspace_arg),
+                Some(false),
+                "{} reports disabled after set_enabled(false)",
+                kind.name()
+            );
+            let (disabled, registration) =
+                status_named_with_registration(kind, &home, workspace_arg, "", SERVER_NAME);
+            if matches!(
+                kind,
+                ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode | ClientKind::Gemini
+            ) {
+                assert!(
+                    disabled.detail.starts_with("disabled"),
+                    "{} parked status should say disabled: {disabled:?}",
+                    kind.name()
+                );
+            } else {
+                assert_eq!(
+                    registration.and_then(|entry| entry.enabled),
+                    Some(false),
+                    "{} native switch reports off",
+                    kind.name()
+                );
+            }
+            set_enabled(kind, &home, workspace_arg, true).unwrap();
+            assert_eq!(
+                enabled_state(kind, &home, workspace_arg),
+                Some(true),
+                "{} reports enabled after set_enabled(true)",
+                kind.name()
+            );
+            assert!(
+                status_for_workspace(kind, &home, workspace_arg, "").registered,
+                "{} entry is back",
+                kind.name()
+            );
+        }
+    }
+
+    #[test]
+    fn zed_jsonc_park_and_restore_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let path = ClientKind::Zed.config_path(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{
+  // zed settings note
+  "context_servers": {
+    "memnoth": { "command": { "path": "mn", "args": ["mcp", "serve"], "env": {"MEMNOTH_MCP_PROFILE": "code"} } },
+    "other": { "command": { "path": "other", "args": [] } }
+  }
+}
+"#,
+        )
+        .unwrap();
+        set_enabled(ClientKind::Zed, &home, Some(&workspace), false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("// zed settings note"), "{text}");
+        let root = parse_jsonc_value(&text).unwrap();
+        assert!(root["context_servers"].get("memnoth").is_none(), "{text}");
+        assert!(root["context_servers"].get("other").is_some(), "{text}");
+        set_enabled(ClientKind::Zed, &home, Some(&workspace), true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("// zed settings note"), "{text}");
+        let root = parse_jsonc_value(&text).unwrap();
+        assert_eq!(root["context_servers"]["memnoth"]["command"]["path"], "mn");
+    }
+
+    #[test]
+    fn opencode_jsonc_toggle_preserves_comments_and_flips_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let path = workspace.join("opencode.jsonc");
+        let original = r#"{
+  // top note
+  "mcp": {
+    "servers": {
+      // server note
+      "memnoth": { "type": "local", "command": ["mn", "mcp", "serve"] }
+    }
+  }
+}
+"#;
+        std::fs::write(&path, original).unwrap();
+        set_enabled(ClientKind::OpenCode, dir.path(), Some(workspace), false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("// top note"), "{text}");
+        assert!(text.contains("// server note"), "{text}");
+        let root = parse_jsonc_value(&text).unwrap();
+        assert_eq!(root["mcp"]["servers"]["memnoth"]["disabled"], true);
+        assert_eq!(
+            enabled_state(ClientKind::OpenCode, dir.path(), Some(workspace)),
+            Some(false)
+        );
+        set_enabled(ClientKind::OpenCode, dir.path(), Some(workspace), true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("// top note"), "{text}");
+        assert!(text.contains("// server note"), "{text}");
+        let root = parse_jsonc_value(&text).unwrap();
+        assert!(root["mcp"]["servers"]["memnoth"].get("disabled").is_none());
+        assert_eq!(
+            enabled_state(ClientKind::OpenCode, dir.path(), Some(workspace)),
+            Some(true)
         );
     }
 
@@ -4944,15 +5464,10 @@ mod tests {
         assert!(!snippet.contains("secret-token"), "{snippet}");
         assert!(!snippet.contains("httpUrl"), "{snippet}");
 
-        // The kind has no config-level switch in this shape.
+        // There is no entry to switch: the read reports no switch state.
         assert_eq!(
             enabled_state(ClientKind::Gemini, &home, Some(&workspace)),
             None
-        );
-        let refusal = set_enabled(ClientKind::Gemini, &home, Some(&workspace), false).unwrap_err();
-        assert!(
-            refusal.to_string().contains("no config-level switch"),
-            "{refusal}"
         );
     }
 

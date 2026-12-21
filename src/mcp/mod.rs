@@ -1793,6 +1793,62 @@ pub fn add_with_header_env(
     add_all(ctx, options, header_env)
 }
 
+/// The executable a host should launch for a local MCP registration.
+///
+/// The manual registration override is `MEMNOTH_MCP_REGISTER_BIN`
+/// (`MEMNOTH_MCP_BIN` stays the probe/test override, not what gets written
+/// into host configs). Under the Windows dev launcher the running executable
+/// is an immutable snapshot under
+/// `%LOCALAPPDATA%\\memnoth\\dev-run\\<fingerprint>\\`; a fresh build prunes
+/// old snapshots, which would leave a host pointing at a deleted binary.
+/// The launcher exports `MEMNOTH_DEV_LAUNCHER`, so registrations from a dev
+/// run point at that stable launcher instead and always pick up the latest
+/// completed build.
+fn resolve_mcp_binary() -> Result<PathBuf> {
+    let current = std::env::current_exe()
+        .context("cannot locate this `memnoth` binary; a local MCP registration needs its path")?;
+    let chosen = choose_mcp_binary(
+        std::env::var_os("MEMNOTH_MCP_REGISTER_BIN"),
+        current.clone(),
+        std::env::var_os("MEMNOTH_DEV_LAUNCHER"),
+        std::env::var_os("MEMNOTH_STABLE_BIN"),
+    );
+    let current_text = current.to_string_lossy().replace('\\', "/");
+    let is_dev_snapshot =
+        current_text.contains("/memnoth/dev-run/") || current_text.contains("/dev-run/");
+    if is_dev_snapshot
+        && chosen == current
+        && let Some(launcher) = clients::find_binary("memnoth-dev")
+    {
+        return Ok(launcher);
+    }
+    Ok(chosen)
+}
+
+/// Pure binary-selection rule for [`resolve_mcp_binary`], testable without
+/// mutating process environment.
+fn choose_mcp_binary(
+    explicit: Option<std::ffi::OsString>,
+    current: PathBuf,
+    dev_launcher: Option<std::ffi::OsString>,
+    stable_bin: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(explicit) = explicit
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    let path_text = current.to_string_lossy().replace('\\', "/");
+    if path_text.contains("/memnoth/dev-run/") || path_text.contains("/dev-run/") {
+        for stable in [dev_launcher, stable_bin].into_iter().flatten() {
+            if !stable.is_empty() {
+                return PathBuf::from(stable);
+            }
+        }
+    }
+    current
+}
+
 /// The local stdio entry `mcp add --local` writes: this binary serving this
 /// vault, with the profile and read-only switch carried in its environment.
 ///
@@ -1808,7 +1864,7 @@ pub(crate) fn build_local_entry(
     team: Option<&str>,
     dry_run: bool,
 ) -> Result<(Entry, String, String)> {
-    let command = std::env::current_exe()
+    let command = resolve_mcp_binary()
         .context("cannot locate this `memnoth` binary; a local MCP registration needs its path")?;
     // --team names a shared team vault: Claude Code, Cursor, and Codex all
     // read the same vault file under that team's namespace. Without --team
@@ -5136,6 +5192,27 @@ pub fn restart_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_registration_prefers_stable_binary_over_a_dev_snapshot() {
+        let snapshot =
+            PathBuf::from(r"C:\Users\me\AppData\Local\memnoth\dev-run\123_456\memnoth.exe");
+        let launcher = std::ffi::OsString::from(r"E:\memnoth-prod\bin\memnoth-dev.exe");
+        assert_eq!(
+            choose_mcp_binary(None, snapshot.clone(), Some(launcher.clone()), None),
+            PathBuf::from(launcher)
+        );
+        let explicit = std::ffi::OsString::from(r"D:\tools\memnoth.exe");
+        assert_eq!(
+            choose_mcp_binary(Some(explicit), snapshot.clone(), None, None),
+            PathBuf::from(r"D:\tools\memnoth.exe")
+        );
+        let installed = PathBuf::from(r"C:\Program Files\memnoth\memnoth.exe");
+        assert_eq!(
+            choose_mcp_binary(None, installed.clone(), None, None),
+            installed
+        );
+    }
 
     /// Accept one HTTP request on a local port, answer 401, and hand back the
     /// request's `Authorization` header (or `None`).

@@ -428,7 +428,7 @@ pub fn detail_fields(event: &LiveEvent, values_visible: bool) -> Vec<(&'static s
 /// yet" are different facts, so they never share a sentence.
 pub fn empty_message(total: usize, filter: Option<&str>) -> Option<String> {
     if total == 0 {
-        return Some("No MCP traffic yet — connect a host in the Connect host tab.".to_string());
+        return Some("No MCP traffic yet — connect a host in the Hosts tab.".to_string());
     }
     filter.map(|client| format!("No traffic from {client} yet."))
 }
@@ -549,9 +549,8 @@ impl LiveState {
         if self.filtered_len() > 0 {
             return None;
         }
-        empty_message(self.reader.events().len(), self.filter.as_deref()).or_else(|| {
-            Some("No MCP traffic yet — connect a host in the Connect host tab.".to_string())
-        })
+        empty_message(self.reader.events().len(), self.filter.as_deref())
+            .or_else(|| Some("No MCP traffic yet — connect a host in the Hosts tab.".to_string()))
     }
 
     /// Move the selection by `delta` rows within the filtered view, clamped
@@ -855,7 +854,7 @@ mod tests {
     fn empty_messages_distinguish_no_journal_from_no_match() {
         assert_eq!(
             empty_message(0, None).as_deref(),
-            Some("No MCP traffic yet — connect a host in the Connect host tab.")
+            Some("No MCP traffic yet — connect a host in the Hosts tab.")
         );
         assert_eq!(
             empty_message(3, Some("cursor")).as_deref(),
