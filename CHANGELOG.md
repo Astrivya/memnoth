@@ -7,11 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
 ### Added
 
 - **Up and Down move through multiline prompts and prompt history in the TUI.** While editing a multiline prompt, Up moves the caret to the previous line at the same column, and Down moves it to the next line, clamping to a shorter line. Up on the first line recalls the previous prompt; Down moves forward through history and back to the draft. The arrows never edit or submit the prompt.
 - **Full-file writes and structured diagnostics.** The agent can now call `write_file` to create or replace a complete UTF-8 file inside the workspace with the same mode/approval matrix, workspace confinement, 256 KiB cap, and write receipts as `edit_file`. It can also call `get_diagnostics` to get structured file, line, column, severity, code, and message details from tree-sitter syntax checks and optional language-server type/lint diagnostics, with clean files reported as `clean: true`. Existing `edit_file`, `read_file`, and `run_command` are unchanged.
 - **Bun as an install path.** The package can be installed with `bun add -g @astrivya/memnoth` as well as npm, and the website's install bar offers both beside the curl installer. Bun's default global layout is detected as a package install, and the `/update` package hint now names both `npm install -g @astrivya/memnoth@latest` and `bun add -g @astrivya/memnoth@latest`.
+- **Local MCP activity syncs directly to Cloud.** Calls recorded in `~/.memnoth/mcp-activity.jsonl` across all local MCP hosts are aggregated into UTC daily counts and synced idempotently from TUI session lifecycle, `mn mcp serve`, `mn cloud sync`, and the new `mn mcp sync` command. The Local MCP card reads this dedicated counter instead of session event payloads.
+- **Theme picker previews the full composer.** All nineteen palettes are selectable by id or label from `/theme` and `mn set-theme`; the picker keeps the composer visible and previews each palette's mode border and prompt accent before applying it. Dark palettes paint pure black `canvas` and `surface` backgrounds instead of ash or near-black tones.
+
+### Fixed
+
+- **Local MCP accounting no longer depends on TUI session windows.** Direct daily sync covers external MCP hosts such as OpenCode, Claude Code, Codex, and Cursor even when no TUI session is open, and avoids concurrent-session double counts, resumed-session attribution, and ended-session freezing.
+- **MCP test fixtures stay out of the real activity ledger.** Unit tests no longer append fixture calls to the developer's `~/.memnoth/mcp-activity.jsonl`, and workspace keys normalize Windows path spellings without hashing the vault database path as a workspace.
+- **Hosted MCP usage reports survive transient ingest failures.** The gateway retries transient failures with backoff using the same stable event ID, so retries cannot double count or double charge.
 
 ## [0.3.0] - 2026-12-15
 
