@@ -58,7 +58,7 @@ const CONTEXT_MIN_WIDTH: u16 = 88;
 /// At or above this height a narrow terminal gives the context meter its own
 /// one-row strip above the composer; below it the percentage joins the footer
 /// so no transcript row is spent on it.
-const CONTEXT_STRIP_MIN_HEIGHT: u16 = 36;
+const CONTEXT_STRIP_MIN_HEIGHT: u16 = 30;
 
 /// Plain (screen-reader) mode: words carry what glyphs and rules carry
 /// elsewhere. The one helper every surface drawn here asks, so "plain" cannot
@@ -3504,16 +3504,41 @@ mod tests {
         assert!(!window_only.contains("window"), "{window_only}");
         assert!(!window_only.contains("%"), "{window_only}");
 
-        // A 30-row terminal is short enough to keep the footer row instead
-        // of reserving a strip.
+        // A 32-row terminal keeps the dedicated richest strip: bar, percent
+        // and tokens above the composer, never a second footer chip.
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
         let mid = screen(&mut app, 55, 32);
+        let strip = mid
+            .lines()
+            .find(|line| line.contains("ctx") && line.contains("250k/1.0m"))
+            .expect("a 32-row terminal keeps the metered strip");
+        assert!(strip.contains("25%"), "{strip}");
+        assert!(
+            strip.contains('\u{25b0}') && strip.contains('\u{25b1}'),
+            "the dedicated strip keeps its bar: {strip}"
+        );
         let last = mid.lines().last().expect("the key row");
-        assert!(last.contains("ctx 128k"), "{last}");
-        assert!(!last.contains("window"), "{last}");
+        assert!(
+            !last.contains("ctx"),
+            "no footer chip above the strip: {last}"
+        );
         assert_eq!(
             mid.lines().filter(|line| line.contains("ctx")).count(),
             1,
             "{mid}"
+        );
+
+        // Below the strip floor the percentage folds into the existing key
+        // row with no extra line.
+        let short = screen(&mut app, 55, 29);
+        let last = short.lines().last().expect("the key row");
+        assert!(last.contains("ctx 25%"), "{last}");
+        assert!(!last.contains("250k/1.0m"), "{last}");
+        assert_eq!(
+            short.lines().filter(|line| line.contains("ctx")).count(),
+            1,
+            "{short}"
         );
     }
 
