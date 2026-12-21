@@ -121,13 +121,7 @@ impl ContextVerifyOverlay {
 
     /// Summary of a session row: title, else the name it is resumed by.
     fn row_label(row: &SessionSummary) -> String {
-        if !row.title.trim().is_empty() {
-            row.title.clone()
-        } else if row.messages > 0 {
-            row.name.clone()
-        } else {
-            format!("{} (no messages yet)", row.name)
-        }
+        crate::session::display_title(&row.title, &row.name, row.messages)
     }
 
     fn footer(&self) -> &'static str {

@@ -364,7 +364,11 @@ impl HelpOverlay {
         let mut help = KeyBindingHelp::new();
 
         let mut global = KeyBindingGroup::new("Global Keys");
-        global.add_binding(KeyBinding::new("Ctrl+C", "Quit", "Exit the session"));
+        global.add_binding(KeyBinding::new(
+            "Ctrl+C",
+            "Copy / cancel",
+            "Copy selected draft; otherwise clear, cancel or quit",
+        ));
         global.add_binding(KeyBinding::new("Ctrl+D", "Quit", "Exit the session"));
         global.add_binding(KeyBinding::new("Ctrl+L", "Clear", "Clear the transcript"));
         global.add_binding(KeyBinding::new(
@@ -416,6 +420,63 @@ impl HelpOverlay {
         ));
         help.add_group(global);
 
+        let mut composer = KeyBindingGroup::new("Composer Editing");
+        composer.add_binding(KeyBinding::new(
+            "Shift+←/→/↑/↓",
+            "Select",
+            "Extend selection by character or line",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+Shift+←/→",
+            "Select word",
+            "Extend selection by word",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Shift+Home/End",
+            "Select line",
+            "Select to line start or end",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+Shift+A",
+            "Select all",
+            "Select the whole draft",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+C / Ctrl+Shift+C",
+            "Copy selection",
+            "Copy selected draft; Ctrl+C without one clears or cancels",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+X",
+            "Cut selection",
+            "Cut selected draft, else remove last attachment",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+Shift+V",
+            "Paste text",
+            "Paste clipboard text; Ctrl+V also accepts images",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+Backspace/Ctrl+W",
+            "Delete word",
+            "Delete the word before the cursor",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+U/Ctrl+Shift+K",
+            "Kill line",
+            "Delete to line start or end",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+Z / Ctrl+Y",
+            "Undo / redo",
+            "Step through edits (Ctrl+Shift+Z also redoes)",
+        ));
+        composer.add_binding(KeyBinding::new(
+            "Ctrl+←/→",
+            "Word move",
+            "Move the cursor by word",
+        ));
+
         let mut chat = KeyBindingGroup::new("Chat Controls");
         // Two axes, two keys: what the turn is for, and how much it may do
         // unasked. Naming them separately is the whole point of the split.
@@ -454,6 +515,7 @@ impl HelpOverlay {
         ));
         overlay_nav.add_binding(KeyBinding::new("?", "Help", "Show overlay-specific help"));
         help.add_group(overlay_nav);
+        help.add_group(composer);
 
         help
     }

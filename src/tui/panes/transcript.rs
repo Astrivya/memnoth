@@ -805,6 +805,7 @@ mod tests {
             group_expanded: false,
             duration_ms: None,
             stats: None,
+            turn_detail: None,
             tool_call_id: None,
             tool_detail: None,
             tool_name: None,

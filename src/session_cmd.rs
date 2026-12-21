@@ -161,6 +161,7 @@ pub fn list(ctx: &AppContext, _json: bool) -> Result<Outcome> {
     let data = json!({
         "sessions": sessions.iter().map(|s| json!({
             "name": s.name,
+            "title": s.title,
             "model": s.model,
             "created_ms": s.created_ms,
             "messages": s.messages,
@@ -180,9 +181,10 @@ pub fn list(ctx: &AppContext, _json: bool) -> Result<Outcome> {
             let created = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(s.created_ms)
                 .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_else(|| "unknown".to_string());
+            let title = crate::session::display_title(&s.title, &s.name, s.messages);
             let mut line = format!(
-                "{}  {}  {} messages  {}",
-                s.name, created, s.messages, s.model
+                "{}  {}  {}  {} messages  {}",
+                s.name, title, created, s.messages, s.model
             );
             if let Some(note) =
                 torn_tail_note(s.recovered_turns, s.dropped_tail_lines, s.first_error_line)

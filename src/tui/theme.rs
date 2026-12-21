@@ -1518,19 +1518,28 @@ impl ScreenReaderOutput {
 /memory                    edit project memory
 !<cmd>                     shell passthrough (sandbox policy applies)
 
-Keys: enter send · ↑↓ history · ←→ edit · pgup/pgdn scroll · end newest · ctrl-c quit"#
+Keys: enter send ? shift+enter newline · ↑↓ history · ←→ edit · pgup/pgdn scroll · end newest · ctrl-c copy/cancel/quit"#
             .to_string()
     }
 
     /// Format keybindings for plain text output
     pub fn format_keybindings() -> String {
         r#"Global keybindings:
-  Enter              Send message
-  ↑/↓                History navigation
-  ←/→                Edit cursor movement
-  PgUp/PgDn          Scroll transcript
-  End                Jump to newest
-  Ctrl+C             Quit / Cancel
+  Enter                Send message
+  Shift+Enter          New line
+  ?/?                  History navigation
+  ?/?                  Edit cursor movement
+  Home/End             Line start/end (empty prompt: top/bottom)
+  PgUp/PgDn            Scroll transcript
+  Esc                  Clear the input line
+  Ctrl+C               Copy selection, else cancel / clear / quit
+  Ctrl+D               Quit
+  Shift+arrows/Home/End  Select draft text
+  Ctrl+Shift+A         Select all draft text
+  Ctrl+Shift+C / Ctrl+Insert  Copy selected draft text
+  Ctrl+X / Shift+Delete  Cut selection
+  Ctrl+Shift+V / Shift+Insert  Paste clipboard text
+  Ctrl+Z / Ctrl+Y      Undo / redo
 
 Overlay keybindings:
   Tab / Shift+Tab    Switch tabs

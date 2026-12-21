@@ -780,6 +780,47 @@ fn copy_selection(app: &mut App, text: &str) {
     }
 }
 
+/// Pointer selection in the composer: drag to highlight, release to copy.
+fn handle_composer_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) -> bool {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.begin_composer_mouse_selection(mouse.column, mouse.row) {
+                app.reset_selection();
+                app.rail_selection_anchor = None;
+                app.rail_selection = None;
+                app.home_selection_anchor = None;
+                app.home_selection = None;
+                true
+            } else {
+                false
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) if app.composer_anchor.is_some() => {
+            app.extend_composer_mouse_selection(mouse.column, mouse.row);
+            true
+        }
+        MouseEventKind::Up(MouseButton::Left) if app.composer_anchor.is_some() => {
+            app.extend_composer_mouse_selection(mouse.column, mouse.row);
+            if let Some(text) = app.finish_composer_mouse_selection() {
+                copy_selection(app, &text);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn paste_clipboard_text(app: &mut App) {
+    match clipboard_text() {
+        Ok(Some(text)) => {
+            app.insert_paste(&text);
+            app.sync_slash();
+        }
+        Ok(None) => app.notify("Clipboard has no text", Duration::from_secs(2)),
+        Err(error) => app.notify(format!("Paste failed: {error:#}"), Duration::from_secs(4)),
+    }
+}
+
 pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
     // The TUI owns a mutable copy: `/cd` retargets it in place. The process cwd
     // and the caller's context stay untouched.
@@ -1887,7 +1928,16 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         } else if attention {
             "memnoth · done".to_string()
         } else {
-            format!("memnoth · {}", app.name)
+            let generated = crate::session::title_of(&session);
+            if !generated.is_empty() {
+                format!("memnoth · {generated}")
+            } else if app.name == crate::session::DEFAULT_SESSION
+                || crate::session::is_generated_chat_name(&app.name)
+            {
+                "memnoth".to_string()
+            } else {
+                format!("memnoth · {}", app.name)
+            }
         };
         if title != last_title {
             set_terminal_title(&title);
@@ -1949,152 +1999,49 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                 }
                 Event::Resize(_, _) => {}
                 Event::Mouse(mouse) if !app.overlay_stack.has_overlay() && app.home_showing() => {
-                    match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            if let Some(row) = app.rail_selection_line_at(mouse.column, mouse.row) {
-                                app.rail_selection_anchor = Some(row);
-                                app.rail_selection = None;
-                                app.home_selection_anchor = None;
-                                app.home_selection = None;
-                            } else if let Some(row) =
-                                app.home_selection_line_at(mouse.column, mouse.row)
-                            {
-                                app.home_selection_anchor = Some(row);
-                                app.home_selection = None;
-                                app.rail_selection_anchor = None;
-                                app.rail_selection = None;
-                            } else {
-                                app.home_selection_anchor = None;
-                                app.home_selection = None;
-                                app.rail_selection_anchor = None;
-                                app.rail_selection = None;
-                            }
-                        }
-                        MouseEventKind::Drag(MouseButton::Left)
-                            if app.rail_selection_anchor.is_some() =>
-                        {
-                            let row =
-                                mouse.row.saturating_sub(app.rail_selection_origin.1) as usize;
-                            app.extend_rail_selection(row);
-                        }
-                        MouseEventKind::Drag(MouseButton::Left)
-                            if app.home_selection_anchor.is_some() =>
-                        {
-                            let row =
-                                mouse.row.saturating_sub(app.home_selection_origin.1) as usize;
-                            app.extend_home_selection(row);
-                        }
-                        MouseEventKind::Up(MouseButton::Left)
-                            if app.rail_selection_anchor.is_some() =>
-                        {
-                            if app.rail_selection.is_some() {
-                                let row =
-                                    mouse.row.saturating_sub(app.rail_selection_origin.1) as usize;
-                                app.extend_rail_selection(row);
-                                if let Some(text) = app.finish_rail_selection() {
-                                    copy_selection(&mut app, &text);
-                                }
-                            } else {
-                                app.rail_selection_anchor = None;
-                            }
-                        }
-                        MouseEventKind::Up(MouseButton::Left)
-                            if app.home_selection_anchor.is_some() =>
-                        {
-                            if app.home_selection.is_some() {
-                                let row =
-                                    mouse.row.saturating_sub(app.home_selection_origin.1) as usize;
-                                app.extend_home_selection(row);
-                                if let Some(text) = app.finish_home_selection() {
-                                    copy_selection(&mut app, &text);
-                                }
-                            } else {
-                                app.home_selection_anchor = None;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                // The wheel is the one mouse event that carries a command: a
-                // touchpad swipe is a scroll, and a visible scrollbar no gesture
-                // moves is a lie. Overlays and the brief own their own keys, so
-                // the wheel belongs to the transcript.
-                Event::Mouse(mouse) if !app.overlay_stack.has_overlay() && !app.home_showing() => {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => app.wheel(WHEEL_LINES, true),
-                        MouseEventKind::ScrollDown => app.wheel(WHEEL_LINES, false),
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            app.mouse_row = Some(mouse.row);
-                            // A click on a follow-up button fills the composer
-                            // with that prompt as an editable draft and focuses
-                            // it. Nothing is sent, and `scroll`/`follow` are not
-                            // touched — the view stays exactly where it was.
-                            if let Some(target) = app
-                                .detail_rows
-                                .iter()
-                                .find(|(row, _)| *row == mouse.row)
-                                .map(|(_, target)| *target)
-                            {
-                                // A historical summary header opens its group;
-                                // a delegation row is the bridge to the fleet
-                                // and opens the Agent Deck on the run it names.
-                                match target {
-                                    crate::tui::app::DetailTarget::Entry(index)
-                                        if app.entries.get(index).is_some_and(|entry| {
-                                            entry.role == EntryRole::Agent
-                                        }) =>
-                                    {
-                                        app.focus_agent = app
-                                            .entries
-                                            .get(index)
-                                            .and_then(|entry| entry.tool_call_id.clone());
-                                        open_overlay(
-                                            &mut app,
-                                            crate::tui::overlays::OverlayKind::Deck,
-                                        );
-                                    }
-                                    _ => {
-                                        app.activate_detail_target(target);
-                                    }
-                                }
-                            } else if let Some(button) = app
-                                .follow_up_rows
-                                .iter()
-                                .find(|(row, _)| *row == mouse.row)
-                                .map(|(_, button)| *button)
-                            {
-                                app.activate_follow_up(button);
-                            } else {
+                    if handle_composer_mouse(&mut app, mouse) {
+                        // Composer selection owns pointer drags over the prompt.
+                    } else {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
                                 if let Some(row) =
                                     app.rail_selection_line_at(mouse.column, mouse.row)
                                 {
                                     app.rail_selection_anchor = Some(row);
                                     app.rail_selection = None;
-                                    app.reset_selection();
-                                } else {
+                                    app.home_selection_anchor = None;
+                                    app.home_selection = None;
+                                } else if let Some(row) =
+                                    app.home_selection_line_at(mouse.column, mouse.row)
+                                {
+                                    app.home_selection_anchor = Some(row);
+                                    app.home_selection = None;
                                     app.rail_selection_anchor = None;
                                     app.rail_selection = None;
-                                    app.reset_selection();
-                                }
-                                if app.rail_selection_anchor.is_none()
-                                    && let Some(line) = app.visual_line_at_pointer(mouse.row)
-                                {
-                                    app.begin_selection(line);
+                                } else {
+                                    app.home_selection_anchor = None;
+                                    app.home_selection = None;
+                                    app.rail_selection_anchor = None;
+                                    app.rail_selection = None;
                                 }
                             }
-                        }
-                        MouseEventKind::Drag(MouseButton::Left) => {
-                            app.mouse_row = Some(mouse.row);
-                            if app.rail_selection_anchor.is_some() {
+                            MouseEventKind::Drag(MouseButton::Left)
+                                if app.rail_selection_anchor.is_some() =>
+                            {
                                 let row =
                                     mouse.row.saturating_sub(app.rail_selection_origin.1) as usize;
                                 app.extend_rail_selection(row);
-                            } else if let Some(line) = app.visual_line_at_pointer(mouse.row) {
-                                app.extend_selection(line);
                             }
-                        }
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            if app.rail_selection_anchor.is_some() {
+                            MouseEventKind::Drag(MouseButton::Left)
+                                if app.home_selection_anchor.is_some() =>
+                            {
+                                let row =
+                                    mouse.row.saturating_sub(app.home_selection_origin.1) as usize;
+                                app.extend_home_selection(row);
+                            }
+                            MouseEventKind::Up(MouseButton::Left)
+                                if app.rail_selection_anchor.is_some() =>
+                            {
                                 if app.rail_selection.is_some() {
                                     let row = mouse.row.saturating_sub(app.rail_selection_origin.1)
                                         as usize;
@@ -2105,23 +2052,137 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                 } else {
                                     app.rail_selection_anchor = None;
                                 }
-                            } else if app.selection.is_some() {
-                                if let Some(line) = app.visual_line_at_pointer(mouse.row) {
+                            }
+                            MouseEventKind::Up(MouseButton::Left)
+                                if app.home_selection_anchor.is_some() =>
+                            {
+                                if app.home_selection.is_some() {
+                                    let row = mouse.row.saturating_sub(app.home_selection_origin.1)
+                                        as usize;
+                                    app.extend_home_selection(row);
+                                    if let Some(text) = app.finish_home_selection() {
+                                        copy_selection(&mut app, &text);
+                                    }
+                                } else {
+                                    app.home_selection_anchor = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // The wheel is the one mouse event that carries a command: a
+                // touchpad swipe is a scroll, and a visible scrollbar no gesture
+                // moves is a lie. Overlays and the brief own their own keys, so
+                // the wheel belongs to the transcript.
+                Event::Mouse(mouse) if !app.overlay_stack.has_overlay() && !app.home_showing() => {
+                    if handle_composer_mouse(&mut app, mouse) {
+                        // Composer selection owns pointer drags over the prompt.
+                    } else {
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => app.wheel(WHEEL_LINES, true),
+                            MouseEventKind::ScrollDown => app.wheel(WHEEL_LINES, false),
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                app.mouse_row = Some(mouse.row);
+                                // A click on a follow-up button fills the composer
+                                // with that prompt as an editable draft and focuses
+                                // it. Nothing is sent, and `scroll`/`follow` are not
+                                // touched — the view stays exactly where it was.
+                                if let Some(target) = app
+                                    .detail_rows
+                                    .iter()
+                                    .find(|(row, _)| *row == mouse.row)
+                                    .map(|(_, target)| *target)
+                                {
+                                    // A historical summary header opens its group;
+                                    // a delegation row is the bridge to the fleet
+                                    // and opens the Agent Deck on the run it names.
+                                    match target {
+                                        crate::tui::app::DetailTarget::Entry(index)
+                                            if app.entries.get(index).is_some_and(|entry| {
+                                                entry.role == EntryRole::Agent
+                                            }) =>
+                                        {
+                                            app.focus_agent = app
+                                                .entries
+                                                .get(index)
+                                                .and_then(|entry| entry.tool_call_id.clone());
+                                            open_overlay(
+                                                &mut app,
+                                                crate::tui::overlays::OverlayKind::Deck,
+                                            );
+                                        }
+                                        _ => {
+                                            app.activate_detail_target(target);
+                                        }
+                                    }
+                                } else if let Some(button) = app
+                                    .follow_up_rows
+                                    .iter()
+                                    .find(|(row, _)| *row == mouse.row)
+                                    .map(|(_, button)| *button)
+                                {
+                                    app.activate_follow_up(button);
+                                } else {
+                                    if let Some(row) =
+                                        app.rail_selection_line_at(mouse.column, mouse.row)
+                                    {
+                                        app.rail_selection_anchor = Some(row);
+                                        app.rail_selection = None;
+                                        app.reset_selection();
+                                    } else {
+                                        app.rail_selection_anchor = None;
+                                        app.rail_selection = None;
+                                        app.reset_selection();
+                                    }
+                                    if app.rail_selection_anchor.is_none()
+                                        && let Some(line) = app.visual_line_at_pointer(mouse.row)
+                                    {
+                                        app.begin_selection(line);
+                                    }
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                app.mouse_row = Some(mouse.row);
+                                if app.rail_selection_anchor.is_some() {
+                                    let row = mouse.row.saturating_sub(app.rail_selection_origin.1)
+                                        as usize;
+                                    app.extend_rail_selection(row);
+                                } else if let Some(line) = app.visual_line_at_pointer(mouse.row) {
                                     app.extend_selection(line);
                                 }
-                                if let Some(text) = app.finish_selection() {
-                                    copy_selection(&mut app, &text);
-                                }
-                            } else {
-                                app.reset_selection();
                             }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if app.rail_selection_anchor.is_some() {
+                                    if app.rail_selection.is_some() {
+                                        let row =
+                                            mouse.row.saturating_sub(app.rail_selection_origin.1)
+                                                as usize;
+                                        app.extend_rail_selection(row);
+                                        if let Some(text) = app.finish_rail_selection() {
+                                            copy_selection(&mut app, &text);
+                                        }
+                                    } else {
+                                        app.rail_selection_anchor = None;
+                                    }
+                                } else if app.selection.is_some() {
+                                    if let Some(line) = app.visual_line_at_pointer(mouse.row) {
+                                        app.extend_selection(line);
+                                    }
+                                    if let Some(text) = app.finish_selection() {
+                                        copy_selection(&mut app, &text);
+                                    }
+                                } else {
+                                    app.reset_selection();
+                                }
+                            }
+                            // Pointer motion is tracked for one thing only: the
+                            // thinking header's expand hint appears while the
+                            // pointer rests on it, and nowhere else.
+                            MouseEventKind::Moved => app.mouse_row = Some(mouse.row),
+                            // Horizontal scroll and non-left clicks have no action.
+                            _ => {}
                         }
-                        // Pointer motion is tracked for one thing only: the
-                        // thinking header's expand hint appears while the
-                        // pointer rests on it, and nowhere else.
-                        MouseEventKind::Moved => app.mouse_row = Some(mouse.row),
-                        // Horizontal scroll and non-left clicks have no action.
-                        _ => {}
                     }
                 }
                 // An open overlay owns the mouse: the wheel scrolls its list
@@ -3100,6 +3161,7 @@ fn dispatch_key_to_overlay_stack(
 fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // The second ctrl-c only quits when it follows the first without
     // another key between them, so the disarm is the first thing here —
@@ -3408,6 +3470,19 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
 
     match key.code {
         KeyCode::Char('c' | 'C') if ctrl => {
+            // A selected composer range copies instead of discarding the
+            // draft; Ctrl+Shift+C is copy-only and never clears/cancels.
+            if let Some(text) = app.selected_input() {
+                copy_selection(app, &text);
+                return;
+            }
+            if shift {
+                app.notify(
+                    "Nothing selected to copy",
+                    std::time::Duration::from_secs(2),
+                );
+                return;
+            }
             // The Ctrl-C ladder, one rung per press — never an instant quit
             // while anything is still standing between the person and an
             // empty, idle prompt:
@@ -3457,7 +3532,7 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         // arm (set at the top of this function, cleared by any other key):
         // one reflexive press must never end the session mid-turn. It does
         // not cancel the turn — that is Ctrl-C's job, one rung up.
-        KeyCode::Char('d') if ctrl => {
+        KeyCode::Char('d' | 'D') if ctrl => {
             if app.input.is_empty() {
                 if app.busy && !app.ctrl_c_armed {
                     app.ctrl_c_armed = true;
@@ -3465,7 +3540,37 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                 } else {
                     app.quit = true;
                 }
+            } else {
+                app.delete();
+                app.sync_slash();
             }
+        }
+        KeyCode::Char('u' | 'U') if ctrl => {
+            app.delete_to_line_start();
+            app.sync_slash();
+        }
+        KeyCode::Char('z' | 'Z') if ctrl => {
+            let changed = if shift {
+                app.redo_input()
+            } else {
+                app.undo_input()
+            };
+            if changed {
+                app.sync_slash();
+            }
+        }
+        KeyCode::Char('y' | 'Y') if ctrl => {
+            if app.redo_input() {
+                app.sync_slash();
+            }
+        }
+        KeyCode::Char('w' | 'W') if ctrl => {
+            app.delete_word_back();
+            app.sync_slash();
+        }
+        KeyCode::Char('k' | 'K') if ctrl && shift => {
+            app.delete_to_line_end();
+            app.sync_slash();
         }
         // The link a pending sign-in printed, opened without leaving the
         // session: the same helper the command line uses, and only when there
@@ -3487,9 +3592,23 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                 );
             }
         }
-        KeyCode::Char('l') if ctrl => app.clear(),
-        KeyCode::Char('a') if ctrl => app.move_home(),
-        KeyCode::Char('e') if ctrl => app.move_end(),
+        KeyCode::Char('l' | 'L') if ctrl => app.clear(),
+        KeyCode::Char('a' | 'A') if ctrl => {
+            if shift {
+                app.select_all_input();
+            } else {
+                app.move_home();
+            }
+            app.sync_slash();
+        }
+        KeyCode::Char('e' | 'E') if ctrl => {
+            if shift {
+                app.move_end_extend();
+            } else {
+                app.move_end();
+            }
+            app.sync_slash();
+        }
         // The newest thinking block, opened or tucked away.
         KeyCode::Char('r') if ctrl => app.toggle_thinking(),
         KeyCode::Char('b') if ctrl => {
@@ -3573,11 +3692,25 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         // ctrl-v attaches the image on the clipboard. A screenshot is copied,
         // not typed, so requiring its path first made the common case a detour
         // through a file manager.
-        KeyCode::Char('v') if ctrl => paste_clipboard(app),
-        // ctrl-x un-attaches the most recent image/PDF. Pasting is one key and
-        // undo must be just as cheap: a mistake should not cost a whole line.
-        KeyCode::Char('x') if ctrl => {
-            if app.attachments.pop().is_some() {
+        KeyCode::Char('v' | 'V') if ctrl => {
+            if shift || key.modifiers.contains(KeyModifiers::SUPER) {
+                paste_clipboard_text(app);
+            } else {
+                paste_clipboard(app);
+            }
+        }
+        KeyCode::Insert if shift => paste_clipboard_text(app),
+        KeyCode::Insert if ctrl => {
+            if let Some(text) = app.selected_input() {
+                copy_selection(app, &text);
+            }
+        }
+        // ctrl-x cuts selected text, else un-attaches the most recent image.
+        KeyCode::Char('x' | 'X') if ctrl => {
+            if let Some(text) = app.cut_input_selection() {
+                copy_selection(app, &text);
+                app.sync_slash();
+            } else if app.attachments.pop().is_some() {
                 app.notify(
                     "Removed the last attachment",
                     std::time::Duration::from_secs(2),
@@ -3610,6 +3743,12 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
             }
         }
         KeyCode::Esc => {
+            // Escape drops an active composer selection first, keeping the
+            // draft; the next Escape performs its usual clear/cancel action.
+            if app.composer_anchor.is_some() {
+                app.composer_anchor = None;
+                return;
+            }
             // A wait for approval is the thing in front of you, so esc ends it —
             // but only where the prompt has nothing else for the key. The
             // states below all claim esc first, and each of them keeps `/login`
@@ -3645,14 +3784,50 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                 app.sync_slash();
             }
         }
+        KeyCode::Backspace if ctrl || alt => {
+            app.cancel_completion();
+            app.delete_word_back();
+            app.sync_slash();
+        }
+        KeyCode::Char('h' | 'H') if ctrl => {
+            app.cancel_completion();
+            app.backspace();
+            app.sync_slash();
+        }
         KeyCode::Backspace => {
             app.cancel_completion();
             app.backspace();
             app.sync_slash();
         }
+        KeyCode::Delete if ctrl || alt => {
+            app.cancel_completion();
+            app.delete_word_forward();
+            app.sync_slash();
+        }
+        KeyCode::Delete if shift => {
+            if let Some(text) = app.cut_input_selection() {
+                copy_selection(app, &text);
+                app.sync_slash();
+            }
+        }
         KeyCode::Delete => {
             app.cancel_completion();
             app.delete();
+            app.sync_slash();
+        }
+        KeyCode::Left if (ctrl || alt) && shift => {
+            app.cancel_completion();
+            app.move_word_left_extend();
+            app.sync_slash();
+        }
+        KeyCode::Left if ctrl || alt => {
+            app.cancel_completion();
+            app.move_word_left();
+            app.sync_slash();
+        }
+        KeyCode::Left if shift => {
+            app.cancel_completion();
+            app.move_left_extend();
             app.sync_slash();
         }
         KeyCode::Left => {
@@ -3660,18 +3835,58 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
             app.move_left();
             app.sync_slash();
         }
+        KeyCode::Right if (ctrl || alt) && shift => {
+            app.cancel_completion();
+            app.move_word_right_extend();
+            app.sync_slash();
+        }
+        KeyCode::Right if ctrl || alt => {
+            app.cancel_completion();
+            app.move_word_right();
+            app.sync_slash();
+        }
+        KeyCode::Right if shift => {
+            app.cancel_completion();
+            app.move_right_extend();
+            app.sync_slash();
+        }
         KeyCode::Right => {
             app.cancel_completion();
             app.move_right();
             app.sync_slash();
         }
-        // Plain Home owns the transcript; ctrl-a is the composer's line home.
+        // When a draft exists Home/End move within it (Shift selects); with
+        // an empty prompt they keep their transcript-jump meaning.
+        KeyCode::Home if shift && !app.input.is_empty() => {
+            app.cancel_completion();
+            app.move_line_home_extend();
+            app.sync_slash();
+        }
+        KeyCode::Home if !app.input.is_empty() => {
+            app.cancel_completion();
+            app.move_line_home();
+            app.sync_slash();
+        }
         KeyCode::Home => app.to_top(),
-        // End is "newest output", which is the key people reach for while a
-        // transcript is running; ctrl-e is end-of-line.
+        KeyCode::End if shift && !app.input.is_empty() => {
+            app.cancel_completion();
+            app.move_line_end_extend();
+            app.sync_slash();
+        }
+        KeyCode::End if !app.input.is_empty() => {
+            app.cancel_completion();
+            app.move_line_end();
+            app.sync_slash();
+        }
         KeyCode::End => app.to_bottom(),
+        KeyCode::Up if shift => {
+            app.cancel_completion();
+            app.move_line_up_extend();
+            app.sync_slash();
+        }
         KeyCode::Up => {
             app.cancel_completion();
+            app.clear_composer_selection();
             // While the mention picker is open Up walks its rows. Otherwise a
             // cursor with a line above it climbs the draft, and only the first
             // line hands Up to prompt history.
@@ -3679,8 +3894,14 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                 app.history_prev();
             }
         }
+        KeyCode::Down if shift => {
+            app.cancel_completion();
+            app.move_line_down_extend();
+            app.sync_slash();
+        }
         KeyCode::Down => {
             app.cancel_completion();
+            app.clear_composer_selection();
             // Mirror of Up: move down inside the draft while a line follows,
             // else walk history forward or return to the stashed draft.
             if app.mentions.is_open() || !app.move_line_down() {
@@ -3761,7 +3982,37 @@ fn clipboard_text() -> Result<Option<String>> {
     Ok((!text.is_empty()).then_some(text))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn clipboard_text() -> Result<Option<String>> {
+    let output = std::process::Command::new("pbpaste").output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn clipboard_text() -> Result<Option<String>> {
+    use std::process::Command;
+    let attempts: [(&str, &[&str]); 2] = [
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+    ];
+    for (program, args) in attempts {
+        if let Ok(output) = Command::new(program).args(args).output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !text.is_empty() {
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn clipboard_text() -> Result<Option<String>> {
     Ok(None)
 }
@@ -5623,9 +5874,6 @@ fn settle(
             }
             let (input, output) = answer.usage();
             let elapsed = crate::session::now_ms() - app.turn_started_ms;
-            let cost = busy
-                .pricing
-                .map(|pricing| pricing.cost_micros(input, output));
             let total = input.saturating_add(output);
             let beliefs = app
                 .entries
@@ -5643,28 +5891,10 @@ fn settle(
                         })
                 })
                 .count();
-            let mut evidence = format!(
-                "evidence · {} {} · {} tokens",
-                tools,
-                if tools == 1 { "tool" } else { "tools" },
-                human_count(total.min(usize::MAX as u64) as usize)
-            );
-            if beliefs > 0 {
-                evidence.push_str(&format!(
-                    " · +{beliefs} {}",
-                    if beliefs == 1 { "belief" } else { "beliefs" }
-                ));
-            }
-            evidence.push_str(" · receipt ▸");
-            let stats = Some(
-                match crate::tui::app::turn_stats(elapsed, input, output, cost, tools) {
-                    Some(line) if answer.truncated => {
-                        format!("{line} · cut at token limit · {evidence}")
-                    }
-                    Some(line) => format!("{line} · {evidence}"),
-                    None => evidence,
-                },
-            );
+            let stats = crate::tui::app::turn_stats(elapsed, tools, total, answer.truncated);
+            let detail = stats
+                .as_ref()
+                .map(|_| crate::tui::app::turn_detail(elapsed, output, tools, total, beliefs));
             // What was read is what was streamed: the finished turn replaces
             // the LAST answer segment with the authoritative answer. Tool and
             // thinking rows stay above it, so the transcript reads in the order
@@ -5680,6 +5910,7 @@ fn settle(
             {
                 entry.text = answer.text.clone();
                 entry.stats = stats;
+                entry.turn_detail = detail;
                 let turn_start = app.turn_started_ms;
                 // Remove the EARLIER answer segments from this turn, leaving the
                 // final one (below the tool rows) as the single answer block.
@@ -5704,6 +5935,7 @@ fn settle(
                 app.push(EntryRole::Answer, answer.text.clone());
                 if let Some(entry) = app.entries.last_mut() {
                     entry.stats = stats;
+                    entry.turn_detail = detail;
                 }
                 answer_index = Some(app.entries.len() - 1);
             }
@@ -6260,17 +6492,6 @@ fn fetch_team_updates(ctx: &AppContext, app: &mut App) {
     });
 }
 
-/// A generated conversation id (`chat-12`, or the exhausted fallback `chat`)
-/// is a filename, not something a person named. It stays on disk for
-/// `--resume`; the home caption stays quiet for it.
-fn is_generated_chat_name(name: &str) -> bool {
-    if name == "chat" {
-        return true;
-    }
-    name.strip_prefix("chat-")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
 /// Account context for the home caption, without leaking placeholder values
 /// such as the default org's literal name `Default` into the UI.
 fn account_caption(identity: Option<&crate::auth::Identity>) -> String {
@@ -6297,7 +6518,7 @@ fn account_caption(identity: Option<&crate::auth::Identity>) -> String {
 /// Only a name a person chose belongs here. Account details stay one `/whoami`
 /// away.
 fn identity_line(identity: Option<&crate::auth::Identity>, name: &str) -> String {
-    if name == crate::session::DEFAULT_SESSION || is_generated_chat_name(name) {
+    if name == crate::session::DEFAULT_SESSION || crate::session::is_generated_chat_name(name) {
         return String::new();
     }
     format!("session \"{name}\" · {}", account_caption(identity))
@@ -6518,10 +6739,15 @@ fn recent_activity(ctx: &AppContext, name: &str, session: &Session) -> Vec<Strin
         if summary.name == name || summary.title.is_empty() {
             continue;
         }
-        rows.push((
-            summary.modified_ms,
-            format!("{}   {}", summary.name, summary.title),
-        ));
+        // Generated filenames stay off the strip: the auto-title is the row.
+        let label = if summary.name == crate::session::DEFAULT_SESSION
+            || crate::session::is_generated_chat_name(&summary.name)
+        {
+            summary.title.clone()
+        } else {
+            format!("{}   {}", summary.name, summary.title)
+        };
+        rows.push((summary.modified_ms, label));
     }
     if let Some(last) = session
         .messages
@@ -8270,22 +8496,30 @@ mod tests {
                 Vec::new(),
             )),
         );
-        let stats = app
+        let answer = app
             .entries
             .iter()
-            .find_map(|entry| {
-                (entry.role == EntryRole::Answer)
-                    .then(|| entry.stats.clone())
-                    .flatten()
-            })
-            .expect("the answer carries the combined one-line turn summary");
+            .find(|entry| entry.role == EntryRole::Answer)
+            .expect("the answer entry");
+        let stats = answer
+            .stats
+            .clone()
+            .expect("the answer carries the compact one-line turn footer");
         assert!(
-            stats.contains("evidence · 1 tool · 1.2k tokens"),
-            "combined stats line: {stats}"
+            stats.contains("1 tool") && stats.contains("1.2k tok") && stats.ends_with("evidence ▸"),
+            "compact stats line: {stats}"
         );
         assert!(
-            !stats.contains('\n'),
-            "turn summary stays on one line: {stats}"
+            !stats.contains('\n') && !stats.contains("tok/s"),
+            "turn footer stays compact on one line: {stats}"
+        );
+        let detail = answer
+            .turn_detail
+            .as_deref()
+            .expect("full metrics stay one click away in the Evidence overlay");
+        assert!(
+            detail.contains("tok/s") && detail.contains("1 tool") && detail.contains("1.2k tokens"),
+            "overlay detail: {detail}"
         );
         assert!(
             !app.entries.iter().any(|entry| {
@@ -8615,6 +8849,94 @@ mod tests {
             "the screen decided this one"
         );
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn composer_editing_shortcuts_dispatch_from_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut app = App::new("s", false);
+        app.input = "alpha beta gamma".into();
+        app.cursor = app.input.chars().count();
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            root,
+        );
+        assert_eq!(app.input, "alpha beta ");
+        assert_eq!(app.cursor, 11);
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            root,
+        );
+        assert_eq!(app.selected_input().as_deref(), Some("beta "));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            root,
+        );
+        assert_eq!(app.selected_input().as_deref(), Some("alpha beta "));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            root,
+        );
+        assert!(app.composer_anchor.is_none());
+        assert_eq!(app.input, "alpha beta ");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert_eq!(app.input, "");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert_eq!(app.input, "alpha beta ");
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert_eq!(app.input, "");
+
+        app.input = "one\ntwo".into();
+        app.cursor = app.input.chars().count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.cursor, 4);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.cursor, 7);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT),
+            root,
+        );
+        assert_eq!(app.selected_input().as_deref(), Some("two"));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            root,
+        );
+        assert_eq!(app.input, "one\n");
     }
 
     #[test]

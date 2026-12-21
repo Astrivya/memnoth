@@ -547,24 +547,45 @@ impl SessionStore {
     }
 }
 
-/// The first question asked, flattened to one line and shortened.
+/// A generated conversation name (`chat-12`, or the exhausted fallback `chat`)
+/// is a filename, not an identity a person chose. UI surfaces show the
+/// auto-generated title instead; the name stays on disk for `--resume`.
+pub(crate) fn is_generated_chat_name(name: &str) -> bool {
+    if name == "chat" {
+        return true;
+    }
+    name.strip_prefix("chat-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// What a session list should print for one conversation.
 ///
-/// Empty for a session with no user turn yet, which the picker reads as "name
-/// it, or ask something": a title invented from nothing would be a lie in the
-/// one column people scan.
-pub(crate) fn title_of(session: &Session) -> String {
-    let Some(first) = session
-        .messages
-        .iter()
-        .find(|message| matches!(message.role, Role::User))
-    else {
-        return String::new();
-    };
-    let flat = first
-        .content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+/// The auto-generated title wins. An empty conversation is named for what it
+/// is rather than for its internal `chat-N` filename; a conversation with
+/// messages but no usable prompt falls back to a name a person chose.
+pub(crate) fn display_title(title: &str, name: &str, messages: usize) -> String {
+    let title = title.trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    if messages == 0 {
+        if name == DEFAULT_SESSION || is_generated_chat_name(name) {
+            return "New conversation".to_string();
+        }
+        return format!("{name} (no messages yet)");
+    }
+    if name == DEFAULT_SESSION || is_generated_chat_name(name) {
+        "Untitled conversation".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn flatten_title(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn shorten_title(flat: &str) -> String {
     let mut out = String::with_capacity(flat.len().min(80));
     for (index, ch) in flat.chars().enumerate() {
         if index >= 72 {
@@ -574,6 +595,65 @@ pub(crate) fn title_of(session: &Session) -> String {
         out.push(ch);
     }
     out
+}
+
+/// A greeting that opens a conversation without naming the task. Such a
+/// prompt is only used as the title when nothing more descriptive follows.
+fn is_trivial_prompt(flat: &str) -> bool {
+    let lower: String = flat
+        .trim_matches(|ch: char| !ch.is_alphanumeric() && !ch.is_whitespace())
+        .to_lowercase();
+    matches!(
+        lower.as_str(),
+        "hi" | "hello"
+            | "hey"
+            | "yo"
+            | "hi there"
+            | "hello there"
+            | "thanks"
+            | "thank you"
+            | "ok"
+            | "okay"
+            | "test"
+            | "ping"
+    )
+}
+
+/// An auto-generated conversation title from the prompts a person sent.
+///
+/// Slash commands are skipped (they issue an instruction, not a topic) and a
+/// bare greeting yields to the first substantive prompt that follows it. The
+/// first prompt is still the fallback when a session only contains a greeting.
+pub(crate) fn title_from_prompts<'a>(prompts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut first = None;
+    for raw in prompts {
+        let flat = flatten_title(raw);
+        if flat.is_empty() || flat.starts_with('/') {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(flat.clone());
+        }
+        if !is_trivial_prompt(&flat) {
+            return shorten_title(&flat);
+        }
+    }
+    first.map(|flat| shorten_title(&flat)).unwrap_or_default()
+}
+
+/// The first question asked, flattened to one line and shortened.
+///
+/// Empty for a session with no user turn yet, which the picker reads as "name
+/// it, or ask something": a title invented from nothing would be a lie in the
+/// one column people scan.
+pub(crate) fn title_of(session: &Session) -> String {
+    title_from_prompts(
+        session
+            .messages
+            .iter()
+            .filter(|message| matches!(message.role, Role::User))
+            .map(|message| message.content.as_str()),
+    )
 }
 
 /// A session name as a safe filename.
@@ -672,6 +752,36 @@ mod tests {
             rendered,
             format!("session turns={} bytes={}", usize::MAX, usize::MAX)
         );
+    }
+
+    #[test]
+    fn generated_chat_names_are_filenames_never_display_titles() {
+        assert!(is_generated_chat_name("chat-44"));
+        assert!(is_generated_chat_name("chat"));
+        assert!(!is_generated_chat_name("chat-notes"));
+        assert!(!is_generated_chat_name("payments"));
+        assert_eq!(display_title("", "chat-44", 0), "New conversation");
+        assert_eq!(display_title("", "empty", 0), "empty (no messages yet)");
+        assert_eq!(display_title("", "chat-44", 2), "Untitled conversation");
+        assert_eq!(display_title("fix login", "chat-44", 2), "fix login");
+        assert_eq!(display_title("", "payments", 2), "payments");
+    }
+
+    #[test]
+    fn title_skips_slash_commands_and_greetings_when_a_topic_follows() {
+        let session = Session::from_rows(
+            "chat-48",
+            "m",
+            [
+                (Role::User, "/cd somewhere".to_string()),
+                (Role::User, "hi".to_string()),
+                (Role::User, "fix the login redirect".to_string()),
+            ],
+        );
+        assert_eq!(title_of(&session), "fix the login redirect");
+        // With only a greeting, that greeting is still the derived title.
+        assert_eq!(title_from_prompts(["/cd somewhere", "hi"]), "hi");
+        assert_eq!(title_of(&Session::new("m")), "");
     }
 
     #[test]

@@ -1530,6 +1530,10 @@ pub struct Entry {
     /// ↑24k ↓8`. Rendered as one dim line under the answer; never persisted,
     /// because the receipt already carries the same numbers in the file.
     pub stats: Option<String>,
+    /// Full per-turn metrics moved out of the footer into the Evidence
+    /// overlay: elapsed time, throughput, tool count, token total and belief
+    /// writes. Never rendered inline and never persisted.
+    pub turn_detail: Option<String>,
     /// Provider call identity, present for event-correlated live tool rows.
     pub tool_call_id: Option<String>,
     /// Sanitized, bounded result detail; hidden until the call row is expanded.
@@ -1548,16 +1552,10 @@ pub struct Entry {
     pub follow_ups: Vec<FollowUp>,
 }
 
-/// Compact turn summary: elapsed time, tools used, and output throughput.
-pub fn turn_stats(
-    elapsed_ms: i64,
-    _input: u64,
-    output: u64,
-    _cost_micros: Option<u64>,
-    _tools: usize,
-) -> Option<String> {
+/// Clock label for a settled turn: `0.0s`, `46s`, or `1m 30s`.
+fn turn_elapsed(elapsed_ms: i64) -> String {
     let elapsed = elapsed_ms.max(0) as f64 / 1000.0;
-    let age = if elapsed < 10.0 {
+    if elapsed < 10.0 {
         format!("{elapsed:.1}s")
     } else if elapsed < 60.0 {
         format!("{}s", elapsed.round() as u64)
@@ -1567,14 +1565,129 @@ pub fn turn_stats(
             (elapsed / 60.0) as u64,
             (elapsed % 60.0) as u64
         )
-    };
-    let mut parts = vec![age];
+    }
+}
+
+/// Compact footer under a settled answer: elapsed time, tool count, token
+/// total and the one Evidence affordance. Returns `None` for a plain reply
+/// with no tools, so trivial chat answers carry no footer at all; a reply cut
+/// at the token limit always keeps its warning visible.
+pub fn turn_stats(
+    elapsed_ms: i64,
+    tools: usize,
+    total_tokens: u64,
+    truncated: bool,
+) -> Option<String> {
+    if tools == 0 && !truncated {
+        return None;
+    }
+    let mut parts = vec![turn_elapsed(elapsed_ms)];
+    if tools > 0 {
+        parts.push(format!(
+            "{tools} {}",
+            if tools == 1 { "tool" } else { "tools" }
+        ));
+    }
+    if total_tokens > 0 {
+        parts.push(format!("{} tok", compact_tokens(total_tokens)));
+    }
+    if truncated {
+        parts.push("cut at token limit".to_string());
+    }
+    parts.push("evidence ▸".to_string());
+    Some(parts.join(" · "))
+}
+
+/// Full per-turn metrics shown in the Evidence overlay rather than the
+/// transcript footer: elapsed time, throughput, tools, tokens and belief
+/// writes.
+pub fn turn_detail(
+    elapsed_ms: i64,
+    output: u64,
+    tools: usize,
+    total_tokens: u64,
+    beliefs: usize,
+) -> String {
+    let elapsed = elapsed_ms.max(0) as f64 / 1000.0;
+    let mut parts = vec![turn_elapsed(elapsed_ms)];
     if output > 0 && elapsed > 0.0 {
         let rate = output as f64 / elapsed;
         parts.push(format!("{} tok/s", rate.round() as u64));
     }
-    Some(parts.join(" · "))
+    if tools > 0 {
+        parts.push(format!(
+            "{tools} {}",
+            if tools == 1 { "tool" } else { "tools" }
+        ));
+    }
+    if total_tokens > 0 {
+        parts.push(format!("{} tokens", compact_tokens(total_tokens)));
+    }
+    if beliefs > 0 {
+        parts.push(format!(
+            "+{beliefs} {}",
+            if beliefs == 1 { "belief" } else { "beliefs" }
+        ));
+    }
+    parts.join(" · ")
 }
+fn char_index_to_byte(input: &str, index: usize) -> usize {
+    input
+        .char_indices()
+        .nth(index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(input.len())
+}
+
+fn word_left_index(input: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = input.chars().collect();
+    let mut index = cursor.min(chars.len());
+    while index > 0 && chars[index - 1].is_whitespace() {
+        index -= 1;
+    }
+    while index > 0 && !chars[index - 1].is_whitespace() {
+        index -= 1;
+    }
+    index
+}
+
+fn word_right_index(input: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = input.chars().collect();
+    let mut index = cursor.min(chars.len());
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    while index < chars.len() && !chars[index].is_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+/// `input` split into hard-wrapped rows like the footer draws it, paired with
+/// each row's starting character index in the input.
+pub(crate) fn composer_rows(input: &str, usable: usize) -> Vec<(usize, String)> {
+    let usable = usable.max(1);
+    let mut rows = vec![(0usize, String::new())];
+    let mut col = 0usize;
+    let mut index = 0usize;
+    for ch in input.chars() {
+        if ch == '\n' {
+            index += 1;
+            rows.push((index, String::new()));
+            col = 0;
+            continue;
+        }
+        if col == usable {
+            rows.push((index, String::new()));
+            col = 0;
+        }
+        rows.last_mut().expect("rows is never empty").1.push(ch);
+        col += 1;
+        index += 1;
+    }
+    rows
+}
+
 /// Something the header says needs a person, and the line that fixes it.
 ///
 /// The pair travels together so no key has to guess: the header renders
@@ -1676,6 +1789,18 @@ pub struct App {
     pub input: String,
     /// Cursor position, in characters (not bytes).
     pub cursor: usize,
+    /// Anchor for the composer's keyboard or mouse selection, in character
+    /// indices. `None` when no range is selected; `cursor` is the moving end.
+    pub composer_anchor: Option<usize>,
+    /// Composer snapshots for Ctrl+Z / redo, oldest first.
+    pub input_undo: Vec<(String, usize)>,
+    pub input_redo: Vec<(String, usize)>,
+    /// Composer text origin, wrap width, scroll offset and visible row count,
+    /// cached by the footer drawer so pointer drags map to character indices.
+    pub composer_origin: (u16, u16),
+    pub composer_usable: usize,
+    pub composer_first_row: usize,
+    pub composer_visible_rows: usize,
     /// Files read for the next turn. Taken when the turn is sent, so a chip
     /// can never describe something a previous turn already carried.
     pub attachments: Vec<crate::provider::Attachment>,
@@ -3006,6 +3131,13 @@ impl App {
             entries: Vec::new(),
             input: String::new(),
             cursor: 0,
+            composer_anchor: None,
+            input_undo: Vec::new(),
+            input_redo: Vec::new(),
+            composer_origin: (0, 0),
+            composer_usable: 1,
+            composer_first_row: 0,
+            composer_visible_rows: 1,
             attachments: Vec::new(),
             history: Vec::new(),
             history_pos: None,
@@ -3160,6 +3292,20 @@ impl App {
     /// at startup leaves `home_visible` set, and `esc` is what puts them in
     /// front of the person. Nothing is re-read later, so the transcript and the
     /// file cannot disagree about what was said.
+    /// Auto-generated title from this conversation's own prompts.
+    ///
+    /// Derived from the visible entries so a resumed conversation and a fresh
+    /// one name themselves the same way, and generated `chat-N` filenames never
+    /// stand in for a title.
+    pub fn session_title(&self) -> String {
+        crate::session::title_from_prompts(
+            self.entries
+                .iter()
+                .filter(|entry| entry.role == EntryRole::User)
+                .map(|entry| entry.text.as_str()),
+        )
+    }
+
     pub fn seed(&mut self, session: &Session) {
         self.clear_follow_ups();
         // The Deck is part of the conversation, not the process: a resumed
@@ -3184,6 +3330,7 @@ impl App {
                 group_expanded: false,
                 duration_ms: None,
                 stats: None,
+                turn_detail: None,
                 tool_call_id: None,
                 tool_detail: None,
                 tool_name: None,
@@ -3356,6 +3503,7 @@ impl App {
             group_expanded: false,
             duration_ms: None,
             stats: None,
+            turn_detail: None,
             tool_call_id: None,
             tool_detail: None,
             tool_name: None,
@@ -3391,6 +3539,7 @@ impl App {
                     group_expanded: false,
                     duration_ms: None,
                     stats: None,
+                    turn_detail: None,
                     tool_call_id: None,
                     tool_detail: None,
                     tool_name: None,
@@ -3435,6 +3584,7 @@ impl App {
                     group_expanded: false,
                     duration_ms: None,
                     stats: None,
+                    turn_detail: None,
                     tool_call_id: None,
                     tool_detail: None,
                     tool_name: None,
@@ -3684,9 +3834,16 @@ impl App {
             }
             DetailTarget::Evidence(index) => {
                 let subject = self.turn_subject(index);
+                let detail = self
+                    .entries
+                    .get(index)
+                    .and_then(|entry| entry.turn_detail.clone());
                 crate::tui::overlays::present(
                     self,
-                    Box::new(crate::tui::overlays::EvidenceOverlay::with_subject(subject)),
+                    Box::new(
+                        crate::tui::overlays::EvidenceOverlay::with_subject(subject)
+                            .with_turn_detail(detail),
+                    ),
                 );
                 true
             }
@@ -4595,6 +4752,9 @@ impl App {
         let line = self.input.trim().to_string();
         self.input.clear();
         self.cursor = 0;
+        self.composer_anchor = None;
+        self.input_undo.clear();
+        self.input_redo.clear();
         self.history_pos = None;
         self.draft.clear();
         line
@@ -4608,6 +4768,7 @@ impl App {
     pub fn draft(&mut self, line: impl Into<String>) {
         self.input = line.into();
         self.cursor = self.input.chars().count();
+        self.composer_anchor = None;
         self.sync_slash();
         self.clear_follow_ups();
     }
@@ -4670,7 +4831,92 @@ impl App {
         self.cursor = self.input.chars().count();
     }
 
-    /// Insert a whole paste at the cursor.
+    /// Save the current composer state before an edit, dropping redo.
+    fn record_input_undo(&mut self) {
+        if self
+            .input_undo
+            .last()
+            .is_some_and(|(text, cursor)| text == &self.input && *cursor == self.cursor)
+        {
+            return;
+        }
+        self.input_undo.push((self.input.clone(), self.cursor));
+        if self.input_undo.len() > 100 {
+            self.input_undo.remove(0);
+        }
+        self.input_redo.clear();
+    }
+
+    /// Ctrl+Z: restore the previous composer snapshot.
+    pub fn undo_input(&mut self) -> bool {
+        let Some((input, cursor)) = self.input_undo.pop() else {
+            return false;
+        };
+        self.input_redo
+            .push((std::mem::replace(&mut self.input, input), self.cursor));
+        self.cursor = cursor.min(self.input.chars().count());
+        self.composer_anchor = None;
+        true
+    }
+
+    /// Ctrl+Shift+Z / Ctrl+Y: reapply an undone composer edit.
+    pub fn redo_input(&mut self) -> bool {
+        let Some((input, cursor)) = self.input_redo.pop() else {
+            return false;
+        };
+        self.input_undo
+            .push((std::mem::replace(&mut self.input, input), self.cursor));
+        self.cursor = cursor.min(self.input.chars().count());
+        self.composer_anchor = None;
+        true
+    }
+
+    /// The selected composer character range as sorted `(start, end)`.
+    pub fn composer_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.composer_anchor?;
+        let len = self.input.chars().count();
+        let cursor = self.cursor.min(len);
+        let anchor = anchor.min(len);
+        (anchor != cursor).then_some((anchor.min(cursor), anchor.max(cursor)))
+    }
+
+    /// The selected composer text, cloned for clipboard copy.
+    pub fn selected_input(&self) -> Option<String> {
+        let (start, end) = self.composer_selection_range()?;
+        Some(self.input.chars().skip(start).take(end - start).collect())
+    }
+
+    /// Drop the composer selection range without changing the text.
+    pub fn clear_composer_selection(&mut self) {
+        self.composer_anchor = None;
+    }
+
+    /// Ctrl+Shift+A: select the whole draft.
+    pub fn select_all_input(&mut self) {
+        let len = self.input.chars().count();
+        self.composer_anchor = Some(0);
+        self.cursor = len;
+    }
+
+    fn begin_composer_selection(&mut self) {
+        if self.composer_anchor.is_none() {
+            self.composer_anchor = Some(self.cursor.min(self.input.chars().count()));
+        }
+    }
+
+    fn delete_input_range(&mut self, start: usize, end: usize) {
+        let start = start.min(self.input.chars().count());
+        let end = end.min(self.input.chars().count());
+        if start >= end {
+            return;
+        }
+        let byte_start = char_index_to_byte(&self.input, start);
+        let byte_end = char_index_to_byte(&self.input, end);
+        self.input.replace_range(byte_start..byte_end, "");
+        self.cursor = start;
+    }
+
+    /// Insert a whole paste at the cursor, replacing any selection.
     ///
     /// Line endings are normalised, and the single trailing newline a copied
     /// line carries is dropped. A paste is an edit, never a submit: the
@@ -4679,13 +4925,31 @@ impl App {
     pub fn insert_paste(&mut self, text: &str) {
         let normalised = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = normalised.strip_suffix('\n').unwrap_or(&normalised);
-        for ch in text.chars() {
-            self.insert_char(ch);
+        if text.is_empty() {
+            return;
+        }
+        self.record_input_undo();
+        if let Some((start, end)) = self.composer_selection_range() {
+            self.delete_input_range(start, end);
+            self.cursor = start;
+        }
+        self.composer_anchor = None;
+        let byte = self.cursor_byte();
+        self.input.insert_str(byte, text);
+        self.cursor += text.chars().count();
+        if !self.input.is_empty() && !self.follow_ups.is_empty() {
+            self.clear_follow_ups();
         }
     }
 
-    /// Insert one character at the cursor.
+    /// Insert one character at the cursor, replacing any selection.
     pub fn insert_char(&mut self, ch: char) {
+        self.record_input_undo();
+        if let Some((start, end)) = self.composer_selection_range() {
+            self.delete_input_range(start, end);
+            self.cursor = start;
+        }
+        self.composer_anchor = None;
         let byte = self.cursor_byte();
         self.input.insert(byte, ch);
         self.cursor += 1;
@@ -4696,11 +4960,18 @@ impl App {
         }
     }
 
-    /// Delete the character before the cursor.
+    /// Delete the selection, or the character before the cursor.
     pub fn backspace(&mut self) {
+        if let Some((start, end)) = self.composer_selection_range() {
+            self.record_input_undo();
+            self.delete_input_range(start, end);
+            self.composer_anchor = None;
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
+        self.record_input_undo();
         let end = self.cursor_byte();
         let start = self
             .input
@@ -4710,13 +4981,21 @@ impl App {
             .unwrap_or(0);
         self.input.replace_range(start..end, "");
         self.cursor -= 1;
+        self.composer_anchor = None;
     }
 
-    /// Delete the character at the cursor.
+    /// Delete the selection, or the character at the cursor.
     pub fn delete(&mut self) {
+        if let Some((start, end)) = self.composer_selection_range() {
+            self.record_input_undo();
+            self.delete_input_range(start, end);
+            self.composer_anchor = None;
+            return;
+        }
         if self.cursor >= self.input.chars().count() {
             return;
         }
+        self.record_input_undo();
         let start = self.cursor_byte();
         let end = self
             .input
@@ -4725,28 +5004,243 @@ impl App {
             .map(|(index, _)| index)
             .unwrap_or(self.input.len());
         self.input.replace_range(start..end, "");
+        self.composer_anchor = None;
     }
 
-    /// One character left.
+    /// Ctrl+Backspace / Ctrl+W / Alt+Backspace: delete the previous word.
+    pub fn delete_word_back(&mut self) {
+        if let Some((start, end)) = self.composer_selection_range() {
+            self.record_input_undo();
+            self.delete_input_range(start, end);
+            self.composer_anchor = None;
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let end = self.cursor.min(chars.len());
+        let mut start = end;
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start == end {
+            return;
+        }
+        self.record_input_undo();
+        self.delete_input_range(start, end);
+        self.composer_anchor = None;
+    }
+
+    /// Ctrl+Delete / Alt+Delete: delete the next word.
+    pub fn delete_word_forward(&mut self) {
+        if let Some((start, end)) = self.composer_selection_range() {
+            self.record_input_undo();
+            self.delete_input_range(start, end);
+            self.composer_anchor = None;
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let start = self.cursor.min(chars.len());
+        let mut end = start;
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        while end < chars.len() && !chars[end].is_whitespace() {
+            end += 1;
+        }
+        if start == end {
+            return;
+        }
+        self.record_input_undo();
+        self.delete_input_range(start, end);
+        self.composer_anchor = None;
+    }
+
+    /// Ctrl+U: delete from the start of the current input line to the cursor.
+    pub fn delete_to_line_start(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let end = self.cursor.min(chars.len());
+        let start = chars[..end]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        if start == end {
+            return;
+        }
+        self.record_input_undo();
+        self.delete_input_range(start, end);
+        self.composer_anchor = None;
+    }
+
+    /// Ctrl+K: delete from the cursor to the end of the current input line.
+    pub fn delete_to_line_end(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let start = self.cursor.min(chars.len());
+        let end = chars[start..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map(|index| start + index)
+            .unwrap_or(chars.len());
+        if start == end {
+            // At a line boundary delete the newline itself so Ctrl+K keeps
+            // moving through a multi-line draft.
+            if start < chars.len() && chars[start] == '\n' {
+                self.record_input_undo();
+                self.delete_input_range(start, start + 1);
+                self.composer_anchor = None;
+            }
+            return;
+        }
+        self.record_input_undo();
+        self.delete_input_range(start, end);
+        self.composer_anchor = None;
+    }
+
+    /// Ctrl+X: cut the selected composer text to the clipboard.
+    pub fn cut_input_selection(&mut self) -> Option<String> {
+        let (start, end) = self.composer_selection_range()?;
+        let text: String = self.input.chars().skip(start).take(end - start).collect();
+        self.record_input_undo();
+        self.delete_input_range(start, end);
+        self.cursor = start;
+        self.composer_anchor = None;
+        Some(text)
+    }
+
+    /// One character left; collapses an active selection to its start.
     pub fn move_left(&mut self) {
+        if let Some((start, _)) = self.composer_selection_range() {
+            self.cursor = start;
+            self.composer_anchor = None;
+            return;
+        }
+        self.cursor = self.cursor.saturating_sub(1);
+        self.composer_anchor = None;
+    }
+
+    /// Shift+Left: extend the selection one character left.
+    pub fn move_left_extend(&mut self) {
+        self.begin_composer_selection();
         self.cursor = self.cursor.saturating_sub(1);
     }
 
-    /// One character right.
+    /// One character right; collapses an active selection to its end.
     pub fn move_right(&mut self) {
+        if let Some((_, end)) = self.composer_selection_range() {
+            self.cursor = end;
+            self.composer_anchor = None;
+            return;
+        }
+        if self.cursor < self.input.chars().count() {
+            self.cursor += 1;
+        }
+        self.composer_anchor = None;
+    }
+
+    /// Shift+Right: extend the selection one character right.
+    pub fn move_right_extend(&mut self) {
+        self.begin_composer_selection();
         if self.cursor < self.input.chars().count() {
             self.cursor += 1;
         }
     }
 
-    /// Start of the line.
+    /// Ctrl+Left / Alt+Left: move one word left, clearing the selection.
+    pub fn move_word_left(&mut self) {
+        self.composer_anchor = None;
+        self.cursor = word_left_index(&self.input, self.cursor);
+    }
+
+    /// Ctrl+Shift+Left: extend the selection one word left.
+    pub fn move_word_left_extend(&mut self) {
+        self.begin_composer_selection();
+        self.cursor = word_left_index(&self.input, self.cursor);
+    }
+
+    /// Ctrl+Right / Alt+Right: move one word right, clearing the selection.
+    pub fn move_word_right(&mut self) {
+        self.composer_anchor = None;
+        self.cursor = word_right_index(&self.input, self.cursor);
+    }
+
+    /// Ctrl+Shift+Right: extend the selection one word right.
+    pub fn move_word_right_extend(&mut self) {
+        self.begin_composer_selection();
+        self.cursor = word_right_index(&self.input, self.cursor);
+    }
+
+    /// Start of the input.
     pub fn move_home(&mut self) {
+        self.cursor = 0;
+        self.composer_anchor = None;
+    }
+
+    /// Shift+Home: select from the cursor to the start.
+    pub fn move_home_extend(&mut self) {
+        self.begin_composer_selection();
         self.cursor = 0;
     }
 
-    /// End of the line.
+    /// End of the input.
     pub fn move_end(&mut self) {
         self.cursor = self.input.chars().count();
+        self.composer_anchor = None;
+    }
+
+    /// Shift+End: select from the cursor to the end.
+    pub fn move_end_extend(&mut self) {
+        self.begin_composer_selection();
+        self.cursor = self.input.chars().count();
+    }
+
+    /// Home: start of the current composer line.
+    pub fn move_line_home(&mut self) {
+        self.composer_anchor = None;
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        self.cursor = chars[..cursor]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+    }
+
+    /// Shift+Home: select to the start of the current line.
+    pub fn move_line_home_extend(&mut self) {
+        self.begin_composer_selection();
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        self.cursor = chars[..cursor]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+    }
+
+    /// End: end of the current composer line.
+    pub fn move_line_end(&mut self) {
+        self.composer_anchor = None;
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        self.cursor = chars[cursor..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map(|index| cursor + index)
+            .unwrap_or(chars.len());
+    }
+
+    /// Shift+End: select to the end of the current line.
+    pub fn move_line_end_extend(&mut self) {
+        self.begin_composer_selection();
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        self.cursor = chars[cursor..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map(|index| cursor + index)
+            .unwrap_or(chars.len());
     }
 
     /// Move the cursor to the same column on the previous input line.
@@ -4806,6 +5300,102 @@ impl App {
         let column = cursor - line_start;
         self.cursor = next_start + column.min(next_len);
         true
+    }
+
+    /// Shift+Up: extend the selection to the same column on the previous line
+    /// (or to the start of the draft from the first line).
+    pub fn move_line_up_extend(&mut self) {
+        self.begin_composer_selection();
+        if !self.move_line_up() {
+            self.cursor = 0;
+        }
+    }
+
+    /// Shift+Down: extend the selection to the same column on the next line
+    /// (or to the end of the draft from the last line).
+    pub fn move_line_down_extend(&mut self) {
+        self.begin_composer_selection();
+        if !self.move_line_down() {
+            self.cursor = self.input.chars().count();
+        }
+    }
+
+    /// Cache the composer's rendered text origin and wrapping for pointer
+    /// selection/copy, refreshed on every draw.
+    pub fn set_composer_geometry(
+        &mut self,
+        origin_x: u16,
+        origin_y: u16,
+        usable: usize,
+        first_row: usize,
+        visible_rows: usize,
+    ) {
+        self.composer_origin = (origin_x, origin_y);
+        self.composer_usable = usable.max(1);
+        self.composer_first_row = first_row;
+        self.composer_visible_rows = visible_rows.max(1);
+    }
+
+    /// Map a screen cell over the composer to a character index in the draft.
+    pub fn composer_char_at_pointer(&self, x: u16, y: u16) -> Option<usize> {
+        let (origin_x, origin_y) = self.composer_origin;
+        let row = y.checked_sub(origin_y)? as usize;
+        if row >= self.composer_visible_rows
+            || x < origin_x.saturating_sub(2)
+            || x > origin_x.saturating_add(self.composer_usable as u16)
+        {
+            return None;
+        }
+        let rows = composer_rows(&self.input, self.composer_usable);
+        let absolute = self.composer_first_row + row;
+        let (start, text) = rows.get(absolute)?;
+        let col = x.saturating_sub(origin_x) as usize;
+        Some(start + col.min(text.chars().count()))
+    }
+
+    pub fn begin_composer_mouse_selection(&mut self, x: u16, y: u16) -> bool {
+        let Some(pos) = self.composer_char_at_pointer(x, y) else {
+            return false;
+        };
+        self.composer_anchor = Some(pos);
+        self.cursor = pos;
+        true
+    }
+
+    pub fn extend_composer_mouse_selection(&mut self, x: u16, y: u16) {
+        if self.composer_anchor.is_none() {
+            return;
+        }
+        if let Some(pos) = self.composer_char_at_pointer(x, y) {
+            self.cursor = pos;
+        } else if y < self.composer_origin.1 {
+            self.cursor = 0;
+        } else if y
+            >= self
+                .composer_origin
+                .1
+                .saturating_add(self.composer_visible_rows as u16)
+        {
+            self.cursor = self.input.chars().count();
+        } else if x < self.composer_origin.0 {
+            if let Some(pos) = self.composer_char_at_pointer(self.composer_origin.0, y) {
+                self.cursor = pos;
+            }
+        } else if let Some(pos) = self.composer_char_at_pointer(
+            self.composer_origin
+                .0
+                .saturating_add(self.composer_usable as u16),
+            y,
+        ) {
+            self.cursor = pos;
+        }
+    }
+
+    pub fn finish_composer_mouse_selection(&mut self) -> Option<String> {
+        self.composer_anchor?;
+        let text = self.selected_input();
+        self.composer_anchor = None;
+        text
     }
 
     /// Scroll up one page and stop following.
@@ -5567,7 +6157,11 @@ impl App {
                 })
             })
             .sum();
-        let body_shown = open || self.thinking_view == ThinkingView::Always;
+        // Auto shows the live three-line tail while thinking streams, then
+        // collapses to the one-line header once the phase settles.
+        let body_shown = open
+            || self.thinking_view == ThinkingView::Always
+            || (self.thinking_view == ThinkingView::Auto && live);
         let header =
             self.thinking_group_header(&entries, width, body_shown, total_ms, live, phases);
         out.push((
@@ -10554,8 +11148,8 @@ mod tests {
             entry.at_ms = now - 6_600;
             entry.duration_ms = Some(6_600);
         }
-        // Keep the turn "running" so a live phase would still be eligible for a
-        // raw tail; auto never shows one, whatever the stream state.
+        // A settled phase no longer shows a raw tail under auto, even while the
+        // surrounding turn is still running.
         app.busy = true;
         let visual = app.visual_lines(96);
         let headers: Vec<String> = visual
@@ -10596,9 +11190,8 @@ mod tests {
         // the reasoning, not the whole of it: a preview that grows and
         // shrinks with the token count makes the screen jump.
         let mut app = App::new("s", false);
-        // `always` is the view that opts into a raw tail. Auto deliberately
-        // keeps only the compact header while reasoning is arriving.
-        app.thinking_view = ThinkingView::Always;
+        // The default (auto) shows the live tail while reasoning arrives.
+        assert_eq!(app.thinking_view, ThinkingView::Auto);
         app.append_reasoning_delta("first line\nsecond line\nthird line\nfourth line\nfifth line");
         // A fresh block is collapsed and live: the tail, not the whole.
         let visual = app.visual_lines(96);
@@ -10959,27 +11552,157 @@ mod tests {
     }
 
     #[test]
-    fn the_turn_summary_shows_time_tools_and_throughput_only() {
+    fn the_turn_summary_keeps_high_roi_fields_and_hides_plain_replies() {
         assert_eq!(
-            turn_stats(17_000, 24_000, 94, Some(1_700), 3).as_deref(),
-            Some("17s · 6 tok/s")
+            turn_stats(17_000, 3, 24_000, false).as_deref(),
+            Some("17s · 3 tools · 24.0k tok · evidence ▸")
         );
         assert_eq!(
-            turn_stats(17_000, 24_000, 94, None, 3).as_deref(),
-            Some("17s · 6 tok/s")
+            turn_stats(17_000, 0, 24_000, false),
+            None,
+            "a plain reply with no tools has no footer"
         );
         assert_eq!(
-            turn_stats(17_000, 24_000, 94, None, 0).as_deref(),
-            Some("17s · 6 tok/s")
+            turn_stats(1_500, 1, 1_200, false).as_deref(),
+            Some("1.5s · 1 tool · 1.2k tok · evidence ▸")
         );
         assert_eq!(
-            turn_stats(30_000, 5_000, 500, Some(120_000), 1).as_deref(),
-            Some("30s · 17 tok/s")
+            turn_stats(17_000, 0, 0, true).as_deref(),
+            Some("17s · cut at token limit · evidence ▸"),
+            "truncation stays visible even without tools"
         );
-        assert_eq!(turn_stats(0, 0, 0, None, 0).as_deref(), Some("0.0s"));
+        assert_eq!(turn_stats(0, 0, 0, false), None);
         assert_eq!(
-            turn_stats(90_000, 812, 1_500, None, 0).as_deref(),
-            Some("1m 30s · 17 tok/s")
+            turn_stats(90_000, 1, 12_300, false).as_deref(),
+            Some("1m 30s · 1 tool · 12.3k tok · evidence ▸")
+        );
+        assert_eq!(
+            turn_detail(17_000, 94, 3, 24_000, 1),
+            "17s · 6 tok/s · 3 tools · 24.0k tokens · +1 belief"
+        );
+        assert_eq!(
+            turn_detail(30_000, 500, 0, 0, 0),
+            "30s · 17 tok/s",
+            "no tools or tokens are omitted rather than printed as zero"
+        );
+    }
+
+    #[test]
+    fn composer_selection_replaces_cuts_and_undoes_like_an_editor() {
+        let mut app = App::new("s", false);
+        app.input = "hello brave world".into();
+        app.cursor = 5;
+        app.composer_anchor = Some(0);
+        assert_eq!(app.selected_input().as_deref(), Some("hello"));
+        app.insert_char('X');
+        assert_eq!(app.input, "X brave world");
+        assert_eq!(app.cursor, 1);
+        assert!(app.undo_input());
+        assert_eq!(app.input, "hello brave world");
+        assert!(app.redo_input());
+        assert_eq!(app.input, "X brave world");
+
+        app.input = "hello brave world".into();
+        app.cursor = 11;
+        app.composer_anchor = Some(6);
+        assert_eq!(app.cut_input_selection().as_deref(), Some("brave"));
+        assert_eq!(app.input, "hello  world");
+        assert_eq!(app.cursor, 6);
+
+        app.undo_input();
+        assert_eq!(app.input, "hello brave world");
+    }
+
+    #[test]
+    fn composer_word_and_line_editing_shortcuts() {
+        let mut app = App::new("s", false);
+        app.input = "one two three".into();
+        app.cursor = app.input.chars().count();
+        app.delete_word_back();
+        assert_eq!(app.input, "one two ");
+        app.delete_word_forward();
+        assert_eq!(app.input, "one two ");
+        app.cursor = 4;
+        app.delete_word_forward();
+        assert_eq!(app.input, "one  ");
+        app.undo_input();
+        assert_eq!(app.input, "one two ");
+
+        app.input = "line one\nline two".into();
+        app.cursor = 13;
+        app.move_line_home();
+        assert_eq!(app.cursor, 9);
+        app.move_line_end();
+        assert_eq!(app.cursor, 17);
+        app.move_word_left();
+        assert_eq!(app.cursor, 14);
+        app.move_word_right();
+        assert_eq!(app.cursor, 17);
+
+        app.cursor = 13;
+        app.move_line_home_extend();
+        assert_eq!(app.selected_input().as_deref(), Some("line"));
+        app.clear_composer_selection();
+        app.cursor = 13;
+        app.delete_to_line_start();
+        assert_eq!(app.input, "line one\n two");
+        app.cursor = 9;
+        app.delete_to_line_end();
+        assert_eq!(app.input, "line one\n");
+
+        app.input = "abcdef".into();
+        app.cursor = 1;
+        app.move_right_extend();
+        app.move_right_extend();
+        assert_eq!(app.selected_input().as_deref(), Some("bc"));
+        app.move_left();
+        assert_eq!(app.cursor, 1);
+        assert!(app.composer_anchor.is_none());
+        app.select_all_input();
+        assert_eq!(app.selected_input().as_deref(), Some("abcdef"));
+        app.clear_composer_selection();
+        app.cursor = 1;
+        app.move_word_right_extend();
+        assert_eq!(app.selected_input().as_deref(), Some("bcdef"));
+        app.clear_composer_selection();
+    }
+
+    #[test]
+    fn composer_pointer_maps_cells_to_character_indices_across_wraps_and_lines() {
+        let mut app = App::new("s", false);
+        app.input = "hello\nworld".into();
+        app.set_composer_geometry(2, 10, 20, 0, 2);
+        assert_eq!(app.composer_char_at_pointer(2, 10), Some(0));
+        assert_eq!(app.composer_char_at_pointer(4, 10), Some(2));
+        assert_eq!(app.composer_char_at_pointer(2, 11), Some(6));
+        assert_eq!(app.composer_char_at_pointer(7, 11), Some(11));
+        assert_eq!(app.composer_char_at_pointer(2, 12), None);
+        assert!(app.begin_composer_mouse_selection(2, 10));
+        app.extend_composer_mouse_selection(7, 11);
+        assert_eq!(
+            app.finish_composer_mouse_selection().as_deref(),
+            Some("hello\nworld")
+        );
+        assert!(app.composer_anchor.is_none());
+    }
+
+    #[test]
+    fn auto_thinking_preview_hides_its_tail_once_settled() {
+        let mut app = App::new("s", false);
+        assert_eq!(app.thinking_view, ThinkingView::Auto);
+        app.append_reasoning_delta("first line\nsecond line\nthird line\nfourth line");
+        assert!(
+            app.visual_lines(96)
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "live auto reasoning shows its tail"
+        );
+        app.finish_stream();
+        assert!(
+            !app.visual_lines(96)
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "settled auto reasoning collapses to the header"
         );
     }
 
@@ -11115,8 +11838,8 @@ mod tests {
         app.append_reasoning_delta("A live thought that is long enough to wrap");
         assert_eq!(
             app.visual_lines(60).len(),
-            1,
-            "auto keeps only the compact header, never a live raw tail"
+            2,
+            "auto previews the live tail under the header"
         );
 
         app.thinking_view = ThinkingView::Never;

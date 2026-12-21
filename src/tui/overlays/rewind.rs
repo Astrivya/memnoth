@@ -89,11 +89,19 @@ enum RewindTab {
 #[derive(Debug, Clone)]
 struct SessionEntry {
     name: String,
+    title: String,
     model: String,
     created: String,
     message_count: usize,
     path: String,
     is_current: bool,
+}
+
+impl SessionEntry {
+    /// The row's identity: the auto-generated title, never a bare `chat-N`.
+    fn label(&self) -> String {
+        crate::session::display_title(&self.title, &self.name, self.message_count)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +157,7 @@ impl RewindOverlay {
                         .map(|when| when.format("%Y-%m-%d %H:%M UTC").to_string())
                         .unwrap_or_else(|| "unknown".to_string()),
                         name: summary.name,
+                        title: summary.title,
                         model: summary.model,
                         message_count: summary.messages,
                         path: summary.path,
@@ -386,24 +395,36 @@ impl RewindOverlay {
                 };
 
                 let current_mark = if s.is_current { " ● here" } else { "" };
+                // A person-chosen name stays visible as a subordinate fact;
+                // generated `chat-N` filenames never take the title's place.
+                let named = !s.name.is_empty()
+                    && s.name != crate::session::DEFAULT_SESSION
+                    && !crate::session::is_generated_chat_name(&s.name)
+                    && s.label() != s.name;
                 let lines = vec![
                     Line::from(vec![
-                        Span::styled(&s.name, row),
+                        Span::styled(s.label(), row),
                         Span::styled(current_mark, mark_style),
                         Span::styled(format!("  ({} msgs)", s.message_count), muted_style),
                     ]),
                     Line::from(vec![
                         Span::raw("    "),
                         Span::styled(
-                            format!(
-                                "{}  {}",
-                                s.created,
-                                if s.model.is_empty() {
+                            {
+                                let mut facts = String::new();
+                                if named {
+                                    facts.push_str(&s.name);
+                                    facts.push_str("  ");
+                                }
+                                facts.push_str(&s.created);
+                                facts.push_str("  ");
+                                facts.push_str(if s.model.is_empty() {
                                     "unreadable"
                                 } else {
                                     s.model.as_str()
-                                }
-                            ),
+                                });
+                                facts
+                            },
                             muted_style,
                         ),
                     ]),
@@ -870,6 +891,7 @@ mod tests {
         overlay.visible = true;
         overlay.sessions.push(SessionEntry {
             name: "demo".into(),
+            title: String::new(),
             model: String::new(),
             created: "2026-11-23 10:00 UTC".into(),
             message_count: 2,

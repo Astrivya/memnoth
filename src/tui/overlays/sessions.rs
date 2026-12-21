@@ -81,13 +81,7 @@ impl SessionEntry {
     /// recognises, else the name they can type, else the fact that there is
     /// nothing in it yet.
     fn label(&self) -> String {
-        if !self.title.is_empty() {
-            self.title.clone()
-        } else if self.messages > 0 {
-            self.name.clone()
-        } else {
-            format!("{} (no messages yet)", self.name)
-        }
+        crate::session::display_title(&self.title, &self.name, self.messages)
     }
 
     /// The right-hand tail: size, then age.

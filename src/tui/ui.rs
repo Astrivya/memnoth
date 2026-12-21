@@ -6,7 +6,7 @@
 //! viewport back into the app, which is what makes `PgUp`/`PgDn` move a screen.
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -297,21 +297,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         composer_band_height(app, area.width, live_row)
     };
     let rows = Layout::vertical([
-        // A narrow terminal drops the row rather than truncating it: at 80
-        // columns the masthead and its state cannot both survive, and half a
-        // header is worse than one more line of transcript. Between 80 and
-        // HEADER_MIN_WIDTH the row survives only when there is a state cell
-        // worth showing — the workspace cell alone is what goes.
-        Constraint::Length(
-            if splash
-                || area.width < HEADER_STATE_MIN_WIDTH
-                || (area.width < HEADER_MIN_WIDTH && header_state(app).is_none())
-            {
-                0
-            } else {
-                1
-            },
-        ),
+        // The workspace and session/state anchors survive every drawable
+        // width; the branch, hairline and secondary cells yield first.
+        Constraint::Length(if splash { 0 } else { 1 }),
         Constraint::Min(3),
         Constraint::Length(band),
     ])
@@ -500,11 +488,9 @@ pub(crate) fn footer_band_height(app: &App, width: u16) -> u16 {
 /// Most rows the composer takes before the text scrolls inside it.
 const MAX_COMPOSER_ROWS: u16 = 8;
 
-/// Below this width the header row is not drawn at all.
+/// Below this width the header drops its branch cell and hairline; the
+/// workspace and session/state anchors still show.
 const HEADER_MIN_WIDTH: u16 = 90;
-
-/// Below this width even the state cell alone is not drawn.
-const HEADER_STATE_MIN_WIDTH: u16 = 80;
 
 /// Characters inside the frame after its inset and prompt gutter.
 fn composer_width(width: u16) -> usize {
@@ -866,64 +852,74 @@ fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
 /// waiting state on the right, and *nothing* there when everything is fine.
 /// The absolute path, the turn count and the word "session" are gone: the rail
 /// owns the path, `/sessions` owns the count, and an auto-generated name is not
-/// an identity. Below [`HEADER_MIN_WIDTH`] the row is not drawn at all rather
-/// than truncated.
+/// an identity. The workspace and session/state anchors stay on every
+/// drawable width; the branch and hairline are dropped first on narrow screens.
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = tokens();
     let width = area.width as usize;
-    // 80–89 columns: the state cell alone. The workspace cell is what goes;
-    // a waiting decision or a warning is worth more than the row it rides on.
-    if area.width < HEADER_MIN_WIDTH {
-        if let Some((text, needs_you)) = header_state(app) {
-            let style = if needs_you {
-                Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(t.accent)
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(ellipsize(&text, width), style)))
-                    .alignment(Alignment::Right),
-                area,
-            );
-        }
+    if width == 0 {
         return;
-    }
-    let mut spans = vec![
-        Span::styled("▌ ", Style::default().fg(t.accent)),
-        Span::styled(
-            header_workspace(app),
-            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if let Some(branch) = header_branch(std::path::Path::new(&app.root)) {
-        spans.push(Span::styled(
-            format!(" ⎇ {branch}"),
-            Style::default().fg(t.muted),
-        ));
     }
 
     // One bold element in this region: the workspace. Everything else is
-    // subordinate until it needs you.
-    let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some((text, needs_you)) = header_state(app) {
-        right.push(Span::styled(
+    // subordinate until it needs you. State outranks a chosen session name,
+    // and neither is allowed to crowd the workspace off the row.
+    let right = if let Some((text, needs_you)) = header_state(app) {
+        Some((
             text,
             if needs_you {
                 Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(t.accent)
             },
-        ));
+        ))
     } else if let Some(name) = named_session(app) {
-        right.push(Span::styled(name, Style::default().fg(t.muted)));
-    }
+        Some((name, Style::default().fg(t.muted)))
+    } else {
+        let title = app.session_title();
+        if title.is_empty() {
+            None
+        } else {
+            Some((title, Style::default().fg(t.muted)))
+        }
+    };
+    let max_right = width.saturating_sub(6).min(width / 2).max(1);
+    let right = right.map(|(text, style)| (ellipsize(&text, max_right), style));
+    let right_used = right.as_ref().map_or(0, |(text, _)| text.chars().count());
 
+    let workspace = header_workspace(app);
+    let mut spans = vec![
+        Span::styled("▌ ", Style::default().fg(t.accent)),
+        Span::styled(
+            workspace.clone(),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if area.width >= HEADER_MIN_WIDTH
+        && let Some(branch) = header_branch(std::path::Path::new(&app.root))
+    {
+        spans.push(Span::styled(
+            format!(" ⎇ {branch}"),
+            Style::default().fg(t.muted),
+        ));
+    }
+    let left_with_branch: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    if left_with_branch + right_used + usize::from(right.is_some()) > width {
+        spans.truncate(2);
+    }
     let left_used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-    let right_used: usize = right.iter().map(|span| span.content.chars().count()).sum();
-    // The hairline is the whole composition: two anchors tied by a rule reads
-    // as designed, two anchors with a gap reads as scattered. It is dropped
-    // before either anchor is.
-    let room = width.saturating_sub(left_used + right_used + 2);
+    if left_used + right_used + usize::from(right.is_some()) > width {
+        let room_for_workspace = width
+            .saturating_sub(2 + right_used + usize::from(right.is_some()))
+            .max(1);
+        spans[1] = Span::styled(
+            ellipsize(&workspace, room_for_workspace),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        );
+    }
+    let left_used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    // The hairline is dropped before either anchor is.
+    let room = width.saturating_sub(left_used + right_used + usize::from(right.is_some()));
     if room >= 4 && !plain_mode(app) {
         spans.push(Span::styled(
             format!(" {}", "╌".repeat(room - 1)),
@@ -932,9 +928,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     } else if room > 0 {
         spans.push(Span::raw(" ".repeat(room)));
     }
-    if !right.is_empty() {
+    if let Some((text, style)) = right {
         spans.push(Span::raw(" "));
-        spans.extend(right);
+        spans.push(Span::styled(text, style));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -1019,7 +1015,11 @@ fn header_state(app: &App) -> Option<(String, bool)> {
 /// is an identity; a name we made up is the date.
 fn named_session(app: &App) -> Option<String> {
     let name = app.name.trim();
-    if name.is_empty() || name.len() > 24 {
+    if name.is_empty()
+        || name == crate::session::DEFAULT_SESSION
+        || crate::session::is_generated_chat_name(name)
+        || name.len() > 24
+    {
         return None;
     }
     let shaped_like_an_id = name
@@ -2570,7 +2570,7 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_footer(
     frame: &mut Frame,
     area: Rect,
-    app: &App,
+    app: &mut App,
     position: Option<(usize, usize)>,
     caret: bool,
 ) {
@@ -2684,7 +2684,11 @@ fn draw_footer(
     // what is on screen agree; word wrapping would move a character to a row
     // the caret does not know about.
     let usable = composer_width(area.width);
-    let rows_all = composer_lines(&app.input, usable);
+    let rows_with_starts = crate::tui::app::composer_rows(&app.input, usable);
+    let rows_all: Vec<String> = rows_with_starts
+        .iter()
+        .map(|(_, text)| text.clone())
+        .collect();
     let visible = editor.height.max(1) as usize;
     let cursor_chars = app.cursor.min(app.input.chars().count());
     let (caret_row, caret_col) = caret_cell(&app.input, cursor_chars, usable);
@@ -2692,8 +2696,15 @@ fn draw_footer(
     let first = caret_row
         .saturating_sub(visible.saturating_sub(1))
         .min(rows_all.len().saturating_sub(visible));
+    app.set_composer_geometry(editor.x + 2, editor.y, usable, first, visible);
+    let selection = app.composer_selection_range();
     let mut lines: Vec<Line> = Vec::with_capacity(visible);
-    for (index, text) in rows_all.iter().enumerate().skip(first).take(visible) {
+    for (index, (row_start, text)) in rows_with_starts
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible)
+    {
         let glyph = if index == 0 {
             Span::styled(
                 "› ",
@@ -2702,12 +2713,43 @@ fn draw_footer(
         } else {
             Span::raw("  ")
         };
-        let content = if app.input.is_empty() && app.attachments.is_empty() && index == 0 {
-            Span::styled(" Ask Memnoth anything…", Style::default().fg(t.muted))
+        let mut spans = vec![glyph];
+        if app.input.is_empty() && app.attachments.is_empty() && index == 0 {
+            spans.push(Span::styled(
+                " Ask Memnoth anything…",
+                Style::default().fg(t.muted),
+            ));
         } else {
-            Span::styled(text.clone(), Style::default().fg(t.text))
-        };
-        lines.push(Line::from(vec![glyph, content]));
+            let row_len = text.chars().count();
+            let (sel_start, sel_end) = selection.map_or((0, 0), |(start, end)| {
+                (
+                    start.saturating_sub(*row_start).min(row_len),
+                    end.saturating_sub(*row_start).min(row_len),
+                )
+            });
+            if sel_start < sel_end {
+                let before: String = text.chars().take(sel_start).collect();
+                let middle: String = text
+                    .chars()
+                    .skip(sel_start)
+                    .take(sel_end - sel_start)
+                    .collect();
+                let after: String = text.chars().skip(sel_end).collect();
+                if !before.is_empty() {
+                    spans.push(Span::styled(before, Style::default().fg(t.text)));
+                }
+                spans.push(Span::styled(
+                    middle,
+                    mouse_selection_style(Style::default().fg(t.text), t),
+                ));
+                if !after.is_empty() {
+                    spans.push(Span::styled(after, Style::default().fg(t.text)));
+                }
+            } else {
+                spans.push(Span::styled(text.clone(), Style::default().fg(t.text)));
+            }
+        }
+        lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), editor);
     frame.render_widget(
@@ -3313,9 +3355,10 @@ mod tests {
         // Wide enough for the masthead; the narrow case is asserted below.
         let text = screen(&mut app, 120, 30);
         let narrow = screen(&mut app, 80, 30);
+        let narrow_first = narrow.lines().next().expect("a narrow header row");
         assert!(
-            !narrow.lines().next().is_some_and(|line| line.contains('▌')),
-            "below the header width the row is dropped, not truncated: {narrow}"
+            narrow_first.contains("ws") && narrow_first.contains("payments"),
+            "workspace and session stay visible on a narrow header: {narrow}"
         );
         // The header carries the session and the place, and nothing that cannot
         // change your next action: no version, no `(resumed)`.
@@ -3768,16 +3811,50 @@ mod tests {
         );
     }
 
-    /// D20: at 80–89 columns the workspace cell goes, but a state worth
-    /// seeing (here: a decision is pending) still gets the header row.
     #[test]
-    fn the_header_state_cell_alone_survives_at_eighty_columns() {
+    fn a_narrow_header_keeps_the_workspace_and_an_autogenerated_session_title() {
+        let mut app = App::new("chat-48", false);
+        app.root = "E:/GLS_Marketing".into();
+        app.push(EntryRole::User, "fix the login redirect");
+        app.push(EntryRole::Answer, "hello");
+        let text = screen(&mut app, 50, 24);
+        let first = text.lines().next().expect("a narrow header row");
+        assert!(first.contains("GLS_Marketing"), "{first}\n{text}");
+        assert!(first.contains("fix the login"), "{first}\n{text}");
+        assert!(
+            !first.contains("chat-48"),
+            "a generated chat id is not a title: {first}\n{text}"
+        );
+    }
+
+    #[test]
+    fn composer_selection_is_drawn_and_geometry_is_cached() {
         let mut app = App::new("s", false);
-        app.approval = Some("edit src/lib.rs".to_string());
+        app.input = "hello world".into();
+        app.cursor = 11;
+        app.composer_anchor = Some(0);
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("hello world"), "{text}");
+        let (x, y) = app.composer_origin;
+        assert_eq!(app.composer_char_at_pointer(x, y), Some(0));
+        assert_eq!(
+            app.composer_char_at_pointer(x + 5, y),
+            Some(5),
+            "the composer caret area maps to character indices"
+        );
+    }
+
+    /// The workspace anchor stays at 80–89 columns alongside the high-ROI
+    /// state cell; only the branch and hairline yield.
+    #[test]
+    fn the_header_keeps_workspace_and_state_at_eighty_columns() {
+        let mut app = App::new("s", false);
+        app.busy = true;
+        app.turn_started_ms = crate::session::now_ms();
         let text = screen(&mut app, 85, 24);
         let first = text.lines().next().expect("a first row");
-        assert!(first.contains("needs you"), "{first}\n{text}");
-        assert!(!first.contains('▌'), "no workspace cell at 85: {first}");
+        assert!(first.contains("working"), "{first}\n{text}");
+        assert!(first.contains("workspace"), "workspace stays: {first}");
     }
 
     /// The first-prompt defect: the `❯` header row's text must start in the
@@ -4765,11 +4842,13 @@ mod tests {
         app.push(EntryRole::User, "inspect the workspace");
         app.push(EntryRole::Answer, "The answer.");
         let answer = app.entries.len() - 1;
-        app.entries[answer].stats =
-            Some("2.4s · 6 tok/s · evidence · 1 tool · 1.2k tokens · receipt ▸".to_string());
+        app.entries[answer].stats = Some("2.4s · 1 tool · 1.2k tok · evidence ▸".to_string());
+        app.entries[answer].turn_detail =
+            Some("2.4s · 6 tok/s · 1 tool · 1.2k tokens · +1 belief".to_string());
         app.touch_visual();
         let text = screen(&mut app, 110, 26);
-        assert!(text.contains("receipt ▸"), "{text}");
+        assert!(text.contains("evidence ▸"), "{text}");
+        assert!(!text.contains("tok/s"), "{text}");
         let target = app
             .detail_rows
             .iter()
@@ -4783,6 +4862,25 @@ mod tests {
             app.overlay_stack
                 .top_is(crate::tui::overlays::OverlayKind::Evidence),
             "clicking the footer opens the evidence surface"
+        );
+        let opened = screen(&mut app, 110, 30);
+        assert!(opened.contains("6 tok/s"), "{opened}");
+        assert!(opened.contains("+1 belief"), "{opened}");
+    }
+
+    #[test]
+    fn an_answer_with_no_footer_has_no_evidence_click_target() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "hi");
+        app.push(EntryRole::Answer, "hello");
+        app.touch_visual();
+        let text = screen(&mut app, 110, 24);
+        assert!(text.contains("hello"), "{text}");
+        assert!(
+            !app.detail_rows
+                .iter()
+                .any(|(_, target)| matches!(target, DetailTarget::Evidence(_))),
+            "a plain answer has no footer and no evidence click target"
         );
     }
 

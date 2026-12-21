@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Turn footers are shorter and quieter.** Settled answers show only elapsed time, tool count, compact token total and one clickable `evidence ▸` affordance; plain replies with no tool calls have no footer, throughput and belief counts move into the Evidence overlay, and `cut at token limit` stays visible when it applies.
+- **Thinking shows a live three-line tail by default.** While reasoning streams, Auto mode previews the latest three wrapped lines and collapses to the one-row `Thought for …` header once settled; expanding with `ctrl-r` or a click still opens the full block.
+- **The header stays on narrow terminals.** The workspace name and the live state or chosen session name remain visible at every drawable width; the branch, hairline and secondary cells yield first instead of dropping the whole row.
+- **The composer is a full text editor.** Draft text can be selected with the mouse or `Shift`+arrows/Home/End, copied with `Ctrl+C`/`Ctrl+Shift+C`/`Ctrl+Insert`, cut with `Ctrl+X`/`Shift+Delete`, pasted as text with `Ctrl+Shift+V`/`Shift+Insert`, edited with word/line deletes (`Ctrl+Backspace`, `Ctrl+Delete`, `Ctrl+W`, `Ctrl+U`, `Ctrl+Shift+K`), moved by word (`Ctrl+Left/Right`), and undone/redone with `Ctrl+Z` / `Ctrl+Shift+Z` or `Ctrl+Y`.
+- **Chats carry auto-generated titles instead of `chat-N` filenames.** Session pickers, `/rewind`, the home activity strip, the header and the terminal title derive a concise title from the first substantive prompt (skipping slash commands and bare greetings when a real topic follows). Empty chats read `New conversation`, and generated filenames stay internal for `--resume`.
+
 ### Fixed
 
 - **`write_file` follows the same approval matrix as `edit_file`.** Build and Debug turns run local workspace writes receipted without an approval card, Accept-edits and Auto waive them, Plan permits only its plan-document write, and a readonly delegate spec can no longer grant `write_file`.

@@ -54,7 +54,9 @@ jobs:
         include:
           - os: ubuntu-latest
             claims: "escape-corpus,selftest-parity,approval-latency"
-          - os: macos-latest
+          # Same Intel runner as ci.yml: macos-latest stayed queued for 15
+          # minutes and was auto-cancelled without ever starting a step.
+          - os: macos-15-intel
             claims: "escape-corpus,selftest-parity,approval-latency"
           - os: windows-latest
             claims: "escape-corpus,selftest-parity,approval-latency"

@@ -32,6 +32,9 @@ pub struct EvidenceOverlay {
     selected: usize,
     show_reason: bool,
     note: Option<String>,
+    /// Full per-turn metrics behind the footer link: elapsed time, throughput,
+    /// tool count, token total and belief writes, shown under the state line.
+    turn_detail: Option<String>,
 }
 
 impl EvidenceOverlay {
@@ -46,6 +49,13 @@ impl EvidenceOverlay {
             subject: subject.into(),
             ..Default::default()
         }
+    }
+
+    /// Attach the settled turn's full metrics to the overlay opened from its
+    /// footer, so throughput and belief counts stay one click away.
+    pub fn with_turn_detail(mut self, detail: Option<String>) -> Self {
+        self.turn_detail = detail;
+        self
     }
 
     /// Fill the envelope from the same composer the headless verb uses.
@@ -169,7 +179,7 @@ impl Overlay for EvidenceOverlay {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // page tabs
-                Constraint::Length(2), // state + reason
+                Constraint::Length(3), // state + turn metrics / reason
                 Constraint::Min(0),    // rows
                 Constraint::Length(1), // keys
             ])
@@ -220,10 +230,19 @@ impl Overlay for EvidenceOverlay {
             ),
         ]);
         let mut state_lines = vec![state_line];
+        if let Some(detail) = &self.turn_detail {
+            state_lines.push(Line::from(Span::styled(
+                ellipsize(
+                    &format!(" turn · {detail}"),
+                    chunks[1].width.saturating_sub(2) as usize,
+                ),
+                Style::default().fg(tokens().muted),
+            )));
+        }
         // Bare `/evidence` arrives with no subject and no envelope: say what
         // the surface is for instead of leaving five `not_recorded` tabs to
         // explain themselves.
-        if self.subject.is_empty() && self.document.is_none() {
+        if self.subject.is_empty() && self.document.is_none() && self.turn_detail.is_none() {
             state_lines.push(Line::from(Span::styled(
                 ellipsize(
                     "name a subject: /evidence <subject> — belief, author, approval, commit and impact compose from local stores",
@@ -399,6 +418,22 @@ mod tests {
         let text = rendered_text(&mut overlay);
         assert!(text.contains("name a subject"), "{text}");
         assert!(text.contains("esc close"), "{text}");
+    }
+
+    #[test]
+    fn turn_detail_renders_under_the_state_line() {
+        let mut overlay = EvidenceOverlay::with_subject("fix the footer").with_turn_detail(Some(
+            "46s · 14 tok/s · 4 tools · 16.6k tokens · +1 belief".into(),
+        ));
+        overlay.document = Some(serde_json::json!({
+            "pages": [{
+                "id": "belief", "state": "measured", "state_reason": "one fact",
+                "rows": []
+            }]
+        }));
+        let text = rendered_text(&mut overlay);
+        assert!(text.contains("14 tok/s"), "{text}");
+        assert!(text.contains("+1 belief"), "{text}");
     }
 
     #[test]
