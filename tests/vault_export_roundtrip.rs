@@ -180,3 +180,118 @@ fn remember_correct_export_import_preserves_windows_reason_and_author() {
         "each fact kept its original author: {history}"
     );
 }
+
+/// Lineage links name rows by id, and ids are local to a vault. Imported into
+/// a vault that already holds a belief, the exported links pointed at the
+/// wrong rows: a revision claimed to supersede itself, its predecessor named a
+/// row that did not exist, and `vault invariants` failed on the import alone.
+#[test]
+fn import_translates_lineage_links_into_the_destination_vaults_ids() {
+    const T0: i64 = 1_700_000_000_000;
+    const T1: i64 = T0 + 86_400_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let dest = dir.path().join("dest");
+    assert!(run(&["vault", "init"], &source).status.success());
+    // The destination already holds a belief, so the imported rows cannot
+    // land on the ids they had in the source vault.
+    assert!(
+        run(
+            &["vault", "remember", "billing", "--", "invoices monthly"],
+            &dest,
+        )
+        .status
+        .success()
+    );
+
+    let conn = rusqlite::Connection::open(source.join("vault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO entities (kind, name, summary, confidence, valid_from, valid_to, metadata, created_at, generation)
+         VALUES ('concept', 'payments', 'uses Stripe', 0.9, ?1, ?2, ?3, ?1, 0)",
+        rusqlite::params![T0, T1, r#"{"superseded_by":2}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entities (kind, name, summary, confidence, valid_from, valid_to, metadata, created_at, generation)
+         VALUES ('concept', 'payments', 'uses Adyen', 0.95, ?1, NULL, ?2, ?1, 1)",
+        rusqlite::params![T1, r#"{"supersedes":1}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entity_versions (entity_id, snapshot, valid_from, valid_to, change_reason)
+         VALUES (1, ?1, ?2, ?3, 'moved to Adyen')",
+        rusqlite::params![r#"{"name":"payments","summary":"uses Stripe"}"#, T0, T1],
+    )
+    .unwrap();
+    for (entity, content, from, to) in [
+        (1, "charges through Stripe", T0, Some(T1)),
+        (2, "charges through Adyen", T1, None),
+    ] {
+        conn.execute(
+            "INSERT INTO observations (entity_id, content, kind, confidence, valid_from, valid_to, recorded_at, provenance)
+             VALUES (?1, ?2, 'fact', 0.9, ?3, ?4, ?3, '{\"user\":\"asha\"}')",
+            rusqlite::params![entity, content, from, to],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let file = dir.path().join("export.json");
+    let file_arg = file.to_string_lossy().to_string();
+    assert!(
+        run(
+            &[
+                "vault",
+                "export",
+                "--format",
+                "json",
+                "--include-history",
+                "--output",
+                &file_arg,
+            ],
+            &source,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run(
+            &["vault", "import", "--format", "json", "--input", &file_arg],
+            &dest,
+        )
+        .status
+        .success()
+    );
+
+    let conn = rusqlite::Connection::open(dest.join("vault.db")).unwrap();
+    let rows: Vec<(i64, Option<i64>, Value)> = conn
+        .prepare("SELECT id, valid_to, metadata FROM entities WHERE name = 'payments' ORDER BY valid_from")
+        .unwrap()
+        .query_map([], |row| {
+            let metadata: String = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                serde_json::from_str(&metadata).unwrap_or(Value::Null),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let (old_id, old_to, old_meta) = &rows[0];
+    let (new_id, new_to, new_meta) = &rows[1];
+    assert_eq!((*old_to, *new_to), (Some(T1), None), "{rows:?}");
+    assert_eq!(old_meta["superseded_by"], json!(new_id), "{rows:?}");
+    assert_eq!(new_meta["supersedes"], json!(old_id), "{rows:?}");
+    drop(conn);
+
+    // The gate exits non-zero on a violation; its report says which.
+    let gate = run(&["--json", "vault", "invariants"], &dest);
+    assert!(
+        gate.status.success(),
+        "the import alone must keep every memory invariant: {}",
+        String::from_utf8_lossy(&gate.stdout)
+    );
+}
