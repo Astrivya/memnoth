@@ -307,8 +307,8 @@ impl Autonomy {
         match self {
             Autonomy::Ask => {
                 "Autonomy level (not a chat mode): ASK. In BUILD and DEBUG modes, local \
-                 edit_file/create_dir/vault_remember and Allow-classified run_command run \
-                 receipted without a card; a command the rules classify as Ask still shows its \
+                 edit_file/write_file/create_dir/vault_remember and Allow-classified run_command \
+                 run receipted without a card; a command the rules classify as Ask still shows its \
                  card in those modes; REVIEW mode records nothing (vault_remember is refused \
                  there); in ASK mode they are refused, and in PLAN mode only the plan-file edit \
                  reaches approval. MCP, web and cloud/team calls still show an approval card."

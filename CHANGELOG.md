@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`write_file` follows the same approval matrix as `edit_file`.** Build and Debug turns run local workspace writes receipted without an approval card, Accept-edits and Auto waive them, Plan permits only its plan-document write, and a readonly delegate spec can no longer grant `write_file`.
+
 ## [0.3.1] - 2026-12-21
 
 ### Added

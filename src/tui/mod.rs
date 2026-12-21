@@ -186,10 +186,17 @@ struct PolicyApprover {
 fn autonomy_approves(autonomy: crate::mode::Autonomy, request: &provider::ApprovalRequest) -> bool {
     match autonomy {
         crate::mode::Autonomy::Ask => false,
-        crate::mode::Autonomy::AcceptEdits => matches!(request.tool, "edit_file" | "create_dir"),
+        crate::mode::Autonomy::AcceptEdits => {
+            matches!(request.tool, "edit_file" | "write_file" | "create_dir")
+        }
         crate::mode::Autonomy::Auto => matches!(
             request.tool,
-            "edit_file" | "create_dir" | "vault_remember" | "web_search" | "web_fetch"
+            "edit_file"
+                | "write_file"
+                | "create_dir"
+                | "vault_remember"
+                | "web_search"
+                | "web_fetch"
         ),
     }
 }
@@ -227,7 +234,7 @@ impl provider::Approver for PolicyApprover {
         }
         let local_write = matches!(
             request.tool,
-            "run_command" | "edit_file" | "create_dir" | "vault_remember"
+            "run_command" | "edit_file" | "write_file" | "create_dir" | "vault_remember"
         );
         if local_write {
             // An Ask-classified decision is not waivable by mode or
@@ -250,7 +257,9 @@ impl provider::Approver for PolicyApprover {
             // it without a card; Ask autonomy must still show the screen —
             // returning false here would tell the model the user declined a
             // question nobody ever asked.
-            if self.mode == crate::mode::Mode::Plan && request.tool == "edit_file" {
+            if self.mode == crate::mode::Mode::Plan
+                && matches!(request.tool, "edit_file" | "write_file")
+            {
                 return autonomy_approves(self.autonomy, request) || self.screen.approve(request);
             }
             self.mode_decided = true;
@@ -8368,7 +8377,13 @@ mod tests {
             mode_refusal: None,
         };
         use provider::Approver as _;
-        for tool in ["run_command", "edit_file", "create_dir", "vault_remember"] {
+        for tool in [
+            "run_command",
+            "edit_file",
+            "write_file",
+            "create_dir",
+            "vault_remember",
+        ] {
             assert!(
                 approver.approve(&provider::ApprovalRequest {
                     tool,
@@ -8529,13 +8544,15 @@ mod tests {
             mode_refusal: None,
         };
         use provider::Approver as _;
-        assert!(approver.approve(&provider::ApprovalRequest {
-            tool: "edit_file",
-            title: "create plans/01-work.md".into(),
-            body: String::new(),
-            classification: provider::ApprovalClassification::Allow,
-        }));
-        assert_eq!(approver.decision_rule(), None, "autonomy decided this one");
+        for tool in ["edit_file", "write_file"] {
+            assert!(approver.approve(&provider::ApprovalRequest {
+                tool,
+                title: "create plans/01-work.md".into(),
+                body: String::new(),
+                classification: provider::ApprovalClassification::Allow,
+            }));
+            assert_eq!(approver.decision_rule(), None, "autonomy decided this one");
+        }
     }
 
     #[test]
@@ -8562,6 +8579,35 @@ mod tests {
                 classification: provider::ApprovalClassification::Allow,
             }),
             "Ask autonomy screens the plan write instead of silently refusing it"
+        );
+        assert_eq!(
+            approver.decision_rule(),
+            None,
+            "the screen decided this one"
+        );
+        responder.join().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            if let Ok(TurnEvent::Ask { reply, .. }) = rx.recv() {
+                let _ = reply.send(true);
+            }
+        });
+        let mut approver = PolicyApprover {
+            screen: AskOnScreen { tx },
+            autonomy: crate::mode::Autonomy::Ask,
+            mode: crate::mode::Mode::Plan,
+            mode_decided: false,
+            mode_refusal: None,
+        };
+        assert!(
+            approver.approve(&provider::ApprovalRequest {
+                tool: "write_file",
+                title: "create plans/01-work.md".into(),
+                body: String::new(),
+                classification: provider::ApprovalClassification::Allow,
+            }),
+            "Ask autonomy screens a write_file plan write the same way"
         );
         assert_eq!(
             approver.decision_rule(),

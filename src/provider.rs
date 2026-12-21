@@ -3659,7 +3659,7 @@ fn grant_permitted(spec: &memnoth_agent::AgentSpec, pattern: &ToolPattern) -> bo
         return true;
     }
     match name {
-        "fs_write" | "edit_file" | "fs_mkdir" | "create_dir" => false,
+        "fs_write" | "edit_file" | "write_file" | "fs_mkdir" | "create_dir" => false,
         "command" | "bash" | "shell" | "run_command" => matches!(
             pattern,
             ToolPattern::Scoped {
@@ -9396,7 +9396,7 @@ mod tests {
         )
         .expect("spec parses");
         let (allowed, _, patterns, _) = Toolbox::delegate_tools(Some(&spec));
-        for write in ["edit_file", "create_dir", "vault_remember"] {
+        for write in ["edit_file", "write_file", "create_dir", "vault_remember"] {
             assert!(
                 !allowed.contains(&write.to_string()),
                 "{write}: {allowed:?}"
