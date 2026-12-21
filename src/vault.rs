@@ -2611,6 +2611,10 @@ pub fn import(
     // Name → row id for the entities this import wrote. Resolving a relation
     // against `now` would miss a generation whose window has already closed.
     let mut imported_ids: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    // Exporting-vault row id -> the row this import created for it, and the
+    // created rows whose lineage links still need translating.
+    let mut created_ids: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut created_rows: Vec<(i64, &ImportEntity)> = Vec::new();
 
     for entity in &entities {
         validate_import_entity(entity, "import")?;
@@ -2659,6 +2663,17 @@ pub fn import(
                     // metadata lineage. `add_entity` + a same-instant supersede
                     // only to attach a summary produced two incarnations of a
                     // single exported generation, and lost its close instant.
+                    // Lineage links are written after every entity exists,
+                    // translated to this vault's ids (see below). Copied
+                    // verbatim they named rows by the exporting vault's ids:
+                    // a belief claimed to supersede itself, or a row that
+                    // did not exist yet and later became an unrelated belief.
+                    let mut metadata = entity.metadata.clone();
+                    if let Some(object) = metadata.as_object_mut() {
+                        for key in LINEAGE_KEYS {
+                            object.remove(key);
+                        }
+                    }
                     let id = engine
                         .add_entity_full(
                             EntityKind::from_label(&entity.kind),
@@ -2667,9 +2682,13 @@ pub fn import(
                             entity.confidence,
                             entity.valid_from.unwrap_or(now),
                             entity.valid_to,
-                            &entity.metadata.to_string(),
+                            &metadata.to_string(),
                         )
                         .map_err(|e| vault_failure("import", "failed to create an entity", e))?;
+                    if let Some(source_id) = entity.source_id {
+                        created_ids.insert(source_id, id);
+                    }
+                    created_rows.push((id, entity));
                     if let Some(reason) = &entity.change_reason {
                         engine
                             .record_entity_version(
@@ -2711,6 +2730,10 @@ pub fn import(
                 .map_err(|e| vault_failure("import", "failed to record an observation", e))?;
             observations_added += 1;
         }
+    }
+
+    if !dry_run {
+        relink_imported_lineage(&engine, &created_rows, &created_ids)?;
     }
 
     for relation in &relations {
@@ -2784,6 +2807,65 @@ pub fn import(
             ],
         }),
     ))
+}
+
+/// Metadata keys that name another entity row by id.
+const LINEAGE_KEYS: [&str; 2] = ["supersedes", "superseded_by"];
+
+/// Finish the rows an import created: translate their lineage links and settle
+/// their creation instant.
+///
+/// A link to a row the same import created is rewritten to that row's id here;
+/// a link to a row the export did not carry is dropped, because no id in this
+/// vault means that row. The creation instant moves back to the earliest
+/// `recorded_at` among the row's imported facts: an exported fact keeps the
+/// instant it was first recorded, and a row stamped "created now" made every
+/// one of them read as recorded before its belief existed (MI-8).
+fn relink_imported_lineage(
+    engine: &MemoryEngine,
+    created_rows: &[(i64, &ImportEntity)],
+    created_ids: &std::collections::HashMap<i64, i64>,
+) -> Result<(), ErrorOutcome> {
+    let conn = engine.connection();
+    for (id, entity) in created_rows {
+        let links: Vec<(&str, i64)> = LINEAGE_KEYS
+            .iter()
+            .filter_map(|key| {
+                let source = entity.metadata.get(*key)?.as_i64()?;
+                Some((*key, *created_ids.get(&source)?))
+            })
+            .collect();
+        if !links.is_empty() {
+            let current: String = conn
+                .query_row(
+                    "SELECT metadata FROM entities WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| vault_failure("import", "failed to read imported metadata", e))?;
+            let mut metadata: Value = serde_json::from_str(&current).unwrap_or_else(|_| json!({}));
+            if !metadata.is_object() {
+                metadata = json!({});
+            }
+            for (key, target) in links {
+                metadata[key] = json!(target);
+            }
+            conn.execute(
+                "UPDATE entities SET metadata = ?1 WHERE id = ?2",
+                params![metadata.to_string(), id],
+            )
+            .map_err(|e| vault_failure("import", "failed to link imported lineage", e))?;
+        }
+        conn.execute(
+            "UPDATE entities SET created_at = MIN(created_at, \
+                 COALESCE((SELECT MIN(recorded_at) FROM observations WHERE entity_id = ?1), \
+                          created_at)) \
+             WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| vault_failure("import", "failed to date an imported entity", e))?;
+    }
+    Ok(())
 }
 
 /// `memnoth vault gc` — close observations beyond the newest `keep` per entity.
@@ -4147,6 +4229,10 @@ struct ImportEntity {
     metadata: Value,
     change_reason: Option<String>,
     observations: Vec<ImportObservation>,
+    /// The row id in the vault that wrote the export. Lineage links in
+    /// `metadata` (`supersedes`, `superseded_by`) name rows by this id, which
+    /// means nothing in the destination vault until it is mapped.
+    source_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -4299,6 +4385,7 @@ fn parse_json_import(raw: &str) -> Result<(Vec<ImportEntity>, Vec<ImportRelation
                 .and_then(Value::as_str)
                 .map(str::to_string),
             observations,
+            source_id: value.get("id").and_then(Value::as_i64),
         });
     }
     let mut relations = Vec::new();
@@ -4365,6 +4452,7 @@ fn parse_markdown_import(
                 metadata: json!({}),
                 change_reason: None,
                 observations: Vec::new(),
+                source_id: None,
             });
             continue;
         }
