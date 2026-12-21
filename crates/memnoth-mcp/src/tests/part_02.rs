@@ -621,6 +621,69 @@ fn a_retraction_is_explainable_and_recoverable() {
     );
 }
 
+/// A revision must leave the past as it was. This tool used to carry its own
+/// copy of the revision, which rewired live edges in place: as of before the
+/// revision the old belief had lost its graph, and the copied facts lost their
+/// provenance.
+#[test]
+fn a_revision_keeps_the_past_graph_and_the_facts_provenance() {
+    let (e, c) = setup();
+    call_tool(
+        &e,
+        &c,
+        1,
+        "mem_add_fact",
+        json!({"entity_name": "payments", "content": "uses Stripe", "source": "docs/payments.md"}),
+    );
+    call_tool(
+        &e,
+        &c,
+        2,
+        "mem_add_fact",
+        json!({"entity_name": "billing", "content": "invoices monthly", "source": "docs/billing.md"}),
+    );
+    let now = memnoth_engine::now_ms();
+    let payments = e.find_entities_by_name("payments", now).unwrap()[0].id;
+    let billing = e.find_entities_by_name("billing", now).unwrap()[0].id;
+    e.add_relation(payments, billing, "depends_on", 1.0, now - 10)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let before = memnoth_engine::now_ms();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+
+    let revised = call_tool(
+        &e,
+        &c,
+        3,
+        "mem_supersede",
+        json!({"name": "payments", "summary": "uses Stripe for cards", "reason": "clarify"}),
+    );
+    assert_eq!(revised["facts_copied"], json!(1), "{revised}");
+    assert_eq!(revised["relations_rewired"], json!(1), "{revised}");
+
+    let past = e.outgoing_relations(payments, before).unwrap();
+    assert!(
+        past.iter()
+            .any(|edge| edge.kind == "depends_on" && edge.target_id == billing),
+        "as of before the revision the old belief keeps its edge: {past:?}"
+    );
+    let successor = revised["revised_to"]["entity_id"].as_i64().unwrap();
+    let later = memnoth_engine::now_ms() + 1;
+    let current = e.outgoing_relations(successor, later).unwrap();
+    assert!(
+        current
+            .iter()
+            .any(|edge| edge.kind == "depends_on" && edge.target_id == billing),
+        "{current:?}"
+    );
+    let report = memnoth_engine::store::invariants::check_invariants(e.connection());
+    assert!(
+        !report.has_violations(),
+        "a revision keeps every memory invariant: {:?}",
+        report.violations()
+    );
+}
+
 /// A question asked in prose must reach the vault. The FTS layer AND-s all
 /// query words against name/summary, so before relaxation this returned
 /// nothing at all — the defect the evidence harness measured as 0% recall.

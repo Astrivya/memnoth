@@ -7315,76 +7315,15 @@ fn mem_supersede(
         .into_iter()
         .next()
         .with_context(|| format!("no current entity named `{name}` to revise"))?;
-    let successor_id =
-        engine.supersede_entity(target.id, None, new_name, summary, confidence, reason, now)?;
-    let conn = engine.connection();
-
-    // Facts are copied. The predecessor keeps its own for `vault_asof`; the
-    // successor gets its own so the current belief is answerable. No dedup pass is
-    // needed — the successor is brand new and cannot already hold any of them.
-    let mut copied = 0usize;
-    {
-        let mut stmt = conn.prepare(
-            "SELECT content, kind, confidence, valid_from FROM observations \
-             WHERE entity_id = ?1 AND valid_from <= ?2 AND (valid_to IS NULL OR valid_to > ?2)",
-        )?;
-        let facts: Vec<(String, String, f64, i64)> = stmt
-            .query_map(params![target.id, now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .filter_map(|x| x.ok())
-            .collect();
-        for (content, kind, confidence, valid_from) in facts {
-            engine.add_observation(successor_id, &content, &kind, confidence, valid_from)?;
-            copied += 1;
-        }
-    }
-
-    // The chain edge. Without it, `entity_chain` can only find revisions by a name
-    // both rows happen to share, so `vault_history(new_name)` listed one version
-    // and the rename was unreachable from the name the host actually has.
-    engine.add_relation(successor_id, target.id, "supersedes", 1.0, now)?;
-
-    let mut rewired = 0usize;
-    {
-        // `kind <> 'supersedes'` is load-bearing: the chain edge was just written by
-        // this very function, and rewiring it turns `successor -> predecessor` into a
-        // self-loop — which is exactly what happened first, silently, leaving
-        // `vault_history` reporting one revision and no way to see the rename. A
-        // history edge must survive the operation that creates it.
-        let mut stmt = conn.prepare(
-            "SELECT id, source_id, target_id FROM relations \
-             WHERE valid_to IS NULL AND revoked_at IS NULL AND kind <> 'supersedes' \
-             AND (source_id = ?1 OR target_id = ?1)",
-        )?;
-        let edges: Vec<(i64, i64, i64)> = stmt
-            .query_map(params![target.id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?
-            .filter_map(|x| x.ok())
-            .collect();
-        for (rel_id, source, target_side) in edges {
-            let new_source = if source == target.id {
-                successor_id
-            } else {
-                source
-            };
-            let new_target = if target_side == target.id {
-                successor_id
-            } else {
-                target_side
-            };
-            conn.execute(
-                "UPDATE relations SET source_id = ?1, target_id = ?2 WHERE id = ?3",
-                params![new_source, new_target, rel_id],
-            )?;
-            rewired += 1;
-        }
-    }
+    // The engine's revision, not a copy of it. This tool used to carry its own
+    // older version, which rewrote live edges in place (`UPDATE relations SET
+    // source_id = ...`), so `vault_asof` before the revision lost the graph its
+    // own note promises to keep; copied facts through `add_observation`, which
+    // drops their close instant, `recorded_at` and provenance; and skipped facts
+    // dated after `now`. `MemoryEngine::mem_supersede` closes and reopens edges
+    // and copies each fact's whole temporal record.
+    let (successor_id, copied, rewired) =
+        engine.mem_supersede(&target.name, new_name, summary, confidence, reason, now)?;
 
     let successor = engine.entity_at(successor_id, now)?;
     Ok(json!({

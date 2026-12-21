@@ -1140,10 +1140,16 @@ impl MemoryEngine {
             // The old path used `add_observation`, which drops `recorded_at`
             // and `provenance`; a corrected fact then looked anonymous in the
             // successor's history even though the original named its author.
+            // Believed now *or later*: a fact dated in the future (an imported
+            // plan, or a row written by a machine whose clock runs ahead) still
+            // belongs to this belief. Filtering on `valid_from <= now` dropped
+            // it, and with the predecessor closed nothing could ever show it.
+            // Expiry-staged facts stay behind, as `observations_for` reads them.
             let mut stmt = self.conn.prepare(
                 "SELECT content, kind, confidence, valid_from, valid_to, recorded_at, provenance \
                  FROM observations \
-                 WHERE entity_id = ?1 AND valid_from <= ?2 AND (valid_to IS NULL OR valid_to > ?2)",
+                 WHERE entity_id = ?1 AND (valid_to IS NULL OR valid_to > ?2) \
+                   AND (invalid_at IS NULL OR invalid_at > ?2)",
             )?;
             struct CopiedFact {
                 content: String,
@@ -1262,14 +1268,18 @@ impl MemoryEngine {
                 };
                 // The old edge is closed, never rewritten: as-of before `now`
                 // must still see the graph as it was. Only the NEW edge carries
-                // the successor endpoint.
-                self.close_relation_at(&old, now, &format!("superseded by {successor_id}"))?;
+                // the successor endpoint. An edge that starts in the future is
+                // closed at its own start (an empty window, never an inverted
+                // one) and reopened on the successor from that same start, so
+                // it applies exactly when it was going to.
+                let handover = now.max(old.valid_from);
+                self.close_relation_at(&old, handover, &format!("superseded by {successor_id}"))?;
                 self.add_relation_at(
                     new_source,
                     new_target,
                     &edge.kind,
                     edge.confidence,
-                    now,
+                    handover,
                     None,
                     &edge.metadata,
                     &edge.provenance,

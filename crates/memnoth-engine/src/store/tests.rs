@@ -1269,3 +1269,87 @@ fn a_stale_checksum_cannot_revoke_a_belief() {
         .expect("a matching checksum still revokes");
     assert!(eng.entity_at(id, T0 + 2 * DAY).expect("as-of").is_none());
 }
+
+#[test]
+fn a_revision_keeps_future_dated_facts_and_edges_without_inverting_them() {
+    let eng = MemoryEngine::open_in_memory().unwrap();
+    let payments = eng
+        .add_entity(EntityKind::Concept, "payments", 0.9, T0)
+        .unwrap();
+    let adyen = eng
+        .add_entity(EntityKind::Concept, "adyen", 0.9, T0)
+        .unwrap();
+    eng.add_observation_full(
+        payments,
+        "uses Stripe",
+        "fact",
+        0.9,
+        T0,
+        None,
+        Some(T0),
+        "{\"agent\":\"test\"}",
+    )
+    .unwrap();
+    // Dated after the revision: a plan, or a row from a machine whose clock
+    // runs ahead.
+    eng.add_observation_full(
+        payments,
+        "moves to Adyen on the 1st",
+        "fact",
+        0.9,
+        T0 + DAY / 2,
+        None,
+        Some(T0),
+        "{\"agent\":\"test\"}",
+    )
+    .unwrap();
+    eng.add_relation_at(payments, adyen, "uses", 1.0, T0 + DAY / 2, None, "{}", "{}")
+        .unwrap();
+
+    let (successor, copied, rewired) = eng
+        .mem_supersede(
+            "payments",
+            None,
+            Some("cards via Stripe"),
+            None,
+            "clarify",
+            T0 + DAY / 4,
+        )
+        .unwrap();
+    assert_eq!(copied, 2, "the future-dated fact is part of the belief");
+    assert_eq!(rewired, 1);
+
+    let after = eng.observations_for(successor, T0 + DAY).unwrap();
+    assert!(
+        after
+            .iter()
+            .any(|fact| fact.content == "moves to Adyen on the 1st"),
+        "{after:?}"
+    );
+    assert!(
+        eng.observations_for(successor, T0 + DAY / 4 + 1)
+            .unwrap()
+            .iter()
+            .all(|fact| fact.content != "moves to Adyen on the 1st"),
+        "and it still applies only from its own date"
+    );
+    let edges = eng.outgoing_relations(successor, T0 + DAY).unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge.kind == "uses" && edge.target_id == adyen),
+        "{edges:?}"
+    );
+    assert!(
+        eng.outgoing_relations(successor, T0 + DAY / 4 + 1)
+            .unwrap()
+            .iter()
+            .all(|edge| edge.kind != "uses"),
+        "the edge still starts on its own date"
+    );
+    // The vault's own gate: no window is inverted. (MI-8 is not asserted
+    // here: these rows are dated in 2023 but created at wall-clock time.)
+    let report = invariants::check_invariants(eng.connection());
+    let mi1 = report.rows.iter().find(|row| row.id == "MI-1").unwrap();
+    assert_eq!(mi1.affected_count, Some(0), "{mi1:?}");
+}
