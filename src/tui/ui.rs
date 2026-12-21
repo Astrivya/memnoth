@@ -58,7 +58,7 @@ const CONTEXT_MIN_WIDTH: u16 = 88;
 /// At or above this height a narrow terminal gives the context meter its own
 /// one-row strip above the composer; below it the percentage joins the footer
 /// so no transcript row is spent on it.
-const CONTEXT_STRIP_MIN_HEIGHT: u16 = 30;
+const CONTEXT_STRIP_MIN_HEIGHT: u16 = 36;
 
 /// Plain (screen-reader) mode: words carry what glyphs and rules carry
 /// elsewhere. The one helper every surface drawn here asks, so "plain" cannot
@@ -380,7 +380,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // text, looking like a broken pointer. An overlay that wants a caret
         // sets its own position.
         let caret = !app.overlay_stack.has_overlay();
-        let compact_context = if area.width < CONTEXT_MIN_WIDTH
+        let compact_context = if !app.home_showing()
+            && area.width < CONTEXT_MIN_WIDTH
             && area.height < CONTEXT_STRIP_MIN_HEIGHT
             && !app.overlay_stack.has_overlay()
         {
@@ -1251,8 +1252,11 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
         ]));
     }
     // How much of the window is spent. The model and effort are a footnote on
-    // the key row now, so they are not repeated here.
-    if let Some(meter) = context_meter(app, inner.width as usize) {
+    // the key row now, so they are not repeated here. The brief has no
+    // conversation yet, so the meter waits for chat.
+    if !app.home_showing()
+        && let Some(meter) = context_meter(app, inner.width as usize)
+    {
         lines.push(meter);
     }
     for line in app.context.lines() {
@@ -1393,16 +1397,19 @@ fn context_has_data(app: &App) -> bool {
 /// Whether the narrow layout has room for the dedicated context strip.
 fn context_strip_row(app: &App, width: u16, height: u16) -> u16 {
     u16::from(
-        width < CONTEXT_MIN_WIDTH && height >= CONTEXT_STRIP_MIN_HEIGHT && context_has_data(app),
+        !app.home_showing()
+            && width < CONTEXT_MIN_WIDTH
+            && height >= CONTEXT_STRIP_MIN_HEIGHT
+            && context_has_data(app),
     )
 }
 
 /// Used versus window: a bar and a percentage when both are known.
 ///
 /// A ratio is the only honest meter. With one half missing there is nothing to
-/// divide, so the row says `12.4k used` or `1.0m window` instead of drawing a
-/// bar against an unknown total. With neither, it prints nothing at all - the
-/// old `ctx -/1.0m` was a fact-shaped hole on the composer border.
+/// divide, so the row says `12.4k used` or `1.0m` instead of drawing a bar
+/// against an unknown total. With neither, it prints nothing at all - the old
+/// `ctx -/1.0m` was a fact-shaped hole on the composer border.
 fn context_meter(app: &App, room: usize) -> Option<Line<'static>> {
     let t = tokens();
     let lane = Style::default().fg(t.muted);
@@ -1464,10 +1471,7 @@ fn context_meter(app: &App, room: usize) -> Option<Line<'static>> {
         ])),
         (_, Some(window)) if window > 0 => Some(Line::from(vec![
             Span::styled("ctx ", lane),
-            Span::styled(
-                format!("{} window", compact_tokens(window)),
-                Style::default().fg(t.text),
-            ),
+            Span::styled(compact_tokens(window), Style::default().fg(t.text)),
         ])),
         _ => None,
     }
@@ -1491,10 +1495,9 @@ fn context_footer_chip(app: &App) -> Option<(String, ContextMark)> {
             format!("ctx {} used", compact_tokens(used)),
             ContextMark::Calm,
         )),
-        (_, Some(window)) if window > 0 => Some((
-            format!("ctx {} window", compact_tokens(window)),
-            ContextMark::Calm,
-        )),
+        (_, Some(window)) if window > 0 => {
+            Some((format!("ctx {}", compact_tokens(window)), ContextMark::Calm))
+        }
         _ => None,
     }
 }
@@ -3409,8 +3412,46 @@ mod tests {
         app.context_window_used = None;
         app.context_window_size = Some(128_000);
         let window_only = screen(&mut app, 55, 45);
-        assert!(window_only.contains("128k window"), "{window_only}");
+        assert!(window_only.contains("ctx 128k"), "{window_only}");
+        assert!(!window_only.contains("window"), "{window_only}");
         assert!(!window_only.contains("%"), "{window_only}");
+
+        // A 30-row terminal is short enough to keep the footer row instead
+        // of reserving a strip.
+        let mid = screen(&mut app, 55, 32);
+        let last = mid.lines().last().expect("the key row");
+        assert!(last.contains("ctx 128k"), "{last}");
+        assert!(!last.contains("window"), "{last}");
+        assert_eq!(
+            mid.lines().filter(|line| line.contains("ctx")).count(),
+            1,
+            "{mid}"
+        );
+    }
+
+    #[test]
+    fn home_never_shows_the_context_meter() {
+        let mut app = App::new("s", false);
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
+        app.home_visible = true;
+        app.home = Some(example_home());
+        for (width, height) in [(55, 45), (55, 24), (100, 40)] {
+            let text = screen(&mut app, width, height);
+            assert!(
+                !text.contains("ctx"),
+                "{width}x{height} brief shows no context meter:\n{text}"
+            );
+        }
+        // Once the conversation is open the meter returns where it belongs.
+        app.home_visible = false;
+        app.push(crate::tui::app::EntryRole::Answer, "hello".to_string());
+        let chat = screen(&mut app, 55, 24);
+        assert!(
+            chat.lines()
+                .last()
+                .is_some_and(|line| line.contains("ctx 25%"))
+        );
     }
 
     #[test]

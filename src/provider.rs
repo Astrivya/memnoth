@@ -4891,14 +4891,19 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
 /// phrased as "when allowed by your spec" so no child is promised a tool it
 /// cannot call.
 const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
-- Code graph: kg_search finds symbols; kg_explore reads source; kg_impact is blast radius; \
+- Efficiency: choose the narrowest tool for the job; batch independent read-only calls in one \
+  turn when allowed; never repeat an identical call that already returned; stop once the \
+  assignment is answered.\n\
+- Code graph: kg_search finds symbols; kg_explore reads source and references in one call; \
+  kg_impact is blast radius; \
   kg_callers and kg_callees list call sites; kg_def finds declarations; kg_refs lists mentions; \
-  kg_status checks index freshness; kg_index rebuilds it.\n\
+  kg_status checks index freshness; kg_index rebuilds it only when missing or stale.\n\
 - Memory: vault_recall finds beliefs; vault_asof, vault_contradictions and vault_history give \
   their history. vault_remember is a write, for curator roles only.\n\
-- Files: read_file reads one file (never a directory); write_file writes a full file; \
-  edit_file replaces one snippet; get_diagnostics reports syntax, type, or lint errors; \
-  search_text finds literal text or a regex. Prefer the graph before whole files.\n\
+- Files: read_file reads one file (never a directory) and results clip at 4,000 characters, so \
+  page small ranges; write_file writes a full file; edit_file replaces one exact snippet after \
+  you read it; get_diagnostics reports syntax, type, or lint errors; search_text finds literal \
+  text or a regex. Prefer the graph and search before reading whole files.\n\
 - Shell: run_command runs through the platform shell (`cmd.exe` on Windows, `sh` \
   elsewhere); use commands it supports, explain a shell failure briefly and retry once with a \
   compatible form; it verifies a check with a timeout, never for open-ended browsing. Exit 0 \
@@ -4981,7 +4986,7 @@ const PROMPT_SLOTS: [(&str, usize); 5] = [
     ("policy", 800),
     ("session", 400),
     ("vault", 240),
-    ("tools_hint", 120),
+    ("tools_hint", 900),
 ];
 
 /// The effective instruction text from the files this workspace actually has.
@@ -5084,19 +5089,185 @@ fn offered_tools(allowed: Option<&[String]>) -> Vec<&'static str> {
         .collect()
 }
 
-/// The turn-layer sentence: exactly the tools on the wire, no more.
+/// The turn-layer tool manifest: exactly the tools on the wire, plus a short
+/// playbook for choosing and sequencing them efficiently. The playbook is
+/// generated from the offered set so a restricted child is never told about a
+/// tool it cannot call.
 fn tools_hint(tools: &[&str]) -> String {
     if tools.is_empty() {
         return "No tools are available this turn. Answer from the conversation and say what you \
                 could not check."
             .to_string();
     }
-    format!(
-        "Available tools this turn: {}. Call them to investigate; state-changing tools follow \
-         the approval matrix in the instructions above (mode refusals are final, external \
-         systems keep their card).",
+    let has = |name: &str| tools.contains(&name);
+    let mut out = format!(
+        "Available tools this turn: {}. You have real capability here: use these tools rather \
+         than guessing or asking the person to run them for you. Call them to investigate; \
+         state-changing tools follow the approval matrix in the instructions above (mode \
+         refusals are final, external systems keep their card).",
         tools.join(", ")
-    )
+    );
+    out.push_str(
+        "\n\nTool playbook: choose the narrowest tool for the job; batch independent read-only \
+         calls together in one turn when the wire allows it; never repeat an identical call that \
+         already returned; stop as soon as the evidence answers the question. ",
+    );
+    let mut tips: Vec<String> = Vec::new();
+    if has("kg_search")
+        || has("kg_explore")
+        || has("kg_impact")
+        || has("search_text")
+        || has("read_file")
+    {
+        let mut tip = String::from("Code: ");
+        let mut readers: Vec<&str> = Vec::new();
+        if has("kg_search") {
+            readers.push("kg_search");
+        }
+        if has("kg_explore") {
+            readers.push("kg_explore (definition, source and references in one call)");
+        }
+        if has("kg_impact") {
+            readers.push("kg_impact");
+        }
+        if !readers.is_empty() {
+            tip.push_str(&format!(
+                "use {} before reading whole files; ",
+                readers.join(", ")
+            ));
+        }
+        if has("search_text") {
+            tip.push_str(
+                "use search_text for literals, config keys, logs or names you do not know; ",
+            );
+        }
+        if has("read_file") {
+            tip.push_str(
+                "read_file only the needed line range because results clip at 4,000 characters",
+            );
+        }
+        tips.push(trim_tip(tip));
+    }
+    if has("kg_status") || has("kg_index") {
+        let mut tip = String::from("Graph health: ");
+        if has("kg_status") {
+            tip.push_str("if a graph search unexpectedly misses, call kg_status; ");
+        }
+        if has("kg_index") {
+            if has("kg_status") {
+                tip.push_str(
+                    "refresh with kg_index only when it is missing or stale, then retry once",
+                );
+            } else {
+                tip.push_str("call kg_index when the graph is missing or stale, then retry once");
+            }
+        }
+        tips.push(trim_tip(tip));
+    }
+    let vault_tools: Vec<&str> = [
+        "vault_recall",
+        "vault_history",
+        "vault_asof",
+        "vault_contradictions",
+        "vault_remember",
+    ]
+    .into_iter()
+    .filter(|name| has(name))
+    .collect();
+    if !vault_tools.is_empty() {
+        let mut tip = format!(
+            "Memory: use {} where the question is a decision, history or disagreement; do not query the vault for facts visible in code",
+            vault_tools.join(", ")
+        );
+        if has("vault_remember") {
+            tip.push_str("; use vault_remember only when the person asks you to store a belief");
+        }
+        tips.push(trim_tip(tip));
+    }
+    if has("read_file")
+        || has("edit_file")
+        || has("write_file")
+        || has("create_dir")
+        || has("get_diagnostics")
+    {
+        let mut tip = String::from("Files: ");
+        if has("read_file") {
+            tip.push_str("read the exact lines before editing; ");
+        }
+        if has("edit_file") {
+            tip.push_str("edit_file for one exact snippet; ");
+        }
+        if has("write_file") {
+            tip.push_str("write_file for a new file or whole rewrite; ");
+        }
+        if has("create_dir") {
+            tip.push_str(
+                "create_dir only for a folder that must exist on its own (edits create parents); ",
+            );
+        }
+        if has("get_diagnostics") {
+            tip.push_str("after changing code call get_diagnostics; ");
+        }
+        if has("run_command") {
+            tip.push_str("verify with the narrowest relevant run_command check");
+        }
+        tips.push(trim_tip(tip));
+    }
+    if has("run_command") {
+        tips.push(String::from(
+            "Shell: run one focused, non-interactive command per check with platform-compatible \
+             syntax and a sensible timeout; use its output instead of re-running the same check.",
+        ));
+    }
+    if has("delegate") {
+        tips.push(String::from(
+            "Delegation: use a subagent for independent or parallel slices and specialist checks, \
+             not for a lookup one search answers; give it a self-contained task and use its \
+             result instead of redoing the work.",
+        ));
+    }
+    if has("mcp_list") || has("mcp_call") {
+        let mut tip = String::from("MCP: ");
+        if has("mcp_list") {
+            tip.push_str("call mcp_list first for exact server and tool names and signatures; ");
+        }
+        if has("mcp_call") {
+            tip.push_str("call mcp_call with a JSON object; ");
+        }
+        tip.push_str("never invent a server or tool");
+        tips.push(trim_tip(tip));
+    }
+    if has("web_search") || has("web_fetch") {
+        let mut tip = String::from("Web: ");
+        match (has("web_search"), has("web_fetch")) {
+            (true, true) => tip.push_str("web_search and web_fetch are only for current external facts when research is enabled; "),
+            (true, false) => tip.push_str("web_search is only for current external facts when research is enabled; "),
+            (false, true) => tip.push_str("web_fetch is only for current external facts when research is enabled; "),
+            (false, false) => {}
+        }
+        tip.push_str("cite URLs and never fetch private or loopback addresses");
+        tips.push(trim_tip(tip));
+    }
+    if has("ask_user") {
+        tips.push(String::from(
+            "Questions: ask_user only when genuine ambiguity blocks the next step, never for \
+             permission for an explicit request or a fact you can check with a tool.",
+        ));
+    }
+    if !tips.is_empty() {
+        out.push_str(&tips.join(" "));
+    }
+    out
+}
+
+fn trim_tip(mut tip: String) -> String {
+    while tip.ends_with(' ') || tip.ends_with(';') || tip.ends_with(',') {
+        tip.pop();
+    }
+    if !tip.ends_with('.') {
+        tip.push('.');
+    }
+    tip
 }
 
 /// The vault as the model should see it: where it is, how much it holds, and
@@ -9783,7 +9954,37 @@ mod tests {
         // carries instead of the stale hand-written list it used to show.
         assert!(prompt.contains("mcp_list"), "{prompt}");
         assert!(prompt.contains("mcp_call"), "{prompt}");
+        assert!(prompt.contains("Tool playbook:"), "{prompt}");
+        assert!(
+            prompt.contains("batch independent read-only calls"),
+            "{prompt}"
+        );
         assert!(!prompt.contains("Available tools this turn: kg_search, vault_recall"));
+    }
+
+    #[test]
+    fn tools_hint_is_a_playbook_only_for_the_tools_on_the_wire() {
+        let full = tools_hint(&tool_names());
+        assert!(full.contains("Available tools this turn:"), "{full}");
+        assert!(full.contains("Tool playbook:"), "{full}");
+        assert!(full.contains("batch independent read-only calls"), "{full}");
+        assert!(full.contains("never repeat an identical call"), "{full}");
+        assert!(full.contains("kg_explore"), "{full}");
+        assert!(full.contains("vault_recall"), "{full}");
+        assert!(full.contains("write_file"), "{full}");
+        assert!(full.contains("mcp_list"), "{full}");
+        assert!(full.contains("ask_user"), "{full}");
+
+        let narrow = tools_hint(&["read_file", "delegate"]);
+        assert!(
+            narrow.contains("Available tools this turn: read_file, delegate."),
+            "{narrow}"
+        );
+        assert!(narrow.contains("Delegation:"), "{narrow}");
+        assert!(!narrow.contains("vault_recall"), "{narrow}");
+        assert!(!narrow.contains("kg_explore"), "{narrow}");
+        assert!(!narrow.contains("mcp_list"), "{narrow}");
+        assert!(!narrow.contains("write_file"), "{narrow}");
     }
 
     #[test]
