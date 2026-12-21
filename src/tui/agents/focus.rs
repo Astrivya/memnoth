@@ -17,6 +17,35 @@ use crate::tui::agents::ChildInfo;
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 
+/// Clip a hint to `width`, backing up to a word boundary when one exists so a
+/// narrow terminal never cuts mid-word. The ellipsis occupies the last cell.
+fn clip_line(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let keep = width.saturating_sub(1);
+    let byte_limit = text
+        .char_indices()
+        .nth(keep)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    let prefix = &text[..byte_limit];
+    let boundary = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, _)| index)
+        .filter(|index| *index > 0);
+    let value = match boundary {
+        Some(index) => &text[..index],
+        None => prefix,
+    };
+    format!("{}…", value.trim_end())
+}
+
 /// Focus: one child agent with its transcript and composer target chip.
 #[derive(Debug)]
 pub struct AgentFocus {
@@ -366,15 +395,6 @@ impl Overlay for AgentFocus {
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
         crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = crate::tui::theme::tokens();
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(5),
-                Constraint::Min(3),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
         let status_color = match self.child.as_ref().map(|child| child.status) {
             Some(crate::tui::agents::AgentStatus::Done) => t.success,
             Some(crate::tui::agents::AgentStatus::Failed) => t.error,
@@ -382,30 +402,26 @@ impl Overlay for AgentFocus {
             Some(crate::tui::agents::AgentStatus::Waiting) => t.warning,
             _ => t.muted,
         };
+        let role = self
+            .child
+            .as_ref()
+            .map(|child| child.role.clone())
+            .unwrap_or_else(|| "agent".to_string());
+        let (status_glyph, status_label) = match self.child.as_ref() {
+            Some(child) => (child.status.glyph(), child.status.label()),
+            None => ("·", "idle"),
+        };
         let mut header = vec![Line::from(vec![
             Span::styled(
                 "◆ ",
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                self.child
-                    .as_ref()
-                    .map(|child| child.role.clone())
-                    .unwrap_or_else(|| "agent".to_string()),
+                role,
                 Style::default().fg(t.text).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(
-                    "  {} {}",
-                    self.child
-                        .as_ref()
-                        .map(|child| child.status.glyph())
-                        .unwrap_or("·"),
-                    self.child
-                        .as_ref()
-                        .map(|child| child.status.label())
-                        .unwrap_or("idle")
-                ),
+                format!("  {status_glyph} {status_label}"),
                 Style::default().fg(status_color),
             ),
             Span::styled(
@@ -414,10 +430,10 @@ impl Overlay for AgentFocus {
             ),
         ])];
         if let Some(child) = &self.child {
-            header.push(Line::from(Span::styled(
-                child.task.clone(),
-                Style::default().fg(t.muted),
-            )));
+            header.push(Line::from(vec![
+                Span::styled("assignment  ", Style::default().fg(t.muted)),
+                Span::styled(child.task.clone(), Style::default().fg(t.muted)),
+            ]));
             if let Some(current) = &child.current {
                 header.push(Line::from(vec![
                     Span::styled("now  ", Style::default().fg(t.muted)),
@@ -425,26 +441,32 @@ impl Overlay for AgentFocus {
                 ]));
             }
         }
+        header.push(Line::from(""));
+        let header_len = header.len() as u16;
+        let footer_height = 1.min(area.height);
+        let composer_height = 3.min(area.height.saturating_sub(footer_height));
+        let header_height =
+            header_len.min(area.height.saturating_sub(footer_height + composer_height));
+        let body_height = area
+            .height
+            .saturating_sub(header_height + composer_height + footer_height);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(header_height),
+                Constraint::Length(body_height),
+                Constraint::Length(composer_height),
+                Constraint::Length(footer_height),
+            ])
+            .split(area);
         frame.render_widget(
             Paragraph::new(header).wrap(ratatui::widgets::Wrap { trim: true }),
             chunks[0],
         );
 
+        // Transcript with a quiet rail: event lines carry the event name as a
+        // small accent label, plain report lines keep their semantic ink.
         let mut lines: Vec<Line<'static>> = Vec::new();
-        if let Some(child) = &self.child {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "› ",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("assignment", Style::default().fg(t.muted)),
-            ]));
-            lines.push(Line::from(Span::styled(
-                child.task.clone(),
-                Style::default().fg(t.text),
-            )));
-            lines.push(Line::from(""));
-        }
         for line in &self.transcript {
             let (head, body) = line.split_once('\t').unwrap_or(("", line.as_str()));
             if head.is_empty() {
@@ -455,23 +477,23 @@ impl Overlay for AgentFocus {
                 } else {
                     t.muted
                 };
-                lines.push(Line::from(Span::styled(
-                    line.clone(),
-                    Style::default().fg(color),
-                )));
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(t.border)),
+                    Span::styled(line.clone(), Style::default().fg(color)),
+                ]));
             } else {
                 lines.push(Line::from(vec![
-                    Span::styled("· ", Style::default().fg(t.muted)),
+                    Span::styled("│ ", Style::default().fg(t.border)),
                     Span::styled(format!("{head}  "), Style::default().fg(t.accent)),
                     Span::styled(body.to_string(), Style::default().fg(t.muted)),
                 ]));
             }
         }
         if lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "no activity yet",
-                Style::default().fg(t.muted),
-            )));
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(t.border)),
+                Span::styled("no activity yet", Style::default().fg(t.muted)),
+            ]));
         }
         let viewport = chunks[1].height as usize;
         let start = lines
@@ -483,6 +505,8 @@ impl Overlay for AgentFocus {
             chunks[1],
         );
 
+        let read_only = self.child.as_ref().is_some_and(|child| child.remote);
+        let prompt_color = if read_only { t.muted } else { t.accent };
         let composer = vec![
             Line::from(Span::styled(
                 "─".repeat(area.width as usize),
@@ -496,12 +520,20 @@ impl Overlay for AgentFocus {
                 Span::styled(self.composer_chip(), Style::default().fg(t.muted)),
             ]),
             Line::from(vec![
-                Span::styled("› ", Style::default().fg(t.accent)),
-                Span::styled(self.draft(), Style::default().fg(t.text)),
-                Span::styled("▏", Style::default().fg(t.accent)),
+                Span::styled("› ", Style::default().fg(prompt_color)),
+                Span::styled(
+                    self.draft(),
+                    Style::default().fg(if read_only { t.muted } else { t.text }),
+                ),
+                Span::styled("▏", Style::default().fg(prompt_color)),
             ]),
         ];
         frame.render_widget(Paragraph::new(composer), chunks[2]);
+        frame.render_widget(
+            Paragraph::new(clip_line(self.footer_hint(), chunks[3].width as usize))
+                .style(Style::default().fg(t.muted)),
+            chunks[3],
+        );
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -560,11 +592,19 @@ impl AgentFocus {
 
     fn composer_chip(&self) -> String {
         match &self.child {
-            Some(child) if child.remote => {
-                format!("read-only · {} · enter disabled · esc deck", child.role)
-            }
-            Some(child) => format!("message {} · enter steer · esc deck", child.role),
-            None => "no child selected · esc deck".to_string(),
+            Some(child) if child.remote => format!("read-only · {}", child.role),
+            Some(child) => format!("message · {}", child.role),
+            None => "no child selected".to_string(),
+        }
+    }
+
+    /// One short line of the keys that matter in this view; the full key list
+    /// stays in `help_text`.
+    fn footer_hint(&self) -> &'static str {
+        match &self.child {
+            Some(child) if child.remote => "read-only  ·  Esc deck  ·  Tab sibling  ·  ↑↓ scroll",
+            Some(_) => "Enter steer  ·  Esc deck  ·  Tab sibling  ·  ↑↓ scroll",
+            None => "Esc deck",
         }
     }
 

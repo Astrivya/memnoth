@@ -2373,6 +2373,21 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         crate::session::now_ms().saturating_sub(entry.at_ms).max(0) as u64,
                     )
                 });
+                // A settled agent/compaction row plays one short arrival pulse;
+                // the elapsed time is a pure function of the row's own clock.
+                let finish_since = entry.and_then(|entry| {
+                    if matches!(entry.role, EntryRole::Agent | EntryRole::Compaction) && !entry.live
+                    {
+                        entry.duration_ms.map(|duration| {
+                            let finished = entry.at_ms.saturating_add(duration);
+                            std::time::Duration::from_millis(
+                                crate::session::now_ms().saturating_sub(finished).max(0) as u64,
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                });
                 let selected = app
                     .selection
                     .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
@@ -2409,7 +2424,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     // says what happened, the muted second says what to do.
                     (EntryRole::Error, true) => Style::default().fg(t.text),
                     (EntryRole::Error, false) => Style::default().fg(t.muted),
-                    (EntryRole::Agent, _) => Style::default().fg(t.text),
+                    (EntryRole::Agent, true) if entry.is_some_and(|entry| entry.agent_failed) => {
+                        Style::default().fg(t.error)
+                    }
+                    (EntryRole::Agent, true) => {
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD)
+                    }
+                    (EntryRole::Agent, false) => Style::default().fg(t.text),
+                    (EntryRole::Compaction, true) => {
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                    }
+                    (EntryRole::Compaction, false) => Style::default().fg(t.text),
                     (EntryRole::ToolDone, _) | (EntryRole::ToolInterrupted, _) => {
                         Style::default().fg(t.muted)
                     }
@@ -2514,10 +2539,58 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                             "✗ ".to_string(),
                             Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
                         ),
-                        (EntryRole::Agent, _) => (
-                            "↳ ".to_string(),
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        ),
+                        // A delegated child: the glyph spins while it works,
+                        // shimmers once when it lands, then stays the quiet
+                        // arrow. The session keeps the right ink throughout.
+                        (EntryRole::Agent, true) => {
+                            let live = entry.is_some_and(|entry| entry.live);
+                            let failed = entry.is_some_and(|entry| entry.agent_failed);
+                            let marker = if live {
+                                format!(
+                                    "{} ",
+                                    app.motion.live_glyph(live_since.unwrap_or_default())
+                                )
+                            } else if let Some(elapsed) = finish_since {
+                                format!("{} ", app.motion.agent_finish_glyph(elapsed))
+                            } else {
+                                "↳ ".to_string()
+                            };
+                            let color = if live {
+                                t.accent
+                            } else if failed {
+                                t.error
+                            } else {
+                                t.accent
+                            };
+                            (
+                                marker,
+                                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                        (EntryRole::Agent, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
+                        // A compaction card: spinning while the summary is
+                        // written, a quiet square once it settles, with a rail
+                        // down the summary body.
+                        (EntryRole::Compaction, true) => {
+                            let live = entry.is_some_and(|entry| entry.live);
+                            let marker = if live {
+                                format!(
+                                    "{} ",
+                                    app.motion.live_glyph(live_since.unwrap_or_default())
+                                )
+                            } else if let Some(elapsed) = finish_since {
+                                format!("{} ", app.motion.agent_finish_glyph(elapsed))
+                            } else {
+                                "▣ ".to_string()
+                            };
+                            (
+                                marker,
+                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                            )
+                        }
+                        (EntryRole::Compaction, false) => {
+                            ("│ ".to_string(), Style::default().fg(t.muted))
+                        }
                         // Live work animates in the glyph column itself. The row
                         // already says what it is doing; a braille frame prepended
                         // to the text drew that same fact a second time.
@@ -2611,6 +2684,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     if let Some(fg) = span.style.fg {
                         patched = patched.fg(fg);
                     }
+                    // The summary body settles in with a brief dimmed beat
+                    // before reaching full contrast; no layout move, no flash.
+                    if *role == EntryRole::Compaction
+                        && !*header
+                        && finish_since.is_some_and(|elapsed| {
+                            app.motion.enabled
+                                && elapsed < crate::motion::AGENT_FINISH_ANIMATION / 2
+                        })
+                    {
+                        patched = patched.add_modifier(Modifier::DIM);
+                    }
                     if selected {
                         patched = mouse_selection_style(patched, t);
                     }
@@ -2623,6 +2707,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                             role,
                             EntryRole::Thinking
                                 | EntryRole::Agent
+                                | EntryRole::Compaction
                                 | EntryRole::Tool
                                 | EntryRole::ToolDone
                                 | EntryRole::ToolFailed
@@ -2727,7 +2812,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         );
     }
 }
-
 /// The live turn, directly above the composer.
 ///
 /// The motion policy decides whether there is a moving frame; the words and
@@ -3151,6 +3235,10 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
             "",
         ),
         EntryRole::Agent => (Style::default().fg(t.text), "↳ "),
+        EntryRole::Compaction => (
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            "▣ ",
+        ),
     }
 }
 

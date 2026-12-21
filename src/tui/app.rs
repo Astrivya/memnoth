@@ -653,6 +653,9 @@ pub enum EntryRole {
     /// it reported back. Never persisted as a chat message; the run log is the
     /// durable record.
     Agent,
+    /// A `/compact` checkpoint: the quiet rule, token totals and the markdown
+    /// summary that replaced the working history.
+    Compaction,
 }
 
 /// The live state of a turn, derived rather than stored so it cannot disagree
@@ -1528,6 +1531,11 @@ pub struct Entry {
     /// `expanded`: the summary opens the individual rows, and only a second
     /// click on a row opens that row's evidence.
     pub group_expanded: bool,
+    /// Whether a delegated child settled as failed (agent rows only).
+    pub agent_failed: bool,
+    /// Provider run id of the delegated child this row tracks, so Started,
+    /// Progress and Returned resolve the same chat row in place.
+    pub agent_run_id: Option<String>,
     /// How long reasoning took, once it settled. `None` for every other role
     /// and for reasoning that is still streaming; the header reads it as
     /// `Thought for 4.2s` instead of inventing a duration.
@@ -1913,6 +1921,9 @@ pub struct App {
     pub model: String,
     /// Last provider-reported prompt size and known model window.
     pub context_window_used: Option<u64>,
+    /// Post-compaction occupancy for the live session until the next turn
+    /// reports its own reading. Scoped by session id so `/new` cannot inherit it.
+    pub context_compaction_used: Option<(String, u64)>,
     pub context_window_size: Option<u64>,
     /// Where the active model's context limit came from, if known.
     pub context_window_source: Option<String>,
@@ -2230,6 +2241,10 @@ pub struct VerbDone {
     /// can still open the same page instead of only reporting an error.
     /// `None` for every verb that is not a directory list.
     pub(crate) directory: Option<crate::tui::overlays::DirectoryTab>,
+    /// A live `/compact` answer: the summary, replacement messages and loss
+    /// record applied by `finish_verb` on the UI thread. `None` for all other
+    /// verbs.
+    pub(crate) compacted: Option<Box<crate::tui::commands::compact::TuiCompaction>>,
 }
 
 /// What a call was for, read from the provider's tool name.
@@ -2401,6 +2416,90 @@ fn work_group_summary(entries: &[&Entry], width: usize, live_entry: Option<&Entr
     }
     let body = parts.join(" · ");
     crate::output::ellipsize(&format!("Work · {body}"), width)
+}
+
+/// Preview lines a settled compaction card shows before it folds to a hint.
+pub const COMPACTION_PREVIEW_LINES: usize = 10;
+
+/// The compaction card's two token totals: `790.3k in · 3.1k out`.
+/// A total the provider did not report is prefixed with `~` because it is a
+/// character estimate, never presented as metered usage.
+pub(crate) fn compaction_stats(
+    input: u64,
+    output: u64,
+    input_estimated: bool,
+    output_estimated: bool,
+) -> String {
+    format!(
+        "{}{} in · {}{} out",
+        if input_estimated { "~" } else { "" },
+        compact_tokens(input),
+        if output_estimated { "~" } else { "" },
+        compact_tokens(output)
+    )
+}
+
+/// A subagent role name as it is shown in chat: `general-purpose` becomes
+/// `General-purpose`, `scout` becomes `Scout`. Empty names stay `Agent`.
+pub(crate) fn agent_display_name(raw: &str) -> String {
+    let raw = raw.trim().replace('_', " ");
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "Agent".to_string();
+    }
+    let mut chars = raw.chars();
+    let first = chars
+        .next()
+        .unwrap_or('A')
+        .to_uppercase()
+        .collect::<String>();
+    format!("{first}{}", chars.as_str())
+}
+
+/// A delegated child's duration in the compact chat style: `0.4s`, `12s`,
+/// `2m 05s` — never an invented precision beyond a tenth of a second.
+pub(crate) fn format_agent_duration(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 60_000 {
+        let tenths = if ms < 100 { 1 } else { (ms + 50) / 100 };
+        if tenths < 100 {
+            format!("{}.{}s", tenths / 10, tenths % 10)
+        } else {
+            format!("{}s", (ms + 500) / 1000)
+        }
+    } else {
+        let secs = (ms + 500) / 1000;
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// One or two finished stats for a child: duration always, then tokens when
+/// measured/estimated, else tool calls. Never more than two.
+pub(crate) fn format_agent_stats(
+    duration_ms: i64,
+    usage: Option<crate::provider::SubagentUsage>,
+) -> String {
+    let mut parts = vec![format_agent_duration(duration_ms)];
+    if let Some(usage) = usage {
+        if usage.tokens > 0 {
+            parts.push(format!(
+                "{}{} tok",
+                if usage.estimated { "~" } else { "" },
+                compact_tokens(usage.tokens)
+            ));
+        } else if usage.tool_calls > 0 {
+            parts.push(format!(
+                "{} {}",
+                usage.tool_calls,
+                if usage.tool_calls == 1 {
+                    "tool"
+                } else {
+                    "tools"
+                }
+            ));
+        }
+    }
+    parts.join(" · ")
 }
 
 /// Compact token count for a single row: `840`, `2.1k`, `1.3m`.
@@ -3064,6 +3163,7 @@ impl App {
                 EntryRole::Error => "✗",
                 EntryRole::Info => "·",
                 EntryRole::Agent => "↳",
+                EntryRole::Compaction => "▣",
                 EntryRole::Tool
                 | EntryRole::ToolDone
                 | EntryRole::ToolFailed
@@ -3218,6 +3318,7 @@ impl App {
             focus_attention: None,
             model: String::new(),
             context_window_used: None,
+            context_compaction_used: None,
             context_window_size: None,
             context_window_source: None,
             context_model: String::new(),
@@ -3350,15 +3451,41 @@ impl App {
                 Role::Assistant => EntryRole::Answer,
                 Role::System | Role::Tool => EntryRole::Info,
             };
+            let mut stats = None;
+            let mut text = message.content.clone();
+            // A compacted session on disk opens as the same card `/compact`
+            // drew when it ran: the header says what happened, the body is the
+            // summary markdown, not a generic info row.
+            if message.role == Role::System
+                && let Some(rest) = message.content.strip_prefix("Compacted summary of ")
+            {
+                let (head, body) = rest.split_once(":\n\n").unwrap_or((rest, ""));
+                let count = head
+                    .split_whitespace()
+                    .next()
+                    .filter(|word| word.chars().all(|ch| ch.is_ascii_digit()))
+                    .unwrap_or("past");
+                stats = Some(format!("{count} messages summarised"));
+                text = body.trim().to_string();
+            }
+            let role = if message.role == Role::System
+                && message.content.starts_with("Compacted summary of ")
+            {
+                EntryRole::Compaction
+            } else {
+                role
+            };
             self.entries.push(Entry {
                 role,
-                text: message.content.clone(),
+                text,
                 at_ms: message.at_ms,
                 live: false,
                 expanded: false,
                 group_expanded: false,
+                agent_failed: false,
+                agent_run_id: None,
                 duration_ms: None,
-                stats: None,
+                stats,
                 turn_detail: None,
                 tool_call_id: None,
                 tool_detail: None,
@@ -3378,10 +3505,10 @@ impl App {
     }
 
     /// Fold one delegated-child event into both views: the Deck's roster and
-    /// the chat transcript. The start row keeps the task the main agent gave
-    /// the child; the settled row reports what came back. Progress only moves
-    /// the Deck's status, because replacing the task in chat would erase what
-    /// was delegated.
+    /// the chat transcript. The delegate tool row becomes the live child row
+    /// in place, so one delegation reads as one calm block that runs, then
+    /// settles with its stats instead of leaving a tool row and a report row
+    /// side by side.
     pub fn apply_subagent(&mut self, event: crate::provider::SubagentEvent, session_id: &str) {
         use crate::provider::SubagentKind;
         use crate::tui::agents::{AgentStatus, ChildInfo};
@@ -3393,10 +3520,16 @@ impl App {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let now = crate::session::now_ms();
+        let started_at = if event.at_ms > 0 { event.at_ms } else { now };
         let known = self
             .subagents
             .iter()
             .position(|child| child.agent_id == event.run_id);
+        let tracked = self.entries.iter().position(|entry| {
+            entry.role == EntryRole::Agent
+                && entry.agent_run_id.as_deref() == Some(event.run_id.as_str())
+        });
         match event.kind {
             SubagentKind::Started => {
                 if known.is_none() {
@@ -3410,32 +3543,75 @@ impl App {
                         status: AgentStatus::Running,
                         spawn_seq: self.subagents.len() as u64 + 1,
                         depth: 1,
-                        model: None,
+                        model: (!self.model.is_empty()).then(|| self.model.clone()),
                         worktree: None,
                         unread: true,
                         remote: true,
                         activity: vec![format!("delegated: {}", event.task)],
                         usage: event.usage,
-                        started_ms: Some(event.at_ms),
+                        started_ms: Some(started_at),
                         finished_ms: None,
                         current: Some("delegated".to_string()),
                     });
                 }
-                // The tool row already names the child and the task
-                // (`Delegate scout · …`); a second start row would repeat it.
-                // The report row below is what belongs in the transcript.
+                let target = tracked.or_else(|| {
+                    self.entries.iter().rposition(|entry| {
+                        entry.role == EntryRole::Tool
+                            && entry.tool_name.as_deref() == Some("delegate")
+                            && entry.tool_call_id.is_some()
+                    })
+                });
+                match target {
+                    Some(index) => {
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.role = EntryRole::Agent;
+                            entry.live = true;
+                            entry.agent_failed = false;
+                            entry.agent_run_id = Some(event.run_id.clone());
+                            entry.text = event.task.clone();
+                            entry.tool_call_id = None;
+                            entry.tool_name = Some(event.name.clone());
+                            entry.tool_detail = None;
+                            entry.card = None;
+                            entry.at_ms = started_at;
+                            entry.duration_ms = None;
+                            entry.stats = None;
+                            entry.expanded = false;
+                        }
+                    }
+                    None => {
+                        self.push(EntryRole::Agent, event.task.clone());
+                        if let Some(entry) = self.entries.last_mut() {
+                            entry.live = true;
+                            entry.agent_failed = false;
+                            entry.agent_run_id = Some(event.run_id.clone());
+                            entry.at_ms = started_at;
+                            entry.tool_name = Some(event.name.clone());
+                            entry.tool_detail = None;
+                        }
+                    }
+                }
+                self.touch_visual();
             }
             SubagentKind::Progress => {
                 if let Some(child) = known.and_then(|index| self.subagents.get_mut(index)) {
                     child.status = AgentStatus::Running;
                     if !detail.is_empty() {
                         child.current = Some(detail.clone());
-                        child.activity.push(detail);
+                        child.activity.push(detail.clone());
                     }
                 }
+                if let Some(entry) = tracked.and_then(|index| self.entries.get_mut(index)) {
+                    entry.live = true;
+                    if !detail.is_empty() {
+                        entry.tool_detail = Some(detail);
+                    }
+                }
+                self.touch_visual();
             }
             SubagentKind::Returned | SubagentKind::Failed => {
-                let (status, label) = if event.kind == SubagentKind::Failed {
+                let failed = event.kind == SubagentKind::Failed;
+                let (status, label) = if failed {
                     (AgentStatus::Failed, "failed")
                 } else {
                     (AgentStatus::Done, "returned")
@@ -3443,34 +3619,76 @@ impl App {
                 if let Some(child) = known.and_then(|index| self.subagents.get_mut(index)) {
                     child.status = status;
                     child.usage = event.usage;
-                    child.finished_ms = Some(event.at_ms);
+                    child.finished_ms = Some(started_at);
                     child.current = None;
                     child.activity.push(format!("{label}: {detail}"));
                 }
-                let spent = event
-                    .usage
-                    .map(|usage| {
-                        format!(
-                            " · {}{} tok",
-                            if usage.estimated { "~" } else { "" },
-                            compact_tokens(usage.tokens)
-                        )
+                let finished_at = started_at;
+                let start_ms = tracked
+                    .and_then(|index| self.entries.get(index))
+                    .map(|entry| entry.at_ms)
+                    .or_else(|| {
+                        known
+                            .and_then(|index| self.subagents.get(index))
+                            .and_then(|child| child.started_ms)
+                    });
+                let duration = start_ms
+                    .map(|start| finished_at.saturating_sub(start).max(0))
+                    .unwrap_or(0);
+                let stats = format_agent_stats(duration, event.usage);
+                let target = tracked.or_else(|| {
+                    self.entries.iter().rposition(|entry| {
+                        entry.role == EntryRole::Agent && entry.live && entry.agent_run_id.is_none()
                     })
-                    .unwrap_or_default();
-                self.push(
-                    EntryRole::Agent,
-                    format!(
-                        "{} {label} · {}{spent}",
-                        event.name,
-                        clip_plain(&detail, 110)
-                    ),
-                );
-                if let Some(row) = self.entries.len().checked_sub(1) {
-                    self.entries[row].tool_call_id = Some(event.run_id.clone());
-                    self.touch_visual();
+                });
+                match target {
+                    Some(index) => {
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.live = false;
+                            entry.agent_failed = failed;
+                            entry.agent_run_id = Some(event.run_id.clone());
+                            entry.duration_ms = Some(duration);
+                            entry.stats = Some(stats);
+                            entry.text = event.task.clone();
+                            entry.tool_name = Some(event.name.clone());
+                            if !detail.is_empty() {
+                                entry.tool_detail = Some(detail);
+                            }
+                        }
+                    }
+                    None => {
+                        self.push(EntryRole::Agent, event.task.clone());
+                        if let Some(entry) = self.entries.last_mut() {
+                            entry.live = false;
+                            entry.agent_failed = failed;
+                            entry.agent_run_id = Some(event.run_id.clone());
+                            entry.at_ms = finished_at.saturating_sub(duration);
+                            entry.duration_ms = Some(duration);
+                            entry.stats = Some(stats);
+                            entry.tool_name = Some(event.name.clone());
+                            if !detail.is_empty() {
+                                entry.tool_detail = Some(detail);
+                            }
+                        }
+                    }
                 }
+                self.touch_visual();
             }
         }
+    }
+
+    /// Whether a settled delegation or compaction row is still playing its
+    /// brief finish shimmer, so the frame clock keeps ticking for it.
+    pub(crate) fn finish_pulse_active(entry: &Entry) -> bool {
+        if !matches!(entry.role, EntryRole::Agent | EntryRole::Compaction) || entry.live {
+            return false;
+        }
+        let Some(duration) = entry.duration_ms else {
+            return false;
+        };
+        let finished = entry.at_ms.saturating_add(duration);
+        let since = crate::session::now_ms().saturating_sub(finished);
+        (0..=crate::motion::AGENT_FINISH_ANIMATION.as_millis() as i64).contains(&since)
     }
 
     /// Write the live fleet back into the session before it is saved. This is
@@ -3487,14 +3705,26 @@ impl App {
     /// running: the Deck says it was cut off with the turn rather than showing
     /// a live spinner forever.
     pub fn settle_subagents(&mut self) {
+        let now = crate::session::now_ms();
         for child in &mut self.subagents {
             if child.remote && child.status == crate::tui::agents::AgentStatus::Running {
                 child.status = crate::tui::agents::AgentStatus::Killed;
+                child.finished_ms.get_or_insert(now);
                 child
                     .activity
                     .push("turn ended before this child reported".to_string());
             }
         }
+        for entry in &mut self.entries {
+            if entry.role == EntryRole::Agent && entry.live {
+                let duration = now.saturating_sub(entry.at_ms).max(0);
+                entry.live = false;
+                entry.agent_failed = true;
+                entry.duration_ms = Some(duration);
+                entry.stats = Some(format_agent_stats(duration, None));
+            }
+        }
+        self.touch_visual();
     }
 
     /// Append one entry and snap the view to it.
@@ -3530,6 +3760,8 @@ impl App {
             live: false,
             expanded: false,
             group_expanded: false,
+            agent_failed: false,
+            agent_run_id: None,
             duration_ms: None,
             stats: None,
             turn_detail: None,
@@ -3566,6 +3798,8 @@ impl App {
                     live: true,
                     expanded: false,
                     group_expanded: false,
+                    agent_failed: false,
+                    agent_run_id: None,
                     duration_ms: None,
                     stats: None,
                     turn_detail: None,
@@ -3611,6 +3845,8 @@ impl App {
                     live: true,
                     expanded: false,
                     group_expanded: false,
+                    agent_failed: false,
+                    agent_run_id: None,
                     duration_ms: None,
                     stats: None,
                     turn_detail: None,
@@ -3714,7 +3950,10 @@ impl App {
     /// Whether anything on screen is moving, so the run loop can poll at the
     /// frame cadence instead of the idle one.
     pub fn animating(&self) -> bool {
-        self.busy || self.graph_index.live().is_some() || self.running_verb.is_some()
+        self.busy
+            || self.graph_index.live().is_some()
+            || self.running_verb.is_some()
+            || self.entries.iter().any(Self::finish_pulse_active)
     }
 
     /// Whether an entry has a detail body the transcript can open.
@@ -3911,6 +4150,20 @@ impl App {
             self.toggle_thinking_group(index);
             return true;
         }
+        if role == EntryRole::Compaction {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.expanded = !entry.expanded;
+            }
+            self.touch_visual();
+            return true;
+        }
+        if role == EntryRole::Agent {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.expanded = !entry.expanded;
+            }
+            self.touch_visual();
+            return true;
+        }
         if Self::is_work_role(role) {
             let group = self.turn_group_indices(index, TurnGroupKind::Work);
             let Some(&first) = group.first() else {
@@ -3963,11 +4216,32 @@ impl App {
     /// prompt (`ctrl-o` attaches a file by path, so it cannot be this).
     /// Returns whether a card answered.
     pub fn toggle_latest_tool_card(&mut self) -> bool {
-        let Some(index) = self.last_tool_card_index() else {
-            return false;
-        };
-        self.toggle_tool_card(index);
-        true
+        let card = self.last_tool_card_index();
+        let compaction = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.role == EntryRole::Compaction && !entry.live);
+        match (card, compaction) {
+            (Some(card), Some(compaction)) if compaction > card => {
+                if let Some(entry) = self.entries.get_mut(compaction) {
+                    entry.expanded = !entry.expanded;
+                }
+                self.touch_visual();
+                true
+            }
+            (Some(card), _) => {
+                self.toggle_tool_card(card);
+                true
+            }
+            (None, Some(compaction)) => {
+                if let Some(entry) = self.entries.get_mut(compaction) {
+                    entry.expanded = !entry.expanded;
+                }
+                self.touch_visual();
+                true
+            }
+            (None, None) => false,
+        }
     }
 
     /// Scrub the newest edit card's Time-Fold by `delta` (←/→ on an empty
@@ -5805,6 +6079,7 @@ impl App {
             entry.text.len().hash(&mut hash);
             has_live |= entry.live;
             entry.live.hash(&mut hash);
+            entry.agent_failed.hash(&mut hash);
             entry.expanded.hash(&mut hash);
             entry.group_expanded.hash(&mut hash);
             entry.duration_ms.is_some().hash(&mut hash);
@@ -5875,7 +6150,11 @@ impl App {
         // A live reasoning header reads the clock. Refresh it on a coarse
         // bucket instead of freezing the timer or re-wrapping every frame.
         if has_live {
-            (crate::session::now_ms() / 1000).hash(&mut hash);
+            let now = crate::session::now_ms();
+            let fine = self.entries.iter().any(|entry| {
+                entry.live && matches!(entry.role, EntryRole::Agent | EntryRole::Compaction)
+            });
+            (if fine { now / 100 } else { now / 1000 }).hash(&mut hash);
         }
         hash.finish()
     }
@@ -5981,6 +6260,163 @@ impl App {
             {
                 if seen_focus.insert(turn) {
                     self.push_focus_group(&mut out, width, index);
+                }
+                continue;
+            }
+            if entry.role == EntryRole::Compaction {
+                if out.last().is_some_and(|row| row.1.width() > 0) {
+                    push_air(&mut out);
+                }
+                let t = crate::tui::theme::tokens();
+                let now = crate::session::now_ms();
+                let head = if entry.live {
+                    format!(
+                        "Compacting · {}",
+                        format_agent_duration(now.saturating_sub(entry.at_ms).max(0))
+                    )
+                } else if let Some(stats) = entry.stats.as_deref().filter(|stats| !stats.is_empty())
+                {
+                    format!("Compaction · {stats}")
+                } else {
+                    "Compaction".to_string()
+                };
+                out.push((
+                    EntryRole::Compaction,
+                    ratatui::text::Line::from(head),
+                    true,
+                    None,
+                    Some(index),
+                    Some(DetailTarget::Entry(index)),
+                ));
+                if entry.live {
+                    if let Some(detail) = entry
+                        .tool_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|detail| !detail.is_empty())
+                    {
+                        let line = ratatui::text::Line::from(ratatui::text::Span::styled(
+                            detail.to_string(),
+                            ratatui::style::Style::default()
+                                .fg(t.muted)
+                                .add_modifier(ratatui::style::Modifier::ITALIC),
+                        ));
+                        out.push((EntryRole::Compaction, line, false, None, Some(index), None));
+                    }
+                } else if !entry.text.trim().is_empty() {
+                    let rendered = crate::tui::markdown::lines(entry.text.trim(), width);
+                    let total = rendered.len();
+                    let collapsed = !entry.expanded && total > COMPACTION_PREVIEW_LINES;
+                    let keep = if collapsed {
+                        COMPACTION_PREVIEW_LINES
+                    } else {
+                        total
+                    };
+                    for line in rendered.into_iter().take(keep) {
+                        out.push((EntryRole::Compaction, line, false, None, Some(index), None));
+                    }
+                    if collapsed {
+                        let remaining = total - keep;
+                        let line = ratatui::text::Line::from(ratatui::text::Span::styled(
+                            format!("… {remaining} more lines · click or o to expand"),
+                            ratatui::style::Style::default().fg(t.muted),
+                        ));
+                        out.push((
+                            EntryRole::Compaction,
+                            line,
+                            false,
+                            None,
+                            Some(index),
+                            Some(DetailTarget::Entry(index)),
+                        ));
+                    }
+                }
+                let next_is_user = self
+                    .entries
+                    .get(index + 1)
+                    .is_some_and(|next| next.role == EntryRole::User);
+                if index + 1 < self.entries.len() && !next_is_user {
+                    push_air(&mut out);
+                }
+                continue;
+            }
+            if entry.role == EntryRole::Agent {
+                if out.last().is_some_and(|row| row.1.width() > 0) {
+                    push_air(&mut out);
+                }
+                let t = crate::tui::theme::tokens();
+                let role_name = agent_display_name(entry.tool_name.as_deref().unwrap_or("agent"));
+                let now = crate::session::now_ms();
+                let head = if entry.live {
+                    format!(
+                        "{role_name} working · {}",
+                        format_agent_duration(now.saturating_sub(entry.at_ms).max(0))
+                    )
+                } else {
+                    let state = if entry.agent_failed {
+                        "failed"
+                    } else {
+                        "finished"
+                    };
+                    match entry.stats.as_deref().filter(|stats| !stats.is_empty()) {
+                        Some(stats) => format!("{role_name} {state} · {stats}"),
+                        None => format!("{role_name} {state}"),
+                    }
+                };
+                out.push((
+                    EntryRole::Agent,
+                    ratatui::text::Line::from(head),
+                    true,
+                    None,
+                    Some(index),
+                    Some(DetailTarget::Entry(index)),
+                ));
+                let task = entry.text.trim();
+                if !task.is_empty() {
+                    for chunk in wrap_text(task, width) {
+                        let line = ratatui::text::Line::from(ratatui::text::Span::styled(
+                            chunk,
+                            ratatui::style::Style::default().fg(t.muted),
+                        ));
+                        out.push((EntryRole::Agent, line, false, None, Some(index), None));
+                    }
+                }
+                if entry.live {
+                    if let Some(activity) = entry
+                        .tool_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|activity| !activity.is_empty() && *activity != "delegated")
+                    {
+                        let line = ratatui::text::Line::from(ratatui::text::Span::styled(
+                            format!("· {}", clip_plain(activity, width.saturating_sub(3).max(8))),
+                            ratatui::style::Style::default()
+                                .fg(t.muted)
+                                .add_modifier(ratatui::style::Modifier::ITALIC),
+                        ));
+                        out.push((EntryRole::Agent, line, false, None, Some(index), None));
+                    }
+                } else if entry.expanded
+                    && let Some(detail) = entry
+                        .tool_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|detail| !detail.is_empty())
+                {
+                    for chunk in wrap_text(detail, width.saturating_sub(2)) {
+                        let line = ratatui::text::Line::from(ratatui::text::Span::styled(
+                            format!("  {chunk}"),
+                            ratatui::style::Style::default().fg(t.muted),
+                        ));
+                        out.push((EntryRole::Agent, line, false, None, Some(index), None));
+                    }
+                }
+                let next_is_user = self
+                    .entries
+                    .get(index + 1)
+                    .is_some_and(|next| next.role == EntryRole::User);
+                if index + 1 < self.entries.len() && !next_is_user {
+                    push_air(&mut out);
                 }
                 continue;
             }
@@ -11378,19 +11814,49 @@ mod tests {
                 kind: SubagentKind::Started,
                 detail: "delegated".into(),
                 usage: None,
-                at_ms: 1,
+                at_ms: 1_000,
             },
             "session-1",
         );
         assert_eq!(
             app.entries.len(),
             1,
-            "the delegate tool row carries the task; no duplicate start row"
+            "the delegate tool row becomes the child row; no duplicate start row"
+        );
+        assert_eq!(app.entries[0].role, EntryRole::Agent);
+        assert!(app.entries[0].live);
+        assert_eq!(app.entries[0].text, "map the session endpoints");
+        assert_eq!(app.entries[0].tool_name.as_deref(), Some("scout"));
+        assert_eq!(app.entries[0].agent_run_id.as_deref(), Some("run-1"));
+        let live_visual = visual_texts(&app, 90).join("\n");
+        assert!(live_visual.contains("Scout working"), "{live_visual}");
+        assert!(
+            live_visual.contains("map the session endpoints"),
+            "{live_visual}"
         );
         assert_eq!(app.subagents[0].status, AgentStatus::Running);
         assert_eq!(
             crate::tui::agents::roster(&app)[0].status,
             AgentStatus::Running
+        );
+
+        app.apply_subagent(
+            SubagentEvent {
+                run_id: "run-1".into(),
+                name: "scout".into(),
+                task: "map the session endpoints".into(),
+                kind: SubagentKind::Progress,
+                detail: "reading src/tui/app.rs".into(),
+                usage: None,
+                at_ms: 2_000,
+            },
+            "session-1",
+        );
+        assert!(
+            visual_texts(&app, 90)
+                .join("\n")
+                .contains("reading src/tui/app.rs"),
+            "live progress names the step without replacing the task"
         );
 
         app.apply_subagent(
@@ -11407,22 +11873,49 @@ mod tests {
                     tool_calls: 2,
                     estimated: true,
                 }),
-                at_ms: 50,
+                at_ms: 5_200,
             },
             "session-1",
         );
         assert_eq!(app.subagents[0].status, AgentStatus::Done);
+        // A late ToolDone for the delegate call must not resurrect the tool row
+        // or overwrite the settled child card.
         app.finish_tool_call("0:call-1", "child finished", None);
-        assert_eq!(
-            app.entries[0].role,
-            EntryRole::ToolDone,
-            "the delegate call still resolves after the child reports"
-        );
         let report = app.entries.last().expect("the report row");
         assert_eq!(report.role, EntryRole::Agent);
-        assert!(report.text.contains("scout returned"), "{}", report.text);
-        assert!(report.text.contains("1 proposal"));
-        assert!(report.text.contains("~2.1k tok"), "{}", report.text);
+        assert!(!report.live);
+        assert_eq!(report.text, "map the session endpoints");
+        let stats = report.stats.as_deref().expect("settled stats");
+        assert!(stats.contains("4.2s"), "{stats}");
+        assert!(stats.contains("~2.1k tok"), "{stats}");
+        assert_eq!(report.tool_name.as_deref(), Some("scout"));
+        let visual = visual_texts(&app, 90).join("\n");
+        assert!(
+            visual.contains("Scout finished · 4.2s · ~2.1k tok"),
+            "settled delegation carries the child, the outcome and two stats: {visual}"
+        );
+        assert!(visual.contains("map the session endpoints"), "{visual}");
+        let lines: Vec<String> = app
+            .visual_lines(90)
+            .iter()
+            .map(|(_, line, _, _)| line.to_string())
+            .collect();
+        let header = lines
+            .iter()
+            .position(|line| line.contains("Scout finished"))
+            .expect("header row");
+        if header > 0 {
+            assert_eq!(
+                lines[header - 1],
+                "",
+                "air before the child block: {lines:?}"
+            );
+        }
+        assert_eq!(
+            lines[header + 1],
+            "map the session endpoints",
+            "the task sits on its own quiet line under the child header: {lines:?}"
+        );
         assert_eq!(
             app.subagents[0].usage.map(|usage| usage.tokens),
             Some(2_100)
@@ -11438,6 +11931,70 @@ mod tests {
                 .activity
                 .iter()
                 .any(|line| line.contains("read 2 files"))
+        );
+
+        // The finish shimmer is a pure function of the settle clock and is
+        // what keeps the frame loop drawing for its short budget.
+        let mut fresh = App::new("s", false);
+        fresh.motion = crate::motion::MotionPolicy {
+            enabled: true,
+            ..Default::default()
+        };
+        let now = crate::session::now_ms();
+        fresh.apply_subagent(
+            SubagentEvent {
+                run_id: "run-2".into(),
+                name: "explore".into(),
+                task: "trace the callers".into(),
+                kind: SubagentKind::Started,
+                detail: "delegated".into(),
+                usage: None,
+                at_ms: now - 1_000,
+            },
+            "session-1",
+        );
+        fresh.apply_subagent(
+            SubagentEvent {
+                run_id: "run-2".into(),
+                name: "explore".into(),
+                task: "trace the callers".into(),
+                kind: SubagentKind::Returned,
+                detail: "three callers".into(),
+                usage: None,
+                at_ms: now,
+            },
+            "session-1",
+        );
+        assert!(
+            fresh.animating(),
+            "a fresh finish pulse keeps frames moving"
+        );
+        let settled = fresh
+            .entries
+            .iter()
+            .find(|entry| entry.role == EntryRole::Agent)
+            .expect("child row");
+        assert!(
+            settled
+                .stats
+                .as_deref()
+                .is_some_and(|stats| stats.contains("1.0s")),
+            "{:?}",
+            settled.stats
+        );
+        assert_eq!(
+            fresh
+                .motion
+                .agent_finish_glyph(std::time::Duration::from_millis(100)),
+            "·",
+            "the arrival shimmer starts with the sparkle frame"
+        );
+        assert_eq!(
+            fresh
+                .motion
+                .agent_finish_glyph(crate::motion::AGENT_FINISH_ANIMATION),
+            "↳",
+            "it always lands on the quiet arrow"
         );
     }
 
@@ -13385,6 +13942,133 @@ mod tests {
             None,
             "below the visible viewport"
         );
+    }
+
+    #[test]
+    fn compaction_card_shows_live_state_then_stats_summary_and_reveal_hint() {
+        let mut app = App::new("s", false);
+        let now = crate::session::now_ms();
+        app.entries.push(Entry {
+            role: EntryRole::Compaction,
+            text: String::new(),
+            at_ms: now,
+            live: true,
+            expanded: false,
+            group_expanded: false,
+            agent_failed: false,
+            agent_run_id: None,
+            duration_ms: None,
+            stats: None,
+            turn_detail: None,
+            tool_call_id: None,
+            tool_detail: Some("summarizing 42 messages · keeping the last 2 exact".into()),
+            tool_name: None,
+            card: None,
+            follow_ups: Vec::new(),
+        });
+        let live = visual_texts(&app, 96).join("\n");
+        assert!(live.contains("Compacting ·"), "{live}");
+        assert!(
+            live.contains("summarizing 42 messages · keeping the last 2 exact"),
+            "{live}"
+        );
+        assert!(app.animating() || !app.motion.enabled);
+
+        let summary = "## Summary\n\n- fixed the redirect in `src/login.rs`\n- tests pass\n- line 4\n- line 5\n- line 6\n- line 7\n- line 8\n- line 9\n- line 10\n- line 11\n- line 12\n- line 13";
+        let entry = app.entries.last_mut().unwrap();
+        entry.live = false;
+        entry.text = summary.to_string();
+        entry.tool_detail = None;
+        entry.stats = Some(compaction_stats(790_300, 3_100, false, false));
+        entry.duration_ms = Some(1_200);
+        entry.at_ms = now.saturating_sub(1_200);
+        app.touch_visual();
+        assert!(
+            app.animating(),
+            "fresh settle keeps the arrival pulse alive"
+        );
+
+        let visual = visual_texts(&app, 96).join("\n");
+        assert!(
+            visual.contains("Compaction · 790.3k in · 3.1k out"),
+            "compaction header carries the two totals: {visual}"
+        );
+        assert!(visual.contains("fixed the redirect"), "{visual}");
+        assert!(
+            visual.contains("more lines · click or o to expand"),
+            "{visual}"
+        );
+        let header = app
+            .visual_lines(96)
+            .iter()
+            .find(|(role, _, header, _)| *role == EntryRole::Compaction && *header)
+            .map(|(_, line, _, _)| line.to_string())
+            .expect("compaction header");
+        assert!(header.starts_with("Compaction ·"), "{header}");
+
+        // `o` opens the newest compaction card when it is the newest card.
+        assert!(app.toggle_latest_tool_card(), "o opens the compaction card");
+        let opened = visual_texts(&app, 96).join("\n");
+        assert!(
+            !opened.contains("more lines · click or o to expand"),
+            "{opened}"
+        );
+        assert!(
+            opened.contains("line 13"),
+            "the whole summary is visible: {opened}"
+        );
+        assert!(app.toggle_latest_tool_card());
+        assert!(visual_texts(&app, 96).join("\n").contains("more lines"));
+    }
+
+    #[test]
+    fn a_resumed_compacted_session_opens_as_a_compaction_card() {
+        let mut app = App::new("s", false);
+        let mut session = Session::new("m");
+        session.push(
+            Role::System,
+            "Compacted summary of 12 messages:\n\n## Decisions\n\n- keep `src/a.rs` untouched"
+                .to_string(),
+        );
+        session.push(Role::User, "what next?");
+        session.push(Role::Assistant, "next is the test");
+        app.seed(&session);
+        let card = app
+            .entries
+            .iter()
+            .find(|entry| entry.role == EntryRole::Compaction)
+            .expect("summary row becomes a compaction card");
+        assert_eq!(card.stats.as_deref(), Some("12 messages summarised"));
+        assert!(card.text.starts_with("## Decisions"), "{}", card.text);
+        assert!(!card.live);
+        let visual = visual_texts(&app, 96).join("\n");
+        assert!(
+            visual.contains("Compaction · 12 messages summarised"),
+            "{visual}"
+        );
+        assert!(
+            visual.contains("keep `src/a.rs` untouched")
+                || visual.contains("keep src/a.rs untouched"),
+            "{visual}"
+        );
+    }
+
+    #[test]
+    fn compaction_stats_mark_estimates_with_a_tilde_and_agent_names_read_cleanly() {
+        assert_eq!(
+            compaction_stats(790_300, 3_100, false, false),
+            "790.3k in · 3.1k out"
+        );
+        assert_eq!(
+            compaction_stats(1_000, 400, true, false),
+            "~1.0k in · 400 out"
+        );
+        assert_eq!(agent_display_name("general-purpose"), "General-purpose");
+        assert_eq!(agent_display_name("explore"), "Explore");
+        assert_eq!(agent_display_name(""), "Agent");
+        assert_eq!(format_agent_duration(0), "0.1s");
+        assert_eq!(format_agent_duration(4_200), "4.2s");
+        assert_eq!(format_agent_duration(125_000), "2m 05s");
     }
 }
 

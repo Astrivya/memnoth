@@ -1470,6 +1470,7 @@ impl ScreenReaderOutput {
             crate::tui::app::EntryRole::ToolInterrupted => "[TOOL INTERRUPTED]",
             crate::tui::app::EntryRole::Thinking => "[THINKING]",
             crate::tui::app::EntryRole::Agent => "[AGENT]",
+            crate::tui::app::EntryRole::Compaction => "[COMPACTION]",
         };
         format!("{} {}", role_str, entry.text)
     }

@@ -11,9 +11,9 @@ mod motion;
 use std::time::Duration;
 
 use motion::{
-    DECORATION_BUDGET, DEFAULT_FRAME_INTERVAL, DEFAULT_MIN_HOLD, DEFAULT_REVEAL_DELAY,
-    FIRST_OUTPUT_BUDGET, MEANINGFUL_RESULT_BUDGET, MotionPolicy, MotionSignals, SPINNER_FRAMES,
-    from_env, progress_label, progress_unknown,
+    AGENT_FINISH_ANIMATION, AGENT_FINISH_FRAMES, DECORATION_BUDGET, DEFAULT_FRAME_INTERVAL,
+    DEFAULT_MIN_HOLD, DEFAULT_REVEAL_DELAY, FIRST_OUTPUT_BUDGET, MEANINGFUL_RESULT_BUDGET,
+    MotionPolicy, MotionSignals, SPINNER_FRAMES, from_env, progress_label, progress_unknown,
 };
 
 /// A normal interactive terminal with the given environment variables set.
@@ -213,4 +213,18 @@ fn decoration_is_opt_in_bounded_and_non_blocking() {
         let frame = on.decoration_frame(Duration::from_millis(index * 200));
         assert!(!frame.contains('\u{1b}'));
     }
+}
+
+#[test]
+fn finish_shimmer_is_short_bounded_and_always_lands_on_the_arrow() {
+    assert!(AGENT_FINISH_ANIMATION <= Duration::from_secs(1));
+    assert_eq!(AGENT_FINISH_FRAMES.last().copied(), Some("↳"));
+    let on = tty(&[]);
+    assert_eq!(on.agent_finish_glyph(Duration::ZERO), "·");
+    assert_eq!(on.agent_finish_glyph(AGENT_FINISH_ANIMATION), "↳");
+    assert!(on.agent_finish_pulsing(Duration::ZERO));
+    assert!(!on.agent_finish_pulsing(AGENT_FINISH_ANIMATION));
+    let still = screen_reader(&[]);
+    assert_eq!(still.agent_finish_glyph(Duration::ZERO), "↳");
+    assert!(!still.agent_finish_pulsing(Duration::ZERO));
 }

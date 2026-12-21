@@ -61,8 +61,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
 
 /// One model, as the browser shows it.
 ///
@@ -1552,24 +1552,19 @@ impl ModelsOverlay {
     /// for an unknown count read as a help icon beside every name, which is
     /// the opposite of what it meant.
     fn render_rail(&self, frame: &mut Frame, area: Rect) {
-        if area.width < 12 || area.height < 3 {
+        if area.width < 12 || area.height == 0 {
             return;
         }
         let t = tokens();
         let focused = self.focus == FocusZone::Rail;
-        let mut lines: Vec<Line> = Vec::new();
-        let mut divided = false;
+        // A quiet column heading instead of a wrapping border: it lines up with
+        // the model table's header, and the entries begin one row under it.
+        let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+            "providers",
+            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+        ))];
         for index in self.rail_order() {
             let entry = &self.rail[index];
-            if !entry.ready && !divided {
-                divided = true;
-                if !lines.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "  not connected",
-                        Style::default().fg(t.border).add_modifier(Modifier::ITALIC),
-                    )));
-                }
-            }
             let selected = index == self.rail_selected;
             let style = if selected && focused {
                 selected_ink()
@@ -1587,10 +1582,9 @@ impl ModelsOverlay {
             } else {
                 String::new()
             };
-            // Reserve the count's own cells: the old room left it out, so the
-            // one number the rail exists to show was the one clipped away.
-            let room =
-                (area.width.saturating_sub(7) as usize).saturating_sub(count.chars().count());
+            // Reserve the count's own cells so it sits flush with the rail's
+            // right edge instead of being clipped away.
+            let room = (area.width as usize).saturating_sub(5 + count.chars().count());
             lines.push(Line::from(vec![
                 // The active provider is marked even when it is not the
                 // highlighted row: those are two different facts.
@@ -1617,17 +1611,13 @@ impl ModelsOverlay {
             ]));
         }
         // A blank rail still says why it is blank.
-        if lines.is_empty() {
+        if self.rail.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no providers in this build",
                 Style::default().fg(t.muted),
             )));
         }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" providers ")
-            .border_style(Style::default().fg(if focused { t.accent } else { t.border }));
-        frame.render_widget(Paragraph::new(lines).block(block), area);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     /// One tab either way, wrapping. The tab change resets the row cursor,
@@ -1726,14 +1716,12 @@ impl ModelsOverlay {
     /// The hint row: one line, always present, ellipsized rather than wrapped.
     fn hints(&self) -> &'static str {
         if self.key_form.is_some() {
-            return "enter stores the key · esc cancels · the key is masked";
+            return "enter save · esc cancel";
         }
         match self.focus {
-            FocusZone::Tabs => "←→ tab · ↓ models · tab providers · esc close",
-            FocusZone::Rail => "↑↓ provider · enter filter · shift+enter connect · tab models",
-            FocusZone::Table => {
-                "enter use · shift+enter session · ←→ effort · tab providers · ctrl+f save"
-            }
+            FocusZone::Tabs => "←→ tab · ↓ models · tab rail · esc close",
+            FocusZone::Rail => "↑↓ provider · enter filter · tab models · esc close",
+            FocusZone::Table => "enter use · ←→ effort · alt+c compare · alt+s sort · esc close",
         }
     }
 }
@@ -2274,8 +2262,8 @@ impl Overlay for ModelsOverlay {
             MouseEventKind::ScrollDown => self.wheel(false),
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.rail_area.contains(Position::new(position, row)) {
-                    // One line per provider, under the block's top border, in
-                    // the order the rail draws — not the order it stores.
+                    // One line per provider, under the rail's heading, in the
+                    // order the rail draws — not the order it stores.
                     let first = self.rail_area.y.saturating_add(1);
                     if row >= first {
                         let drawn = (row - first) as usize;
@@ -2300,11 +2288,11 @@ impl Overlay for ModelsOverlay {
                     }
                     self.focus = FocusZone::Tabs;
                 } else if self.table_area.contains(Position::new(position, row)) {
-                    // First content row is under the header; the block adds
-                    // one border row above the header.
-                    let first = self.table_area.y + 2;
+                    // First content row is under the one-line header, and each
+                    // model is two airy lines (label, then muted secondary).
+                    let first = self.table_area.y.saturating_add(1);
                     if row >= first {
-                        let offset = (row - first) as usize;
+                        let offset = ((row - first) / 2) as usize;
                         let target = self.table.offset() + offset;
                         if target < self.filtered.len() {
                             let in_effort =
@@ -2385,25 +2373,30 @@ impl Overlay for ModelsOverlay {
             .and_then(|id| self.rows.iter().find(|row| &row.id == id))
             .map(|row| row.label.clone())
             .unwrap_or_else(|| "no model".to_string());
-        let right = format!("● {current} ");
+        let right = format!("● {current}");
         let right_width = (right.chars().count() as u16).min(chunks[0].width / 2);
-        let head = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)])
+        let head = Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)])
             .split(chunks[0]);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    " models",
+                    "models",
                     Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("  {scope}"), Style::default().fg(t.text)),
-                Span::styled(format!("  ·  {source}"), Style::default().fg(t.muted)),
+                Span::styled(format!("   {scope}"), Style::default().fg(t.text)),
+                Span::styled(format!("   ·   {source}"), Style::default().fg(t.muted)),
             ])),
             head[0],
         );
+        let chip_color = if self.current.is_some() {
+            t.success
+        } else {
+            t.muted
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 ellipsize(&right, right_width as usize),
-                Style::default().fg(t.success),
+                Style::default().fg(chip_color),
             )))
             .alignment(ratatui::layout::Alignment::Right),
             head[1],
@@ -2420,11 +2413,12 @@ impl Overlay for ModelsOverlay {
             .enumerate()
         {
             if at > 0 {
-                tab_line.push(Span::styled(" · ", Style::default().fg(t.border)));
+                tab_line.push(Span::raw("   "));
                 x = x.saturating_add(3);
             }
-            let label = format!("{} {}", tab.label(), self.tab_count(tab));
-            let width = label.chars().count() as u16;
+            let label = tab.label();
+            let count = self.tab_count(tab).to_string();
+            let width = (label.chars().count() + 1 + count.chars().count()) as u16;
             self.tab_zones.push((x, x.saturating_add(width), tab));
             x = x.saturating_add(width);
             let active = tab == self.tab;
@@ -2437,6 +2431,8 @@ impl Overlay for ModelsOverlay {
                 Style::default().fg(t.muted)
             };
             tab_line.push(Span::styled(label, style));
+            tab_line.push(Span::styled(" ", style));
+            tab_line.push(Span::styled(count, style));
         }
         self.tabs_area = chunks[1];
         frame.render_widget(Paragraph::new(Line::from(tab_line)), chunks[1]);
@@ -2445,20 +2441,25 @@ impl Overlay for ModelsOverlay {
         // The sort is the only caption the identity line does not already
         // carry, so it is the only one here, right-aligned.
         let sort = format!(
-            "sort {} {} ",
+            "sort {} {}",
             self.sort.label(),
             if self.descending { "▼" } else { "▲" }
         );
         let sort_width = (sort.chars().count() as u16).min(chunks[2].width / 2);
-        let search_rows = Layout::horizontal([Constraint::Min(10), Constraint::Length(sort_width)])
+        let search_rows = Layout::horizontal([Constraint::Min(0), Constraint::Length(sort_width)])
             .split(chunks[2]);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("⌕ ", Style::default().fg(t.accent)),
+        let search_line = if self.search.is_empty() {
+            Line::from(vec![
+                Span::styled("/ ", Style::default().fg(t.accent)),
+                Span::styled("type to search", Style::default().fg(t.muted)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("/ ", Style::default().fg(t.accent)),
                 Span::styled(self.search.clone(), Style::default().fg(t.text)),
-            ])),
-            search_rows[0],
-        );
+            ])
+        };
+        frame.render_widget(Paragraph::new(search_line), search_rows[0]);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 ellipsize(&sort, sort_width as usize),
@@ -2469,8 +2470,8 @@ impl Overlay for ModelsOverlay {
         );
         // A real caret in the field, not a block glyph that cannot be typed
         // over: ratatui places the terminal's own cursor.
-        {
-            let prefix = "⌕ ".chars().count() as u16;
+        if chunks[2].width > 0 {
+            let prefix = "/ ".chars().count() as u16;
             let typed = self.search.chars().count() as u16;
             let x =
                 (chunks[2].x + prefix + typed).min(chunks[2].x + chunks[2].width.saturating_sub(1));
@@ -2478,21 +2479,65 @@ impl Overlay for ModelsOverlay {
         }
 
         // ── Panes: the rail when there is room, the models beside it ────────
-        // A 24-column rail on an 80-column terminal costs more than it is
-        // worth, so a narrow screen keeps the list and drops the side road.
-        let panes = if chunks[3].width >= 76 {
-            Layout::horizontal([Constraint::Length(24), Constraint::Min(44)]).split(chunks[3])
+        // A slim, borderless rail with a single divider column when there is
+        // room; a narrow screen keeps the list and drops the side road.
+        let (rail_rect, divider_rect, table_rect) = if chunks[3].width >= 76 {
+            let panes = Layout::horizontal([
+                Constraint::Length(22),
+                Constraint::Length(1),
+                Constraint::Min(40),
+            ])
+            .split(chunks[3]);
+            (panes[0], panes[1], panes[2])
         } else {
-            Layout::horizontal([Constraint::Length(0), Constraint::Min(20)]).split(chunks[3])
+            (Rect::default(), Rect::default(), chunks[3])
         };
-        self.rail_area = panes[0];
-        self.table_area = panes[1];
-        self.render_rail(frame, panes[0]);
+        self.rail_area = rail_rect;
+        self.table_area = table_rect;
+        self.render_rail(frame, rail_rect);
+        if divider_rect.width > 0 && divider_rect.height > 0 {
+            let color = if self.focus == FocusZone::Rail {
+                t.accent
+            } else {
+                t.border
+            };
+            let rule = Line::from(Span::styled("│", Style::default().fg(color)));
+            frame.render_widget(
+                Paragraph::new(vec![rule; divider_rect.height as usize]),
+                divider_rect,
+            );
+        }
 
         // One plan decides every width. The old table always asked for seven
         // columns and let ratatui squeeze all of them, which is how a real
         // header came to read `pr ct $in $o re st`.
-        let columns = column_plan(panes[1].width);
+        let columns = column_plan(table_rect.width);
+        let spacing = 1u16;
+        let selection_width = 2u16; // the ▸ gutter, always reserved
+        let optionals = columns.context.is_some() as u16
+            + columns.price.is_some() as u16
+            + columns.effort.is_some() as u16;
+        let shown_columns = 3 + optionals; // mark, name, status + optionals
+        let gaps = shown_columns.saturating_sub(1).saturating_mul(spacing);
+        let fixed = columns.mark
+            + columns.status
+            + columns.context.unwrap_or(0)
+            + columns.price.unwrap_or(0)
+            + columns.effort.unwrap_or(0);
+        let name_budget = table_rect
+            .width
+            .saturating_sub(selection_width + gaps + fixed);
+        let name_width = name_budget.min(columns.name);
+
+        // Numeric and status columns are right-aligned inside their cells.
+        let right = |text: &str, width: u16, style: Style| -> Cell<'static> {
+            let room = width as usize;
+            Cell::from(Line::from(Span::styled(
+                format!("{:>width$}", ellipsize(text, room), width = room),
+                style,
+            )))
+        };
+
         let default_model = self.current.clone();
         let mut rows: Vec<Row> = Vec::new();
         for (position, index) in self.filtered.iter().enumerate() {
@@ -2535,23 +2580,48 @@ impl Overlay for ModelsOverlay {
                 Style::default().fg(t.text)
             };
 
-            let mut cells = vec![Cell::from(mark), Cell::from(row.label.clone())];
-            if columns.context.is_some() {
-                cells.push(Cell::from(format_context(row.context)));
+            // Primary label on the first line; muted provider/id on the
+            // second. The second line is what keeps the row scannable without
+            // turning the name into a run-on caption.
+            let label = ellipsize(&row.label, name_width as usize);
+            let mut secondary = row.provider.clone();
+            if !row.id.eq_ignore_ascii_case(&row.label) {
+                secondary.push_str(" · ");
+                secondary.push_str(&row.id);
             }
-            if columns.price.is_some() {
-                cells.push(Cell::from(format!(
+            let name_cell = Text::from(vec![
+                Line::from(Span::styled(
+                    label,
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    ellipsize(&secondary, name_width as usize),
+                    Style::default().fg(t.muted),
+                )),
+            ]);
+
+            let mut cells = vec![Cell::from(mark), Cell::from(name_cell)];
+            if let Some(width) = columns.context {
+                cells.push(right(
+                    &format_context(row.context),
+                    width,
+                    Style::default().fg(t.muted),
+                ));
+            }
+            if let Some(width) = columns.price {
+                let price = format!(
                     "{} / {}",
                     format_price(row.input_per_mtok),
                     format_price(row.output_per_mtok)
-                )));
+                );
+                cells.push(right(&price, width, Style::default().fg(t.muted)));
             }
-            if columns.effort.is_some() {
-                let effort_cell = match effort {
-                    Some(effort) => Span::styled(effort, Style::default().fg(t.accent)),
-                    None => Span::styled("—", Style::default().fg(t.muted)),
+            if let Some(width) = columns.effort {
+                let cell = match effort {
+                    Some(effort) => right(&effort, width, Style::default().fg(t.accent)),
+                    None => right("—", width, Style::default().fg(t.muted)),
                 };
-                cells.push(Cell::from(Line::from(effort_cell)));
+                cells.push(cell);
             }
             // Narrow panes get the status glyph, not a truncated word.
             let status_text = if columns.status < 9 {
@@ -2564,30 +2634,35 @@ impl Overlay for ModelsOverlay {
             } else {
                 status
             };
-            cells.push(Cell::from(Line::from(Span::styled(
+            cells.push(right(
                 status_text,
+                columns.status,
                 Style::default().fg(status_color),
-            ))));
+            ));
             rows.push(Row::new(cells).style(style));
         }
 
+        let header_style = Style::default().fg(t.muted).add_modifier(Modifier::BOLD);
         let mut header_cells = vec![Cell::from(""), Cell::from("model")];
-        if columns.context.is_some() {
-            header_cells.push(Cell::from("ctx"));
+        if let Some(width) = columns.context {
+            header_cells.push(right("ctx", width, header_style));
         }
-        if columns.price.is_some() {
-            header_cells.push(Cell::from("$/Mtok"));
+        if let Some(width) = columns.price {
+            header_cells.push(right("$/Mtok", width, header_style));
         }
-        if columns.effort.is_some() {
-            header_cells.push(Cell::from("effort"));
+        if let Some(width) = columns.effort {
+            header_cells.push(right("effort", width, header_style));
         }
-        header_cells.push(Cell::from(if columns.status < 9 { "·" } else { "status" }));
-        let header =
-            Row::new(header_cells).style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
+        header_cells.push(right(
+            if columns.status < 9 { "·" } else { "status" },
+            columns.status,
+            header_style,
+        ));
+        let header = Row::new(header_cells).style(header_style);
 
         let mut constraints = vec![
             Constraint::Length(columns.mark),
-            Constraint::Length(columns.name),
+            Constraint::Length(name_width),
         ];
         for width in [columns.context, columns.price, columns.effort]
             .into_iter()
@@ -2599,25 +2674,28 @@ impl Overlay for ModelsOverlay {
 
         let table = Table::new(rows, constraints)
             .header(header)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" {} models ", self.filtered.len()))
-                    .border_style(Style::default().fg(t.border)),
-            )
+            .column_spacing(spacing)
+            .highlight_spacing(HighlightSpacing::Always)
             .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
             .highlight_symbol("▸ ");
 
-        // The effort column's x range, measured from the plan that was drawn
-        // rather than from a hard-coded sum that drifts with every change.
+        // The effort column's x range, measured from the same layout the table
+        // drew (selection gutter, columns and the spacing between them).
         self.effort_col = match columns.effort {
             Some(width) => {
-                let before = columns.mark
-                    + columns.name
-                    + columns.context.unwrap_or(0)
-                    + columns.price.unwrap_or(0);
-                let x = panes[1].x + 1 + 2 + before; // border + the ▸ gutter
-                (x, x + width)
+                let mut x = table_rect
+                    .x
+                    .saturating_add(selection_width)
+                    .saturating_add(columns.mark)
+                    .saturating_add(spacing); // start of the name column
+                x = x.saturating_add(name_width).saturating_add(spacing);
+                if let Some(context) = columns.context {
+                    x = x.saturating_add(context).saturating_add(spacing);
+                }
+                if let Some(price) = columns.price {
+                    x = x.saturating_add(price).saturating_add(spacing);
+                }
+                (x, x.saturating_add(width))
             }
             None => (0, 0),
         };
@@ -2627,7 +2705,7 @@ impl Overlay for ModelsOverlay {
         } else {
             Some(self.selected)
         });
-        frame.render_stateful_widget(table, panes[1], &mut state);
+        frame.render_stateful_widget(table, table_rect, &mut state);
         self.table = state;
         self.render_detail(frame, chunks[4], app);
 
@@ -2648,15 +2726,17 @@ impl Overlay for ModelsOverlay {
         // The key field is drawn last, over everything: while it is open it owns
         // the keyboard, so it has to own the eye as well.
         if let Some(form) = &self.key_form {
-            let width = area.width.saturating_sub(8).clamp(32, 72);
+            let width = area.width.saturating_sub(8).clamp(32, 72).min(area.width);
             let height = 5.min(area.height);
-            let popup = Rect::new(
-                area.x + (area.width - width) / 2,
-                area.y + (area.height.saturating_sub(height)) / 2,
-                width,
-                height,
-            );
-            form.render(frame, popup);
+            if width > 0 && height > 0 {
+                let popup = Rect::new(
+                    area.x + (area.width - width) / 2,
+                    area.y + (area.height - height) / 2,
+                    width,
+                    height,
+                );
+                form.render(frame, popup);
+            }
         }
     }
 
@@ -2710,23 +2790,27 @@ impl ModelsOverlay {
         if area.height < 2 || area.width < 20 {
             return;
         }
-        let id_room = (area.width as usize / 2).saturating_sub(row.label.chars().count() + 4);
+        let provider = display_name(&row.provider);
+        let id_room = (area.width as usize)
+            .saturating_sub(row.label.chars().count() + provider.chars().count() + 12)
+            .max(4);
         let head = Line::from(vec![
             Span::styled(
                 row.label.clone(),
                 Style::default().fg(t.text).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  {}", ellipsize(&row.id, id_room.max(8))),
+                format!("   {}", ellipsize(&row.id, id_room)),
                 Style::default().fg(t.muted),
             ),
-            Span::styled(
-                format!("  ·  {}", display_name(&row.provider)),
-                Style::default().fg(t.muted),
-            ),
+            Span::styled(format!("   {provider}"), Style::default().fg(t.muted)),
         ]);
         let price = match (row.input_per_mtok, row.output_per_mtok) {
-            (Some(input), Some(output)) => format!("${input:.2} in / ${output:.2} out per Mtok"),
+            (Some(input), Some(output)) => format!(
+                "${} / ${} per Mtok",
+                format_price(Some(input)),
+                format_price(Some(output))
+            ),
             _ if memnoth_provider_registry::billing_for(&row.provider)
                 == memnoth_provider_registry::Billing::IncludedUsage =>
             {
@@ -2750,37 +2834,44 @@ impl ModelsOverlay {
         };
         let variants = self.variants_for_row(row, app);
         let effort = match (self.effort(&row.id, &variants), variants.is_empty()) {
-            (Some(effort), _) => format!("effort {effort} ({})", variants.join("/")),
-            (None, false) => format!("effort — ({})", variants.join("/")),
+            (Some(effort), _) => format!("{effort} ({})", variants.join(" / ")),
+            (None, false) => format!("— ({})", variants.join(" / ")),
             (None, true) => "no declared effort".to_string(),
         };
+        let label_style = Style::default().fg(t.muted);
+        let value_style = Style::default().fg(t.text);
+        let sep = || -> Span<'static> { Span::styled("  ·  ", Style::default().fg(t.border)) };
         let facts = Line::from(vec![
-            Span::styled(
-                format!("{} ctx", format_context(row.context)),
-                Style::default().fg(t.muted),
-            ),
-            Span::styled("  ·  ", Style::default().fg(t.border)),
-            Span::styled(price, Style::default().fg(t.muted)),
-            Span::styled("  ·  ", Style::default().fg(t.border)),
-            Span::styled(caps, Style::default().fg(t.muted)),
-            Span::styled("  ·  ", Style::default().fg(t.border)),
-            Span::styled(effort, Style::default().fg(t.muted)),
+            Span::styled("ctx ", label_style),
+            Span::styled(format_context(row.context), value_style),
+            sep(),
+            Span::styled("price ", label_style),
+            Span::styled(price, value_style),
+            sep(),
+            Span::styled("caps ", label_style),
+            Span::styled(caps, value_style),
+            sep(),
+            Span::styled("effort ", label_style),
+            Span::styled(effort, value_style),
         ]);
         frame.render_widget(Paragraph::new(vec![head, facts]), area);
     }
 
     fn render_compare(&self, frame: &mut Frame, area: Rect, row: &ModelRow, default: Option<&str>) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let t = tokens();
         let current = default.unwrap_or("(none)");
-        let width = ((area.width as u32 * 3 / 4) as u16).clamp(60, area.width);
-        let height = 14.min(area.height);
+        let width = area.width.min(((area.width as u32 * 3 / 4) as u16).max(56));
+        let height = 11.min(area.height);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
             width,
             height,
         );
-        crate::tui::theme::clear_with(frame, popup, crate::tui::theme::tokens().surface);
+        crate::tui::theme::clear_with(frame, popup, t.surface);
 
         // 100k in, 4k out: one long session turn, so the numbers are comparable
         // rather than abstract.
@@ -2796,67 +2887,96 @@ impl ModelsOverlay {
             None => "—".to_string(),
         };
 
+        let inner = width.saturating_sub(2);
+        let label_w = 18u16.min(inner.saturating_sub(2));
+        let data_w = inner.saturating_sub(label_w);
+        let current_w = data_w / 2;
+        let selected_w = data_w.saturating_sub(current_w);
+        let lw = label_w as usize;
+        let cw = current_w as usize;
+        let sw = selected_w as usize;
+        let row_line = |label: &str,
+                        current_value: &str,
+                        selected_value: &str,
+                        label_style: Style,
+                        current_style: Style,
+                        selected_style: Style|
+         -> Line<'static> {
+            Line::from(vec![
+                Span::styled(format!("{:<lw$}", truncate(label, lw)), label_style),
+                Span::styled(
+                    format!("{:>cw$}", truncate(current_value, cw)),
+                    current_style,
+                ),
+                Span::styled(
+                    format!("{:>sw$}", truncate(selected_value, sw)),
+                    selected_style,
+                ),
+            ])
+        };
+        let muted = Style::default().fg(t.muted);
+        let ink = Style::default().fg(t.text);
+        let accent_bold = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+
+        let current_provider = current_row.map(|model| model.provider.as_str());
+        let current_context = format_context(current_row.map(|model| model.context).unwrap_or(0));
+        let current_input = price(current_row, |model| model.input_per_mtok);
+        let current_output = price(current_row, |model| model.output_per_mtok);
+        let current_estimate = current_row.map(estimate).unwrap_or_else(|| "—".to_string());
+        let selected_estimate = estimate(row);
+
         let lines = vec![
-            Line::from(vec![
-                Span::styled("                  ", Style::default()),
-                Span::styled(format!("{:>16}", "current"), Style::default().fg(t.muted)),
-                Span::styled(format!("{:>18}", "selected"), Style::default().fg(t.accent)),
-            ]),
-            Line::from(vec![
-                Span::styled("model             ", Style::default().fg(t.muted)),
-                Span::raw(format!("{:>16}", truncate(current, 16))),
-                Span::raw(format!("{:>18}", truncate(&row.id, 18))),
-            ]),
-            Line::from(vec![
-                Span::styled("provider          ", Style::default().fg(t.muted)),
-                Span::raw(format!(
-                    "{:>16}",
-                    truncate(
-                        current_row
-                            .map(|model| model.provider.as_str())
-                            .unwrap_or("—"),
-                        16
-                    )
-                )),
-                Span::raw(format!("{:>18}", row.provider)),
-            ]),
-            Line::from(vec![
-                Span::styled("context           ", Style::default().fg(t.muted)),
-                Span::raw(format!(
-                    "{:>16}",
-                    format_context(current_row.map(|model| model.context).unwrap_or(0))
-                )),
-                Span::raw(format!("{:>18}", format_context(row.context))),
-            ]),
-            Line::from(vec![
-                Span::styled("in $/Mtok         ", Style::default().fg(t.muted)),
-                Span::raw(format!(
-                    "{:>16}",
-                    price(current_row, |model| model.input_per_mtok)
-                )),
-                Span::raw(format!("{:>18}", format_price(row.input_per_mtok))),
-            ]),
-            Line::from(vec![
-                Span::styled("out $/Mtok        ", Style::default().fg(t.muted)),
-                Span::raw(format!(
-                    "{:>16}",
-                    price(current_row, |model| model.output_per_mtok)
-                )),
-                Span::raw(format!("{:>18}", format_price(row.output_per_mtok))),
-            ]),
-            Line::from(vec![
-                Span::styled("100k in + 4k out  ", Style::default().fg(t.muted)),
-                Span::raw(format!(
-                    "{:>16}",
-                    current_row.map(estimate).unwrap_or_else(|| "—".to_string())
-                )),
-                Span::raw(format!("{:>18}", estimate(row))),
-            ]),
+            row_line(
+                "compare",
+                "current",
+                "selected",
+                accent_bold,
+                muted,
+                accent_bold,
+            ),
+            row_line("model", current, &row.id, muted, muted, ink),
+            row_line(
+                "provider",
+                current_provider.unwrap_or("—"),
+                &row.provider,
+                muted,
+                muted,
+                ink,
+            ),
+            row_line(
+                "context",
+                &current_context,
+                &format_context(row.context),
+                muted,
+                muted,
+                ink,
+            ),
+            row_line(
+                "input $/Mtok",
+                &current_input,
+                &format_price(row.input_per_mtok),
+                muted,
+                muted,
+                ink,
+            ),
+            row_line(
+                "output $/Mtok",
+                &current_output,
+                &format_price(row.output_per_mtok),
+                muted,
+                muted,
+                ink,
+            ),
+            row_line(
+                "100k in + 4k out",
+                &current_estimate,
+                &selected_estimate,
+                muted,
+                muted,
+                ink,
+            ),
             Line::from(""),
-            Line::from(Span::styled(
-                "↑↓ scroll · esc/i/q closes",
-                Style::default().fg(t.muted),
-            )),
+            Line::from(Span::styled("↑↓ scroll · esc/i/q closes", muted)),
         ];
 
         // Arrows scroll the body; the key row stays pinned at the bottom.
@@ -2872,17 +2992,22 @@ impl ModelsOverlay {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" compare ")
             .border_style(Style::default().fg(t.border));
         frame.render_widget(Paragraph::new(shown).block(block), popup);
     }
 }
 
 fn truncate(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if text.chars().count() <= max {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    if max == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
     out.push('…');
     out
 }

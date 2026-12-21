@@ -38,7 +38,11 @@ fn is_tool_role(role: EntryRole) -> bool {
 fn major_role(role: EntryRole) -> bool {
     matches!(
         role,
-        EntryRole::User | EntryRole::Answer | EntryRole::Error | EntryRole::Agent
+        EntryRole::User
+            | EntryRole::Answer
+            | EntryRole::Error
+            | EntryRole::Agent
+            | EntryRole::Compaction
     )
 }
 
@@ -616,6 +620,7 @@ fn role_label(role: EntryRole) -> &'static str {
         EntryRole::Error => "error",
         EntryRole::Thinking => "thinking",
         EntryRole::Agent => "agent",
+        EntryRole::Compaction => "compaction",
         EntryRole::Tool
         | EntryRole::ToolDone
         | EntryRole::ToolFailed
@@ -656,6 +661,10 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
         EntryRole::Agent => (
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
             "↳",
+        ),
+        EntryRole::Compaction => (
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            "▣ ",
         ),
     }
 }
@@ -797,6 +806,8 @@ mod tests {
 
     fn entry(role: EntryRole, text: &str, at_ms: i64) -> Entry {
         Entry {
+            agent_failed: false,
+            agent_run_id: None,
             role,
             text: text.to_string(),
             at_ms,

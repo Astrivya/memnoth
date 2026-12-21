@@ -1140,6 +1140,7 @@ struct FrameSignature {
     entries: usize,
     last_entry: Option<LastEntrySignature>,
     any_live_entry: bool,
+    finish_pulsing: bool,
     scroll: usize,
     follow: bool,
     mouse_row: Option<u16>,
@@ -1254,6 +1255,9 @@ impl FrameSignature {
                 )
             }),
             any_live_entry: app.entries.iter().any(|entry| entry.live),
+            // The arrival pulse ends without any state write; flipping this
+            // bit draws the final quiet glyph instead of leaving a sparkle.
+            finish_pulsing: app.entries.iter().any(App::finish_pulse_active),
             scroll: app.scroll,
             follow: app.follow,
             mouse_row: app.mouse_row,
@@ -2687,6 +2691,11 @@ fn restore_context_usage(app: &mut App, session: &Session, settings: &provider::
         .then_some(receipt.context_window_used)
         .flatten()
     });
+    if let Some((id, used)) = &app.context_compaction_used
+        && id == &session.id
+    {
+        app.context_window_used = Some(*used);
+    }
 }
 
 /// Discover live model metadata without delaying the first TUI frame. A
@@ -4824,6 +4833,10 @@ fn submit(
             });
             None
         }
+        Parsed::Run(Verb::Compact(args)) => {
+            start_compact(app, ctx, store, session, &line, args.focus.as_deref());
+            None
+        }
         Parsed::Run(verb) => {
             run_verb(app, ctx, &line, verb);
             None
@@ -5352,6 +5365,180 @@ fn open_overlay(app: &mut App, kind: crate::tui::overlays::OverlayKind) {
     crate::tui::overlays::present(app, crate::tui::overlays::create_overlay(kind));
 }
 
+/// `/compact [focus]` in a live session: checkpoint on the worker thread,
+/// summarise through the configured model with no tools, then show one calm
+/// card in chat and replace the live session's history with the summary plus
+/// the exact tail. The card is created immediately so the screen animates
+/// while the model works; `finish_verb` applies the result on the UI thread.
+fn start_compact(
+    app: &mut App,
+    ctx: &AppContext,
+    store: &SessionStore,
+    session: &Session,
+    prompt: &str,
+    focus: Option<&str>,
+) {
+    app.push(crate::tui::app::EntryRole::User, prompt);
+    app.clear_follow_ups();
+    if let Some(running) = app.running_verb.clone() {
+        app.push(
+            crate::tui::app::EntryRole::Info,
+            format!("still running: {running} — wait for it, or quit and start again"),
+        );
+        return;
+    }
+    if session.messages.is_empty() {
+        app.push(
+            crate::tui::app::EntryRole::Info,
+            "nothing to compact yet — ask something first",
+        );
+        return;
+    }
+    if !session.incognito
+        && let Err(error) = store.save(session)
+    {
+        app.push(
+            crate::tui::app::EntryRole::Error,
+            format!("compact needs the session on disk before checkpointing: {error:#}"),
+        );
+        return;
+    }
+    app.running_verb = Some(prompt.to_string());
+    app.note_verb(prompt);
+    app.progress_lines.clear();
+    app.progress_hidden = false;
+
+    let before = session.messages.len();
+    let live = crate::tui::app::Entry {
+        role: crate::tui::app::EntryRole::Compaction,
+        text: String::new(),
+        at_ms: crate::session::now_ms(),
+        live: true,
+        expanded: false,
+        group_expanded: false,
+        agent_failed: false,
+        agent_run_id: None,
+        duration_ms: None,
+        stats: None,
+        turn_detail: None,
+        tool_call_id: None,
+        tool_detail: Some(format!(
+            "summarizing {before} messages · keeping the last {} exact",
+            crate::tui::commands::compact::KEEP_TAIL
+        )),
+        tool_name: None,
+        card: None,
+        follow_ups: Vec::new(),
+    };
+    app.entries.push(live);
+    app.home_visible = false;
+    app.follow = true;
+    app.touch_visual();
+
+    let snapshot = session.clone();
+    let focus = focus.map(str::to_string);
+    let ctx = ctx.clone();
+    let prompt_owned = prompt.to_string();
+    let tx = app.verb_tx.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let result = crate::tui::commands::compact::compact_live(&ctx, &snapshot, focus.as_deref())
+            .map(|mut compacted| {
+                compacted.elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                compacted
+            });
+        let (outcome, compacted) = match result {
+            Ok(compacted) => (
+                Ok(crate::output::Outcome::new(
+                    "compact",
+                    compacted.summary.clone(),
+                    serde_json::json!({
+                        "verb": "compact",
+                        "available": true,
+                        "session": snapshot.id,
+                        "before_messages": compacted.before_messages,
+                        "kept_messages": compacted.kept_messages,
+                        "checkpoint": compacted.checkpoint_snapshot,
+                        "checkpoint_seq": compacted.checkpoint_seq,
+                        "checkpoint_name": compacted.checkpoint_name,
+                        "context_after": compacted.context_after,
+                    }),
+                )),
+                Some(Box::new(compacted)),
+            ),
+            Err(error) => (Err(format!("{error:#}")), None),
+        };
+        let _ = tx.send(crate::tui::app::VerbDone {
+            prompt: prompt_owned,
+            result: outcome,
+            directory: None,
+            compacted,
+        });
+    });
+}
+
+/// Apply a finished live compaction: replace history, append the loss record,
+/// save the session and settle the card in place with its token totals.
+fn finish_compaction(
+    app: &mut App,
+    store: &SessionStore,
+    session: &mut Session,
+    compacted: crate::tui::commands::compact::TuiCompaction,
+) {
+    app.running_verb = None;
+    app.verb_row = None;
+    session.messages = compacted.messages.clone();
+    if let Some(loss) = compacted.loss.clone()
+        && let Err(error) = crate::compaction_loss::append_records_to_session(session, &[loss])
+    {
+        app.push(
+            crate::tui::app::EntryRole::Error,
+            format!("the compaction loss record was not saved to the session: {error:#}"),
+        );
+    }
+    if let Err(error) = store.save(session) {
+        app.push(
+            crate::tui::app::EntryRole::Error,
+            format!("compacted context was applied in memory but not saved: {error:#}"),
+        );
+    }
+    app.context_window_used = Some(compacted.context_after);
+    app.context_compaction_used = Some((session.id.clone(), compacted.context_after));
+    let elapsed = compacted.elapsed_ms.max(0);
+    let now = crate::session::now_ms();
+    let stats = crate::tui::app::compaction_stats(
+        compacted.input_tokens,
+        compacted.output_tokens,
+        compacted.input_estimated,
+        compacted.output_estimated,
+    );
+    if let Some(index) = app
+        .entries
+        .iter()
+        .rposition(|entry| entry.role == crate::tui::app::EntryRole::Compaction && entry.live)
+    {
+        let entry = &mut app.entries[index];
+        entry.live = false;
+        entry.at_ms = now.saturating_sub(elapsed);
+        entry.duration_ms = Some(elapsed);
+        entry.stats = Some(stats);
+        entry.text = compacted.summary.clone();
+        entry.tool_detail = None;
+        entry.expanded = false;
+    } else {
+        app.push(
+            crate::tui::app::EntryRole::Compaction,
+            compacted.summary.clone(),
+        );
+        if let Some(entry) = app.entries.last_mut() {
+            entry.at_ms = now.saturating_sub(elapsed);
+            entry.duration_ms = Some(elapsed);
+            entry.stats = Some(stats);
+        }
+    }
+    app.touch_visual();
+}
+
 /// Run a verb without stopping the screen.
 ///
 /// Every verb that reaches here talks to a store, a graph or a cloud, and any of
@@ -5438,6 +5625,7 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
             prompt,
             result,
             directory,
+            compacted: None,
         });
     });
 }
@@ -5472,6 +5660,10 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
     // the single final answer carry the outcome.
     app.progress_lines.clear();
     app.progress_hidden = false;
+    if let Some(compacted) = done.compacted {
+        finish_compaction(app, store, session, *compacted);
+        return;
+    }
     match done.result {
         Ok(outcome) => {
             let text = answer_with_next(&outcome.text, &outcome.data);
@@ -5565,7 +5757,18 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
                         ),
                     );
                 }
-                None => app.push(EntryRole::Error, text.clone()),
+                None => {
+                    // A failed `/compact` removes its live card; the error row
+                    // below is the whole story, not a spinner that never stops.
+                    if let Some(index) = app
+                        .entries
+                        .iter()
+                        .rposition(|entry| entry.role == EntryRole::Compaction && entry.live)
+                    {
+                        app.entries.remove(index);
+                    }
+                    app.push(EntryRole::Error, text.clone());
+                }
             }
             persist(app, store, session, &done.prompt, &format!("error: {text}"));
         }
@@ -5718,7 +5921,20 @@ fn start_turn(
     // A window of the conversation, not all of it: eight exchanges are enough
     // for follow-ups, and a resume of a long session must not hammer the model
     // with the whole file.
-    let mut history: Vec<provider::Exchange> = session
+    // The compacted summary is the one System row that must reach the
+    // provider; it rides as the first user context turn, with the last eight
+    // exchanges after it, so compaction survives the following turns instead
+    // of falling out of the window.
+    let mut history: Vec<provider::Exchange> = Vec::new();
+    if let Some(summary) = session.messages.iter().find(|message| {
+        message.role == Role::System && message.content.starts_with("Compacted summary of ")
+    }) {
+        history.push(provider::Exchange {
+            role: Role::User,
+            text: summary.content.clone(),
+        });
+    }
+    let mut tail: Vec<provider::Exchange> = session
         .messages
         .iter()
         .filter(|message| matches!(message.role, Role::User | Role::Assistant))
@@ -5727,9 +5943,10 @@ fn start_turn(
             text: message.content.clone(),
         })
         .collect();
-    history.reverse();
-    history.truncate(8);
-    history.reverse();
+    tail.reverse();
+    tail.truncate(8);
+    tail.reverse();
+    history.extend(tail);
 
     let model = settings.model.clone();
     // The preset name is the telemetry identity: `opencode-console` and
@@ -6045,6 +6262,7 @@ fn settle(
                 );
             }
             app.context_window_used = answer.context_window_used;
+            app.context_compaction_used = None;
             persist(app, store, session, &busy.prompt, &answer.text);
         }
         Err(error) => {
@@ -9639,6 +9857,7 @@ mod tests {
                      (http://127.0.0.1:8787/api/v1/projects)"
                     .to_string()),
                 directory: Some(DirectoryTab::Projects),
+                compacted: None,
             },
         );
 
@@ -10634,5 +10853,100 @@ mod tests {
         assert!(!paste_at(&mut app, &mut burst, KeyCode::Enter, 10));
         assert_eq!(app.input, "x");
         assert!(app.pending_submit, "a short run never swallows the Enter");
+    }
+    #[test]
+    fn a_live_compaction_replaces_history_saves_its_loss_chain_and_settles_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+        store.save(&session).unwrap();
+
+        let summary = "## Summary\n\n- kept `src/a.rs` exact".to_string();
+        let compacted = crate::tui::commands::compact::build_compacted(
+            &session,
+            &summary,
+            crate::tui::commands::compact::KEEP_TAIL,
+        );
+        let loss = crate::compaction_loss::record_from_manual(
+            &session.id,
+            "tui",
+            &session.messages,
+            &summary,
+            crate::tui::commands::compact::KEEP_TAIL,
+            None,
+            u64::try_from(crate::session::now_ms()).unwrap_or(0),
+            false,
+        );
+        let before = session.messages.len();
+        let kept = compacted.messages.len().saturating_sub(1);
+        let now = crate::session::now_ms();
+        app.push(EntryRole::User, "/compact");
+        app.push(EntryRole::Compaction, String::new());
+        if let Some(entry) = app.entries.last_mut() {
+            entry.live = true;
+            entry.at_ms = now;
+            entry.tool_detail = Some(format!("summarizing {before} messages"));
+        }
+        app.running_verb = Some("/compact".to_string());
+        let task = crate::tui::commands::compact::TuiCompaction {
+            summary: summary.clone(),
+            messages: compacted.messages,
+            input_tokens: 790_300,
+            output_tokens: 3_100,
+            input_estimated: false,
+            output_estimated: false,
+            context_after: 640,
+            before_messages: before,
+            kept_messages: kept,
+            loss,
+            checkpoint_seq: 1,
+            checkpoint_name: "before compact".to_string(),
+            checkpoint_snapshot: "snapshot".to_string(),
+            elapsed_ms: 1_200,
+        };
+        finish_compaction(&mut app, &store, &mut session, task);
+        assert!(app.running_verb.is_none());
+        assert_eq!(session.messages.len(), 3, "summary plus the last two kept");
+        assert_eq!(session.messages[0].role, Role::System);
+        assert!(session.messages[0].content.contains("src/a.rs"));
+        assert_eq!(session.compaction_losses().len(), 1);
+        let records = crate::compaction_loss::records_from_session(&session).unwrap();
+        assert_eq!(records[0].surface, "tui");
+        assert_eq!(
+            crate::compaction_loss::records_from_session(&store.load_or_create("s").unwrap().0)
+                .unwrap()
+                .len(),
+            1,
+            "the loss chain is saved beside the compacted messages"
+        );
+        let saved = store.load_or_create("s").unwrap().0;
+        assert_eq!(saved.messages.len(), 3);
+        let card = app
+            .entries
+            .iter()
+            .find(|entry| entry.role == EntryRole::Compaction)
+            .expect("card");
+        assert!(!card.live);
+        assert_eq!(card.text, summary);
+        assert_eq!(card.stats.as_deref(), Some("790.3k in · 3.1k out"));
+        assert_eq!(card.duration_ms, Some(1_200));
+        assert_eq!(app.context_window_used, Some(640));
+        assert_eq!(app.context_compaction_used, Some(("s".to_string(), 640)));
+    }
+
+    #[test]
+    fn compact_is_offered_in_the_command_palette() {
+        assert!(
+            crate::tui::overlays::command_rows::palette_items()
+                .iter()
+                .any(|item| item.command == "/compact"),
+            "the `/` dropdown must offer /compact"
+        );
+        assert!(matches!(
+            parse_line("/compact"),
+            Parsed::Run(crate::cli::Verb::Compact(_))
+        ));
     }
 }

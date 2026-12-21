@@ -53,6 +53,136 @@ fn state_color(state: &str, t: Tokens) -> Color {
     }
 }
 
+/// Compact state mark that rides beside the literal state word. Colour is
+/// redundant; the glyph and the word carry the meaning in plain terminals.
+fn state_glyph(state: &str) -> &'static str {
+    match state {
+        "waiting" => "!",
+        "orphaned" => "?",
+        "failed" => "×",
+        "running" => "●",
+        "starting" => "◐",
+        "queued" => "○",
+        "parked" => "‖",
+        "done" | "completed" => "✓",
+        "stopped" => "■",
+        _ => "·",
+    }
+}
+
+/// One subtle kind mark merged into the title column, never its own dead
+/// column: run, shell command, or an action this surface can start.
+fn kind_glyph(kind: WorkKind) -> &'static str {
+    match kind {
+        WorkKind::Run => "◆",
+        WorkKind::Command => "❯",
+        WorkKind::Action => "+",
+    }
+}
+
+/// Build one single-line row. Returns whether the inline detail was clipped so
+/// the caller can show the full description as a quiet second line directly
+/// beneath the selected row.
+fn row_line(row: &WorkRow, selected: bool, avail: usize, t: Tokens) -> (Line<'static>, bool) {
+    let pointer = if selected { "› " } else { "  " };
+    let pointer_style = if selected {
+        selection(t)
+    } else {
+        Style::default()
+    };
+    let indent_width = row.depth * 2;
+    let base = 2 + indent_width + 2;
+
+    let state_mark = if row.state.is_empty() {
+        ""
+    } else {
+        state_glyph(&row.state)
+    };
+    let state_len = if row.state.is_empty() {
+        0
+    } else {
+        2 + state_mark.chars().count() + 1 + row.state.chars().count()
+    };
+
+    let mut content_width = avail.saturating_sub(base);
+    // The badge yields before the title/state do. Cap it so a long model name
+    // cannot starve the row on a narrow pane.
+    let badge_room = content_width.saturating_sub(state_len + 10).min(16);
+    let badge = if row.badge.is_empty() || badge_room < 2 {
+        String::new()
+    } else {
+        ellipsize(&row.badge, badge_room)
+    };
+    let badge_width = badge.chars().count();
+    let badge_reserve = if badge_width > 0 { badge_width + 2 } else { 0 };
+    content_width = content_width.saturating_sub(badge_reserve);
+
+    let mut state_text = if row.state.is_empty() {
+        String::new()
+    } else {
+        format!("  {state_mark} {}", row.state)
+    };
+    if !state_text.is_empty() && content_width.saturating_sub(state_text.chars().count()) == 0 {
+        state_text.clear();
+    }
+    let state_width = state_text.chars().count();
+    let title_room = content_width.saturating_sub(state_width);
+    let title = ellipsize(&row.title, title_room);
+    let title_used = title.chars().count();
+    let title_style = if selected {
+        selection(t).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.text)
+    };
+    let mark_style = if selected {
+        selection(t).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.muted)
+    };
+    let kind = kind_glyph(row.kind);
+    let mut spans = vec![
+        Span::styled(pointer, pointer_style),
+        Span::raw(" ".repeat(indent_width)),
+        Span::styled(format!("{kind} "), mark_style),
+        Span::styled(title, title_style),
+    ];
+    let mut used = base + title_used;
+    if !state_text.is_empty() {
+        spans.push(Span::styled(
+            state_text,
+            Style::default().fg(state_color(&row.state, t)),
+        ));
+        used += state_width;
+    }
+
+    let detail_full = row.detail.chars().count();
+    let remaining = content_width.saturating_sub(title_used + state_width);
+    let mut detail_truncated = false;
+    if !row.detail.is_empty() {
+        if remaining > 3 {
+            let detail = ellipsize(&row.detail, remaining - 2);
+            detail_truncated = detail.chars().count() < detail_full;
+            used += 2 + detail.chars().count();
+            spans.push(Span::styled(
+                format!("  {detail}"),
+                Style::default().fg(t.muted),
+            ));
+        } else {
+            detail_truncated = true;
+        }
+    }
+
+    if !badge.is_empty() {
+        let gap = avail.saturating_sub(used + badge_width);
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        spans.push(Span::styled(badge, Style::default().fg(t.muted)));
+    }
+
+    (Line::from(spans), detail_truncated)
+}
+
 /// Urgency rank: what needs a person first, then live work, then history.
 /// Lower ranks sort to the top of the Work list.
 fn urgency(rank: &str) -> u8 {
@@ -148,13 +278,20 @@ impl ActivityOverlay {
     }
 
     fn rows(&self, app: &App) -> Vec<WorkRow> {
+        self.rows_for_filter(app, self.filter)
+    }
+
+    fn rows_for_filter(&self, app: &App, filter: WorkFilter) -> Vec<WorkRow> {
         let mut rows = Vec::new();
 
         // Runs — delegated child agents, with their own spawn tree.
-        if self.filter != WorkFilter::Commands {
+        if filter != WorkFilter::Commands {
+            // Remote children mirrored from the provider's delegate tool have
+            // no local parent link, but they are real runs the person can
+            // inspect; only the synthetic local root is skipped.
             for agent in agents::roster(app)
                 .into_iter()
-                .filter(|a| a.parent_id.is_some())
+                .filter(|a| a.parent_id.is_some() || a.remote)
             {
                 let state = agent_status(agent.status).to_string();
                 rows.push(WorkRow {
@@ -162,7 +299,7 @@ impl ActivityOverlay {
                     state: state.clone(),
                     title: agent.role.clone(),
                     detail: agent.task.clone(),
-                    badge: agent.model.clone().unwrap_or_else(|| "local".to_string()),
+                    badge: agent.model.clone().unwrap_or_default(),
                     rank: state,
                     depth: agent.depth.min(3),
                     action: RowAction::Run(agent.agent_id),
@@ -171,7 +308,7 @@ impl ActivityOverlay {
         }
 
         // Commands — background jobs plus recent model tool calls.
-        if self.filter != WorkFilter::Runs {
+        if filter != WorkFilter::Runs {
             for job in app.jobs.newest_first() {
                 let state = job_status(job.status).to_string();
                 let tail = job.tail(1).pop().unwrap_or_default();
@@ -294,13 +431,135 @@ impl ActivityOverlay {
     /// says `↓`/`k` move rather than pretending both arrows walk the list.
     fn footer_text(&self) -> String {
         if self.query.is_empty() {
-            "enter open · ↓/k move · shift-x stop · 1/2/3 filter · type to search".to_string()
+            "↓/k move · enter open · shift-x stop · 1/2/3 filter · type to search".to_string()
         } else {
-            format!(
-                "enter open · ↓/k move · shift-x stop · {} /{} · esc clears",
-                self.filter.label(),
-                self.query
-            )
+            "↓/k move · enter open · shift-x stop · esc clears".to_string()
+        }
+    }
+
+    /// Pick the longest footer that fits without wrapping or clipping. At the
+    /// minimum Work width the short form still fits exactly.
+    fn footer_for_width(&self, width: usize) -> String {
+        let full = self.footer_text();
+        if full.chars().count() <= width {
+            return full;
+        }
+        let candidates: &[&str] = if self.query.is_empty() {
+            &[
+                "↓/k move · enter open · shift-x stop · 1/2/3 filter",
+                "↓/k move · enter open · shift-x stop",
+            ]
+        } else {
+            &["enter open · shift-x stop · esc"]
+        };
+        for candidate in candidates {
+            if candidate.chars().count() <= width {
+                return (*candidate).to_string();
+            }
+        }
+        ellipsize(candidates.last().copied().unwrap_or(""), width)
+    }
+
+    /// Title, counted filter tabs, and an inline search hint/caret when there
+    /// is room; a long query that cannot share the line drops to its own quiet
+    /// line instead of clipping the tabs.
+    fn header_lines(&self, counts: &[usize], width: usize, t: Tokens) -> Vec<Line<'static>> {
+        let plain = !t.colored();
+        let mut tabs = Vec::new();
+        let mut tabs_width = 0usize;
+        for (index, filter) in FILTERS.iter().enumerate() {
+            if index > 0 {
+                tabs.push(Span::raw("  "));
+                tabs_width += 2;
+            }
+            let active = self.filter == *filter;
+            if active && plain {
+                tabs.push(Span::styled(
+                    "› ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                tabs_width += 2;
+            }
+            let label = format!(
+                "{} {}",
+                filter.label(),
+                counts.get(index).copied().unwrap_or(0)
+            );
+            let style = if active {
+                if plain {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    Style::default()
+                        .fg(t.accent)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                }
+            } else {
+                Style::default().fg(t.muted)
+            };
+            tabs_width += label.chars().count();
+            tabs.push(Span::styled(label, style));
+        }
+
+        let title = "Work";
+        let title_width = title.chars().count() + 2;
+        let mut head = Vec::new();
+        let mut head_width = 0usize;
+        if width >= title_width + tabs_width {
+            head.push(Span::styled(
+                title.to_string(),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ));
+            head.push(Span::raw("  "));
+            head_width += title_width;
+        }
+        head.extend(tabs);
+        head_width += tabs_width;
+
+        if self.query.is_empty() {
+            let hint = "type to search";
+            let hint_width = hint.chars().count();
+            if width >= head_width + 2 + hint_width {
+                head.push(Span::raw(" ".repeat(width - head_width - hint_width)));
+                head.push(Span::styled(hint.to_string(), Style::default().fg(t.muted)));
+            }
+            return vec![Line::from(head)];
+        }
+
+        let prefix = "/ ";
+        let caret = "▏";
+        let prefix_width = prefix.chars().count();
+        let caret_width = caret.chars().count();
+        let remaining = width.saturating_sub(head_width);
+        if remaining >= 6 {
+            let query_room = remaining
+                .saturating_sub(2)
+                .saturating_sub(prefix_width + caret_width);
+            let shown = ellipsize(&self.query, query_room);
+            let search_width = prefix_width + shown.chars().count() + caret_width;
+            let pad = width.saturating_sub(head_width + search_width);
+            head.push(Span::raw(" ".repeat(pad)));
+            head.push(Span::styled(
+                prefix.to_string(),
+                Style::default().fg(t.muted),
+            ));
+            head.push(Span::styled(shown, Style::default().fg(t.text)));
+            head.push(Span::styled(
+                caret.to_string(),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
+            vec![Line::from(head)]
+        } else {
+            let query_room = width.saturating_sub(prefix_width + caret_width);
+            let shown = ellipsize(&self.query, query_room);
+            let search_line = Line::from(vec![
+                Span::styled(prefix.to_string(), Style::default().fg(t.muted)),
+                Span::styled(shown, Style::default().fg(t.text)),
+                Span::styled(
+                    caret.to_string(),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            vec![Line::from(head), search_line]
         }
     }
 
@@ -484,41 +743,32 @@ impl Overlay for ActivityOverlay {
         crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         frame.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
         frame.render_widget(Block::default().style(Style::default().bg(t.surface)), rect);
-        // One gutter for everything, so the tabs, the rows and the footer all
-        // start on the same column.
+        // One quiet gutter for everything, so the title, tabs, rows and footer
+        // share the same left edge. Two columns hold the selection pointer and
+        // a matching right margin keeps the pane breathable without a frame.
         let inner = Rect::new(
-            rect.x + 3,
+            rect.x + 2,
             rect.y + 1,
-            rect.width.saturating_sub(6),
-            rect.height.saturating_sub(1),
+            rect.width.saturating_sub(4),
+            rect.height.saturating_sub(2),
         );
+        let rows = self.rows(app);
+        self.clamp(rows.len());
+        let counts: Vec<usize> = FILTERS
+            .iter()
+            .map(|filter| self.rows_for_filter(app, *filter).len())
+            .collect();
+        let header = self.header_lines(&counts, inner.width as usize, t);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // filter row
-                Constraint::Length(1), // rule
-                Constraint::Min(2),    // list + detail
-                Constraint::Length(1), // footer
+                Constraint::Length(header.len() as u16), // title, tabs, search
+                Constraint::Length(1),                   // hairline rule
+                Constraint::Min(1),                      // list + selected detail
+                Constraint::Length(1),                   // footer
             ])
             .split(inner);
-
-        // Filter row — one surface, three ways to narrow it.
-        let filters = FILTERS
-            .iter()
-            .flat_map(|filter| {
-                let active = self.filter == *filter;
-                let style = if active {
-                    selection(t).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(t.muted)
-                };
-                [
-                    Span::styled(filter.label().to_string(), style),
-                    Span::raw("    "),
-                ]
-            })
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(Line::from(filters)), chunks[0]);
+        frame.render_widget(Paragraph::new(header), chunks[0]);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "─".repeat(inner.width as usize),
@@ -527,130 +777,79 @@ impl Overlay for ActivityOverlay {
             chunks[1],
         );
 
-        // List and detail share the body: the list takes what its rows need
-        // (up to two thirds), and the drawer sits directly under the last row
-        // instead of floating at the bottom of a mostly empty pane.
-        let body_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length((chunks[2].height.saturating_sub(2)) * 2 / 3),
-                Constraint::Min(2),
-            ])
-            .split(chunks[2]);
-
-        let rows = self.rows(app);
-        self.clamp(rows.len());
-        let available = (body_chunks[0].height as usize / 2).max(1);
-        let start = self.selected.saturating_sub(available.saturating_sub(1));
-        let mut lines = Vec::new();
-        for (offset, row) in rows.iter().skip(start).take(available).enumerate() {
+        // Single-line rows. The selected row expands in place to one quiet
+        // muted line only when its inline detail had to be clipped, so the
+        // description sits under the row instead of in a fixed bottom drawer.
+        let body_area = chunks[2];
+        let body_width = body_area.width as usize;
+        let body_height = body_area.height as usize;
+        let selected_row = rows.get(self.selected);
+        let selected_preview = selected_row.map(|row| row_line(row, true, body_width, t));
+        let reserve_detail = selected_preview
+            .as_ref()
+            .is_some_and(|(_, truncated)| *truncated)
+            && body_height >= 2;
+        let visible_rows = body_height
+            .saturating_sub(usize::from(reserve_detail))
+            .max(1);
+        let start = self.selected.saturating_sub(visible_rows.saturating_sub(1));
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (offset, row) in rows.iter().skip(start).take(visible_rows).enumerate() {
             let index = start + offset;
             let selected = index == self.selected;
-            let row_style = if selected {
-                selection(t)
+            let line = if selected {
+                selected_preview
+                    .as_ref()
+                    .map(|(line, _)| line.clone())
+                    .unwrap_or_else(|| row_line(row, true, body_width, t).0)
             } else {
-                Style::default()
+                row_line(row, false, body_width, t).0
             };
-            let pointer = if selected { "› " } else { "  " };
-            let pointer_style = if selected {
-                row_style.fg(t.accent)
-            } else {
-                Style::default()
-            };
-            let indent = "  ".repeat(row.depth);
-            let state_style = Style::default().fg(state_color(&row.state, t));
-            let title_style = if selected {
-                row_style.add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(t.text)
-            };
-            // Fixed columns: state (9), title (up to 24), then the detail. The
-            // badge is right-aligned to the pane edge, so it no longer moves
-            // with the length of the title or the detail before it.
-            let avail = body_chunks[0].width as usize;
-            let fixed = 2 + indent.chars().count() + 9 + row.badge.chars().count();
-            let room = avail.saturating_sub(fixed + 2);
-            let title_room = room.clamp(1, 24);
-            let detail_room = room.saturating_sub(title_room);
-            let mut spans = vec![
-                Span::styled(pointer, pointer_style),
-                Span::styled(indent, Style::default().fg(t.muted)),
-                Span::styled(format!("{:<9}", row.state), state_style),
-                Span::styled(ellipsize(&row.title, title_room), title_style),
-            ];
-            if detail_room > 2 {
-                spans.push(Span::styled(
-                    format!("  {}", ellipsize(&row.detail, detail_room - 2)),
-                    Style::default().fg(t.muted),
-                ));
+            lines.push(line);
+            if selected && reserve_detail {
+                let prefix = 4 + row.depth * 2;
+                let room = body_width.saturating_sub(prefix);
+                if room > 0 {
+                    lines.push(Line::from(vec![
+                        Span::raw(" ".repeat(prefix)),
+                        Span::styled(ellipsize(&row.detail, room), Style::default().fg(t.muted)),
+                    ]));
+                }
             }
-            let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-            let pad = avail.saturating_sub(used + row.badge.chars().count());
-            if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-            if !row.badge.is_empty() {
-                spans.push(Span::styled(row.badge.clone(), state_style));
-            }
-            lines.push(Line::from(spans));
         }
-        if lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No live work matches.",
+        if rows.is_empty() {
+            let message = if self.query.is_empty() {
+                "No running work.".to_string()
+            } else {
+                format!(
+                    "No work matches \"{}\".",
+                    ellipsize(&self.query, body_width.saturating_sub(22).max(1))
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(message, Style::default().fg(t.muted)),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), body_area);
+
+        // Footer: one line, never wrapped. Contextual keys only: Up closes Work,
+        // Down/k move, enter opens, shift-x stops a job (plain x types into
+        // the search), 1/2/3 filter, typing searches. A notice takes the row
+        // until it clears instead of colliding with the hint.
+        let footer_width = chunks[3].width as usize;
+        let footer = if let Some(notice) = self.notice.as_deref() {
+            Line::from(Span::styled(
+                ellipsize(notice, footer_width),
+                Style::default().fg(t.accent),
+            ))
+        } else {
+            Line::from(Span::styled(
+                self.footer_for_width(footer_width),
                 Style::default().fg(t.muted),
-            )));
-        }
-        frame.render_widget(Paragraph::new(lines), body_chunks[0]);
-
-        // Detail drawer for the selected row.
-        let detail = rows
-            .get(self.selected)
-            .map(|row| {
-                let head = match row.kind {
-                    WorkKind::Run => "RUN",
-                    WorkKind::Command => "COMMAND",
-                    WorkKind::Action => "ACTION",
-                };
-                vec![
-                    Line::from(vec![
-                        Span::styled(
-                            head,
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("  {}", row.title),
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        ellipsize(&row.detail, inner.width.saturating_sub(2) as usize),
-                        Style::default().fg(t.muted),
-                    )),
-                ]
-            })
-            .unwrap_or_else(|| {
-                vec![Line::from(Span::styled(
-                    "Nothing selected.",
-                    Style::default().fg(t.muted),
-                ))]
-            });
-        frame.render_widget(Paragraph::new(detail), body_chunks[1]);
-
-        // Contextual footer naming only keys this surface answers:
-        // shift-x stops a job (`x` alone types into the search), typing
-        // searches, 1/2/3 filter, and `n`/`?` do nothing here at all.
-        let help = self.footer_text();
-        let footer = self
-            .notice
-            .as_deref()
-            .map(|notice| format!("{notice} · {help}"))
-            .unwrap_or_else(|| help.clone());
-        frame.render_widget(
-            Paragraph::new(footer)
-                .style(Style::default().fg(t.muted))
-                .wrap(ratatui::widgets::Wrap { trim: true }),
-            chunks[3],
-        );
+            ))
+        };
+        frame.render_widget(Paragraph::new(footer), chunks[3]);
     }
 }
 
@@ -908,5 +1107,32 @@ mod tests {
         assert_eq!(WorkFilter::All.label(), "All");
         assert_eq!(WorkFilter::Runs.label(), "Runs");
         assert_eq!(WorkFilter::Commands.label(), "Commands");
+    }
+    #[test]
+    fn delegated_provider_children_appear_as_runs_with_their_model() {
+        let mut app = App::new("s", false);
+        app.model = "claude-sonnet-4.5".to_string();
+        app.apply_subagent(
+            crate::provider::SubagentEvent {
+                run_id: "run-1".into(),
+                name: "scout".into(),
+                task: "map the session endpoints".into(),
+                kind: crate::provider::SubagentKind::Started,
+                detail: "delegated".into(),
+                usage: None,
+                at_ms: 1,
+            },
+            "session-1",
+        );
+        let overlay = ActivityOverlay::new();
+        let rows = overlay.rows(&app);
+        let run = rows
+            .iter()
+            .find(|row| row.kind == WorkKind::Run)
+            .expect("a delegated child is a run even without a local parent link");
+        assert_eq!(run.title, "scout");
+        assert_eq!(run.detail, "map the session endpoints");
+        assert_eq!(run.badge, "claude-sonnet-4.5");
+        assert!(matches!(&run.action, RowAction::Run(id) if id == "run-1"));
     }
 }

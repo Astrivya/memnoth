@@ -101,6 +101,13 @@ pub const WAVE_BUCKET: Duration = Duration::from_millis(500);
 /// How many buckets the waveform shows: four seconds of output.
 pub const WAVE_BUCKETS: usize = 8;
 
+/// How long the delegated-child finish shimmer plays before settling on the
+/// quiet arrow. Short enough to feel like an arrival, never a loop.
+pub const AGENT_FINISH_ANIMATION: Duration = Duration::from_millis(900);
+
+/// Frames for the finish shimmer: a brief sparkle that lands on the arrow.
+pub const AGENT_FINISH_FRAMES: &[&str] = &["·", "✦", "✧", "↳"];
+
 /// Characters in one bucket that earns the tallest cell — about 60 output
 /// tokens a second at four characters each.
 ///
@@ -342,6 +349,22 @@ impl MotionPolicy {
         let interval_ms = self.frame_interval.as_millis().max(1);
         let index = (elapsed.as_millis() / interval_ms) as usize % SPINNER_FRAMES.len();
         SPINNER_FRAMES[index]
+    }
+
+    /// The delegated-child finish glyph: a short sparkle sequence that lands
+    /// on the quiet arrow. Static arrow when motion is off or after the pulse.
+    pub fn agent_finish_glyph(&self, elapsed: Duration) -> &'static str {
+        if !self.enabled || elapsed >= AGENT_FINISH_ANIMATION {
+            return "↳";
+        }
+        let total = AGENT_FINISH_ANIMATION.as_millis().max(1);
+        let index = (elapsed.as_millis() * AGENT_FINISH_FRAMES.len() as u128 / total) as usize;
+        AGENT_FINISH_FRAMES[index.min(AGENT_FINISH_FRAMES.len() - 1)]
+    }
+
+    /// Whether a finish shimmer is still playing for `elapsed`.
+    pub fn agent_finish_pulsing(&self, elapsed: Duration) -> bool {
+        self.enabled && elapsed < AGENT_FINISH_ANIMATION
     }
 
     /// An opt-in decorative frame, or "" once the 3 s budget is spent or

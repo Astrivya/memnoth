@@ -16,7 +16,7 @@ use memnoth_session::{Role, Session};
 
 /// Messages kept verbatim after the summary. The last exchange is what a
 /// follow-up question refers to, so dropping it makes the compaction useless.
-const KEEP_TAIL: usize = 2;
+pub(crate) const KEEP_TAIL: usize = 2;
 
 /// Compaction summarises the transcript it already has in the prompt, so the
 /// turn is offered no tools at all.
@@ -25,6 +25,114 @@ const ALLOWED_TOOLS: &[String] = &[];
 /// `/compact [focus]` — compact the newest conversation.
 pub fn run(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome, ErrorOutcome> {
     compact(ctx, focus).map_err(|error| ErrorOutcome::from_anyhow(&error))
+}
+
+/// What a live-session `/compact` produced: the summary, the replacement
+/// history, token totals and the checkpoint/loss record the UI files.
+#[derive(Debug, Clone)]
+pub(crate) struct TuiCompaction {
+    pub summary: String,
+    pub messages: Vec<memnoth_session::Message>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub input_estimated: bool,
+    pub output_estimated: bool,
+    pub context_after: u64,
+    pub before_messages: usize,
+    pub kept_messages: usize,
+    pub loss: Option<crate::compaction_loss::CompactionLossRecord>,
+    pub checkpoint_seq: usize,
+    pub checkpoint_name: String,
+    pub checkpoint_snapshot: String,
+    pub elapsed_ms: i64,
+}
+
+/// Summarise the live in-memory session for the TUI card. The session is
+/// checkpointed first, exactly like the CLI verb; the original file is
+/// replaced only by the caller after the summary lands, so a failed or
+/// cancelled summary leaves the conversation untouched.
+pub(crate) fn compact_live(
+    ctx: &AppContext,
+    source: &Session,
+    focus: Option<&str>,
+) -> Result<TuiCompaction> {
+    if source.messages.is_empty() {
+        bail!("nothing to compact yet — ask something first");
+    }
+    let settings = provider::Settings::load(&ctx.config)?;
+    if !settings.ready() {
+        bail!(
+            "no model configured ({}) — compaction needs a summariser; /models connects a provider",
+            settings.key_hint()
+        );
+    }
+    let session_name = source.id.clone();
+    let checkpoint = CheckpointStore::new(&ctx.home).create(
+        &ctx.sessions_dir,
+        &session_name,
+        "before compact",
+        Some(&ctx.root),
+    )?;
+    let prompt = summary_prompt(source, focus);
+    let mut tools = provider::Toolbox::new(ctx);
+    let mut silent = |_line: &str| {};
+    let answer = provider::run_turn_scoped(
+        &settings,
+        &ctx.root,
+        &[],
+        &prompt,
+        &mut tools,
+        &mut silent,
+        "",
+        &mut |_| {},
+        ALLOWED_TOOLS,
+    )?;
+    let compacted = build_compacted(source, &answer.text, KEEP_TAIL);
+    let loss = crate::compaction_loss::record_from_manual(
+        &session_name,
+        "tui",
+        &source.messages,
+        &answer.text,
+        KEEP_TAIL,
+        focus,
+        u64::try_from(memnoth_session::now_ms()).unwrap_or(0),
+        false,
+    );
+    let chars: usize = compacted
+        .messages
+        .iter()
+        .map(|message| message.content.chars().count())
+        .sum();
+    let context_after = (chars.div_ceil(4)).max(1) as u64;
+    let input_estimated = !answer.input_usage_reported || answer.input_tokens == 0;
+    let output_estimated = !answer.output_usage_reported || answer.output_tokens == 0;
+    let input_tokens = if input_estimated {
+        (prompt.chars().count().div_ceil(4)).max(1) as u64
+    } else {
+        answer.input_tokens
+    };
+    let output_tokens = if output_estimated {
+        (answer.text.chars().count().div_ceil(4)).max(1) as u64
+    } else {
+        answer.output_tokens
+    };
+    let kept_messages = compacted.messages.len().saturating_sub(1);
+    Ok(TuiCompaction {
+        summary: answer.text.trim().to_string(),
+        messages: compacted.messages,
+        input_tokens,
+        output_tokens,
+        input_estimated,
+        output_estimated,
+        context_after,
+        before_messages: source.messages.len(),
+        kept_messages,
+        loss,
+        checkpoint_seq: checkpoint.seq,
+        checkpoint_name: checkpoint.name,
+        checkpoint_snapshot: checkpoint.snapshot,
+        elapsed_ms: 0,
+    })
 }
 
 fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {

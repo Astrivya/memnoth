@@ -48,24 +48,24 @@ fn truncate_row(text: &str, width: usize) -> String {
     format!("{}…", value.trim_end())
 }
 
-/// Uppercase section eyebrows in the inspector. Keeping the list here means a
+/// Sentence-case section labels in the inspector. Keeping the list here means a
 /// new section is styled exactly like every other one, under every theme.
 const INSPECTOR_HEADINGS: &[&str] = &[
-    "TASK",
-    "CURRENT",
-    "USAGE",
-    "LINEAGE",
-    "FAILURE",
-    "OUTPUT",
-    "RECENT ACTIVITY",
-    "INSPECT",
+    "Task",
+    "Current",
+    "Usage",
+    "Lineage",
+    "Failure",
+    "Output",
+    "Recent activity",
+    "Inspect",
 ];
 
 fn is_inspector_heading(line: &str) -> bool {
     INSPECTOR_HEADINGS.contains(&line)
 }
 
-/// Section labels on the full-screen detail pages. They get the same eyebrow
+/// Section labels on the full-screen detail pages. They get the same quiet
 /// treatment as the inspector, so moving between the two never changes the
 /// visual grammar.
 const DETAIL_HEADINGS: &[&str] = &["Assignment", "Now", "Work produced", "Result"];
@@ -74,23 +74,16 @@ fn is_detail_heading(line: &str) -> bool {
     DETAIL_HEADINGS.contains(&line)
 }
 
-/// The thin rule that follows an eyebrow. A word carries the section's meaning,
-/// so the rule is decoration and can disappear on a narrow terminal.
-fn eyebrow_rule(label: &str, width: usize) -> String {
-    let room = width.saturating_sub(label.chars().count() + 3).min(9);
-    "─".repeat(room)
-}
-
 /// Coarse grouping of the roster. A run waiting on a person is still active,
 /// and a stopped or failed run is no longer one the person can steer.
 fn run_group(status: AgentStatus) -> &'static str {
     match status {
-        AgentStatus::Running | AgentStatus::Starting | AgentStatus::Waiting => "ACTIVE",
+        AgentStatus::Running | AgentStatus::Starting | AgentStatus::Waiting => "Active",
         AgentStatus::Done
         | AgentStatus::Failed
         | AgentStatus::Killed
         | AgentStatus::Orphaned
-        | AgentStatus::Parked => "COMPLETED",
+        | AgentStatus::Parked => "Finished",
     }
 }
 
@@ -486,11 +479,12 @@ impl AgentDeck {
             "—".to_string()
         };
         let runs = self.children.len();
+        let run_label = if runs == 1 { "run" } else { "runs" };
         if width < 56 {
-            format!("Runs  {runs} · active {active} · done {done} · tok {usage}")
+            format!("{runs} {run_label} · active {active} · done {done} · tokens {usage}")
         } else {
             format!(
-                "Runs  {runs} · active {active} · waiting {waiting} · done {done} · tokens {usage}"
+                "{runs} {run_label} · active {active} · waiting {waiting} · done {done} · tokens {usage}"
             )
         }
     }
@@ -521,16 +515,16 @@ impl AgentDeck {
                 child.spawn_seq
             ),
             String::new(),
-            "TASK".to_string(),
+            "Task".to_string(),
             child.task.clone(),
             String::new(),
-            "CURRENT".to_string(),
+            "Current".to_string(),
             child
                 .current
                 .clone()
                 .unwrap_or_else(|| child.status.label().to_string()),
             String::new(),
-            "USAGE".to_string(),
+            "Usage".to_string(),
         ];
         match usage {
             Some(usage) => {
@@ -564,7 +558,7 @@ impl AgentDeck {
             }
         }
         lines.push(String::new());
-        lines.push("LINEAGE".to_string());
+        lines.push("Lineage".to_string());
         lines.push(format!("depth {}  ·  {}", child.depth, self.lineage(child)));
         if let Some(model) = &child.model {
             lines.push(format!("model {model}"));
@@ -579,14 +573,14 @@ impl AgentDeck {
             .and_then(|entry| entry.error.as_deref())
         {
             lines.push(String::new());
-            lines.push("FAILURE".to_string());
+            lines.push("Failure".to_string());
             lines.push(error.to_string());
         }
         if child.status == AgentStatus::Orphaned {
             lines.push("process disappeared; revive to retry this run".to_string());
         }
         lines.push(String::new());
-        lines.push("OUTPUT".to_string());
+        lines.push("Output".to_string());
         if child.remote {
             lines.push("source: main agent · delegate tool".to_string());
         }
@@ -596,7 +590,7 @@ impl AgentDeck {
             "read-only run · no workspace writes".to_string()
         });
         lines.push(String::new());
-        lines.push("RECENT ACTIVITY".to_string());
+        lines.push("Recent activity".to_string());
         if child.remote {
             if child.activity.is_empty() {
                 lines.push("waiting for the child's first report".to_string());
@@ -612,7 +606,7 @@ impl AgentDeck {
         }
         if let Some(peeked) = &self.peeked {
             lines.push(String::new());
-            lines.push("INSPECT".to_string());
+            lines.push("Inspect".to_string());
             lines.extend(peeked.lines().map(str::to_string));
         }
         lines
@@ -869,7 +863,7 @@ impl AgentDeck {
             "Scope     one request on this run".to_string(),
             format!("Requested {age}"),
             String::new(),
-            "[a] Allow once   [d] Deny   [Enter] Open run".to_string(),
+            "Allow once [a]  ·  Deny [d]  ·  Open run [Enter]".to_string(),
             String::new(),
             "Decisions are recorded in the child log; nothing is approved silently.".to_string(),
         ];
@@ -1004,36 +998,55 @@ impl AgentDeck {
         crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = tokens();
         let child = self.detail_child();
-        let title = match &child {
-            Some(child) => format!("Agent Deck / {} / {}", child.role, child.agent_id),
-            None => "Agent Deck / run".to_string(),
+        let status_color = match child.as_ref().map(|child| child.status) {
+            Some(AgentStatus::Done) => t.success,
+            Some(AgentStatus::Failed) => t.error,
+            Some(AgentStatus::Running) => t.accent,
+            Some(AgentStatus::Waiting) | Some(AgentStatus::Orphaned) => t.warning,
+            _ => t.muted,
         };
-        let state = match &child {
-            Some(child) => format!("state: {} {}", child.status.glyph(), child.status.label()),
-            None => "state: unavailable".to_string(),
-        };
-        // The active tab is accent + BOLD (brackets kept as the wordless
-        // cue): one muted string for every tab made the current page a
-        // matter of squinting at punctuation.
+        let mut title_spans = vec![Span::styled("Agent Deck", Style::default().fg(t.muted))];
+        match &child {
+            Some(child) => {
+                title_spans.push(Span::styled("  ·  ", Style::default().fg(t.muted)));
+                title_spans.push(Span::styled(
+                    child.role.clone(),
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                ));
+                title_spans.push(Span::styled("  ·  ", Style::default().fg(t.muted)));
+                title_spans.push(Span::styled(
+                    format!("{} {}", child.status.glyph(), child.status.label()),
+                    Style::default().fg(status_color),
+                ));
+                title_spans.push(Span::styled("  ·  ", Style::default().fg(t.muted)));
+                title_spans.push(Span::styled(
+                    truncate_row(&child.agent_id, 28),
+                    Style::default().fg(t.muted),
+                ));
+            }
+            None => {
+                title_spans.push(Span::styled("  ·  ", Style::default().fg(t.muted)));
+                title_spans.push(Span::styled(
+                    "run unavailable",
+                    Style::default().fg(t.muted),
+                ));
+            }
+        }
+        // The active page is accent + bold; the others stay quiet so the
+        // current page reads at a glance without bracket punctuation.
         let mut tab_spans: Vec<Span<'static>> = Vec::new();
         for (index, page) in detail_view::DetailPage::ALL.iter().enumerate() {
             if index > 0 {
-                tab_spans.push(Span::styled("   ", Style::default().fg(t.muted)));
+                tab_spans.push(Span::raw("   "));
             }
             let active = *page == self.detail_page;
-            let text = if active {
-                format!("[{}]", page.label())
-            } else {
-                format!(" {}", page.label())
-            };
             let style = if active {
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(t.muted)
             };
-            tab_spans.push(Span::styled(text, style));
+            tab_spans.push(Span::styled(page.label(), style));
         }
-        let tabs = Line::from(tab_spans);
         let vertical = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -1044,12 +1057,9 @@ impl AgentDeck {
             .split(area);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled(
-                    title,
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(state, Style::default().fg(t.muted))),
-                tabs,
+                Line::from(title_spans),
+                Line::from(tab_spans),
+                Line::from(""),
             ]),
             vertical[0],
         );
@@ -1063,16 +1073,12 @@ impl AgentDeck {
             .take(height)
             .map(|line| {
                 if is_detail_heading(line) {
-                    let label = line.to_uppercase();
-                    let rule = eyebrow_rule(&label, vertical[1].width as usize);
-                    Line::from(vec![
-                        Span::styled(
-                            label,
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw("  "),
-                        Span::styled(rule, Style::default().fg(t.border)),
-                    ])
+                    Line::from(Span::styled(
+                        line.clone(),
+                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                    ))
+                } else if line.is_empty() {
+                    Line::from("")
                 } else {
                     Line::from(Span::styled(line.clone(), Style::default().fg(t.muted)))
                 }
@@ -1085,8 +1091,11 @@ impl AgentDeck {
             vertical[1],
         );
         frame.render_widget(
-            Paragraph::new("1-4 / Tab sections  ·  ↑↓ scroll  ·  s steer  ·  Esc deck")
-                .style(Style::default().fg(t.muted)),
+            Paragraph::new(truncate_row(
+                "1-4 / Tab sections  ·  ↑↓ scroll  ·  Esc deck",
+                vertical[2].width as usize,
+            ))
+            .style(Style::default().fg(t.muted)),
             vertical[2],
         );
     }
@@ -1105,10 +1114,14 @@ impl AgentDeck {
             .split(area);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "Agent Deck / Steer",
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                )),
+                Line::from(vec![
+                    Span::styled("Agent Deck", Style::default().fg(t.muted)),
+                    Span::styled("  ·  ", Style::default().fg(t.muted)),
+                    Span::styled(
+                        "Steer",
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
                 Line::from(Span::styled(
                     if wired {
                         "the note goes to the child's own log"
@@ -1128,11 +1141,14 @@ impl AgentDeck {
             vertical[1],
         );
         frame.render_widget(
-            Paragraph::new(if wired {
-                "type  ·  Backspace  ·  Ctrl+U clear  ·  Enter send  ·  Esc back"
-            } else {
-                "Esc back"
-            })
+            Paragraph::new(truncate_row(
+                if wired {
+                    "Enter send  ·  Ctrl+U clear  ·  Esc back"
+                } else {
+                    "Esc back"
+                },
+                vertical[2].width as usize,
+            ))
             .style(Style::default().fg(t.muted)),
             vertical[2],
         );
@@ -1592,27 +1608,54 @@ impl Overlay for AgentDeck {
             ])
             .split(area);
 
-        // Title band: the name on one line, aligned `Label  value` counters on
-        // the next. Nothing is packed into a single dense run-on sentence.
+        // Title band: title and mode chips on one line, compact totals or the
+        // search field on the next. No run-on "· N needs you" sentence.
         let counters = self.deck_counters(area.width as usize);
-        let heading = if self.searching {
+        let tab_style = |active: bool, attention: bool| {
+            if active {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else if attention {
+                Style::default().fg(t.warning)
+            } else {
+                Style::default().fg(t.muted)
+            }
+        };
+        let second_line = if self.searching {
             let query = match self.mode {
                 Mode::Roster => &self.query,
                 Mode::Inbox => &self.inbox_query,
             };
-            format!("Agent Deck  ·  /{query}")
-        } else if inbox_len > 0 {
-            format!("Agent Deck  ·  {inbox_len} needs you")
+            Line::from(vec![
+                Span::styled("Search  ", Style::default().fg(t.muted)),
+                Span::styled("/", Style::default().fg(t.accent)),
+                Span::styled(query.clone(), Style::default().fg(t.text)),
+                Span::styled("▏", Style::default().fg(t.accent)),
+            ])
         } else {
-            "Agent Deck".to_string()
+            Line::from(Span::styled(
+                truncate_row(&counters, area.width as usize),
+                Style::default().fg(t.muted),
+            ))
         };
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled(
-                    heading,
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(counters, Style::default().fg(t.muted))),
+                Line::from(vec![
+                    Span::styled(
+                        "Agent Deck",
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("   "),
+                    Span::styled(
+                        format!("Runs {}", self.children.len()),
+                        tab_style(self.mode == Mode::Roster, false),
+                    ),
+                    Span::raw("   "),
+                    Span::styled(
+                        format!("Needs you {inbox_len}"),
+                        tab_style(self.mode == Mode::Inbox, inbox_len > 0),
+                    ),
+                ]),
+                second_line,
             ]),
             vertical[0],
         );
@@ -1624,12 +1667,25 @@ impl Overlay for AgentDeck {
                     Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("Delegate a bounded task from chat with /delegate <agent> <task>."),
-                Line::from("Runs and their returned work will appear here."),
+                Line::from(Span::styled(
+                    "Delegate a bounded task from chat with /delegate <agent> <task>.",
+                    Style::default().fg(t.muted),
+                )),
+                Line::from(Span::styled(
+                    "Runs and their returned work will appear here.",
+                    Style::default().fg(t.muted),
+                )),
             ];
-            frame.render_widget(Paragraph::new(empty), vertical[1]);
             frame.render_widget(
-                Paragraph::new("/delegate start  ·  Esc return to chat"),
+                Paragraph::new(empty).wrap(ratatui::widgets::Wrap { trim: true }),
+                vertical[1],
+            );
+            frame.render_widget(
+                Paragraph::new(truncate_row(
+                    "/delegate start  ·  Esc return to chat",
+                    area.width as usize,
+                ))
+                .style(Style::default().fg(t.muted)),
                 vertical[2],
             );
             return;
@@ -1674,11 +1730,33 @@ impl Overlay for AgentDeck {
             .map(|delegator| delegator.attention().len())
             .unwrap_or(0);
         // Two lines per run: identity and spend on the first, the assigned task
-        // or current activity on the second. One dense line hid the thing the
-        // roster exists to answer: what each agent is costing and doing.
+        // or current activity on the second. A quiet list header appears only
+        // while a search narrows the list.
+        let list_header = match self.mode {
+            Mode::Roster if !self.query.is_empty() => Some(format!(
+                "Runs  {roster_total} of {}{}",
+                self.children.len(),
+                if self.searching {
+                    String::new()
+                } else {
+                    format!("  ·  {}", self.query)
+                }
+            )),
+            Mode::Inbox if !self.inbox_query.is_empty() => Some(format!(
+                "Needs you  {} of {inbox_total}{}",
+                visible_attention.len(),
+                if self.searching {
+                    String::new()
+                } else {
+                    format!("  ·  {}", self.inbox_query)
+                }
+            )),
+            _ => None,
+        };
+        let header_rows = u16::from(list_header.is_some());
         let row_height = if self.mode == Mode::Roster { 2 } else { 1 };
-        let content_height = list_area.height.saturating_sub(1) as usize;
-        // Reserve two lines for the ACTIVE / COMPLETED eyebrows so the centred
+        let content_height = list_area.height.saturating_sub(header_rows) as usize;
+        // Reserve two lines for the sentence-case group labels so the centred
         // window always fits even when both groups appear inside it.
         let viewport = if self.mode == Mode::Roster {
             content_height.saturating_sub(2) / row_height
@@ -1715,19 +1793,24 @@ impl Overlay for AgentDeck {
                 }
                 let marker = if plain {
                     if selected { "sel " } else { "    " }
-                } else if selected {
-                    "› "
                 } else {
-                    "  "
+                    ""
                 };
+                let marker_width = marker.chars().count();
+                let detail = format!("{} · {}", request.kind, request.summary);
+                let detail_width = (list_area.width as usize)
+                    .saturating_sub(marker_width + request.agent.chars().count() + 2);
                 rows.push(ListItem::new(Line::from(vec![
                     Span::styled(marker, Style::default().fg(t.accent)),
                     Span::styled(
-                        format!("{}  ", request.agent),
-                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                        request.agent.clone(),
+                        Style::default()
+                            .fg(if selected { t.accent } else { t.text })
+                            .add_modifier(Modifier::BOLD),
                     ),
+                    Span::raw("  "),
                     Span::styled(
-                        format!("{} · {}", request.kind, request.summary),
+                        truncate_row(&detail, detail_width),
                         Style::default().fg(t.muted),
                     ),
                 ])));
@@ -1739,14 +1822,10 @@ impl Overlay for AgentDeck {
             for (index, child) in self.visible_window(roster_window.clone()) {
                 let group = run_group(child.status);
                 if current_group != Some(group) {
-                    let rule = eyebrow_rule(group, list_area.width as usize);
-                    rows.push(ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{group}  "),
-                            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(rule, Style::default().fg(t.border)),
-                    ])));
+                    rows.push(ListItem::new(Line::from(Span::styled(
+                        group,
+                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                    ))));
                     row_heights.push(1);
                     row_owners.push(None);
                     current_group = Some(group);
@@ -1772,10 +1851,8 @@ impl Overlay for AgentDeck {
                 };
                 let marker = if plain {
                     if selected { "sel " } else { "    " }
-                } else if selected {
-                    "› "
                 } else {
-                    "  "
+                    ""
                 };
                 let status = if plain {
                     format!("{} ", child.status.label())
@@ -1784,8 +1861,10 @@ impl Overlay for AgentDeck {
                 };
                 let marker_width = marker.chars().count();
                 let status_width = status.chars().count();
+                let indent_width = indent.chars().count();
+                let role_text = format!("{indent}{}", child.role);
                 let role = Span::styled(
-                    format!("{indent}{}", child.role),
+                    role_text.clone(),
                     Style::default()
                         .fg(if selected { t.accent } else { t.text })
                         .add_modifier(Modifier::BOLD),
@@ -1809,10 +1888,8 @@ impl Overlay for AgentDeck {
                 // Right-align metrics without a table widget: the roster is
                 // a list of cards, not a spreadsheet, and a wide terminal
                 // should not leave the number stranded beside the name.
-                let left_width = marker_width
-                    + status_width
-                    + indent.chars().count()
-                    + child.role.chars().count();
+                let left_width =
+                    marker_width + status_width + indent_width + child.role.chars().count();
                 let gap = (list_area.width as usize)
                     .saturating_sub(left_width + metrics.chars().count() + 2)
                     .max(1);
@@ -1824,7 +1901,7 @@ impl Overlay for AgentDeck {
                     Span::styled(metrics, Style::default().fg(t.muted)),
                 ]);
                 let activity = child.current.as_deref().unwrap_or(&child.task);
-                let description_indent = " ".repeat(marker_width + status_width);
+                let description_indent = " ".repeat(marker_width + status_width + indent_width);
                 let description_width = list_area
                     .width
                     .saturating_sub(description_indent.chars().count() as u16)
@@ -1860,44 +1937,27 @@ impl Overlay for AgentDeck {
             row_heights.push(1);
             row_owners.push(None);
         }
-        let section_title = if self.mode == Mode::Inbox && !self.inbox_query.is_empty() {
-            format!(
-                "Needs you  ·  {} of {inbox_total}  ·  {}",
-                visible_attention.len(),
-                self.inbox_query
-            )
-        } else if self.mode == Mode::Inbox {
-            format!("Needs you  ({inbox_total})")
-        } else if !self.query.is_empty() {
-            let counts = format!("Runs  ·  {roster_total} of {}", self.children.len());
-            if self.searching {
-                counts
-            } else {
-                format!("{counts}  ·  {}", self.query)
-            }
-        } else if inbox_len > 0 {
-            format!("Runs  ·  {inbox_len} needs you")
-        } else {
-            "Runs".to_string()
+        if let Some(header) = &list_header {
+            frame.render_widget(
+                Paragraph::new(truncate_row(header, list_area.width as usize))
+                    .style(Style::default().fg(t.muted)),
+                Rect {
+                    height: 1,
+                    ..list_area
+                },
+            );
+        }
+        let content_area = Rect {
+            y: list_area.y.saturating_add(header_rows),
+            height: list_area.height.saturating_sub(header_rows),
+            ..list_area
         };
         let list = List::new(rows)
             .highlight_symbol("")
             .highlight_style(Style::default());
-        frame.render_widget(
-            Paragraph::new(section_title).style(Style::default().fg(t.muted)),
-            Rect {
-                height: 1,
-                ..list_area
-            },
-        );
-        let content_area = Rect {
-            y: list_area.y.saturating_add(1),
-            height: list_area.height.saturating_sub(1),
-            ..list_area
-        };
         let mut list_state = ListState::default();
         list_state.select(selected_row);
-        // Click targets follow the rendered rows, so group eyebrows never
+        // Click targets follow the rendered rows, so group labels never
         // shift a hit onto the run below them.
         let mut top = content_area.y;
         self.row_hits = row_owners
@@ -1937,24 +1997,14 @@ impl Overlay for AgentDeck {
                 height: 1.min(detail_area.height),
             };
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        if self.mode == Mode::Inbox {
-                            "REQUEST"
-                        } else {
-                            "INSPECTOR"
-                        },
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if self.mode == Mode::Inbox {
-                            "  ·  needs your decision"
-                        } else {
-                            "  ·  run dossier"
-                        },
-                        Style::default().fg(t.muted),
-                    ),
-                ])),
+                Paragraph::new(Line::from(Span::styled(
+                    if self.mode == Mode::Inbox {
+                        "Request"
+                    } else {
+                        "INSPECTOR"
+                    },
+                    Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                ))),
                 detail_title,
             );
             let detail = if self.mode == Mode::Inbox {
@@ -1962,34 +2012,41 @@ impl Overlay for AgentDeck {
             } else {
                 self.inspector_lines(app)
             };
-            let styled: Vec<Line<'static>> = detail
-                .into_iter()
-                .map(|line| {
-                    if is_inspector_heading(&line) {
-                        let rule = eyebrow_rule(&line, content_width as usize);
-                        Line::from(vec![
-                            Span::styled(
-                                line,
-                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw("  "),
-                            Span::styled(rule, Style::default().fg(t.border)),
-                        ])
-                    } else if line.starts_with('█') || line.starts_with('░') {
-                        Line::from(Span::styled(
-                            line,
-                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                        ))
-                    } else if line.starts_with('~') {
-                        Line::from(Span::styled(
-                            line,
-                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                        ))
-                    } else {
-                        Line::from(Span::styled(line, Style::default().fg(t.muted)))
-                    }
-                })
-                .collect();
+            let mut primary = false;
+            let mut styled = Vec::with_capacity(detail.len() + 1);
+            // One quiet row between the panel title and the dossier.
+            styled.push(Line::from(""));
+            for (index, line) in detail.into_iter().enumerate() {
+                if is_inspector_heading(&line) {
+                    primary = matches!(line.as_str(), "Task" | "Current" | "Failure" | "Inspect");
+                    styled.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                    )));
+                } else if line.starts_with('█') || line.starts_with('░') {
+                    styled.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(t.accent),
+                    )));
+                } else if line.starts_with('~') || index == 0 {
+                    styled.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    )));
+                } else if line.is_empty() {
+                    primary = false;
+                    styled.push(Line::from(""));
+                } else if primary {
+                    styled.push(Line::from(Span::styled(line, Style::default().fg(t.text))));
+                } else if line.starts_with("Allow once") {
+                    styled.push(Line::from(Span::styled(
+                        line,
+                        Style::default().fg(t.accent),
+                    )));
+                } else {
+                    styled.push(Line::from(Span::styled(line, Style::default().fg(t.muted))));
+                }
+            }
             // A blank row after the title keeps the dossier from touching the
             // panel header; the same gap exists between the list and the panel.
             let detail_content = Rect {
@@ -2006,27 +2063,26 @@ impl Overlay for AgentDeck {
             );
         }
 
-        frame.render_widget(
-            Paragraph::new(if self.mode == Mode::Inbox {
-                if self.searching {
-                    "type to filter  ·  Enter finish  ·  Esc clear  ·  Ctrl+U clear"
-                } else if !self.inbox_query.is_empty() {
-                    "↑↓ move  ·  a allow once  ·  d deny  ·  Enter open run  ·  Esc clear"
-                } else {
-                    "↑↓ move  ·  a allow once  ·  d deny  ·  Enter open run  ·  Tab runs"
-                }
+        let footer = if self.mode == Mode::Inbox {
+            if self.searching {
+                "type to filter  ·  Enter apply  ·  Esc clear"
+            } else if !self.inbox_query.is_empty() {
+                "↑↓ move  ·  a allow  ·  d deny  ·  Enter open  ·  Esc clear"
             } else {
-                if self.searching {
-                    "type to filter  ·  Enter finish  ·  Esc clear  ·  Ctrl+U clear"
-                } else if !self.query.is_empty() {
-                    "↑↓ move  ·  Enter open  ·  d detail  ·  / search  ·  Esc clear"
-                } else if area.width < 72 {
-                    "↑↓ move  ·  Enter open  ·  d detail  ·  Esc close"
-                } else {
-                    "↑↓ move  ·  Enter open  ·  d detail  ·  s steer  ·  F5 refresh  ·  r revive  ·  x stop  ·  Tab inbox  ·  Esc close"
-                }
-            })
-            .style(Style::default().fg(t.muted)),
+                "↑↓ move  ·  a allow  ·  d deny  ·  Enter open  ·  Tab runs"
+            }
+        } else if self.searching {
+            "type to filter  ·  Enter apply  ·  Esc clear"
+        } else if !self.query.is_empty() {
+            "↑↓ move  ·  Enter open  ·  d detail  ·  / search  ·  Esc clear"
+        } else if area.width < 72 {
+            "↑↓ move  ·  Enter open  ·  d detail  ·  Esc close"
+        } else {
+            "↑↓ move  ·  Enter open  ·  d detail  ·  s steer  ·  Tab inbox  ·  Esc close"
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_row(footer, area.width as usize))
+                .style(Style::default().fg(t.muted)),
             vertical[2],
         );
     }
@@ -2138,13 +2194,13 @@ mod tests {
         let details = deck.inspector_lines(&app).join("\n");
         assert!(details.contains("waiting"), "{details}");
         assert!(details.contains("depth 0"), "{details}");
-        assert!(details.contains("RECENT ACTIVITY"), "{details}");
-        assert!(details.contains("USAGE"), "{details}");
+        assert!(details.contains("Recent activity"), "{details}");
+        assert!(details.contains("Usage"), "{details}");
 
         deck.peeked = Some("{\"summary\": \"receipt visible\"}".to_string());
         let peek = deck.inspector_lines(&app).join("\n");
         assert!(peek.contains("receipt visible"), "{peek}");
-        assert!(peek.contains("INSPECT"), "{peek}");
+        assert!(peek.contains("Inspect"), "{peek}");
     }
 
     #[test]
@@ -2353,7 +2409,7 @@ mod tests {
             text.contains("inspect the narrow terminal layout"),
             "{text}"
         );
-        assert!(text.contains("TASK"), "{text}");
+        assert!(text.contains("Task"), "{text}");
     }
 
     #[test]
@@ -2385,10 +2441,10 @@ mod tests {
 
         assert!(text.contains("Agent Deck"), "{text}");
         assert!(text.contains("INSPECTOR"), "{text}");
-        assert!(text.contains("RECENT ACTIVITY"), "{text}");
+        assert!(text.contains("Recent activity"), "{text}");
         assert!(!text.contains('┌') && !text.contains('┐'), "{text}");
         assert!(
-            text.contains("Runs  1 · active 0 · waiting 1 · done 0"),
+            text.contains("1 run · active 0 · waiting 1 · done 0 · tokens —"),
             "{text}"
         );
     }
@@ -3178,20 +3234,20 @@ mod tests {
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("~2.1k tok"), "{text}");
         assert!(text.contains("reading src/tui/app.rs"), "{text}");
-        assert!(text.contains("USAGE"), "{text}");
+        assert!(text.contains("Usage"), "{text}");
         assert!(text.contains("test-model"), "{text}");
         assert!(!text.contains("▒"), "the meter uses the documented blocks");
     }
 
     #[test]
-    fn roster_status_glyphs_and_focus_marker_use_semantic_tokens() {
+    fn roster_status_glyphs_and_selected_role_use_semantic_tokens() {
         let t = tokens();
         let child = |id: &str, status: AgentStatus| ChildInfo {
             agent_id: id.to_string(),
             parent_id: None,
             root_id: None,
             session_id: None,
-            role: "worker".to_string(),
+            role: "zulu".to_string(),
             task: "task".to_string(),
             status,
             spawn_seq: 0,
@@ -3226,9 +3282,9 @@ mod tests {
         let buffer = terminal.backend().buffer();
 
         // Colour is decoration: the glyphs still name the phase, and only the
-        // focused row's marker reaches for the accent role. The marker is
-        // distinct from the running glyph so the two never read as one.
-        assert_eq!(first_cell_fg(buffer, "›"), Some(t.accent));
+        // selected row's role reaches for the accent role. Selection is ink +
+        // bold, never a separate marker glyph.
+        assert_eq!(first_cell_fg(buffer, "z"), Some(t.accent));
         assert_eq!(first_cell_fg(buffer, "✓"), Some(t.success));
         assert_eq!(first_cell_fg(buffer, "✗"), Some(t.error));
         assert_eq!(first_cell_fg(buffer, "?"), Some(t.warning));
@@ -3239,7 +3295,7 @@ mod tests {
     }
 
     #[test]
-    fn deck_title_band_and_inspector_use_aligned_eyebrows_and_blank_lines() {
+    fn deck_title_band_and_inspector_use_quiet_labels_and_blank_lines() {
         let mut deck = AgentDeck::new();
         let child = |id: &str, status: AgentStatus| ChildInfo {
             agent_id: id.to_string(),
@@ -3278,11 +3334,13 @@ mod tests {
         let text = buffer_text(buffer);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            text.contains("Runs  2 · active 1 · waiting 0 · done 1 · tokens —"),
+            text.contains("2 runs · active 1 · waiting 0 · done 1 · tokens —"),
             "{text}"
         );
-        assert!(text.contains("ACTIVE"), "{text}");
-        assert!(text.contains("COMPLETED"), "{text}");
+        assert!(text.contains("Active"), "{text}");
+        assert!(text.contains("Finished"), "{text}");
+        assert!(text.contains("Runs 2"), "{text}");
+        assert!(text.contains("Needs you 0"), "{text}");
         let inspector = lines
             .iter()
             .position(|line| line.contains("INSPECTOR"))
@@ -3290,7 +3348,13 @@ mod tests {
         // The rail still draws on the same screen row, so check the inspector
         // half of the row rather than the whole line.
         let detail_row = (inspector + 1) as u16;
-        let start = 60u16.min(buffer.area.width);
+        let divider = lines[inspector]
+            .chars()
+            .position(|ch| ch == '│')
+            .map(|index| index as u16 + 1)
+            .unwrap_or(60)
+            .min(buffer.area.width);
+        let start = divider;
         let detail_blank = (start..buffer.area.width)
             .all(|x| matches!(buffer[(x, detail_row)].symbol(), " " | "│"));
         assert!(
@@ -3307,15 +3371,15 @@ mod tests {
         }
         let task = lines
             .iter()
-            .position(|line| dossier(line).starts_with("TASK"))
-            .expect("task eyebrow");
+            .position(|line| dossier(line).starts_with("Task"))
+            .expect("Task label");
         assert!(
             task > 0 && dossier(lines[task - 1]).is_empty(),
-            "one blank row precedes TASK: {text}"
+            "one blank row precedes Task: {text}"
         );
         assert!(
-            lines[task].contains('─'),
-            "eyebrow carries a thin rule: {text}"
+            !dossier(lines[task]).contains('─'),
+            "quiet labels carry no rule: {text}"
         );
         assert!(
             !buffer
