@@ -1795,6 +1795,10 @@ pub struct App {
     /// Plan mode asks for a read-only plan and refuses every proposed write.
     /// What the next turn is for. Five modes, each refusing something.
     pub mode: crate::mode::Mode,
+    /// The mode the in-flight turn actually started with. A mode switch while
+    /// busy applies to the next prompt, so the border must keep naming this
+    /// mode until the turn settles.
+    pub turn_mode: Option<crate::mode::Mode>,
     /// How much of it runs unasked.
     pub autonomy: crate::mode::Autonomy,
     /// The graph's state when it needs a person, with the verb that fixes it.
@@ -3062,6 +3066,7 @@ impl App {
             context_window_cache: std::collections::HashMap::new(),
             reasoning_effort: None,
             mode: crate::mode::Mode::default(),
+            turn_mode: None,
             autonomy: crate::mode::Autonomy::default(),
             graph_attention: None,
             graph_index: crate::tui::graph_index::GraphIndex::idle(),

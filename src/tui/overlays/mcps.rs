@@ -1018,20 +1018,50 @@ impl McpsOverlay {
         self.connect_states.clear();
         if let Some(ctx) = self.ctx.clone() {
             if let Some(home) = crate::mcp::clients::home_dir() {
+                let endpoint = self.endpoint.clone();
                 let mut states = BTreeMap::new();
+                let mut scoped_rows = Vec::with_capacity(ClientKind::ALL.len());
+                let mut scoped_registrations = BTreeMap::new();
                 for kind in ClientKind::ALL {
                     let workspace = self.host_scope_workspace(&ctx, kind.name());
                     let (status, registration) = crate::mcp::clients::status_with_registration(
                         kind,
                         &home,
                         workspace.as_deref(),
-                        "",
+                        &endpoint,
                     );
+                    let transport = registration.as_ref().map(|entry| match entry.transport {
+                        ClientTransport::Stdio => "stdio",
+                        ClientTransport::Http => "http",
+                    });
+                    let scope = if status.path.is_empty() {
+                        None
+                    } else if std::path::Path::new(&status.path).starts_with(&ctx.root) {
+                        Some("project")
+                    } else {
+                        Some("user")
+                    };
+                    let enabled = registration.as_ref().and_then(|entry| entry.enabled);
+                    scoped_rows.push(HostRow {
+                        client: kind.name().to_string(),
+                        registered: status.registered,
+                        ok: status.ok,
+                        detail: status.detail.clone(),
+                        path: status.path.clone(),
+                        transport,
+                        scope,
+                        enabled,
+                    });
                     states.insert(
                         kind.name().to_string(),
                         connect_state_of(&status, registration.as_ref()),
                     );
+                    if let Some(registration) = registration {
+                        scoped_registrations.insert(kind.name().to_string(), registration);
+                    }
                 }
+                self.hosts = scoped_rows;
+                self.registrations = scoped_registrations;
                 self.connect_states = states;
             }
             self.graph_line = Some(match crate::kg::status(&ctx) {
@@ -2026,7 +2056,8 @@ impl McpsOverlay {
             self.note = Some("No home directory to locate the host config.".into());
             return;
         };
-        match crate::mcp::clients::set_enabled(kind, &home, Some(&ctx.root), !current) {
+        let workspace = self.host_scope_workspace(&ctx, &name);
+        match crate::mcp::clients::set_enabled(kind, &home, workspace.as_deref(), !current) {
             Ok(path) => {
                 self.reload();
                 self.reselect(&name);
@@ -2624,8 +2655,8 @@ impl McpsOverlay {
         });
     }
 
-    /// `X` on a Wired/Hosts row: unregister after reload-reporting, so a
-    /// partial or manual-only removal is shown instead of erased by reload.
+    /// `X` on a Wired row: unregister through the same two-scope path the
+    /// Connect-host tab uses, so a user-scoped registration is removed too.
     fn remove_host_selected(&mut self) {
         let Some(name) = self.rows().get(self.selected).cloned() else {
             self.note = Some("Nothing here to unregister; this section is empty.".into());
@@ -2635,41 +2666,7 @@ impl McpsOverlay {
             self.note = Some("No session context: cannot unregister a host.".into());
             return;
         };
-        match crate::mcp::remove(&ctx, std::slice::from_ref(&name), false, false) {
-            Ok(report) => {
-                self.reload();
-                self.reselect(&name);
-                let all_clear = report.results.iter().all(|row| row.ok && !row.registered);
-                let mut oc = if all_clear && !report.results.is_empty() {
-                    Outcome::done(format!(
-                        "Unregistered {name}; restart the host to unload it"
-                    ))
-                } else if report.results.is_empty() {
-                    Outcome::done(format!("{name} was not registered anywhere"))
-                } else {
-                    Outcome::warn(format!(
-                        "{name} was not fully unregistered — manual removal still needed somewhere"
-                    ))
-                };
-                for row in &report.results {
-                    if row.ok && !row.registered {
-                        oc = oc.wrote(format!("{}: {}", row.client, row.detail));
-                    } else if row.ok {
-                        oc = oc.skipped(format!("{}: {}", row.client, row.detail));
-                    } else {
-                        oc = oc.failed(format!("{}: {}", row.client, row.detail));
-                    }
-                }
-                self.outcome = Some(oc);
-            }
-            Err(error) => {
-                self.reload();
-                self.reselect(&name);
-                self.note = Some(format!(
-                    "Could not unregister {name}: {error:#} — no removal is reported"
-                ));
-            }
-        }
+        self.disconnect_host(&name, &ctx, None);
     }
 
     /// `X` on the Agent tab: remove the selected server from the agent's
@@ -4944,6 +4941,88 @@ mod tests {
         assert_eq!(
             at_user["servers"]["memnoth"]["env"]["MEMNOTH_MCP_PROFILE"],
             "code"
+        );
+    }
+
+    #[test]
+    fn opencode_connects_moves_scope_and_disconnects_through_the_connect_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = agent_context(dir.path());
+        let project = dir.path().join("opencode.json");
+        std::fs::write(
+            &project,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcp": {
+                    "other": {"type": "local", "command": ["node", "peer.js"]}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Hosts,
+            ctx: Some(ctx.clone()),
+            detected: Some(vec!["opencode".into()]),
+            ..Default::default()
+        };
+
+        overlay.register_host("opencode", &ctx, Some(home.clone()));
+        let outcome = overlay
+            .outcome
+            .as_ref()
+            .expect("connect reports an outcome");
+        assert!(outcome.ok, "{:?}", outcome.title);
+        assert_eq!(overlay.host_connect_state("opencode"), "connected");
+        assert_eq!(overlay.enabled_cell("opencode", true), "on");
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert_eq!(
+            root["mcp"]["servers"]["memnoth"]["environment"]["MEMNOTH_MCP_PROFILE"], "code",
+            "{root}"
+        );
+        assert_eq!(
+            root["mcp"]["other"]["command"][0], "node",
+            "legacy top-level peers survive"
+        );
+
+        overlay.toggle_host_scope("opencode", &ctx, Some(home.clone()));
+        assert!(!overlay.host_project_pref("opencode"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+        assert!(
+            root["mcp"]["servers"].get("memnoth").is_none(),
+            "project entry moved away: {root}"
+        );
+        assert_eq!(
+            root["mcp"]["other"]["command"][0], "node",
+            "the project peer stays after the move: {root}"
+        );
+        let global = home.join(".config").join("opencode").join("opencode.json");
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+        assert_eq!(
+            root["mcp"]["servers"]["memnoth"]["environment"]["MEMNOTH_MCP_PROFILE"], "code",
+            "{root}"
+        );
+
+        overlay.disconnect_host("opencode", &ctx, Some(home.clone()));
+        let outcome = overlay
+            .outcome
+            .as_ref()
+            .expect("disconnect reports an outcome");
+        assert!(
+            outcome.title.contains("disconnected"),
+            "{:?}",
+            outcome.title
+        );
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+        assert!(
+            root["mcp"]["servers"].get("memnoth").is_none(),
+            "user-scope entry removed: {root}"
         );
     }
 

@@ -415,20 +415,46 @@ fn gemini_user_config_path(home: &Path, cli_home: Option<std::ffi::OsString>) ->
     )
 }
 
+/// OpenCode reads both `opencode.json` and `opencode.jsonc`; its own CLI writes
+/// `opencode.json` when both exist, so prefer that and fall back to JSONC.
+fn opencode_config_paths_for(home: &Path, workspace: Option<&Path>) -> Vec<PathBuf> {
+    let directory = match workspace {
+        Some(workspace) => workspace.to_path_buf(),
+        None => home.join(".config").join("opencode"),
+    };
+    let existing: Vec<PathBuf> = ["opencode.json", "opencode.jsonc"]
+        .into_iter()
+        .map(|name| directory.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if existing.is_empty() {
+        vec![directory.join("opencode.json")]
+    } else {
+        existing
+    }
+}
+
+fn opencode_existing_config_paths(home: &Path, workspace: Option<&Path>) -> Vec<PathBuf> {
+    opencode_config_paths_for(home, workspace)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 fn opencode_global_config_path(home: &Path) -> PathBuf {
-    let directory = home.join(".config").join("opencode");
-    existing_opencode_config(&directory).unwrap_or_else(|| directory.join("opencode.json"))
+    opencode_config_paths_for(home, None)[0].clone()
 }
 
 fn opencode_project_config_path(workspace: &Path) -> PathBuf {
-    existing_opencode_config(workspace).unwrap_or_else(|| workspace.join("opencode.json"))
-}
-
-fn existing_opencode_config(directory: &Path) -> Option<PathBuf> {
-    ["opencode.jsonc", "opencode.json"]
+    let existing: Vec<PathBuf> = ["opencode.json", "opencode.jsonc"]
         .into_iter()
-        .map(|name| directory.join(name))
-        .find(|path| path.is_file())
+        .map(|name| workspace.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    existing
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| workspace.join("opencode.json"))
 }
 
 fn zed_settings_path(home: &Path) -> PathBuf {
@@ -683,7 +709,10 @@ pub fn status_named_with_registration(
     expected_url: &str,
     name: &str,
 ) -> (ClientStatus, Option<Registration>) {
-    let path = kind.config_path_for(home, workspace);
+    let path = match kind {
+        ClientKind::OpenCode => opencode_path_with_entry(home, workspace, name),
+        _ => kind.config_path_for(home, workspace),
+    };
     let path_text = path.display().to_string();
     if !path.exists() {
         return (
@@ -982,13 +1011,20 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 pub fn enabled_state(kind: ClientKind, home: &Path, workspace: Option<&Path>) -> Option<bool> {
     match kind {
         ClientKind::OpenCode => {
-            let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
-            let root: Value = serde_json::from_str(&text).ok()?;
-            let disabled = root
-                .pointer("/mcp/servers/memnoth/disabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            Some(!disabled)
+            for path in opencode_existing_config_paths(home, workspace) {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(root) = parse_jsonc_value(&text) else {
+                    continue;
+                };
+                let Some((entry, shape)) = opencode_find_entry_with_shape(&root, SERVER_NAME)
+                else {
+                    continue;
+                };
+                return Some(opencode_entry_enabled(shape, &entry));
+            }
+            None
         }
         ClientKind::Codex => {
             let text = std::fs::read_to_string(kind.config_path(home)).ok()?;
@@ -1038,12 +1074,33 @@ pub struct DiscoveredServer {
 pub fn discover_servers(home: &Path, workspace: Option<&Path>) -> Vec<DiscoveredServer> {
     let mut found = Vec::new();
     for kind in ClientKind::ALL {
+        if kind == ClientKind::OpenCode {
+            // OpenCode merges both config files and accepts both the v2
+            // `mcp.servers` container and legacy top-level `mcp.<name>` rows.
+            let mut merged: std::collections::BTreeMap<String, Option<bool>> =
+                std::collections::BTreeMap::new();
+            for path in opencode_existing_config_paths(home, workspace) {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for (name, enabled) in opencode_servers(&text) {
+                    merged.entry(name).or_insert(enabled);
+                }
+            }
+            for (name, enabled) in merged {
+                found.push(DiscoveredServer {
+                    name,
+                    host: kind.name().to_string(),
+                    enabled,
+                });
+            }
+            continue;
+        }
         let path = kind.config_path_for(home, workspace);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let entries: Vec<(String, Option<bool>)> = match kind {
-            ClientKind::OpenCode => opencode_servers(&text),
             ClientKind::Codex => codex_servers(&text),
             ClientKind::Claude
             | ClientKind::Cursor
@@ -1053,6 +1110,7 @@ pub fn discover_servers(home: &Path, workspace: Option<&Path>) -> Vec<Discovered
                 let root: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 json_servers(&root, kind.container_key())
             }
+            ClientKind::OpenCode => Vec::new(),
         };
         for (name, enabled) in entries {
             found.push(DiscoveredServer {
@@ -1073,28 +1131,242 @@ fn json_servers(root: &Value, container: &str) -> Vec<(String, Option<bool>)> {
     map.keys().map(|name| (name.clone(), None)).collect()
 }
 
-fn opencode_servers(text: &str) -> Vec<(String, Option<bool>)> {
-    let Ok(root) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    // v2 nests under `mcp.servers`; v1 put names directly under `mcp`.
-    let map = root
-        .pointer("/mcp/servers")
-        .and_then(Value::as_object)
-        .or_else(|| root.get("mcp").and_then(Value::as_object));
-    let Some(map) = map else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter(|(_, value)| value.is_object())
-        .map(|(name, value)| {
-            let disabled = value
-                .get("disabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            (name.clone(), Some(!disabled))
+fn parse_jsonc_value(text: &str) -> Result<Value> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(root) => Ok(root),
+        Err(error) => serde_json::from_str::<Value>(&strip_jsonc(text))
+            .map_err(|_| anyhow::anyhow!("not valid JSON or JSONC: {error}")),
+    }
+}
+
+/// Whether a value inside OpenCode's `mcp` object is a server definition rather
+/// than a nested container or unrelated setting.
+fn opencode_is_server_entry(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        [
+            "type",
+            "command",
+            "url",
+            "httpUrl",
+            "enabled",
+            "environment",
+            "headers",
+            "disabled",
+        ]
+        .iter()
+        .any(|key| object.contains_key(*key))
+    })
+}
+
+/// The v2 `mcp.servers` container, only when it actually holds server entries
+/// (or is empty). A legacy server literally named `servers` is not a container.
+fn opencode_nested_container(root: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let servers = root.get("mcp")?.as_object()?.get("servers")?.as_object()?;
+    (servers.is_empty() || servers.values().all(opencode_is_server_entry)).then_some(servers)
+}
+
+/// Which shape an OpenCode server entry has. OpenCode v2.6 reads both:
+/// legacy top-level `mcp.<name>` entries (switch field `enabled`) and the
+/// nested `mcp.servers.<name>` container its own CLI writes (switch field
+/// `disabled`). They are not interchangeable: a top-level `disabled` is
+/// ignored, and a nested `enabled: false` does not disable the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenCodeShape {
+    Nested,
+    TopLevel,
+}
+
+fn opencode_entry_enabled(shape: OpenCodeShape, entry: &Value) -> bool {
+    match shape {
+        OpenCodeShape::Nested => !entry
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        OpenCodeShape::TopLevel => entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    }
+}
+
+fn opencode_find_entry_with_shape(root: &Value, name: &str) -> Option<(Value, OpenCodeShape)> {
+    let mcp = root.get("mcp")?.as_object()?;
+    let nested = opencode_nested_container(root);
+    if let Some(servers) = nested
+        && let Some((_, entry)) = servers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+    {
+        return Some((entry.clone(), OpenCodeShape::Nested));
+    }
+    mcp.iter()
+        .find(|(key, value)| {
+            !(key.as_str() == "servers" && nested.is_some())
+                && key.eq_ignore_ascii_case(name)
+                && opencode_is_server_entry(value)
         })
-        .collect()
+        .map(|(_, value)| (value.clone(), OpenCodeShape::TopLevel))
+}
+
+fn opencode_find_entry<'a>(root: &'a Value, name: &str) -> Option<&'a Value> {
+    let mcp = root.get("mcp")?.as_object()?;
+    let nested = opencode_nested_container(root);
+    if let Some(servers) = nested
+        && let Some((_, entry)) = servers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+    {
+        return Some(entry);
+    }
+    mcp.iter()
+        .find(|(key, value)| {
+            !(key.as_str() == "servers" && nested.is_some())
+                && key.eq_ignore_ascii_case(name)
+                && opencode_is_server_entry(value)
+        })
+        .map(|(_, value)| value)
+}
+
+fn opencode_entry_mut<'a>(
+    root: &'a mut Value,
+    name: &str,
+) -> Option<(&'a mut serde_json::Map<String, Value>, OpenCodeShape)> {
+    let mcp = root.get_mut("mcp")?.as_object_mut()?;
+    let nested_container = mcp
+        .get("servers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| {
+            servers.is_empty() || servers.values().all(opencode_is_server_entry)
+        });
+    if nested_container {
+        let servers = mcp.get_mut("servers")?.as_object_mut()?;
+        let key = servers
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(name))
+            .cloned()?;
+        if let Some(map) = servers.get_mut(&key).and_then(Value::as_object_mut) {
+            return Some((map, OpenCodeShape::Nested));
+        }
+        return None;
+    }
+    let key = mcp
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name) && key.as_str() != "servers")
+        .cloned()?;
+    mcp.get_mut(&key)
+        .and_then(Value::as_object_mut)
+        .map(|map| (map, OpenCodeShape::TopLevel))
+}
+
+/// Remove every `name` entry from both OpenCode shapes. Returns whether one
+/// existed in either nested `mcp.servers` or top-level `mcp`.
+fn opencode_remove_entry(root: &mut Value, name: &str) -> bool {
+    let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let nested_container = mcp
+        .get("servers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| {
+            servers.is_empty() || servers.values().all(opencode_is_server_entry)
+        });
+    let mut removed = false;
+    if nested_container && let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut)
+    {
+        let keys: Vec<String> = servers
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case(name))
+            .cloned()
+            .collect();
+        for key in keys {
+            servers.remove(&key);
+            removed = true;
+        }
+    }
+    let keys: Vec<String> = mcp
+        .keys()
+        .filter(|key| {
+            !(key.as_str() == "servers" && nested_container) && key.eq_ignore_ascii_case(name)
+        })
+        .cloned()
+        .collect();
+    for key in keys {
+        mcp.remove(&key);
+        removed = true;
+    }
+    removed
+}
+
+/// The existing file that carries `name`, preferring `opencode.json` (where
+/// the CLI writes) and falling back to the primary path when none does.
+fn opencode_path_with_entry(home: &Path, workspace: Option<&Path>, name: &str) -> PathBuf {
+    let existing = opencode_existing_config_paths(home, workspace);
+    existing
+        .iter()
+        .find(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| parse_jsonc_value(&text).ok())
+                .is_some_and(|root| opencode_find_entry(&root, name).is_some())
+        })
+        .cloned()
+        .or_else(|| existing.into_iter().next())
+        .unwrap_or_else(|| match workspace {
+            Some(workspace) => opencode_project_config_path(workspace),
+            None => opencode_global_config_path(home),
+        })
+}
+
+fn read_opencode_entry_for_workspace(
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+) -> Option<Value> {
+    for path in opencode_existing_config_paths(home, workspace) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(root) = parse_jsonc_value(&text) else {
+            continue;
+        };
+        if let Some(entry) = opencode_find_entry(&root, name) {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
+fn opencode_servers(text: &str) -> Vec<(String, Option<bool>)> {
+    let root = match parse_jsonc_value(text) {
+        Ok(root) => root,
+        Err(_) => return Vec::new(),
+    };
+    let Some(mcp) = root.get("mcp").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut merged: std::collections::BTreeMap<String, Option<bool>> =
+        std::collections::BTreeMap::new();
+    let nested = opencode_nested_container(&root);
+    if let Some(servers) = nested {
+        for (name, value) in servers {
+            merged.insert(
+                name.clone(),
+                Some(opencode_entry_enabled(OpenCodeShape::Nested, value)),
+            );
+        }
+    }
+    for (name, value) in mcp {
+        if name == "servers" && nested.is_some() {
+            continue;
+        }
+        if !opencode_is_server_entry(value) {
+            continue;
+        }
+        merged
+            .entry(name.clone())
+            .or_insert(Some(opencode_entry_enabled(OpenCodeShape::TopLevel, value)));
+    }
+    merged.into_iter().collect()
 }
 
 fn codex_servers(text: &str) -> Vec<(String, Option<bool>)> {
@@ -1137,9 +1409,7 @@ pub fn set_server_enabled(
     enabled: bool,
 ) -> Result<String> {
     match kind {
-        ClientKind::OpenCode => {
-            set_opencode_enabled(kind.config_path_for(home, workspace), name, enabled)
-        }
+        ClientKind::OpenCode => set_opencode_enabled(home, workspace, name, enabled),
         ClientKind::Claude => set_claude_enabled(home, workspace, name, enabled),
         ClientKind::Codex => set_codex_enabled(kind.config_path(home), name, enabled),
         _ => anyhow::bail!(
@@ -1171,7 +1441,13 @@ fn normalize_project_key(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn set_opencode_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<String> {
+fn set_opencode_enabled(
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    enabled: bool,
+) -> Result<String> {
+    let path = opencode_path_with_entry(home, workspace, name);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
     let mut root: Value = serde_json::from_str(&text).with_context(|| {
@@ -1180,17 +1456,27 @@ fn set_opencode_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<Stri
             path.display()
         )
     })?;
-    let server = root
-        .get_mut("mcp")
-        .and_then(|mcp| mcp.get_mut("servers"))
-        .and_then(|servers| servers.get_mut(name))
-        .with_context(|| format!("{} has no mcp.servers.{name} entry", path.display()))?
-        .as_object_mut()
-        .with_context(|| format!("the {name} entry in {} is not an object", path.display()))?;
-    if enabled {
-        server.remove("disabled");
-    } else {
-        server.insert("disabled".to_string(), json!(true));
+    let (server, shape) = opencode_entry_mut(&mut root, name).with_context(|| {
+        format!(
+            "{} has no `{name}` entry in mcp.servers or top-level mcp",
+            path.display()
+        )
+    })?;
+    match shape {
+        // Nested v2 entries take the inverse field; legacy top-level entries
+        // take `enabled`. Each shape ignores the other field.
+        OpenCodeShape::Nested => {
+            server.remove("enabled");
+            if enabled {
+                server.remove("disabled");
+            } else {
+                server.insert("disabled".to_string(), json!(true));
+            }
+        }
+        OpenCodeShape::TopLevel => {
+            server.remove("disabled");
+            server.insert("enabled".to_string(), json!(enabled));
+        }
     }
     let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
     text.push('\n');
@@ -1366,10 +1652,6 @@ fn read_json_entry_case_insensitive(text: &str, name: &str, container: &str) -> 
     read_json_entry(text, name, container)
 }
 
-fn read_opencode_entry(text: &str) -> Result<ParsedJson> {
-    read_opencode_entry_named(text, SERVER_NAME)
-}
-
 fn read_opencode_entry_named(text: &str, name: &str) -> Result<ParsedJson> {
     let (root, jsonc) = match serde_json::from_str::<Value>(text) {
         Ok(root) => (root, false),
@@ -1378,16 +1660,7 @@ fn read_opencode_entry_named(text: &str, name: &str) -> Result<ParsedJson> {
             Err(_) => return Err(error).context("not valid JSONC"),
         },
     };
-    let servers = root
-        .get("mcp")
-        .and_then(|mcp| mcp.get("servers"))
-        .and_then(Value::as_object);
-    let entry = servers.and_then(|servers| {
-        servers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.clone())
-    });
+    let entry = opencode_find_entry_with_shape(&root, name).map(|(entry, _)| entry);
     Ok(ParsedJson { entry, jsonc })
 }
 
@@ -1590,19 +1863,23 @@ pub fn registered_launch(
     home: &Path,
     workspace: Option<&Path>,
 ) -> Option<RegisteredLaunch> {
-    let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
-    let entry = match kind {
-        ClientKind::Codex => read_codex_entry(&text).ok()??,
-        ClientKind::Claude
-        | ClientKind::Cursor
-        | ClientKind::Gemini
-        | ClientKind::Zed
-        | ClientKind::VSCode => {
-            read_json_entry(&text, SERVER_NAME, kind.container_key())
-                .ok()?
-                .entry?
+    let entry = if kind == ClientKind::OpenCode {
+        read_opencode_entry_for_workspace(home, workspace, SERVER_NAME)?
+    } else {
+        let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
+        match kind {
+            ClientKind::Codex => read_codex_entry(&text).ok()??,
+            ClientKind::Claude
+            | ClientKind::Cursor
+            | ClientKind::Gemini
+            | ClientKind::Zed
+            | ClientKind::VSCode => {
+                read_json_entry(&text, SERVER_NAME, kind.container_key())
+                    .ok()?
+                    .entry?
+            }
+            ClientKind::OpenCode => unreachable!(),
         }
-        ClientKind::OpenCode => read_opencode_entry(&text).ok()?.entry?,
     };
     let (argv, env_key) = match kind {
         ClientKind::OpenCode => {
@@ -1681,15 +1958,19 @@ pub fn registered_http(
     home: &Path,
     workspace: Option<&Path>,
 ) -> Option<RegisteredHttp> {
-    let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
-    let entry = match kind {
-        ClientKind::Codex => read_codex_entry(&text).ok()??,
-        ClientKind::Claude
-        | ClientKind::Cursor
-        | ClientKind::Gemini
-        | ClientKind::Zed
-        | ClientKind::VSCode => entry_in_container_from_text(&text, kind)?,
-        ClientKind::OpenCode => read_opencode_entry(&text).ok()?.entry?,
+    let entry = if kind == ClientKind::OpenCode {
+        read_opencode_entry_for_workspace(home, workspace, SERVER_NAME)?
+    } else {
+        let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
+        match kind {
+            ClientKind::Codex => read_codex_entry(&text).ok()??,
+            ClientKind::Claude
+            | ClientKind::Cursor
+            | ClientKind::Gemini
+            | ClientKind::Zed
+            | ClientKind::VSCode => entry_in_container_from_text(&text, kind)?,
+            ClientKind::OpenCode => unreachable!(),
+        }
     };
     // Reading accepts the legacy remote key spelling; writing never emits it.
     let url = entry
@@ -1993,13 +2274,75 @@ fn write_json_backup(
     atomic_write(path, &text, backup_once)
 }
 
-/// OpenCode's local server format is a command vector, nested in `mcp.servers`.
-/// The host CLI is preferred by `mcp add`; this writer is the deterministic
-/// fallback when OpenCode itself is not installed. JSONC is readable for
-/// status, but deliberately not rewritten so comments cannot be lost.
+/// OpenCode's local server format is a command vector. New entries go into the
+/// v2 `mcp.servers` container its own CLI writes; an existing entry in either
+/// that container or the legacy top-level `mcp` map is updated in place so one
+/// server never appears twice. The host CLI is still preferred by `mcp add`;
+/// this writer is the deterministic fallback. JSONC is readable for status,
+/// but deliberately not rewritten so comments cannot be lost.
 #[cfg(test)]
 fn write_opencode(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
     write_opencode_backup(path, name, entry, dry_run, false)
+}
+
+fn write_opencode_entry_fields(
+    merged: &mut Map<String, Value>,
+    entry: &Entry,
+    shape: OpenCodeShape,
+) {
+    if let Some(command) = &entry.command {
+        let mut argv = vec![command.clone()];
+        argv.extend(entry.args.iter().cloned());
+        merged.insert("type".into(), json!("local"));
+        merged.insert("command".into(), json!(argv));
+        if entry.env.is_empty() {
+            merged.remove("environment");
+        } else {
+            merged.insert("environment".into(), json!(&entry.env));
+        }
+        for key in ["url", "headers", "oauth"] {
+            merged.remove(key);
+        }
+    } else {
+        merged.insert("type".into(), json!("remote"));
+        merged.insert("url".into(), json!(&entry.url));
+        let has_static_auth = entry.token.is_some()
+            || merged
+                .get("headers")
+                .and_then(|headers| headers.get("Authorization"))
+                .is_some();
+        if !merged.get("headers").is_some_and(Value::is_object) {
+            merged.insert("headers".into(), Value::Object(Map::new()));
+        }
+        let mut empty_headers = false;
+        if let Some(headers) = merged.get_mut("headers").and_then(Value::as_object_mut) {
+            if let Some(authorization) = entry.authorization() {
+                headers.insert("Authorization".into(), json!(authorization));
+            }
+            empty_headers = headers.is_empty();
+        }
+        if empty_headers {
+            merged.remove("headers");
+        }
+        if has_static_auth {
+            // A bearer token is already the auth mechanism; OpenCode must not
+            // start a second OAuth flow for the same remote endpoint.
+            merged.insert("oauth".into(), json!(false));
+        }
+        for key in ["command", "environment"] {
+            merged.remove(key);
+        }
+    }
+    match shape {
+        OpenCodeShape::Nested => {
+            merged.remove("enabled");
+            merged.remove("disabled");
+        }
+        OpenCodeShape::TopLevel => {
+            merged.remove("disabled");
+            merged.insert("enabled".into(), json!(true));
+        }
+    }
 }
 
 fn write_opencode_backup(
@@ -2030,64 +2373,66 @@ fn write_opencode_backup(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .with_context(|| format!("`mcp` in {} is not an object", path.display()))?;
-    let servers = mcp
-        .entry("servers".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .with_context(|| format!("`mcp.servers` in {} is not an object", path.display()))?;
-    let key = servers
+    let nested_container = mcp
+        .get("servers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| {
+            servers.is_empty() || servers.values().all(opencode_is_server_entry)
+        });
+    let nested_key = if nested_container {
+        mcp.get("servers")
+            .and_then(Value::as_object)
+            .and_then(|servers| {
+                servers
+                    .keys()
+                    .find(|key| key.eq_ignore_ascii_case(name))
+                    .cloned()
+            })
+    } else {
+        None
+    };
+    let top_key = mcp
         .keys()
-        .find(|key| key.eq_ignore_ascii_case(name))
-        .cloned()
-        .unwrap_or_else(|| name.to_string());
-    let mut merged = match servers.get(&key) {
-        Some(Value::Object(existing)) => existing.clone(),
+        .find(|key| {
+            !(key.as_str() == "servers" && nested_container) && key.eq_ignore_ascii_case(name)
+        })
+        .cloned();
+    let default_shape = if nested_container || !mcp.contains_key("servers") {
+        OpenCodeShape::Nested
+    } else {
+        OpenCodeShape::TopLevel
+    };
+    let (shape, key, existing) = if let Some(key) = nested_key {
+        let existing = mcp
+            .get("servers")
+            .and_then(Value::as_object)
+            .and_then(|servers| servers.get(&key))
+            .cloned();
+        (OpenCodeShape::Nested, key, existing)
+    } else if let Some(key) = top_key {
+        let existing = mcp.get(&key).cloned();
+        (OpenCodeShape::TopLevel, key, existing)
+    } else {
+        (default_shape, name.to_string(), None)
+    };
+    let mut merged = match existing {
+        Some(Value::Object(existing)) => existing,
         _ => Map::new(),
     };
-
-    if let Some(command) = &entry.command {
-        let mut argv = vec![command.clone()];
-        argv.extend(entry.args.iter().cloned());
-        merged.insert("type".into(), json!("local"));
-        merged.insert("command".into(), json!(argv));
-        if entry.env.is_empty() {
-            merged.remove("environment");
-        } else {
-            merged.insert("environment".into(), json!(&entry.env));
+    write_opencode_entry_fields(&mut merged, entry, shape);
+    match shape {
+        OpenCodeShape::Nested => {
+            let servers = mcp
+                .entry("servers".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .with_context(|| format!("`mcp.servers` in {} is not an object", path.display()))?;
+            servers.insert(key, Value::Object(merged));
         }
-        for key in ["url", "headers", "oauth"] {
-            merged.remove(key);
-        }
-    } else {
-        merged.insert("type".into(), json!("remote"));
-        merged.insert("url".into(), json!(&entry.url));
-        let has_static_auth = entry.token.is_some()
-            || merged
-                .get("headers")
-                .and_then(|headers| headers.get("Authorization"))
-                .is_some();
-        let headers = merged
-            .entry("headers".to_string())
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .with_context(|| format!("`mcp.servers.{name}.headers` must be an object"))?;
-        if let Some(authorization) = entry.authorization() {
-            headers.insert("Authorization".into(), json!(authorization));
-        }
-        if headers.is_empty() {
-            merged.remove("headers");
-        }
-        if has_static_auth {
-            // A bearer token is already the auth mechanism; OpenCode must not
-            // start a second OAuth flow for the same remote endpoint.
-            merged.insert("oauth".into(), json!(false));
-        }
-        for key in ["command", "environment"] {
-            merged.remove(key);
+        OpenCodeShape::TopLevel => {
+            mcp.insert(key, Value::Object(merged));
         }
     }
-    merged.remove("disabled");
-    servers.insert(key, Value::Object(merged));
 
     if dry_run {
         return Ok(());
@@ -2230,75 +2575,124 @@ fn write_gemini_backup(
 }
 
 /// Remove Memnoth from OpenCode's project config without disturbing peers.
-/// OpenCode has no `mcp remove` CLI command; JSONC is therefore left untouched
-/// and returned as an actionable manual-removal case.
+/// OpenCode has no `mcp remove` CLI command; JSONC with comments is therefore
+/// left untouched and returned as an actionable manual-removal case.
+#[cfg(test)]
 pub fn remove_opencode_for_workspace(home: &Path, workspace: &Path, dry_run: bool) -> ClientStatus {
-    let path = ClientKind::OpenCode.config_path_for(home, Some(workspace));
-    let path_text = path.display().to_string();
-    let status = |ok, registered, detail: String| ClientStatus {
+    remove_opencode_at(home, Some(workspace), dry_run)
+}
+
+/// Remove Memnoth from one OpenCode scope (`Some(workspace)` for project,
+/// `None` for the user `~/.config/opencode` config). Both config files and both
+/// entry shapes are searched, so a project `opencode.jsonc` beside a CLI-written
+/// `opencode.json` or a legacy top-level entry is never stranded.
+fn remove_opencode_at(home: &Path, workspace: Option<&Path>, dry_run: bool) -> ClientStatus {
+    let primary = match workspace {
+        Some(workspace) => opencode_project_config_path(workspace),
+        None => opencode_global_config_path(home),
+    };
+    let existing = opencode_existing_config_paths(home, workspace);
+    let status_for = |path: &Path, ok, registered, detail: String| ClientStatus {
         client: ClientKind::OpenCode.name().into(),
-        path: path_text.clone(),
+        path: path.display().to_string(),
         present: path.exists(),
         registered,
         found: registered,
         ok,
         detail,
     };
-    let original = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return status(true, false, "not configured".into());
-        }
-        Err(error) => return status(false, false, format!("cannot read config: {error}")),
+    if existing.is_empty() {
+        return status_for(&primary, true, false, "not configured".into());
+    }
+    let scope_word = if workspace.is_some() {
+        "project"
+    } else {
+        "user"
     };
-    let mut root = match serde_json::from_str::<Value>(&original) {
-        Ok(root) => root,
-        Err(_error) if serde_json::from_str::<Value>(&strip_jsonc(&original)).is_ok() => {
-            return status(
+    let mut removed_paths: Vec<PathBuf> = Vec::new();
+    for path in existing {
+        let original = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                return status_for(&path, false, false, format!("cannot read config: {error}"));
+            }
+        };
+        if original.trim().is_empty() {
+            continue;
+        }
+        let (mut root, strict) = match serde_json::from_str::<Value>(&original) {
+            Ok(root) => (root, true),
+            Err(error) => match parse_jsonc_value(&original) {
+                Ok(root) => (root, false),
+                Err(_) => {
+                    return status_for(
+                        &path,
+                        false,
+                        false,
+                        format!("cannot parse config: {error}"),
+                    );
+                }
+            },
+        };
+        if opencode_find_entry_with_shape(&root, SERVER_NAME).is_none() {
+            continue;
+        }
+        if !strict {
+            return status_for(
+                &path,
                 false,
                 true,
-                "not removed: OpenCode config is JSONC; remove mcp.servers.memnoth manually to preserve comments".into(),
+                format!(
+                    "not removed: {} is OpenCode JSONC; remove the memnoth entry manually to preserve comments",
+                    path.display()
+                ),
             );
         }
-        Err(error) => {
-            return status(false, false, format!("cannot parse config: {error}"));
+        if !opencode_remove_entry(&mut root, SERVER_NAME) {
+            continue;
         }
-    };
-    let servers = root
-        .as_object_mut()
-        .and_then(|root| root.get_mut("mcp"))
-        .and_then(Value::as_object_mut)
-        .and_then(|mcp| mcp.get_mut("servers"))
-        .and_then(Value::as_object_mut);
-    let Some(servers) = servers else {
-        return status(true, false, "not configured".into());
-    };
-    let key = servers
-        .keys()
-        .find(|existing| existing.eq_ignore_ascii_case(SERVER_NAME))
-        .cloned();
-    match key {
-        Some(key) => {
-            servers.remove(&key);
+        if !dry_run {
+            let mut output = match serde_json::to_string_pretty(&root) {
+                Ok(output) => output,
+                Err(error) => {
+                    return status_for(
+                        &path,
+                        false,
+                        true,
+                        format!("cannot serialize config: {error}"),
+                    );
+                }
+            };
+            output.push('\n');
+            if let Err(error) = atomic_write(&path, &output, false) {
+                return status_for(
+                    &path,
+                    false,
+                    true,
+                    format!("cannot write config: {error:#}"),
+                );
+            }
         }
-        None => return status(true, false, "not configured".into()),
+        removed_paths.push(path);
     }
+    if removed_paths.is_empty() {
+        return status_for(&primary, true, false, "not configured".into());
+    }
+    let path = removed_paths.first().cloned().unwrap_or(primary);
     if dry_run {
-        return status(
+        return status_for(
+            &path,
             true,
             true,
-            "would remove from project OpenCode config".into(),
+            format!("would remove from {scope_word} OpenCode config"),
         );
     }
-    let mut output = match serde_json::to_string_pretty(&root) {
-        Ok(output) => output,
-        Err(error) => return status(false, true, format!("cannot serialize config: {error}")),
-    };
-    output.push('\n');
-    if let Err(error) = atomic_write(&path, &output, false) {
-        return status(false, true, format!("cannot write config: {error:#}"));
-    }
-    status(true, false, "removed from project OpenCode config".into())
+    status_for(
+        &path,
+        true,
+        false,
+        format!("removed from {scope_word} OpenCode config"),
+    )
 }
 
 /// Remove the `memnoth` entry from one host's config, shape-aware per host.
@@ -2326,10 +2720,12 @@ pub fn remove_named_for_workspace(
     dry_run: bool,
 ) -> ClientStatus {
     if kind == ClientKind::OpenCode && name.eq_ignore_ascii_case(SERVER_NAME) {
-        let ws = workspace.unwrap_or(home);
-        return remove_opencode_for_workspace(home, ws, dry_run);
+        return remove_opencode_at(home, workspace, dry_run);
     }
-    let path = kind.config_path_for(home, workspace);
+    let path = match kind {
+        ClientKind::OpenCode => opencode_path_with_entry(home, workspace, name),
+        _ => kind.config_path_for(home, workspace),
+    };
     let path_text = path.display().to_string();
     let was = status_named_for_workspace(kind, home, workspace, name, "").registered;
     let result = match kind {
@@ -2450,7 +2846,7 @@ fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool>
         Err(error) => {
             if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
                 bail!(
-                    "{} is JSONC; remove mcp.servers.{name} manually to preserve comments",
+                    "{} is JSONC; remove the `{name}` entry manually to preserve comments",
                     path.display()
                 );
             }
@@ -2462,23 +2858,9 @@ fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool>
             });
         }
     };
-    let servers = root
-        .as_object_mut()
-        .and_then(|root| root.get_mut("mcp"))
-        .and_then(Value::as_object_mut)
-        .and_then(|mcp| mcp.get_mut("servers"))
-        .and_then(Value::as_object_mut);
-    let Some(servers) = servers else {
+    if !opencode_remove_entry(&mut root, name) {
         return Ok(false);
-    };
-    let key = servers
-        .keys()
-        .find(|existing| existing.eq_ignore_ascii_case(name))
-        .cloned();
-    let Some(key) = key else {
-        return Ok(false);
-    };
-    servers.remove(&key);
+    }
     if dry_run {
         return Ok(true);
     }
@@ -3241,6 +3623,224 @@ mod tests {
         assert_eq!(
             ClientKind::OpenCode.config_path_for(dir.path(), None),
             dir.path().join(".config/opencode/opencode.json")
+        );
+    }
+
+    #[test]
+    fn opencode_json_is_preferred_when_jsonc_also_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(workspace.join("opencode.json"), "{}\n").unwrap();
+        std::fs::write(workspace.join("opencode.jsonc"), "{}\n").unwrap();
+        assert_eq!(
+            ClientKind::OpenCode.config_path_for(dir.path(), Some(workspace)),
+            workspace.join("opencode.json"),
+            "the host CLI writes opencode.json even beside a JSONC file"
+        );
+    }
+
+    #[test]
+    fn opencode_status_reads_a_legacy_top_level_entry_from_jsonc_beside_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(
+            workspace.join("opencode.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcp": { "servers": {
+                    "other": {"type": "local", "command": ["node", "server.js"]}
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("opencode.jsonc"),
+            r#"{
+  // hand-written top-level entry
+  "mcp": {
+    "memnoth": {
+      "type": "local",
+      "command": ["memnoth", "mcp", "serve"],
+      "environment": {"MEMNOTH_MCP_PROFILE": "code"},
+      "enabled": false
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let status = status_for_workspace(ClientKind::OpenCode, dir.path(), Some(workspace), "");
+        assert!(status.registered, "{}", status.detail);
+        assert!(status.path.ends_with("opencode.jsonc"), "{}", status.path);
+        assert_eq!(
+            enabled_state(ClientKind::OpenCode, dir.path(), Some(workspace)),
+            Some(false),
+            "legacy top-level entries use `enabled`, not `disabled`"
+        );
+        let launch = registered_launch(ClientKind::OpenCode, dir.path(), Some(workspace))
+            .expect("launch reads the top-level JSONC entry");
+        assert_eq!(launch.argv, ["memnoth", "mcp", "serve"]);
+        assert_eq!(
+            launch.env.get("MEMNOTH_MCP_PROFILE").map(String::as_str),
+            Some("code")
+        );
+        let found = discover_servers(dir.path(), Some(workspace));
+        assert!(
+            found.iter().any(|server| server.name == "memnoth"
+                && server.host == "opencode"
+                && server.enabled == Some(false)),
+            "{found:#?}"
+        );
+        assert!(
+            found.iter().any(|server| server.name == "other"
+                && server.host == "opencode"
+                && server.enabled == Some(true)),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn opencode_top_level_enable_round_trips_through_enabled_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let path = workspace.join("opencode.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "mcp": {
+                    "memnoth": {
+                        "type": "local",
+                        "command": ["mn", "mcp", "serve"],
+                    },
+                    "other": {"type": "local", "command": ["node", "s.js"]}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = || enabled_state(ClientKind::OpenCode, dir.path(), Some(workspace));
+        assert_eq!(state(), Some(true));
+        set_enabled(ClientKind::OpenCode, dir.path(), Some(workspace), false).unwrap();
+        assert_eq!(state(), Some(false));
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcp"]["memnoth"]["enabled"], false);
+        assert!(root["mcp"]["memnoth"].get("disabled").is_none());
+        assert!(root["mcp"].get("servers").is_none());
+        assert_eq!(root["mcp"]["other"]["command"][0], "node");
+
+        set_enabled(ClientKind::OpenCode, dir.path(), Some(workspace), true).unwrap();
+        assert_eq!(state(), Some(true));
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcp"]["memnoth"]["enabled"], true);
+        assert!(root["mcp"].get("servers").is_none());
+    }
+
+    #[test]
+    fn opencode_write_updates_existing_top_level_entry_without_duplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "mcp": {
+                    "memnoth": {
+                        "type": "local",
+                        "command": ["old-mn"],
+                        "enabled": false
+                    },
+                    "other": {"type": "local", "command": ["node", "s.js"]}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_opencode(&path, "memnoth", &local_entry(), false).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcp"]["memnoth"]["command"][0],
+            "/usr/local/bin/memnoth"
+        );
+        assert_eq!(root["mcp"]["memnoth"]["enabled"], true);
+        assert!(root["mcp"].get("servers").is_none(), "{root}");
+        assert_eq!(root["mcp"]["other"]["command"][0], "node");
+        assert_eq!(
+            root["mcp"].as_object().unwrap().len(),
+            2,
+            "no duplicate memnoth entry"
+        );
+    }
+
+    #[test]
+    fn opencode_global_removal_reads_the_config_dir_and_both_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let global = home.join(".config").join("opencode").join("opencode.json");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global,
+            serde_json::to_string_pretty(&json!({
+                "mcp": {
+                    "memnoth": {
+                        "type": "local",
+                        "command": ["mn", "mcp", "serve"],
+                        "enabled": true
+                    },
+                    "other": {"type": "local", "command": ["node", "s.js"]},
+                    "servers": {
+                        "memnoth": {"type": "local", "command": ["mn"]},
+                        "peer": {"type": "remote", "url": "https://example.test/mcp"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let status = status_for_workspace(ClientKind::OpenCode, home, None, "");
+        assert!(status.registered, "{}", status.detail);
+        assert!(status.path.ends_with("opencode.json"), "{}", status.path);
+
+        let removed = remove_for_workspace(ClientKind::OpenCode, home, None, false);
+        assert!(removed.ok && !removed.registered, "{removed:?}");
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+        assert!(root["mcp"].get("memnoth").is_none(), "{root}");
+        assert!(root["mcp"]["servers"].get("memnoth").is_none(), "{root}");
+        assert_eq!(root["mcp"]["other"]["command"][0], "node");
+        assert_eq!(
+            root["mcp"]["servers"]["peer"]["url"],
+            "https://example.test/mcp"
+        );
+        assert!(
+            !home.join("opencode.json").exists(),
+            "global removal must not look in the bare home directory"
+        );
+    }
+
+    #[test]
+    fn opencode_removal_searches_json_and_jsonc_at_one_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let json = workspace.join("opencode.json");
+        let jsonc = workspace.join("opencode.jsonc");
+        std::fs::write(&json, "{}\n").unwrap();
+        std::fs::write(
+            &jsonc,
+            r#"{
+  // keep me
+  "mcp": { "memnoth": {"type": "local", "command": ["mn"]} }
+}
+"#,
+        )
+        .unwrap();
+        let status = remove_for_workspace(ClientKind::OpenCode, dir.path(), Some(workspace), false);
+        assert!(!status.ok, "commented JSONC is not rewritten: {status:?}");
+        assert!(status.detail.contains("JSONC"), "{}", status.detail);
+        assert_eq!(
+            std::fs::read_to_string(&json).unwrap(),
+            "{}\n",
+            "the strict-JSON peer file is untouched"
         );
     }
 
@@ -4370,6 +4970,30 @@ mod tests {
         std::fs::write(&settings, "{}\n").unwrap();
         assert!(config_evidence(ClientKind::Gemini, dir.path()));
         assert!(detect(dir.path()).contains(&ClientKind::Gemini));
+    }
+
+    #[test]
+    fn opencode_detection_follows_its_config_and_jsonc_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !detect(dir.path()).contains(&ClientKind::OpenCode),
+            "a bare home is not OpenCode evidence"
+        );
+        let config_dir = dir.path().join(".config").join("opencode");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let jsonc = config_dir.join("opencode.jsonc");
+        std::fs::write(
+            &jsonc,
+            r#"{"mcp":{"memnoth":{"type":"local","command":["mn","mcp","serve"]}}}"#,
+        )
+        .unwrap();
+        assert!(
+            detect(dir.path()).contains(&ClientKind::OpenCode),
+            "the XDG config file is OpenCode detection evidence"
+        );
+        let status = status_for_workspace(ClientKind::OpenCode, dir.path(), None, "");
+        assert!(status.registered, "{}", status.detail);
+        assert!(status.path.ends_with("opencode.jsonc"), "{}", status.path);
     }
 
     #[test]

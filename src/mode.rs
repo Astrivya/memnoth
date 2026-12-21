@@ -168,8 +168,12 @@ impl Mode {
                  switch."
             }
             Mode::Plan => {
-                "Mode: PLAN. Do not change source and do not implement. Read what you need. \
-                 A plan file is optional, never mandatory: only write one when the person \
+                "Mode: PLAN. You are in PLAN mode right now. Do not change source and do not \
+                 implement; never write, edit, create, delete, or run commands that modify \
+                 files. Read what you need with read_file, search_text, and the graph/vault \
+                 tools. If the person asks for code, show the code in a fenced code block in \
+                 chat instead of writing files. A plan file is optional, never mandatory: \
+                 only write one when the person \
                  asked for a plan to be persisted, or asked which file/path to use. If whether \
                  to write a file (or where) is unresolved, call ask_user with concrete options \
                  including chat-only / no file - one to four questions, two to six options \
@@ -237,18 +241,16 @@ impl fmt::Display for Mode {
 /// How much runs without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Autonomy {
-    /// Nothing is waived beyond what the mode itself authorises: in
-    /// Build/Debug the mode still receipts local writes without a card
-    /// (see `directive`), but an Ask-classified command always prompts.
+    /// Nothing is waived beyond what the mode itself authorises: edits and
+    /// commands wait for approval, while read-only tools run freely. The
+    /// default, so a file is never written without an explicit yes.
+    #[default]
     Ask,
     /// Writes inside the workspace are applied and receipted without asking;
     /// commands and anything outside the root still ask.
     AcceptEdits,
     /// Accept-edits, plus commands whose target the mode already authorised:
     /// reads in every mode, and a plan step's named file in Build.
-    /// The default for interactive sessions, matching other coding agents;
-    /// Ask-classified commands and external calls still keep their prompts.
-    #[default]
     Auto,
 }
 
@@ -463,7 +465,7 @@ mod tests {
         assert!(Mode::parse("turbo").is_err());
         assert_eq!(Autonomy::parse("manual").unwrap(), Autonomy::Ask);
         assert_eq!(Autonomy::parse("auto").unwrap(), Autonomy::Auto);
-        assert_eq!(Autonomy::default(), Autonomy::Auto);
+        assert_eq!(Autonomy::default(), Autonomy::Ask);
         assert!(Autonomy::parse("yolo").is_err());
     }
 

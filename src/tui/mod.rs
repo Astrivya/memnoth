@@ -318,6 +318,7 @@ fn discard_turn(
     // finished stream keeps the work auditable without a ticking spinner.
     app.finish_stream();
     app.busy = false;
+    app.turn_mode = None;
     app.approval = None;
     *approval = None;
     app.push(EntryRole::Info, note.to_string());
@@ -1589,6 +1590,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                         running = false;
                         finished = true;
                         app.busy = false;
+                        app.turn_mode = None;
                         app.approval = None;
                         approval = None;
                         app.settle_subagents();
@@ -1614,6 +1616,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                         running = false;
                         finished = true;
                         app.busy = false;
+                        app.turn_mode = None;
                         app.approval = None;
                         approval = None;
                         if let Some(from) = tools_from.take() {
@@ -5478,6 +5481,7 @@ fn start_turn(
     let asked = prompt.to_string();
     let mode = app.mode;
     let autonomy = app.autonomy;
+    app.turn_mode = Some(mode);
     // The mode reaches the model as a contract, not as a hint: the same words
     // the confirmation row uses, so what the person sees on screen and what the
     // model was told cannot drift. The check requirement is scoped here, at the
@@ -5579,6 +5583,7 @@ fn settle(
     result: TurnOutcome,
 ) {
     // The session file is the resume path for the Deck too.
+    app.turn_mode = None;
     app.sync_subagents(session);
     match result {
         Ok((answer, writes, approvals)) => {
@@ -8037,14 +8042,14 @@ mod tests {
         assert_eq!(app.mode, crate::mode::Mode::Build);
         assert_eq!(
             app.autonomy,
-            crate::mode::Autonomy::Auto,
-            "new sessions start in Auto"
+            crate::mode::Autonomy::Ask,
+            "new sessions ask before writing"
         );
         handle_key(&mut app, tab, root.path());
         assert_eq!(app.mode, crate::mode::Mode::Debug, "build cycles to debug");
         assert_eq!(
             app.autonomy,
-            crate::mode::Autonomy::Auto,
+            crate::mode::Autonomy::Ask,
             "shift+tab walks modes, not trust"
         );
         assert_eq!(
@@ -8070,8 +8075,8 @@ mod tests {
         );
         assert_eq!(
             app.autonomy,
-            crate::mode::Autonomy::Ask,
-            "ctrl+. cycles from default Auto to Ask"
+            crate::mode::Autonomy::AcceptEdits,
+            "ctrl+. walks the trust axis from Ask"
         );
         assert_eq!(app.mode, crate::mode::Mode::Ask, "ctrl+. is not mode");
 

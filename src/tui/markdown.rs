@@ -85,7 +85,7 @@ pub fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
                     let pad = width.saturating_sub(2 + chunk.len());
                     let mut spans = vec![
                         Span::styled("  ", band),
-                        Span::styled(text, code_style().bg(t.surface)),
+                        Span::styled(text, Style::default().fg(t.text).bg(t.surface)),
                     ];
                     if pad > 0 {
                         spans.push(Span::styled(" ".repeat(pad), band));

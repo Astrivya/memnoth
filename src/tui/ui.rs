@@ -1716,7 +1716,7 @@ fn draw_completions(
 
     let height = lines.len() as u16;
     let rect = Rect::new(area.x, prompt.y - height, area.width, height);
-    crate::tui::theme::clear_with(frame, rect, t.surface);
+    crate::tui::theme::clear_with(frame, rect, t.canvas);
     frame.render_widget(Paragraph::new(lines), rect);
     // One row is not a list with a position in it, and a counter that names a
     // row the terminal never drew would be a lie.
@@ -1772,7 +1772,7 @@ fn draw_mention_completions(
 
     let height = lines.len() as u16;
     let rect = Rect::new(area.x, prompt.y - height, area.width, height);
-    crate::tui::theme::clear_with(frame, rect, t.surface);
+    crate::tui::theme::clear_with(frame, rect, t.canvas);
     frame.render_widget(Paragraph::new(lines), rect);
     (rows.len() > 1).then_some((selected + 1, rows.len()))
 }
@@ -2627,15 +2627,13 @@ fn draw_footer(
     // autonomy in one theme helper; interaction ink (prompt glyph, attachment
     // chips) deliberately stays the palette's accent. Model and effort sit
     // below the composer; context lives in the rail.
-    let signal = mode_signal(app.mode, app.autonomy, t);
-    // One word on the border. `ask` is the default trust level, so naming it
-    // every turn was chrome that never said anything new; a raised trust level
-    // still has to be visible, because that is the state worth noticing.
-    let mode = if app.autonomy == crate::mode::Autonomy::Ask {
-        app.mode.heading().to_string()
-    } else {
-        format!("{} · {}", app.mode.heading(), app.autonomy.as_str())
-    };
+    // The border names the mode this turn actually runs under. A switch made
+    // while a turn is busy applies from the next prompt, so the border keeps
+    // naming the captured turn mode instead of jumping ahead. Autonomy stays
+    // out of the one-word border title.
+    let active_mode = app.turn_mode.unwrap_or(app.mode);
+    let signal = mode_signal(active_mode, app.autonomy, t);
+    let mode = active_mode.heading().to_string();
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
@@ -2982,6 +2980,20 @@ mod tests {
         assert!(!border.contains("actual-model"), "{border}");
         assert!(!border.contains("high"), "{border}");
         assert!(!border.contains("ctx"), "{border}");
+        assert!(!border.contains("auto"), "{border}");
+
+        // A mode switch mid-turn applies from the next prompt: the border
+        // keeps naming the running turn's mode, not the queued next one.
+        app.mode = crate::mode::Mode::Build;
+        app.turn_mode = Some(crate::mode::Mode::Plan);
+        app.busy = true;
+        let mid = screen(&mut app, 100, 24);
+        let border = mid
+            .lines()
+            .find(|line| line.contains("PLAN"))
+            .expect("the running turn's mode stays on the border");
+        assert!(!border.contains("BUILD"), "{border}");
+        assert!(!border.contains("auto"), "{border}");
     }
 
     #[test]
@@ -3120,23 +3132,24 @@ mod tests {
     }
 
     #[test]
-    fn the_border_names_the_mode_and_only_names_trust_when_it_is_raised() {
+    fn the_border_names_only_the_mode_never_autonomy() {
         let mut app = App::new("s", false);
         app.mode = crate::mode::Mode::Debug;
-        app.autonomy = crate::mode::Autonomy::Ask;
-        let frame = screen(&mut app, 100, 24);
-        assert!(frame.contains("DEBUG"), "the mode is named: {frame}");
-        assert!(
-            !frame.contains("· ask"),
-            "the default trust level is not printed: {frame}"
-        );
-
-        app.autonomy = crate::mode::Autonomy::AcceptEdits;
-        let frame = screen(&mut app, 100, 24);
-        assert!(
-            frame.contains("DEBUG · accept-edits"),
-            "a raised trust level is always visible: {frame}"
-        );
+        for autonomy in crate::mode::Autonomy::ALL {
+            app.autonomy = autonomy;
+            let frame = screen(&mut app, 100, 24);
+            let border = frame
+                .lines()
+                .find(|line| line.contains("DEBUG"))
+                .expect("the mode is named on the composer border");
+            assert!(border.contains("DEBUG"), "{border}");
+            for suffix in ["ask", "accept-edits", "auto"] {
+                assert!(
+                    !border.contains(suffix),
+                    "autonomy must not ride on the mode border: {border}"
+                );
+            }
+        }
     }
 
     fn buffer_for(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
