@@ -784,7 +784,6 @@ impl Tokens {
             // exactly that), so the pair is fixed as a pair.
             selected_fg: selection.0,
             selected_bg: selection.1,
-            ..self
         }
     }
 
