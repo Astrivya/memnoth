@@ -240,15 +240,15 @@ pub enum Autonomy {
     /// Nothing is waived beyond what the mode itself authorises: in
     /// Build/Debug the mode still receipts local writes without a card
     /// (see `directive`), but an Ask-classified command always prompts.
-    /// The default, because the product's promise is that a person
-    /// approved the change.
-    #[default]
     Ask,
     /// Writes inside the workspace are applied and receipted without asking;
     /// commands and anything outside the root still ask.
     AcceptEdits,
     /// Accept-edits, plus commands whose target the mode already authorised:
     /// reads in every mode, and a plan step's named file in Build.
+    /// The default for interactive sessions, matching other coding agents;
+    /// Ask-classified commands and external calls still keep their prompts.
+    #[default]
     Auto,
 }
 
@@ -463,6 +463,7 @@ mod tests {
         assert!(Mode::parse("turbo").is_err());
         assert_eq!(Autonomy::parse("manual").unwrap(), Autonomy::Ask);
         assert_eq!(Autonomy::parse("auto").unwrap(), Autonomy::Auto);
+        assert_eq!(Autonomy::default(), Autonomy::Auto);
         assert!(Autonomy::parse("yolo").is_err());
     }
 

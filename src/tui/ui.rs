@@ -2615,7 +2615,10 @@ fn draw_footer(
         Style::default().fg(t.muted),
     ));
 
-    // The active draft is the only framed surface in the conversation.
+    // The active draft is the only framed box in the conversation. Its interior
+    // stays on the page canvas (pure black in dark palettes); the mode-colored
+    // border carries the surface, rather than filling the composer with a box
+    // of light black that competes with the user's prompt bands.
     let chips_h = u16::from(!app.attachments.is_empty());
     // The last row is the key hint, which carries the runtime on its right.
     let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
@@ -2638,7 +2641,7 @@ fn draw_footer(
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(signal))
-            .style(Style::default().bg(t.surface).fg(t.text)),
+            .style(Style::default().bg(t.canvas).fg(t.text)),
         surface,
     );
     // Block titles inherit the border ink in ratatui, which would put the
@@ -3194,8 +3197,8 @@ mod tests {
                 for x in 0..width {
                     assert_eq!(
                         buf[(x, y)].bg,
-                        t.surface,
-                        "{p:?}: composer cell ({x},{y}) keeps the surface background"
+                        t.canvas,
+                        "{p:?}: composer cell ({x},{y}) stays on the page canvas"
                     );
                 }
             }

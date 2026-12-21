@@ -8035,12 +8035,16 @@ mod tests {
         app.cursor = app.input.chars().count();
         let tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         assert_eq!(app.mode, crate::mode::Mode::Build);
-        assert_eq!(app.autonomy, crate::mode::Autonomy::Ask);
+        assert_eq!(
+            app.autonomy,
+            crate::mode::Autonomy::Auto,
+            "new sessions start in Auto"
+        );
         handle_key(&mut app, tab, root.path());
         assert_eq!(app.mode, crate::mode::Mode::Debug, "build cycles to debug");
         assert_eq!(
             app.autonomy,
-            crate::mode::Autonomy::Ask,
+            crate::mode::Autonomy::Auto,
             "shift+tab walks modes, not trust"
         );
         assert_eq!(
@@ -8064,7 +8068,11 @@ mod tests {
             KeyEvent::new(KeyCode::Char('.'), KeyModifiers::CONTROL),
             root.path(),
         );
-        assert_eq!(app.autonomy, crate::mode::Autonomy::AcceptEdits);
+        assert_eq!(
+            app.autonomy,
+            crate::mode::Autonomy::Ask,
+            "ctrl+. cycles from default Auto to Ask"
+        );
         assert_eq!(app.mode, crate::mode::Mode::Ask, "ctrl+. is not mode");
 
         // Alt+A belongs to the Agent Deck and must stay there: a mode shortcut

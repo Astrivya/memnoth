@@ -729,6 +729,12 @@ fn readable_pair(fg: Color, bg: Color, ratio: f64) -> (Color, Color) {
 /// per-frame cost on slow runners.
 static HARMONIZED_PALETTES: std::sync::OnceLock<[Tokens; 19]> = std::sync::OnceLock::new();
 
+/// Dark palettes paint the page pure black, with one raised light-black
+/// surface for user-turn bands, code blocks, cards, and overlays. The composer
+/// stays on `canvas` and is defined by its mode-colored border.
+const DARK_CANVAS: Color = Color::Rgb(0, 0, 0);
+const DARK_SURFACE: Color = Color::Rgb(26, 26, 26);
+
 impl Tokens {
     pub fn for_palette(palette: Palette) -> Self {
         let all = HARMONIZED_PALETTES
@@ -747,20 +753,16 @@ impl Tokens {
         if !self.colored() {
             return self;
         }
-        // Every dark palette paints on true black: theme canvases that were
-        // near-black ash made the whole terminal look dimmed instead of dark.
-        // Light palettes keep their own paper tone.
+        // Every dark palette paints its page on true black, with one raised
+        // light-black surface so user-turn bands and panels stay visible.
+        // Light palettes keep their own paper tones.
         let dark_black = matches!(
             self.canvas,
             Color::Rgb(..) if luminance(self.canvas).unwrap_or(1.0) < 0.5
         );
-        let canvas = if dark_black {
-            Color::Rgb(0, 0, 0)
-        } else {
-            self.canvas
-        };
+        let canvas = if dark_black { DARK_CANVAS } else { self.canvas };
         let surface = if dark_black {
-            Color::Rgb(0, 0, 0)
+            DARK_SURFACE
         } else {
             self.surface
         };
@@ -781,7 +783,7 @@ impl Tokens {
             // Body text carries the reading load, so it gets AAA rather than AA.
             text: ink(self.text, 7.0),
             muted: ink(self.muted, 3.0),
-            border: lift(self.border, self.surface, toward, 1.6),
+            border: lift(self.border, surface, toward, 1.6),
             accent: ink(self.accent, 3.0),
             success: ink(self.success, 3.0),
             warning: ink(self.warning, 3.0),
@@ -984,12 +986,9 @@ mod token_tests {
                 Color::Rgb(..) if luminance(raw.canvas).unwrap_or(1.0) < 0.5
             );
             if is_dark {
-                assert_eq!(t.canvas, Color::Rgb(0, 0, 0), "{p:?} canvas not pure black");
-                assert_eq!(
-                    t.surface,
-                    Color::Rgb(0, 0, 0),
-                    "{p:?} surface not pure black"
-                );
+                assert_eq!(t.canvas, DARK_CANVAS, "{p:?} canvas not pure black");
+                assert_eq!(t.surface, DARK_SURFACE, "{p:?} surface not light black");
+                assert_ne!(t.surface, t.canvas, "{p:?} user band vanished into black");
             } else if raw.canvas != Color::Black {
                 assert_ne!(
                     t.canvas,

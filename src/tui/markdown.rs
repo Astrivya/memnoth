@@ -75,16 +75,22 @@ pub fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
             // good graph arrived on screen as overlapping blocks. A code line
             // longer than the pane is cut at a character boundary instead.
             let room = width.saturating_sub(2).max(1);
+            let band = Style::default().bg(t.surface);
             if code.is_empty() {
-                out.push(Line::from(""));
+                out.push(Line::from(Span::styled(" ".repeat(width), band)));
             } else {
                 let chars: Vec<char> = code.chars().collect();
                 for chunk in chars.chunks(room) {
                     let text: String = chunk.iter().collect();
-                    out.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled(text, code_style()),
-                    ]));
+                    let pad = width.saturating_sub(2 + chunk.len());
+                    let mut spans = vec![
+                        Span::styled("  ", band),
+                        Span::styled(text, code_style().bg(t.surface)),
+                    ];
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), band));
+                    }
+                    out.push(Line::from(spans));
                 }
             }
             blank = false;
@@ -763,6 +769,27 @@ mod tests {
         let joined = text.join("\n");
         for line in chart.lines() {
             assert!(joined.contains(line), "chart line verbatim: {joined}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_carries_a_full_width_surface_band() {
+        let t = tokens();
+        let rendered = lines("```\nlet x = 1;\n\n```", 30);
+        assert_eq!(rendered.len(), 2, "two code rows: source + blank");
+        for line in &rendered {
+            let width: usize = line
+                .spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum();
+            assert_eq!(width, 30, "the band spans the code column");
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|span| span.style.bg == Some(t.surface)),
+                "every code cell sits on the raised surface: {line:?}"
+            );
         }
     }
 
