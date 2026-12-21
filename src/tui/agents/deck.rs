@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::tui::agents::{AgentStatus, ChildInfo, detail_view, steer_composer};
 use crate::tui::app::{App, EntryRole};
@@ -1001,7 +1001,7 @@ impl AgentDeck {
     }
 
     fn render_detail_panel(&mut self, frame: &mut Frame, area: Rect, app: &App) {
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = tokens();
         let child = self.detail_child();
         let title = match &child {
@@ -1092,7 +1092,7 @@ impl AgentDeck {
     }
 
     fn render_steer_panel(&mut self, frame: &mut Frame, area: Rect) {
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = tokens();
         let wired = self.steer.is_wired();
         let vertical = Layout::default()
@@ -1573,7 +1573,7 @@ impl Overlay for AgentDeck {
             self.render_detail_panel(frame, area, app);
             return;
         }
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let inbox_len = app
             .delegator
             .as_ref()

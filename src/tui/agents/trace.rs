@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::tui::agents::{AgentStatus, ChildInfo};
 use crate::tui::app::App;
@@ -290,7 +290,7 @@ impl Overlay for AgentTrace {
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
         let t = tokens();
         let block_style = Style::default().bg(t.surface).fg(t.text);
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         if self.children.is_empty() {
             let block = Block::default()

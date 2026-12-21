@@ -8,7 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde_json::Value;
 
 use crate::tui::app::App;
@@ -648,7 +648,7 @@ impl Overlay for ProjectBrowserOverlay {
         if !self.visible || area.width < 24 || area.height < 7 {
             return;
         }
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         frame.render_widget(Block::default().borders(Borders::NONE), area);
         let t = tokens();
         let shown = self.matches().len();

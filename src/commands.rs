@@ -3433,6 +3433,20 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 };
                 Ok(Outcome::new("mcp.activity", text, data))
             }
+            McpCommand::Sync => {
+                let accepted = crate::report::sync_local_mcp(ctx);
+                let text = if accepted > 0 {
+                    format!("mcp sync · {accepted} daily record(s) accepted")
+                } else {
+                    "mcp sync · no changes to send (already synced, telemetry off, or signed out)"
+                        .to_string()
+                };
+                Ok(Outcome::new(
+                    "mcp.sync",
+                    text,
+                    serde_json::json!({ "accepted_days": accepted }),
+                ))
+            }
             McpCommand::Test {
                 tool,
                 profile,
@@ -3761,18 +3775,20 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Uninstall(args) => update_cmd::execute_uninstall(ctx, args),
         Verb::SetTheme(theme) => {
             let mut config = ctx.config.clone();
-            config.ui.get_or_insert_with(Default::default).theme = Some(theme.as_str().to_string());
+            config.ui.get_or_insert_with(Default::default).theme = Some(theme.id().to_string());
             config
                 .save(&ctx.config_path)
                 .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
             Ok(Outcome::new(
                 "set-theme",
                 format!(
-                    "Theme set to {}.\nNext: `mn session` to see it.",
-                    theme.as_str()
+                    "Theme set to {} ({}).\nNext: `mn session` to see it.",
+                    theme.label(),
+                    theme.id()
                 ),
                 serde_json::json!({
-                    "theme": theme.as_str(),
+                    "theme": theme.id(),
+                    "label": theme.label(),
                     "config": ctx.config_path.display().to_string(),
                 }),
             ))

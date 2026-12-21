@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
 use memnoth_mcp_client::ServerConfig;
 
@@ -3738,7 +3738,7 @@ impl Overlay for McpsOverlay {
                 Line::from("Terminal too small for /mcps."),
                 Line::from("Resize to at least 60×20; esc closes."),
             ];
-            frame.render_widget(Clear, area);
+            crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
             frame.render_widget(
                 Paragraph::new(message)
                     .alignment(Alignment::Center)
@@ -3758,7 +3758,7 @@ impl Overlay for McpsOverlay {
             width,
             height,
         );
-        frame.render_widget(Clear, popup);
+        crate::tui::theme::clear_with(frame, popup, crate::tui::theme::tokens().surface);
         frame.render_widget(
             ratatui::widgets::Block::default()
                 .style(Style::default().bg(t.surface))

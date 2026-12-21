@@ -23,7 +23,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::context::AppContext;
 use crate::tui::app::{App, EntryRole};
@@ -372,7 +372,7 @@ impl Overlay for SearchOverlay {
         }
         let t = tokens();
 
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)

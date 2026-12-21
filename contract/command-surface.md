@@ -9570,12 +9570,16 @@ Set UI theme
 **Examples:**
 
 ```bash
+memnoth set-theme catppuccin-mocha
+```
+
+```bash
 memnoth set-theme high-contrast
 ```
 
 **Required arguments:**
 
-- `--theme` (enum) — Theme: default, high-contrast or no-color
+- `--theme` (enum) — Palette id or label (see /theme); aliases: default, high-contrast, no-color
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 

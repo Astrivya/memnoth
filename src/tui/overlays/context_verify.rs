@@ -13,7 +13,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -353,7 +353,7 @@ impl Overlay for ContextVerifyOverlay {
         if !self.visible {
             return;
         }
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = tokens();
         let title = if self.report.is_some() || self.report_path.is_some() {
             format!(" context-verify · {} ", self.title_path())

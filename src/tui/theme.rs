@@ -1,8 +1,12 @@
 //! Theme system for accessibility: high contrast, no color, etc.
 
+use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::widgets::{Block, Clear};
 
+use crate::mode::{Autonomy, Mode};
 use crate::tui::app::Theme;
 
 /// The theme the environment asks for, if it asks for one.
@@ -60,157 +64,6 @@ pub fn strip_colors(buffer: &mut Buffer) {
 /// synced `app.theme`.
 pub fn strip_armed(app_theme: Theme, active: Palette) -> bool {
     app_theme == Theme::NoColor || active == Palette::NoColor
-}
-
-/// Color scheme for a theme
-#[derive(Debug, Clone)]
-pub struct ColorScheme {
-    pub background: Color,
-    pub foreground: Color,
-    pub border: Color,
-    pub selected_bg: Color,
-    pub selected_fg: Color,
-    pub title: Color,
-    pub user: Color,
-    pub assistant: Color,
-    pub tool: Color,
-    pub info: Color,
-    pub error: Color,
-    pub system: Color,
-    pub highlight: Color,
-    pub warning: Color,
-    pub success: Color,
-    pub dim: Color,
-    pub accent: Color,
-    pub focus_border: Color,
-}
-
-impl Default for ColorScheme {
-    fn default() -> Self {
-        Self::default_theme()
-    }
-}
-
-impl ColorScheme {
-    /// Default theme
-    pub fn default_theme() -> Self {
-        Self {
-            background: Color::Reset,
-            foreground: Color::White,
-            border: Color::Gray,
-            selected_bg: Color::Blue,
-            selected_fg: Color::White,
-            title: Color::Yellow,
-            user: Color::Cyan,
-            assistant: Color::Green,
-            tool: Color::Yellow,
-            info: Color::Blue,
-            error: Color::Red,
-            system: Color::Magenta,
-            highlight: Color::Yellow,
-            warning: Color::Yellow,
-            success: Color::Green,
-            dim: Color::DarkGray,
-            accent: Color::Cyan,
-            focus_border: Color::Yellow,
-        }
-    }
-
-    /// High contrast theme
-    pub fn high_contrast() -> Self {
-        Self {
-            background: Color::Black,
-            foreground: Color::White,
-            border: Color::White,
-            selected_bg: Color::White,
-            selected_fg: Color::Black,
-            title: Color::White,
-            user: Color::White,
-            assistant: Color::White,
-            tool: Color::White,
-            info: Color::White,
-            error: Color::White,
-            system: Color::White,
-            highlight: Color::White,
-            warning: Color::White,
-            success: Color::White,
-            dim: Color::Gray,
-            accent: Color::White,
-            focus_border: Color::White,
-        }
-    }
-
-    /// No color theme (for NO_COLOR env or screen readers)
-    pub fn no_color() -> Self {
-        Self {
-            background: Color::Reset,
-            foreground: Color::Reset,
-            border: Color::Reset,
-            selected_bg: Color::Reset,
-            selected_fg: Color::Reset,
-            title: Color::Reset,
-            user: Color::Reset,
-            assistant: Color::Reset,
-            tool: Color::Reset,
-            info: Color::Reset,
-            error: Color::Reset,
-            system: Color::Reset,
-            highlight: Color::Reset,
-            warning: Color::Reset,
-            success: Color::Reset,
-            dim: Color::Reset,
-            accent: Color::Reset,
-            focus_border: Color::Reset,
-        }
-    }
-
-    /// Get color scheme for a theme
-    pub fn for_theme(theme: Theme) -> Self {
-        match theme {
-            Theme::Default => Self::default_theme(),
-            Theme::HighContrast => Self::high_contrast(),
-            Theme::NoColor => Self::no_color(),
-        }
-    }
-
-    /// Get style for a role with modifiers
-    pub fn role_style(
-        &self,
-        role: crate::tui::app::EntryRole,
-        selected: bool,
-    ) -> (Style, &'static str) {
-        let (base_color, glyph) = match role {
-            crate::tui::app::EntryRole::User => (self.user, "❯"),
-            crate::tui::app::EntryRole::Answer => (self.assistant, "◆"),
-            crate::tui::app::EntryRole::Info => (self.info, "ℹ"),
-            crate::tui::app::EntryRole::Error => (self.error, "✗"),
-            // A tool row's glyph is its state, so it is not themed away.
-            crate::tui::app::EntryRole::Tool => (self.tool, "▌"),
-            crate::tui::app::EntryRole::ToolDone => (self.success, "✓"),
-            crate::tui::app::EntryRole::ToolFailed => (self.error, "✗"),
-            crate::tui::app::EntryRole::ToolInterrupted => (self.dim, "⊘"),
-            crate::tui::app::EntryRole::Thinking => (self.dim, "◇"),
-            crate::tui::app::EntryRole::Agent => (self.assistant, "↳"),
-        };
-
-        let mut style = Style::default().fg(base_color).add_modifier(Modifier::BOLD);
-        if role == crate::tui::app::EntryRole::Thinking {
-            // The transcript's rule, mirrored here: reasoning is grey italic,
-            // never the answer's weight.
-            style = style
-                .remove_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::ITALIC);
-        }
-        if selected {
-            style = style.bg(self.selected_bg).fg(self.selected_fg);
-        }
-        (style, glyph)
-    }
-
-    /// Check if we should use colors
-    pub fn use_colors(&self) -> bool {
-        self.foreground != Color::Reset
-    }
 }
 
 // ── Semantic token palette ────────────────────────────────────────────────
@@ -287,11 +140,16 @@ impl Palette {
         PALETTE_LABELS[palette_index(self) as usize]
     }
 
-    /// Inverse of [`Palette::id`], with a few compatibility aliases.
+    /// Inverse of [`Palette::id`], with a few compatibility aliases and the
+    /// picker labels (space/hyphen insensitive) so a label copied from the
+    /// picker also works with `/theme` and config values.
     pub fn parse_id(s: &str) -> Option<Palette> {
         let normalized = s.trim().to_ascii_lowercase();
+        let as_words = normalized.replace(['-', '_'], " ");
+        let collapsed = as_words.split_whitespace().collect::<Vec<_>>().join(" ");
         for (idx, def) in PALETTES.iter().enumerate() {
-            if def.id == normalized.as_str() {
+            let label = PALETTE_LABELS[idx].to_ascii_lowercase();
+            if def.id == normalized.as_str() || (!collapsed.is_empty() && label == collapsed) {
                 return PALETTE_ORDER.get(idx).copied();
             }
         }
@@ -334,6 +192,51 @@ impl Palette {
             Self::HighContrast => Theme::HighContrast,
             _ => Theme::Default,
         }
+    }
+}
+
+/// Resolve the startup palette from a stored `[ui] theme` value.
+///
+/// This is the one precedence order shared by the session TUI and the
+/// standalone `mn connect` screens: a terminal accessibility request
+/// (`NO_COLOR`/`TERM=dumb`) wins; otherwise a stored palette id (or legacy
+/// theme name) wins; otherwise `MEMNOTH_PALETTE`, then the default palette.
+pub fn startup_palette(stored_theme: Option<&str>) -> Palette {
+    if theme_from_env().is_some() {
+        return Palette::NoColor;
+    }
+    stored_theme
+        .and_then(Palette::parse_id)
+        .unwrap_or_else(|| Palette::from_env(Theme::Default))
+}
+
+/// Clear a rectangle and fill it with the palette background it belongs to.
+///
+/// `ratatui::widgets::Clear` resets cells to the terminal default; once the
+/// frame paints `canvas`, every popup or inline clear that does not restore its
+/// own background would punch a terminal-coloured hole through the theme. One
+/// helper keeps the clear-and-fill pair impossible to separate by accident.
+/// `NoColor` keeps the plain clear because its background is `Reset`.
+pub fn clear_with(frame: &mut Frame, rect: Rect, bg: Color) {
+    frame.render_widget(Clear, rect);
+    if bg != Color::Reset {
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), rect);
+    }
+}
+
+/// The colour of the composer's mode border for the two axes.
+///
+/// Interaction accent (prompt glyph, attachment chips) stays `t.accent`; only
+/// this signal encodes mode/autonomy. Build/Ask/Review are calm accent states;
+/// Plan and Debug are cautions; any raised autonomy (`accept-edits`, `auto`)
+/// borrows the warning role because it is the riskier axis.
+pub fn mode_signal(mode: Mode, autonomy: Autonomy, t: Tokens) -> Color {
+    if autonomy != Autonomy::Ask {
+        return t.warning;
+    }
+    match mode {
+        Mode::Plan | Mode::Debug => t.warning,
+        Mode::Ask | Mode::Build | Mode::Review => t.accent,
     }
 }
 
@@ -838,18 +741,37 @@ impl Tokens {
         if !self.colored() {
             return self;
         }
+        // Every dark palette paints on true black: theme canvases that were
+        // near-black ash made the whole terminal look dimmed instead of dark.
+        // Light palettes keep their own paper tone.
+        let dark_black = matches!(
+            self.canvas,
+            Color::Rgb(..) if luminance(self.canvas).unwrap_or(1.0) < 0.5
+        );
+        let canvas = if dark_black {
+            Color::Rgb(0, 0, 0)
+        } else {
+            self.canvas
+        };
+        let surface = if dark_black {
+            Color::Rgb(0, 0, 0)
+        } else {
+            self.surface
+        };
         // A dark canvas needs lighter ink; a light canvas needs darker ink.
-        let toward = if luminance(self.canvas).unwrap_or(0.0) < 0.5 {
+        let toward = if luminance(canvas).unwrap_or(0.0) < 0.5 {
             Color::Rgb(255, 255, 255)
         } else {
             Color::Rgb(0, 0, 0)
         };
         let ink = |color: Color, ratio: f64| {
-            let color = lift(color, self.canvas, toward, ratio);
-            lift(color, self.surface, toward, ratio)
+            let color = lift(color, canvas, toward, ratio);
+            lift(color, surface, toward, ratio)
         };
         let selection = readable_pair(self.selected_fg, self.selected_bg, 4.5);
         Self {
+            canvas,
+            surface,
             // Body text carries the reading load, so it gets AAA rather than AA.
             text: ink(self.text, 7.0),
             muted: ink(self.muted, 3.0),
@@ -875,7 +797,15 @@ impl Tokens {
 // An atomic rather than a OnceLock: `/set-theme` changes the palette at runtime,
 // so `tokens()` must follow it. The stored u8 is a plain index into PALETTES and
 // every write is a store, so repeated `init_palette` calls overwrite cleanly.
+// Under `cfg(test)` the slot is thread-local: palette tests run in parallel on
+// the test harness and must not recolor a frame another test is asserting on.
+#[cfg(not(test))]
 static ACTIVE_PALETTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_PALETTE: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+}
 
 fn palette_index(p: Palette) -> u8 {
     PALETTE_ORDER
@@ -888,12 +818,19 @@ fn palette_index(p: Palette) -> u8 {
 /// surface shares one audited set of tokens. Calling it again simply replaces
 /// the previous choice; there is no one-shot initialisation to fight.
 pub fn init_palette(palette: Palette) {
-    ACTIVE_PALETTE.store(palette_index(palette), std::sync::atomic::Ordering::Release);
+    let index = palette_index(palette);
+    #[cfg(not(test))]
+    ACTIVE_PALETTE.store(index, std::sync::atomic::Ordering::Release);
+    #[cfg(test)]
+    ACTIVE_PALETTE.with(|slot| slot.set(index));
 }
 
 /// The current palette. Defaults from the environment until first set.
 pub fn palette() -> Palette {
+    #[cfg(not(test))]
     let idx = ACTIVE_PALETTE.load(std::sync::atomic::Ordering::Acquire) as usize;
+    #[cfg(test)]
+    let idx = ACTIVE_PALETTE.with(|slot| slot.get()) as usize;
     PALETTE_ORDER
         .get(idx)
         .copied()
@@ -1026,6 +963,35 @@ mod token_tests {
                 !production.contains("Color::"),
                 "{name} must use semantic tokens, not raw Color::"
             );
+        }
+    }
+
+    #[test]
+    fn dark_palettes_paint_on_true_black_and_light_palettes_keep_paper() {
+        for &p in Palette::all() {
+            if p == Palette::NoColor {
+                continue;
+            }
+            let raw = PALETTES[palette_index(p) as usize].tokens;
+            let t = Tokens::for_palette(p);
+            let is_dark = matches!(
+                raw.canvas,
+                Color::Rgb(..) if luminance(raw.canvas).unwrap_or(1.0) < 0.5
+            );
+            if is_dark {
+                assert_eq!(t.canvas, Color::Rgb(0, 0, 0), "{p:?} canvas not pure black");
+                assert_eq!(
+                    t.surface,
+                    Color::Rgb(0, 0, 0),
+                    "{p:?} surface not pure black"
+                );
+            } else if raw.canvas != Color::Black {
+                assert_ne!(
+                    t.canvas,
+                    Color::Rgb(0, 0, 0),
+                    "{p:?} light canvas turned black"
+                );
+            }
         }
     }
 
@@ -1361,6 +1327,35 @@ mod token_tests {
     }
 
     #[test]
+    fn mode_signal_separates_calm_modes_from_caution_and_autonomy() {
+        use crate::mode::{Autonomy, Mode};
+        for &p in Palette::all() {
+            let t = Tokens::for_palette(p);
+            for mode in [Mode::Build, Mode::Ask, Mode::Review] {
+                assert_eq!(
+                    mode_signal(mode, Autonomy::Ask, t),
+                    t.accent,
+                    "{p:?} {mode:?} with Ask autonomy"
+                );
+                for autonomy in [Autonomy::AcceptEdits, Autonomy::Auto] {
+                    assert_eq!(
+                        mode_signal(mode, autonomy, t),
+                        t.warning,
+                        "{p:?} {mode:?} with {autonomy:?}"
+                    );
+                }
+            }
+            for mode in [Mode::Plan, Mode::Debug] {
+                assert_eq!(
+                    mode_signal(mode, Autonomy::Ask, t),
+                    t.warning,
+                    "{p:?} {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn no_color_has_no_colour_but_keeps_roles() {
         let t = Tokens::for_palette(Palette::NoColor);
         assert!(!t.colored());
@@ -1392,6 +1387,18 @@ mod token_tests {
                 "{id}"
             );
             assert_eq!(Palette::parse_id(&format!("  {id}  ")), Some(p), "{id}");
+            let label = p.label();
+            assert_eq!(Palette::parse_id(label), Some(p), "label {label}");
+            assert_eq!(
+                Palette::parse_id(&label.to_ascii_lowercase()),
+                Some(p),
+                "lowercase label {label}"
+            );
+            assert_eq!(
+                Palette::parse_id(&label.replace(' ', "-").to_ascii_lowercase()),
+                Some(p),
+                "hyphenated label {label}"
+            );
         }
         assert_eq!(Palette::parse_id("light"), Some(Palette::Cream));
         assert_eq!(
@@ -1437,8 +1444,8 @@ mod token_tests {
             assert_eq!(palette(), p);
             assert_eq!(tokens(), Tokens::for_palette(p));
         }
-        // Leave shared process state as it was found (env-derived default).
-        ACTIVE_PALETTE.store(u8::MAX, std::sync::atomic::Ordering::Release);
+        // Leave the thread's palette slot as it was found (env-derived default).
+        ACTIVE_PALETTE.with(|slot| slot.set(u8::MAX));
     }
 }
 
@@ -1560,6 +1567,7 @@ Tasks overlay:
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+    use ratatui::style::Modifier;
 
     #[test]
     fn no_color_yields_the_plain_theme() {

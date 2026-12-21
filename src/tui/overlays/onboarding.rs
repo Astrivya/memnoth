@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::connect::{
     ProviderInfo, get_provider_key, known_providers, probe_provider, stored_provider_keys,
@@ -986,7 +986,7 @@ impl Overlay for OnboardingOverlay {
         let t = tokens();
         // The whole frame, every frame: this is a page, not a panel over one, so
         // nothing of the session behind it may show through a gap.
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         // Below the page floor the tour says so instead of drawing nothing:
         // a blank screen with a live keyboard reads as a hang, and esc still
         // exits the tour from here.

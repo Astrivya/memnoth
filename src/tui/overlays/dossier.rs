@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
@@ -55,7 +55,7 @@ impl Overlay for DossierOverlay {
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
         let rect = Rect::new(x, y, width, height);
-        frame.render_widget(Clear, rect);
+        crate::tui::theme::clear_with(frame, rect, crate::tui::theme::tokens().surface);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)

@@ -19,7 +19,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::output::ellipsize;
 use crate::tui::app::App;
@@ -154,7 +154,7 @@ impl Overlay for AuditOverlay {
 
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
         let t = tokens();
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let title = if self.events.is_empty() {
             " Audit Trail ".to_string()
         } else {

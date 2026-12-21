@@ -6644,20 +6644,25 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             if args.is_empty() {
                 // Bare /theme opens the live preview picker.
                 Parsed::ThemePicker
-            } else if let Some(palette) = crate::tui::theme::Palette::parse_id(&args[0]) {
-                // A concrete palette id applies directly, so `/theme kanagawa`
-                // is a command rather than a picker that ignores the argument.
-                Parsed::ThemePalette(palette)
             } else {
-                Parsed::Unknown(format!(
-                    "unknown theme: {} — run /theme to pick from {}",
-                    args[0],
-                    crate::tui::theme::Palette::all()
-                        .iter()
-                        .map(|palette| palette.id())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
+                // Join the arguments so a multi-word picker label copied from
+                // the overlay (`/theme Catppuccin Mocha`) works as well as an
+                // id (`/theme catppuccin-mocha`).
+                let requested = args.join(" ");
+                if let Some(palette) = crate::tui::theme::Palette::parse_id(&requested) {
+                    // A concrete palette id applies directly, so `/theme kanagawa`
+                    // is a command rather than a picker that ignores the argument.
+                    Parsed::ThemePalette(palette)
+                } else {
+                    Parsed::Unknown(format!(
+                        "unknown theme: {requested} — run /theme to pick from {}",
+                        crate::tui::theme::Palette::all()
+                            .iter()
+                            .map(|palette| palette.id())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
             }
         }
         "screen-reader" | "set-screen-reader" => {

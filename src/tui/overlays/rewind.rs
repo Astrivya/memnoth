@@ -29,7 +29,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
 use crate::session::SessionStore;
 use crate::tui::app::{App, EntryRole, PendingEdit};
@@ -602,7 +602,7 @@ impl Overlay for RewindOverlay {
             return;
         }
 
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = tokens();
 
         let chunks = Layout::default()

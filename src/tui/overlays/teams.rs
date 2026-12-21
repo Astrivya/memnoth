@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::tui::overlays::directory::{self, DirectoryTab};
 use crate::tui::theme::tokens;
@@ -976,7 +976,7 @@ impl Overlay for TeamsOverlay {
         let t = tokens();
         // Use the full content area: browsing teams is a page in the TUI, not a
         // small dialog that hides the list and leaves an unusable prompt behind.
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         let demo = if self.demo { " · demo" } else { "" };
         let shown = self.total();

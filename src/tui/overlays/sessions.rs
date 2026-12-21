@@ -17,7 +17,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::output::{ellipsize, human_age};
 use crate::session::{SessionStore, SessionSummary, now_ms};
@@ -609,7 +609,7 @@ impl Overlay for SessionsOverlay {
         if !self.visible {
             return;
         }
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         let t = tokens();
         let total = self.rows.len();

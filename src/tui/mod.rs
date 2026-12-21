@@ -1078,6 +1078,7 @@ struct FrameSignature {
     mode: crate::mode::Mode,
     autonomy: crate::mode::Autonomy,
     theme: crate::tui::app::Theme,
+    palette: crate::tui::theme::Palette,
     screen_reader: crate::tui::app::ScreenReaderMode,
     thinking_view: crate::tui::app::ThinkingView,
     input: u64,
@@ -1175,6 +1176,7 @@ impl FrameSignature {
             mode: app.mode,
             autonomy: app.autonomy,
             theme: app.theme,
+            palette: crate::tui::theme::palette(),
             screen_reader: app.screen_reader,
             thinking_view: app.thinking_view,
             input: hash_text(&app.input),
@@ -1382,14 +1384,8 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     // every surface then shares one audited set of tokens instead of choosing
     // colours independently. NO_COLOR / TERM=dumb are already folded into
     // app.theme above, so this cannot reintroduce colour they disabled.
-    let palette = ctx
-        .config
-        .ui
-        .as_ref()
-        .and_then(|ui| ui.theme.as_deref())
-        .and_then(crate::tui::theme::Palette::parse_id)
-        .filter(|_| crate::tui::theme::theme_from_env().is_none())
-        .unwrap_or_else(|| crate::tui::theme::Palette::from_env(app.theme));
+    let stored_theme = ctx.config.ui.as_ref().and_then(|ui| ui.theme.as_deref());
+    let palette = crate::tui::theme::startup_palette(stored_theme);
     crate::tui::theme::init_palette(palette);
     app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
     app.seed(&session);
@@ -4782,11 +4778,7 @@ fn submit(
         }
         Parsed::ThemePalette(palette) => {
             crate::tui::theme::init_palette(palette);
-            app.theme = match palette {
-                crate::tui::theme::Palette::NoColor => crate::tui::app::Theme::NoColor,
-                crate::tui::theme::Palette::HighContrast => crate::tui::app::Theme::HighContrast,
-                _ => crate::tui::app::Theme::Default,
-            };
+            app.theme = palette.theme();
             app.config.ui.get_or_insert_default().theme = Some(palette.id().to_string());
             let saved = app.config.save(&app.config_path).is_ok();
             app.push(
@@ -5103,30 +5095,21 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
     // Theme and screen reader are app state, not work: there is nothing to wait
     // for, and a thread would only make them land a frame late.
     match &verb {
-        Verb::SetTheme(theme) => {
-            app.theme = *theme;
+        Verb::SetTheme(palette) => {
+            app.theme = palette.theme();
             // Make the switch visible now, not on the next launch: every
-            // renderer reads the process-wide palette via tokens(). The legacy
-            // Theme enum maps onto the palette set; detailed themes are picked
-            // in the palette picker and stored directly in [ui] theme.
-            let palette = match theme {
-                crate::tui::app::Theme::NoColor => crate::tui::theme::Palette::NoColor,
-                crate::tui::app::Theme::HighContrast => crate::tui::theme::Palette::HighContrast,
-                crate::tui::app::Theme::Default => {
-                    crate::tui::theme::Palette::from_env(crate::tui::app::Theme::Default)
-                }
-            };
-            crate::tui::theme::init_palette(palette);
+            // renderer reads the process-wide palette via tokens().
+            crate::tui::theme::init_palette(*palette);
             // The preference outlives the session: a theme chosen in the TUI is
             // the same `[ui] theme` a plain `mn` start reads. A read-only config
             // leaves the choice in force for this session and says so.
-            app.config.ui.get_or_insert_default().theme = Some(theme.as_str().to_string());
+            app.config.ui.get_or_insert_default().theme = Some(palette.id().to_string());
             let saved = app.config.save(&app.config_path).is_ok();
             app.push(
                 EntryRole::Info,
                 format!(
-                    "Theme set to {:?}{}",
-                    theme,
+                    "Theme set to {}{}",
+                    palette.label(),
                     if saved {
                         " · saved"
                     } else {
@@ -7308,6 +7291,20 @@ mod tests {
         assert_ne!(base, FrameSignature::new(&app, (80, 24)), "newest entry");
     }
 
+    /// A palette switch must not be skipped just because the legacy three-way
+    /// `app.theme` is still `Default` for both palettes.
+    #[test]
+    fn frame_signature_tracks_the_active_palette() {
+        let _guard = crate::tui::theme::palette_test_guard();
+        let app = App::new("s", false);
+        crate::tui::theme::init_palette(crate::tui::theme::Palette::Dark);
+        let dark = FrameSignature::new(&app, (80, 24));
+        crate::tui::theme::init_palette(crate::tui::theme::Palette::Cream);
+        let cream = FrameSignature::new(&app, (80, 24));
+        assert_eq!(dark.theme, cream.theme, "same legacy theme bucket");
+        assert_ne!(dark, cream, "different active palette must redraw");
+    }
+
     /// Frames that read the clock are never skipped: their pixels change
     /// between polls with no state change at all.
     #[test]
@@ -8999,13 +8996,13 @@ mod tests {
             &mut app,
             &ctx,
             "/theme high-contrast",
-            Verb::SetTheme(crate::tui::app::Theme::HighContrast),
+            Verb::SetTheme(crate::tui::theme::Palette::HighContrast),
         );
         assert_eq!(app.theme, crate::tui::app::Theme::HighContrast);
         let saved = Config::load(&app.config_path).expect("theme must be saved to disk");
         assert_eq!(
             saved.ui.and_then(|ui| ui.theme),
-            Some(crate::tui::app::Theme::HighContrast.as_str().to_string()),
+            Some(crate::tui::theme::Palette::HighContrast.id().to_string()),
             "the next launch reads [ui] theme; it must hold what /theme set"
         );
 

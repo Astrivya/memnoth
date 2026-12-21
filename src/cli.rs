@@ -246,7 +246,7 @@ pub enum Verb {
     Skills(SkillArgs),
     /// Set UI theme.
     #[command(hide = true)]
-    SetTheme(crate::tui::app::Theme),
+    SetTheme(crate::tui::theme::Palette),
     /// Set screen reader mode.
     #[command(hide = true)]
     SetScreenReader(crate::tui::app::ScreenReaderMode),
@@ -7325,6 +7325,8 @@ pub enum McpCommand {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Sync local MCP daily call counts to the cloud.
+    Sync,
     /// Run tools/list and a real call to verify the server works.
     Test {
         /// Tool to call for the real test (default: a no-argument read-only
@@ -7983,18 +7985,19 @@ pub struct FeedbackSendArgs {
     #[arg(long)]
     pub include_context: bool,
 }
-// `mn set-theme` and `mn set-screen-reader` take the TUI's own enums, so that
+// `mn set-theme` and `mn set-screen-reader` take the TUI's own types, so that
 // the CLI and the `/theme` slash command cannot disagree about the spelling.
-// clap needs a variant type to be `Args`, and these two are the only enums in
-// the crate that are neither — so the argument is defined once, here, and the
-// parse rules stay in `tui::app` where the rest of the product reads them.
-impl clap::Args for crate::tui::app::Theme {
+// clap needs the argument type to implement `Args`, and Palette is not a clap
+// type, so the parse rules stay in `tui::theme` where `/theme` reads them.
+impl clap::Args for crate::tui::theme::Palette {
     fn augment_args(cmd: clap::Command) -> clap::Command {
         cmd.arg(
             clap::Arg::new("theme")
                 .value_name("THEME")
                 .required(true)
-                .help("default, high-contrast or no-color"),
+                .help(
+                    "palette id or label (check /theme); aliases: default, high-contrast, no-color",
+                ),
         )
     }
 
@@ -8003,7 +8006,7 @@ impl clap::Args for crate::tui::app::Theme {
     }
 }
 
-impl clap::FromArgMatches for crate::tui::app::Theme {
+impl clap::FromArgMatches for crate::tui::theme::Palette {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let value = matches.get_one::<String>("theme").ok_or_else(|| {
             clap::Error::raw(
@@ -8011,8 +8014,11 @@ impl clap::FromArgMatches for crate::tui::app::Theme {
                 "a theme name is required".to_string(),
             )
         })?;
-        Self::parse(value).map_err(|message| {
-            clap::Error::raw(clap::error::ErrorKind::InvalidValue, message.to_string())
+        Self::parse_id(value).ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::InvalidValue,
+                format!("unknown theme `{value}`; use a palette id or label from /theme"),
+            )
         })
     }
 

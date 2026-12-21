@@ -17,7 +17,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::context::AppContext;
 use crate::tui::app::App;
@@ -819,7 +819,7 @@ impl Overlay for DirectoryOverlay {
             DirectoryTab::Projects if self.projects_error.is_some() => "unavailable",
             _ => "read only",
         };
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let body = render_header(frame, area, self.tab, right);
         if let Some(text) = self.active_placeholder() {
             frame.render_widget(

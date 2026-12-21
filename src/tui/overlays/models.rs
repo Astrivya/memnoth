@@ -62,7 +62,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 /// One model, as the browser shows it.
 ///
@@ -2336,7 +2336,7 @@ impl Overlay for ModelsOverlay {
             return;
         }
         let t = tokens();
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         // Seven bands, with the two that must not move pinned to the foot:
         // a provider reply or a note never shoves the list under the cursor.
@@ -2780,7 +2780,7 @@ impl ModelsOverlay {
             width,
             height,
         );
-        frame.render_widget(Clear, popup);
+        crate::tui::theme::clear_with(frame, popup, crate::tui::theme::tokens().surface);
 
         // 100k in, 4k out: one long session turn, so the numbers are comparable
         // rather than abstract.

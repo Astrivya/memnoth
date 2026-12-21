@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 
 use crate::output::ellipsize;
 use crate::tui::agents::{self, AgentStatus};
@@ -477,11 +477,11 @@ impl Overlay for ActivityOverlay {
             );
             return;
         }
-        frame.render_widget(Clear, rect);
+        crate::tui::theme::clear_with(frame, rect, crate::tui::theme::tokens().surface);
         // The card owns the whole screen, not just its own rectangle: letting
         // the transcript show through above the first row is noise the eye
         // reads as part of the card.
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         frame.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
         frame.render_widget(Block::default().style(Style::default().bg(t.surface)), rect);
         // One gutter for everything, so the tabs, the rows and the footer all

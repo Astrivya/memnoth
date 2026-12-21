@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::tui::agents::ChildInfo;
 use crate::tui::app::App;
@@ -364,7 +364,7 @@ impl Overlay for AgentFocus {
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = crate::tui::theme::tokens();
         let chunks = Layout::default()
             .direction(Direction::Vertical)

@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::tui::app::App;
 use crate::tui::overlays::OverlayAction;
@@ -127,7 +127,7 @@ impl ActionForm {
         }
         let t = tokens();
         let row = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
-        frame.render_widget(Clear, row);
+        crate::tui::theme::clear_with(frame, row, crate::tui::theme::tokens().surface);
         let hint = if self.confirm {
             "y confirm · esc cancel"
         } else {

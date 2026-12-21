@@ -18,6 +18,7 @@ use crate::context::{AppContext, Config};
 use crate::mcp::clients;
 use crate::output::Outcome;
 use crate::provider::Kind;
+use crate::tui::theme::{startup_palette, tokens};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
@@ -453,6 +454,8 @@ fn connect_add_interactive(ctx: &AppContext, args: &crate::cli::ConnectAddArgs) 
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+    let stored_theme = ctx.config.ui.as_ref().and_then(|ui| ui.theme.as_deref());
+    crate::tui::theme::init_palette(startup_palette(stored_theme));
 
     let providers = known_providers();
 
@@ -518,6 +521,7 @@ fn select_provider_tui(
     loop {
         terminal.draw(|f| {
             let area = f.area();
+            let t = tokens();
             let title = "Select Provider";
             let items: Vec<ratatui::text::Line> = providers
                 .iter()
@@ -525,17 +529,17 @@ fn select_provider_tui(
                 .map(|(i, p)| {
                     let style = if i == selected {
                         ratatui::style::Style::default()
-                            .fg(ratatui::style::Color::Yellow)
+                            .fg(t.accent)
                             .add_modifier(ratatui::style::Modifier::BOLD)
                     } else {
-                        ratatui::style::Style::default()
+                        ratatui::style::Style::default().fg(t.text)
                     };
                     let prefix = if i == selected { "▸ " } else { "  " };
                     ratatui::text::Line::from(vec![
                         ratatui::text::Span::styled(format!("{}{}", prefix, p.display_name), style),
                         ratatui::text::Span::styled(
                             format!(" ({})", p.name),
-                            ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+                            ratatui::style::Style::default().fg(t.muted),
                         ),
                     ])
                 })
@@ -545,7 +549,14 @@ fn select_provider_tui(
                 .block(
                     ratatui::widgets::Block::default()
                         .title(title)
-                        .borders(ratatui::widgets::Borders::ALL),
+                        .title_style(
+                            ratatui::style::Style::default()
+                                .fg(t.text)
+                                .add_modifier(ratatui::style::Modifier::BOLD),
+                        )
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .border_style(ratatui::style::Style::default().fg(t.border))
+                        .style(ratatui::style::Style::default().bg(t.canvas).fg(t.text)),
                 )
                 .highlight_style(ratatui::style::Style::default());
 
@@ -592,6 +603,7 @@ fn get_api_key_tui(
     loop {
         terminal.draw(|f| {
             let area = f.area();
+            let t = tokens();
             let title = if provider_info.requires_key {
                 format!("Enter API Key for {}", provider_info.display_name)
             } else {
@@ -617,25 +629,32 @@ fn get_api_key_tui(
                 ratatui::text::Line::from(vec![
                     ratatui::text::Span::styled(
                         "API Key: ",
-                        ratatui::style::Style::default().fg(ratatui::style::Color::Cyan),
+                        ratatui::style::Style::default().fg(t.accent),
                     ),
-                    ratatui::text::Span::raw(&masked),
                     ratatui::text::Span::styled(
-                        hint,
-                        ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+                        &masked,
+                        ratatui::style::Style::default().fg(t.text),
                     ),
+                    ratatui::text::Span::styled(hint, ratatui::style::Style::default().fg(t.muted)),
                 ]),
                 ratatui::text::Line::from(""),
                 ratatui::text::Line::from(vec![ratatui::text::Span::styled(
                     "Press Enter when done, Esc to cancel",
-                    ratatui::style::Style::default().fg(ratatui::style::Color::DarkGray),
+                    ratatui::style::Style::default().fg(t.muted),
                 )]),
             ];
 
             let paragraph = ratatui::widgets::Paragraph::new(text).block(
                 ratatui::widgets::Block::default()
                     .title(title)
-                    .borders(ratatui::widgets::Borders::ALL),
+                    .title_style(
+                        ratatui::style::Style::default()
+                            .fg(t.text)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    )
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_style(ratatui::style::Style::default().fg(t.border))
+                    .style(ratatui::style::Style::default().bg(t.canvas).fg(t.text)),
             );
 
             f.render_widget(paragraph, area);
@@ -712,24 +731,31 @@ fn test_connection_tui(
                     // Show success
                     terminal.draw(|f| {
                         let area = f.area();
+                        let t = tokens();
                         let text = vec![
                             ratatui::text::Line::from(vec![ratatui::text::Span::styled(
                                 "✓ Connection successful!",
                                 ratatui::style::Style::default()
-                                    .fg(ratatui::style::Color::Green)
+                                    .fg(t.success)
                                     .add_modifier(ratatui::style::Modifier::BOLD),
                             )]),
                             ratatui::text::Line::from(""),
                             ratatui::text::Line::from(vec![ratatui::text::Span::styled(
                                 "Press any key to continue...",
-                                ratatui::style::Style::default()
-                                    .fg(ratatui::style::Color::DarkGray),
+                                ratatui::style::Style::default().fg(t.muted),
                             )]),
                         ];
                         let paragraph = ratatui::widgets::Paragraph::new(text).block(
                             ratatui::widgets::Block::default()
                                 .title("Test Result")
-                                .borders(ratatui::widgets::Borders::ALL),
+                                .title_style(
+                                    ratatui::style::Style::default()
+                                        .fg(t.text)
+                                        .add_modifier(ratatui::style::Modifier::BOLD),
+                                )
+                                .borders(ratatui::widgets::Borders::ALL)
+                                .border_style(ratatui::style::Style::default().fg(t.border))
+                                .style(ratatui::style::Style::default().bg(t.canvas).fg(t.text)),
                         );
                         f.render_widget(paragraph, area);
                     })?;
@@ -748,28 +774,36 @@ fn test_connection_tui(
                     // Show error
                     terminal.draw(|f| {
                         let area = f.area();
+                        let t = tokens();
                         let text = vec![
                             ratatui::text::Line::from(vec![ratatui::text::Span::styled(
                                 "✗ Connection failed!",
                                 ratatui::style::Style::default()
-                                    .fg(ratatui::style::Color::Red)
+                                    .fg(t.error)
                                     .add_modifier(ratatui::style::Modifier::BOLD),
                             )]),
                             ratatui::text::Line::from(""),
-                            ratatui::text::Line::from(vec![ratatui::text::Span::raw(
+                            ratatui::text::Line::from(vec![ratatui::text::Span::styled(
                                 e.to_string(),
+                                ratatui::style::Style::default().fg(t.text),
                             )]),
                             ratatui::text::Line::from(""),
                             ratatui::text::Line::from(vec![ratatui::text::Span::styled(
                                 "Press Esc to cancel, Enter to continue anyway...",
-                                ratatui::style::Style::default()
-                                    .fg(ratatui::style::Color::DarkGray),
+                                ratatui::style::Style::default().fg(t.muted),
                             )]),
                         ];
                         let paragraph = ratatui::widgets::Paragraph::new(text).block(
                             ratatui::widgets::Block::default()
                                 .title("Test Result")
-                                .borders(ratatui::widgets::Borders::ALL),
+                                .title_style(
+                                    ratatui::style::Style::default()
+                                        .fg(t.text)
+                                        .add_modifier(ratatui::style::Modifier::BOLD),
+                                )
+                                .borders(ratatui::widgets::Borders::ALL)
+                                .border_style(ratatui::style::Style::default().fg(t.border))
+                                .style(ratatui::style::Style::default().bg(t.canvas).fg(t.text)),
                         );
                         f.render_widget(paragraph, area);
                     })?;

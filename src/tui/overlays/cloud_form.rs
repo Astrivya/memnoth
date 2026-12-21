@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::context::AppContext;
 use crate::output::ellipsize;
@@ -771,7 +771,7 @@ fn draw_shell(
     footer: &str,
 ) {
     let t = tokens();
-    frame.render_widget(Clear, popup);
+    crate::tui::theme::clear_with(frame, popup, crate::tui::theme::tokens().surface);
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)

@@ -14584,7 +14584,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__set__subcmd__theme)
-            opts="-h --root --vault --namespace --json --quiet --resume --help default high-contrast no-color"
+            opts="-h --root --vault --namespace --json --quiet --resume --help cream dark catppuccin-mocha catppuccin-latte nord everforest tokyo-night gruvbox rose-pine-dawn rose-pine-moon solarized-light solarized-dark kanagawa ayu-mirage flexoki-light flexoki-dark github-dark-dimmed high-contrast no-color default"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

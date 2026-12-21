@@ -21,11 +21,11 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
-use crate::tui::theme::{Palette, Tokens, init_palette, palette, tokens};
+use crate::tui::theme::{Palette, Tokens, init_palette, mode_signal, palette, tokens};
 
 /// Selection and current-theme cues. Text, not color: they are the whole cue
 /// when `NO_COLOR` strips every token to `Reset`.
@@ -61,6 +61,68 @@ fn mode_word(p: Palette) -> &'static str {
         }
         _ => "dark",
     }
+}
+
+/// Popup geometry that leaves `reserved_bottom` rows free for the composer.
+///
+/// The desired height is still 70% of the full frame, but it is clamped to the
+/// safe area and centred there, so the popup never reaches into the band it is
+/// previewing.
+fn popup_rect(area: Rect, reserved_bottom: u16) -> Rect {
+    let safe_height = area.height.saturating_sub(reserved_bottom).max(1);
+    let width = ((f32::from(area.width) * 0.8) as u16)
+        .max(1)
+        .min(area.width);
+    let height = ((f32::from(area.height) * 0.7) as u16)
+        .max(1)
+        .min(safe_height)
+        .min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (safe_height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Two-line live composer swatch rendered in the highlighted palette.
+///
+/// The first row uses the current mode/autonomy signal and the prompt accent
+/// separately; the second shows the caution signal for Plan or raised autonomy.
+/// Text stays the readable text token; colour is carried by the frame edges.
+fn mode_preview_lines(app: &App, view: Tokens, colored: bool) -> Vec<Line<'static>> {
+    let ink = if colored { view.text } else { Color::Reset };
+    let accent = if colored { view.accent } else { Color::Reset };
+    let warning = if colored { view.warning } else { Color::Reset };
+    let muted = if colored { view.muted } else { Color::Reset };
+    let signal = if colored {
+        mode_signal(app.mode, app.autonomy, view)
+    } else {
+        Color::Reset
+    };
+    let label = if app.autonomy == crate::mode::Autonomy::Ask {
+        app.mode.heading().to_string()
+    } else {
+        format!("{} · {}", app.mode.heading(), app.autonomy.as_str())
+    };
+    vec![
+        Line::from(vec![
+            Span::styled(" ╭─ ", Style::default().fg(signal)),
+            Span::styled(label, Style::default().fg(ink).add_modifier(Modifier::BOLD)),
+            Span::styled(" ─╮", Style::default().fg(signal)),
+            Span::styled("  › prompt", Style::default().fg(accent)),
+            Span::styled(
+                "   mode border + interaction accent",
+                Style::default().fg(muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("Plan / raised autonomy", Style::default().fg(muted)),
+            Span::raw("  "),
+            Span::styled("╭─ PLAN · accept-edits ─╮", Style::default().fg(warning)),
+        ]),
+    ]
 }
 
 #[derive(Debug)]
@@ -422,32 +484,30 @@ impl Overlay for ThemePickerOverlay {
         }
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
+    fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         if !self.visible {
             return;
         }
         let t = tokens();
         let colored = t.colored();
 
-        let width = ((f32::from(area.width) * 0.8) as u16)
-            .max(1)
-            .min(area.width);
-        let height = ((f32::from(area.height) * 0.7) as u16)
-            .max(1)
-            .min(area.height);
-        let popup = Rect::new(
-            (area.width - width) / 2,
-            (area.height - height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, popup);
+        // Keep the composer band visible: the picker is previewing the mode
+        // colours it changes, so covering the mode title made the preview
+        // impossible to judge. The bottom band stays reserved and the popup is
+        // centred in the space above it.
+        let reserved = crate::tui::ui::footer_band_height(app, area.width);
+        let popup = popup_rect(area, reserved);
+        if popup.width == 0 || popup.height == 0 {
+            return;
+        }
+        crate::tui::theme::clear_with(frame, popup, t.surface);
 
         let block = Block::default()
             .title(" Theme ")
             .title_style(Style::default().fg(t.text).add_modifier(Modifier::BOLD))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(t.border));
+            .border_style(Style::default().fg(t.border))
+            .style(Style::default().bg(t.surface));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
@@ -457,6 +517,7 @@ impl Overlay for ThemePickerOverlay {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Min(1),
+                Constraint::Length(2),
                 Constraint::Length(2),
             ])
             .split(inner);
@@ -513,6 +574,12 @@ impl Overlay for ThemePickerOverlay {
             frame.render_stateful_widget(List::new(items), chunks[2], &mut self.list_state);
         }
 
+        let preview_tokens = self.selected().map(Tokens::for_palette).unwrap_or(t);
+        frame.render_widget(
+            Paragraph::new(mode_preview_lines(app, preview_tokens, colored)),
+            chunks[3],
+        );
+
         let mut footer = vec![Line::from(Span::styled(
             " ↑↓ preview · / filter · ⏎ apply · esc cancel ",
             Style::default().fg(t.muted),
@@ -525,7 +592,7 @@ impl Overlay for ThemePickerOverlay {
         }
         frame.render_widget(
             Paragraph::new(footer).alignment(Alignment::Center),
-            chunks[3],
+            chunks[4],
         );
     }
 
@@ -735,6 +802,79 @@ mod tests {
                 "no row cue may depend on a fill"
             );
         }
+    }
+
+    #[test]
+    fn popup_geometry_leaves_the_composer_band_visible() {
+        let area = Rect::new(0, 0, 80, 24);
+        for band in 0..=8 {
+            let popup = popup_rect(area, band);
+            assert!(
+                popup.y + popup.height <= area.height.saturating_sub(band),
+                "band {band}: popup {popup:?} overlaps composer"
+            );
+            assert!(popup.width <= area.width && popup.height <= area.height);
+        }
+        let tall = popup_rect(Rect::new(0, 0, 100, 30), 6);
+        assert!(
+            tall.y + tall.height <= 24,
+            "100x30 popup must stop above composer"
+        );
+    }
+
+    #[test]
+    fn render_keeps_the_composer_visible_and_previews_mode_colours() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let _guard = crate::tui::theme::palette_test_guard();
+        crate::tui::theme::init_palette(Palette::CatppuccinMocha);
+        let (mut overlay, mut app) = open(Palette::CatppuccinMocha);
+        app.mode = crate::mode::Mode::Plan;
+        app.autonomy = crate::mode::Autonomy::AcceptEdits;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                crate::tui::ui::draw(frame, &mut app);
+                overlay.render(frame, frame.area(), &app);
+            })
+            .expect("draw must not fail");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(
+            text.contains("PLAN · accept-edits"),
+            "the composer mode title must remain visible below the picker:\n{text}"
+        );
+        assert!(
+            text.contains("Plan / raised autonomy"),
+            "the picker must preview the mode signal:\n{text}"
+        );
+        let view = Tokens::for_palette(overlay.selected().unwrap_or(Palette::CatppuccinMocha));
+        let reserved = crate::tui::ui::footer_band_height(&app, 80);
+        let composer_top = 24 - reserved;
+        let mut saw_surface = false;
+        for y in 0..composer_top {
+            for x in 0..80 {
+                let cell = &buffer[(x, y)];
+                if cell.symbol().trim().is_empty() && cell.bg == view.surface {
+                    saw_surface = true;
+                }
+            }
+        }
+        assert!(
+            saw_surface,
+            "picker popup must paint the active surface token"
+        );
+        crate::tui::theme::init_palette(crate::tui::theme::Palette::from_env(
+            crate::tui::app::Theme::Default,
+        ));
     }
 
     #[test]

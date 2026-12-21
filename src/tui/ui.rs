@@ -10,14 +10,13 @@ use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Wrap,
+    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 
 use crate::output::ellipsize;
 use crate::tui::app::{App, DetailTarget, EntryRole, Home, MentionRow};
 use crate::tui::slash::Row;
-use crate::tui::theme::tokens;
+use crate::tui::theme::{mode_signal, tokens};
 
 /// Commands a completion list may show at once. Five is the most that can be
 /// read at a glance; past that the eye stops scanning and starts reading, which
@@ -232,6 +231,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    // The palette's canvas is the page background, not a swatch: paint every
+    // cell before any widget so foregrounds are audited against the surface
+    // the reader actually sees. NoColor resolves to Reset and writes nothing
+    // visible; the frame-wide strip still runs afterwards for its gate.
+    let canvas = tokens();
+    frame.render_widget(
+        Block::default().style(Style::default().bg(canvas.canvas).fg(canvas.text)),
+        area,
+    );
     if area.width < 40 || area.height < 10 {
         let note = "terminal too small — resize to at least 40×10";
         frame.render_widget(Paragraph::new(ellipsize(note, area.width as usize)), area);
@@ -259,7 +267,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // The composer grows with what is typed into it, up to a cap. A long
     // question used to wrap into one clipped row — the text past the right edge
     // was simply not drawn — and a pasted page must not take the whole frame.
-    let composer = composer_rows(&app.input, area.width);
     // One row above the composer is the live turn. It is reserved only while
     // a turn runs, so an idle screen keeps the space it had; the footer below
     // the composer is chrome and stays one row tall.
@@ -287,7 +294,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // Top rule, a breathing row above the draft, the draft, one below it,
         // the bottom rule, then the one key row. The two breathing rows are
         // what keep the caret from sitting on a frame edge.
-        composer + u16::from(!app.attachments.is_empty()) + 5 + live_row
+        composer_band_height(app, area.width, live_row)
     };
     let rows = Layout::vertical([
         // A narrow terminal drops the row rather than truncating it: at 80
@@ -472,8 +479,22 @@ fn draw_decision_banner(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
     ));
     let rect = Rect::new(area.x, area.y, area.width, 1);
-    frame.render_widget(Clear, rect);
+    crate::tui::theme::clear_with(frame, rect, t.canvas);
     frame.render_widget(Paragraph::new(line), rect);
+}
+
+/// Rows the normal (non-docked) composer band takes, including the live-turn
+/// row and the hint row. The theme picker reserves this band so its preview
+/// never covers the mode title it is changing.
+pub(crate) fn composer_band_height(app: &App, width: u16, live_row: u16) -> u16 {
+    composer_rows(&app.input, width) + u16::from(!app.attachments.is_empty()) + 5 + live_row
+}
+
+/// Height of the footer band drawn by `draw` for the current app state.
+/// Overlays use this to avoid covering the composer they are previewing.
+pub(crate) fn footer_band_height(app: &App, width: u16) -> u16 {
+    let live_row = u16::from(app.busy && !app.home_showing());
+    composer_band_height(app, width, live_row)
 }
 
 /// Most rows the composer takes before the text scrolls inside it.
@@ -573,7 +594,7 @@ fn draw_signin(frame: &mut Frame, area: Rect, prompt: Rect, app: &App) {
         ]),
     ];
     let rect = Rect::new(area.x, prompt.y - 2, area.width, 2);
-    frame.render_widget(Clear, rect);
+    crate::tui::theme::clear_with(frame, rect, t.canvas);
     frame.render_widget(Paragraph::new(lines), rect);
 }
 
@@ -631,7 +652,7 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str, eyebrow: &str) {
         area.width,
         height,
     );
-    frame.render_widget(Clear, card);
+    crate::tui::theme::clear_with(frame, card, t.surface);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1582,7 +1603,7 @@ fn draw_progress(frame: &mut Frame, area: Rect, band: Rect, app: &App) {
         return;
     }
     rows.truncate(rect.height as usize);
-    frame.render_widget(Clear, rect);
+    crate::tui::theme::clear_with(frame, rect, t.canvas);
     frame.render_widget(Paragraph::new(rows), rect);
 }
 
@@ -1695,7 +1716,7 @@ fn draw_completions(
 
     let height = lines.len() as u16;
     let rect = Rect::new(area.x, prompt.y - height, area.width, height);
-    frame.render_widget(Clear, rect);
+    crate::tui::theme::clear_with(frame, rect, t.surface);
     frame.render_widget(Paragraph::new(lines), rect);
     // One row is not a list with a position in it, and a counter that names a
     // row the terminal never drew would be a lie.
@@ -1751,7 +1772,7 @@ fn draw_mention_completions(
 
     let height = lines.len() as u16;
     let rect = Rect::new(area.x, prompt.y - height, area.width, height);
-    frame.render_widget(Clear, rect);
+    crate::tui::theme::clear_with(frame, rect, t.surface);
     frame.render_widget(Paragraph::new(lines), rect);
     (rows.len() > 1).then_some((selected + 1, rows.len()))
 }
@@ -2599,15 +2620,11 @@ fn draw_footer(
     // The last row is the key hint, which carries the runtime on its right.
     let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
     // The border names the two axes and nothing else: what this turn is for,
-    // and how much it may do unasked. Build is the ordinary state and keeps the
-    // one accent; every other mode is a caution about what the turn will not do,
-    // so it borrows the warning role. Model and effort sit below the composer;
-    // context lives in the rail.
-    let accent = if app.mode == crate::mode::Mode::Build {
-        t.accent
-    } else {
-        t.warning
-    };
+    // and how much it may do unasked. The signal is derived from mode and
+    // autonomy in one theme helper; interaction ink (prompt glyph, attachment
+    // chips) deliberately stays the palette's accent. Model and effort sit
+    // below the composer; context lives in the rail.
+    let signal = mode_signal(app.mode, app.autonomy, t);
     // One word on the border. `ask` is the default trust level, so naming it
     // every turn was chrome that never said anything new; a raised trust level
     // still has to be visible, because that is the state worth noticing.
@@ -2620,14 +2637,22 @@ fn draw_footer(
         Block::default()
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(accent))
-            .title(Span::styled(
-                format!(" {mode} "),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ))
-            .title_alignment(Alignment::Left),
+            .border_style(Style::default().fg(signal))
+            .style(Style::default().bg(t.surface).fg(t.text)),
         surface,
     );
+    // Block titles inherit the border ink in ratatui, which would put the
+    // 3:1 mode signal under normal-size words. Draw the words separately on
+    // the top rule with the AAA text token; the rule underneath keeps signal.
+    if surface.width > 3 && surface.height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {mode} "),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(surface.x + 2, surface.y, surface.width.saturating_sub(3), 1),
+        );
+    }
     let editor = Rect::new(
         area.x + 2,
         area.y + 2 + chips_h,
@@ -2649,7 +2674,7 @@ fn draw_footer(
                     &format!("    {}", chips.trim_end()),
                     area.width.saturating_sub(1) as usize,
                 ),
-                Style::default().fg(accent),
+                Style::default().fg(t.accent),
             ))),
             Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1),
         );
@@ -2671,7 +2696,7 @@ fn draw_footer(
         let glyph = if index == 0 {
             Span::styled(
                 "› ",
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             )
         } else {
             Span::raw("  ")
@@ -3109,6 +3134,129 @@ mod tests {
             frame.contains("DEBUG · accept-edits"),
             "a raised trust level is always visible: {frame}"
         );
+    }
+
+    fn buffer_for(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, app))
+            .expect("draw must not fail");
+        terminal.backend().buffer().clone()
+    }
+
+    /// Every palette paints its own page and composer backgrounds, and the
+    /// mode border uses the shared signal while the prompt glyph stays accent.
+    #[test]
+    fn composer_backgrounds_and_mode_signal_follow_every_palette() {
+        let _guard = crate::tui::theme::palette_test_guard();
+        let width = 80;
+        let height = 24;
+        for &p in crate::tui::theme::Palette::all() {
+            crate::tui::theme::init_palette(p);
+            let t = tokens();
+            let mut app = App::new("s", false);
+            let buf = buffer_for(&mut app, width, height);
+            assert_eq!(
+                buf[(width - 1, 0)].bg,
+                t.canvas,
+                "{p:?}: the frame paints the palette canvas"
+            );
+            let band = footer_band_height(&app, width);
+            let top = height - band;
+            let signal = mode_signal(app.mode, app.autonomy, t);
+            assert_eq!(
+                buf[(0, top)].fg,
+                signal,
+                "{p:?}: composer border takes the mode signal"
+            );
+            let row: String = (0..width).map(|x| buf[(x, top)].symbol()).collect();
+            let byte = row
+                .find("BUILD")
+                .expect("the mode title is on the top border");
+            let start = row[..byte].chars().count();
+            for x in start..start + "BUILD".len() {
+                assert_eq!(
+                    buf[(x as u16, top)].fg,
+                    t.text,
+                    "{p:?}: mode title keeps the readable text token"
+                );
+            }
+            let prompt = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .find(|&(x, y)| buf[(x, y)].symbol() == "›")
+                .expect("the prompt glyph is drawn");
+            assert_eq!(
+                buf[prompt].fg, t.accent,
+                "{p:?}: prompt glyph is interaction accent, not mode signal"
+            );
+            for y in top..height - 1 {
+                for x in 0..width {
+                    assert_eq!(
+                        buf[(x, y)].bg,
+                        t.surface,
+                        "{p:?}: composer cell ({x},{y}) keeps the surface background"
+                    );
+                }
+            }
+        }
+        crate::tui::theme::init_palette(crate::tui::theme::Palette::from_env(
+            crate::tui::app::Theme::Default,
+        ));
+    }
+
+    #[test]
+    fn composer_mode_signal_covers_calm_caution_and_autonomy() {
+        use crate::mode::{Autonomy, Mode};
+        let _guard = crate::tui::theme::palette_test_guard();
+        crate::tui::theme::init_palette(crate::tui::theme::Palette::Cream);
+        let t = tokens();
+        let width = 80;
+        let height = 24;
+        let cases = [
+            (Mode::Build, Autonomy::Ask, t.accent),
+            (Mode::Ask, Autonomy::Ask, t.accent),
+            (Mode::Review, Autonomy::Ask, t.accent),
+            (Mode::Plan, Autonomy::Ask, t.warning),
+            (Mode::Debug, Autonomy::Ask, t.warning),
+            (Mode::Build, Autonomy::AcceptEdits, t.warning),
+            (Mode::Build, Autonomy::Auto, t.warning),
+        ];
+        for (mode, autonomy, expected) in cases {
+            let mut app = App::new("s", false);
+            app.mode = mode;
+            app.autonomy = autonomy;
+            let buf = buffer_for(&mut app, width, height);
+            let band = footer_band_height(&app, width);
+            let top = height - band;
+            assert_eq!(
+                buf[(0, top)].fg,
+                expected,
+                "{mode:?}/{autonomy:?}: border signal"
+            );
+            let row: String = (0..width).map(|x| buf[(x, top)].symbol()).collect();
+            let label = mode.heading();
+            let byte = row.find(label).expect("mode heading on the border");
+            let start = row[..byte].chars().count();
+            for x in start..start + label.len() {
+                assert_eq!(
+                    buf[(x as u16, top)].fg,
+                    t.text,
+                    "{mode:?}/{autonomy:?}: title stays readable"
+                );
+            }
+            let prompt = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .find(|&(x, y)| buf[(x, y)].symbol() == "›")
+                .expect("the prompt glyph is drawn");
+            assert_eq!(
+                buf[prompt].fg, t.accent,
+                "{mode:?}/{autonomy:?}: prompt ink stays accent"
+            );
+        }
+        crate::tui::theme::init_palette(crate::tui::theme::Palette::from_env(
+            crate::tui::app::Theme::Default,
+        ));
     }
 
     #[test]
@@ -4160,6 +4308,7 @@ mod tests {
 
     #[test]
     fn the_footer_hint_stays_muted() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let mut app = App::new("s", false);
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -4181,6 +4330,7 @@ mod tests {
 
     #[test]
     fn every_colour_on_the_frame_comes_from_the_tokens() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let allowed = [
             t.canvas,

@@ -344,7 +344,8 @@ pub struct ToolsConfig {
 /// `mn set-screen-reader`, read when a session starts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiConfig {
-    /// `default`, `high-contrast` or `no-color`.
+    /// A palette id from the theme picker (for example `catppuccin-mocha`),
+    /// or the legacy names `default`, `high-contrast` and `no-color`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// `off` or `plain`.

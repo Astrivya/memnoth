@@ -136,7 +136,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
@@ -794,7 +794,7 @@ impl Overlay for FeedbackOverlay {
         // The frame underneath is the chat. Without this clear every empty
         // cell in this card is whatever was already there — that is how the
         // composer and the Status rail used to show through the form.
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         let t = tokens();
         let card_width = area.width.saturating_sub(4).min(84);

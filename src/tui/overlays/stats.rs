@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::stats::{self, DayActivity, Snapshot};
 use crate::tui::app::App;
@@ -156,7 +156,7 @@ impl StatsOverlay {
 
     fn draw(&self, frame: &mut Frame, area: Rect) {
         let t = tokens();
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         frame.render_widget(Block::default().style(Style::default().bg(ground(t))), area);
 
         if area.width < 48 || area.height < 14 {

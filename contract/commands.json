@@ -6881,6 +6881,7 @@
         "deprecated": null,
         "description": "Set UI theme",
         "examples": [
+          "set-theme catppuccin-mocha",
           "set-theme high-contrast"
         ],
         "hidden": true,
@@ -6892,16 +6893,33 @@
           {
             "default": null,
             "deprecated": null,
-            "description": "Theme: default, high-contrast or no-color",
+            "description": "Palette id or label (see /theme); aliases: default, high-contrast, no-color",
             "env": null,
             "hidden": false,
             "long": null,
             "name": "theme",
             "param_type": {
               "choices": [
-                "default",
+                "cream",
+                "dark",
+                "catppuccin-mocha",
+                "catppuccin-latte",
+                "nord",
+                "everforest",
+                "tokyo-night",
+                "gruvbox",
+                "rose-pine-dawn",
+                "rose-pine-moon",
+                "solarized-light",
+                "solarized-dark",
+                "kanagawa",
+                "ayu-mirage",
+                "flexoki-light",
+                "flexoki-dark",
+                "github-dark-dimmed",
                 "high-contrast",
-                "no-color"
+                "no-color",
+                "default"
               ],
               "type": "enum"
             },

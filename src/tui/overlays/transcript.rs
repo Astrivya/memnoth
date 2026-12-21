@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
@@ -140,7 +140,7 @@ impl Overlay for TranscriptOverlay {
             area.width.saturating_sub(2),
             area.height,
         );
-        frame.render_widget(Clear, rect);
+        crate::tui::theme::clear_with(frame, rect, crate::tui::theme::tokens().surface);
         let title = if self.filtering {
             format!(" transcript · /{} ", self.query)
         } else if self.query.trim().is_empty() {

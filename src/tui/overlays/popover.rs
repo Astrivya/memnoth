@@ -21,7 +21,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde_json::Value;
 
 use crate::tui::app::App;
@@ -500,7 +500,7 @@ impl Overlay for PopoverOverlay {
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
         let window = Rect::new(x, y, width, height);
-        frame.render_widget(Clear, window);
+        crate::tui::theme::clear_with(frame, window, crate::tui::theme::tokens().surface);
 
         let title = format!(" {} ", self.spec.title);
         let block = Block::default()
@@ -1691,6 +1691,7 @@ mod tests {
 
     #[test]
     fn window_border_marker_and_selected_row_use_semantic_tokens() {
+        let _guard = crate::tui::theme::palette_test_guard();
         let t = tokens();
         let app = app();
         let mut overlay =
@@ -1707,9 +1708,8 @@ mod tests {
         let (marker_fg, marker_bg) = cell_colors(buffer, "›").expect("focused row marker");
         assert_eq!(marker_fg, t.accent);
         assert_eq!(
-            marker_bg,
-            Color::Reset,
-            "the marker carries no selection fill"
+            marker_bg, t.surface,
+            "the marker sits on the panel surface, not a selection fill"
         );
 
         // No orange band anywhere in the frame, and the glyph's modifiers are

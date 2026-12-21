@@ -38,7 +38,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::provider::{Answers, QuestionRequest};
 use crate::tui::app::App;
@@ -712,7 +712,7 @@ impl Overlay for QuestionOverlay {
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ))
             .title_alignment(Alignment::Left);
-        frame.render_widget(Clear, card);
+        crate::tui::theme::clear_with(frame, card, crate::tui::theme::tokens().canvas);
         let inner = block.inner(card);
         frame.render_widget(block, card);
         let inset = if inner.width > 2 {
@@ -1583,8 +1583,8 @@ mod tests {
         assert_eq!(buffer[(0, top)].fg, t.border, "border token on the rule");
         assert_eq!(
             buffer[(0, top)].bg,
-            ratatui::style::Color::Reset,
-            "the card ground is the terminal's own (black), not the surface token"
+            t.canvas,
+            "the card ground is the palette canvas, not a raised surface"
         );
         assert_eq!(buffer[(1, top)].symbol(), " ", "title keeps its lead space");
         let title_x = (0..100u16)
@@ -1596,7 +1596,7 @@ mod tests {
         // column 1 is blank ground, content starts at column 2.
         let content_y = top + 1;
         assert_eq!(buffer[(1, content_y)].symbol(), " ");
-        assert_eq!(buffer[(1, content_y)].bg, ratatui::style::Color::Reset);
+        assert_eq!(buffer[(1, content_y)].bg, t.canvas);
         assert_eq!(
             buffer[(2, content_y)].symbol(),
             "W",

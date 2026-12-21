@@ -26,7 +26,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::context::AppContext;
 use crate::tui::app::App;
@@ -320,7 +320,7 @@ impl Overlay for PermissionsOverlay {
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
         let popup = Rect::new(x, y, width, height);
-        frame.render_widget(Clear, popup);
+        crate::tui::theme::clear_with(frame, popup, crate::tui::theme::tokens().surface);
 
         let block = Block::default()
             .title(" permissions — what the agent may call ")

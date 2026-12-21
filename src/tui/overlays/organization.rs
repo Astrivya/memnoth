@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use serde_json::Value;
 
 use crate::context::AppContext;
@@ -500,7 +500,7 @@ impl Overlay for OrganizationOverlay {
         if !self.visible || area.width < 24 || area.height < 7 {
             return;
         }
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
 
         // Reuse the project browser's own renderer while its view is open.
         if let Some(projects) = self.projects.as_mut() {

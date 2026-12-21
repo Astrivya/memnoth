@@ -38,7 +38,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 
 /// A row's last test result and the model count it reported, keyed by provider
 /// name and carried across a reload: a list that re-reads itself must not erase
@@ -836,7 +836,7 @@ impl Overlay for ConnectOverlay {
         if !self.visible {
             return;
         }
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = tokens();
 
         // Four bands, and the bottom two exist even when empty: a status line
@@ -983,7 +983,7 @@ impl ConnectOverlay {
             width,
             height,
         );
-        frame.render_widget(Clear, popup);
+        crate::tui::theme::clear_with(frame, popup, crate::tui::theme::tokens().surface);
 
         let last = match &row.last {
             Some((true, message)) => format!("ok · {message}"),
@@ -1362,7 +1362,10 @@ mod tests {
         // `★` renders only on the active provider; its cell carries accent ink
         // and weight with no fill.
         let (fg, bg, modifier) = cell_style(buffer, "★").expect("the active provider's marker");
-        assert_eq!(bg, Color::Reset, "selection is ink, not a fill");
+        assert_eq!(
+            bg, t.surface,
+            "selection is ink on the panel surface, not a fill"
+        );
         assert_eq!(fg, t.accent, "selection uses accent ink");
         assert_ne!(fg, t.selected_fg, "near-black ink would vanish");
         assert!(modifier.contains(Modifier::BOLD), "BOLD survives NO_COLOR");

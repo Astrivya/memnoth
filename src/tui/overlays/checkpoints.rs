@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::checkpoint::{Checkpoint, CheckpointStore, latest_session};
 use crate::tui::app::App;
@@ -139,7 +139,7 @@ impl Overlay for CheckpointsOverlay {
             .title(format!("Checkpoints — {}", self.session))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(t.border));
-        frame.render_widget(Clear, area);
+        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         frame.render_widget(block, area);
 
         let inner = area.inner(ratatui::layout::Margin {
