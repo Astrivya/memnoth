@@ -1653,6 +1653,36 @@ fn char_index_to_byte(input: &str, index: usize) -> usize {
         .unwrap_or(input.len())
 }
 
+/// How close in time two presses on one cell must be to count as a double
+/// click: 500 ms, the default most desktops use.
+const DOUBLE_CLICK_MS: i64 = 500;
+
+/// The character range of the whitespace-delimited word under `index`, in
+/// character indices `(start, end)` with `end` exclusive.
+///
+/// A press on letters selects the word they belong to; a press on spaces
+/// selects the run of spaces, which is what a double click between two words
+/// does in a text editor. An index at the end of the draft selects the last
+/// word (or the spaces after it). Empty input yields an empty range.
+fn word_bounds(input: &str, index: usize) -> (usize, usize) {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let at = index.min(len);
+    let on_word = |c: char| !c.is_whitespace();
+    let inside_word = chars.get(at).is_some_and(|c| on_word(*c))
+        || (at == len && at > 0 && on_word(chars[at - 1]));
+    let wanted = |c: char| on_word(c) == inside_word;
+    let mut start = at;
+    while start > 0 && wanted(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at;
+    while end < len && wanted(chars[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
 fn word_left_index(input: &str, cursor: usize) -> usize {
     let chars: Vec<char> = input.chars().collect();
     let mut index = cursor.min(chars.len());
@@ -1815,6 +1845,13 @@ pub struct App {
     pub composer_usable: usize,
     pub composer_first_row: usize,
     pub composer_visible_rows: usize,
+    /// Cell and time of the last press in the composer, so a second press on
+    /// the same cell inside [`DOUBLE_CLICK_MS`] selects the word under it.
+    pub composer_last_click: Option<(u16, u16, i64)>,
+    /// A double click chose a whole word. The release that follows must keep
+    /// that range instead of collapsing it to the pressed cell, and a drag
+    /// clears the flag so the drag can still extend the selection.
+    pub composer_word_selected: bool,
     /// Files read for the next turn. Taken when the turn is sent, so a chip
     /// can never describe something a previous turn already carried.
     pub attachments: Vec<crate::provider::Attachment>,
@@ -1974,6 +2011,12 @@ pub struct App {
     pub(crate) verb_row: Option<crate::tui::graph_index::VerbRow>,
     /// Workspace root, shortened for the header.
     pub root: String,
+    /// The folder the session was launched from (`--root`, or the process
+    /// working directory). `/cd` moves `root`; this never moves, so the bare
+    /// `/cd` list always has one `r reset` row that returns there. Empty until
+    /// the run loop records it, which is also what a screen built in a test
+    /// sees.
+    pub launch_root: PathBuf,
     /// Vault path, shortened for the header.
     pub vault: String,
     /// Last transcript viewport, in characters/lines, for scrolling.
@@ -3266,6 +3309,8 @@ impl App {
             composer_usable: 1,
             composer_first_row: 0,
             composer_visible_rows: 1,
+            composer_last_click: None,
+            composer_word_selected: false,
             attachments: Vec::new(),
             history: Vec::new(),
             history_pos: None,
@@ -3338,6 +3383,7 @@ impl App {
             settings_cache: None,
             verb_row: None,
             root: String::new(),
+            launch_root: PathBuf::new(),
             vault: String::new(),
             view_width: 80,
             view_height: 20,
@@ -5646,20 +5692,28 @@ impl App {
     }
 
     /// Map a screen cell over the composer to a character index in the draft.
+    ///
+    /// Every cell of the editor box belongs to the draft, not just the cells
+    /// that hold letters: the prompt gutter maps to the start of its row, the
+    /// empty tail after a short row maps to the end of that row, and the blank
+    /// rows under the last line map to the end of the draft. A click anywhere
+    /// in the input therefore places the cursor instead of falling through to
+    /// the transcript behind it.
     pub fn composer_char_at_pointer(&self, x: u16, y: u16) -> Option<usize> {
         let (origin_x, origin_y) = self.composer_origin;
         let row = y.checked_sub(origin_y)? as usize;
-        if row >= self.composer_visible_rows
-            || x < origin_x.saturating_sub(2)
-            || x > origin_x.saturating_add(self.composer_usable as u16)
-        {
+        if row >= self.composer_visible_rows {
             return None;
         }
+        let len = self.input.chars().count();
         let rows = composer_rows(&self.input, self.composer_usable);
         let absolute = self.composer_first_row + row;
-        let (start, text) = rows.get(absolute)?;
+        let Some((start, text)) = rows.get(absolute) else {
+            // Below the last row: the nearest character is the draft's end.
+            return Some(len);
+        };
         let col = x.saturating_sub(origin_x) as usize;
-        Some(start + col.min(text.chars().count()))
+        Some((start + col.min(text.chars().count())).min(len))
     }
 
     pub fn begin_composer_mouse_selection(&mut self, x: u16, y: u16) -> bool {
@@ -5668,6 +5722,35 @@ impl App {
         };
         self.composer_anchor = Some(pos);
         self.cursor = pos;
+        true
+    }
+
+    /// A press in the composer: place the cursor, or select the word under it
+    /// when the same cell was pressed twice in a row quickly.
+    ///
+    /// Returns `false` when the press is outside the editor box, so the caller
+    /// can hand it to the transcript behind it.
+    pub fn click_composer_mouse(&mut self, x: u16, y: u16, now_ms: i64) -> bool {
+        let Some(pos) = self.composer_char_at_pointer(x, y) else {
+            return false;
+        };
+        let double = matches!(
+            self.composer_last_click,
+            Some((last_x, last_y, last_ms))
+                if (last_x, last_y) == (x, y) && now_ms.saturating_sub(last_ms) <= DOUBLE_CLICK_MS
+        );
+        if double {
+            let (start, end) = word_bounds(&self.input, pos);
+            self.composer_anchor = Some(start);
+            self.cursor = end;
+            self.composer_word_selected = true;
+            self.composer_last_click = None;
+        } else {
+            self.composer_last_click = Some((x, y, now_ms));
+            self.composer_anchor = Some(pos);
+            self.cursor = pos;
+            self.composer_word_selected = false;
+        }
         true
     }
 
@@ -5704,6 +5787,7 @@ impl App {
         self.composer_anchor?;
         let text = self.selected_input();
         self.composer_anchor = None;
+        self.composer_word_selected = false;
         text
     }
 
@@ -12262,6 +12346,36 @@ mod tests {
         app.move_word_right_extend();
         assert_eq!(app.selected_input().as_deref(), Some("bcdef"));
         app.clear_composer_selection();
+    }
+
+    #[test]
+    fn composer_pointer_covers_the_whole_box_and_double_click_selects_a_word() {
+        let mut app = App::new("s", false);
+        app.input = "hello world".into();
+        app.cursor = 11;
+        app.set_composer_geometry(2, 10, 40, 0, 3);
+        // The prompt gutter belongs to the box: a press there starts its row.
+        assert_eq!(app.composer_char_at_pointer(0, 10), Some(0));
+        // Past the row's last letter, still inside the box.
+        assert_eq!(app.composer_char_at_pointer(30, 10), Some(11));
+        // A blank row under the text is the end of the draft.
+        assert_eq!(app.composer_char_at_pointer(5, 12), Some(11));
+        // Below the box is not the composer at all.
+        assert_eq!(app.composer_char_at_pointer(5, 13), None);
+
+        // One press places the cursor exactly, with no range selected.
+        assert!(app.click_composer_mouse(8, 10, 1_000));
+        assert_eq!(app.cursor, 6);
+        assert!(app.composer_selection_range().is_none());
+        // A second press on that cell inside the double-click window selects
+        // the whole word under it.
+        assert!(app.click_composer_mouse(8, 10, 1_200));
+        assert_eq!(app.composer_selection_range(), Some((6, 11)));
+        assert_eq!(app.selected_input().as_deref(), Some("world"));
+        // A press after the window is a fresh click again.
+        assert!(app.click_composer_mouse(4, 10, 3_000));
+        assert_eq!(app.cursor, 2);
+        assert!(app.composer_selection_range().is_none());
     }
 
     #[test]
