@@ -1,5 +1,5 @@
 {
-  "command_count": 502,
+  "command_count": 518,
   "commands": [
     {
       "cli_path": [
@@ -1441,6 +1441,24 @@
             "short": null
           },
           {
+            "default": "",
+            "deprecated": null,
+            "description": "Name of an env var the host should read the token from, for hosts with documented indirection (Codex); avoids writing the token into the client config",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "token_env",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
             "default": false,
             "deprecated": null,
             "description": "Register a local stdio server against this vault instead of the cloud endpoint",
@@ -1450,6 +1468,42 @@
             "name": "local",
             "param_type": {
               "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Team vault to register a shared team vault path instead of the personal vault; requires --local",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Vault path for local registration. Defaults to the configured vault",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "db",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
             },
             "position": null,
             "positional": false,
@@ -1578,6 +1632,22 @@
             "positional": false,
             "required": false,
             "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Allow a mutating tool against a read-only registration",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "allow_writes",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
           }
         ],
         "profile": null
@@ -1618,6 +1688,1181 @@
         "overlay": "none",
         "palette": null,
         "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "manifest"
+      ],
+      "handler": "mcp_manifest",
+      "id": "mcp.manifest",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.doctor"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Print the machine-readable host manifest (one row per supported agent)",
+        "examples": [
+          "mcp manifest --compact"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "manifest",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Emit compact JSON (default is pretty)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "compact",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "remove"
+      ],
+      "handler": "mcp_remove",
+      "id": "mcp.remove",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.add",
+        "mcp.list"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Remove a client's MCP registration",
+        "examples": [
+          "mcp remove --clients cursor --token"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "remove",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Clients to remove: claude, cursor, codex, zed, opencode, vscode. Comma-separated, or repeat the flag. Omit to remove from every detected client.",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "clients",
+            "param_type": {
+              "items": {
+                "choices": [
+                  "claude",
+                  "cursor",
+                  "codex",
+                  "zed",
+                  "opencode",
+                  "vscode"
+                ],
+                "type": "enum"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Also remove the token from the client's config",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "token",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Show what would be removed without touching a file",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "dry_run",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "list"
+      ],
+      "handler": "mcp_list",
+      "id": "mcp.list",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.doctor",
+        "mcp.add"
+      ],
+      "slash": {
+        "aliases": [
+          "clients"
+        ],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "List all registered MCP clients",
+        "examples": [
+          "mcp list"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "list",
+        "overlay": "none",
+        "palette": null,
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "activity"
+      ],
+      "handler": "mcp_activity",
+      "id": "mcp.activity",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.sync"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show local MCP tool calls recorded by this machine's servers",
+        "examples": [
+          "mcp activity"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "activity",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "sync"
+      ],
+      "handler": "mcp_sync",
+      "id": "mcp.sync",
+      "json_output": false,
+      "min_version": null,
+      "related": [
+        "mcp.activity"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Sync local MCP daily call counts to the cloud",
+        "examples": [
+          "mcp sync"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "sync",
+        "overlay": "none",
+        "palette": null,
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "apply"
+      ],
+      "handler": "mcp_apply",
+      "id": "mcp.apply",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.watch",
+        "mcp.connect"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Apply MCP changes queued from the web MCP page to this device",
+        "examples": [
+          "mcp apply"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "apply",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "connect"
+      ],
+      "handler": "mcp_connect",
+      "id": "mcp.connect",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.disconnect",
+        "mcp.watch"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Pair this computer with your account and keep it in sync in the background",
+        "examples": [
+          "mcp connect ABC123",
+          "mcp connect 'memnoth://connect?code=ABC123'"
+        ],
+        "hidden": false,
+        "long_description": "Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage.",
+        "name": "connect",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Pairing code or memnoth://connect?code=... link from the web",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "code",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Friendly name shown on the web (defaults to this computer's OS)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "name",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Project this computer reports to (defaults to this workspace's project)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Run the companion watcher in this process instead of in the background (does not write a background PID)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "foreground",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 5,
+            "deprecated": null,
+            "description": "Seconds between polls for web-queued changes",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "interval",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp",
+        "pairing"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "disconnect"
+      ],
+      "handler": "mcp_disconnect",
+      "id": "mcp.disconnect",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.connect"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Stop the background companion and unpair this computer",
+        "examples": [
+          "mcp disconnect"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "disconnect",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp",
+        "pairing"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "watch"
+      ],
+      "handler": "mcp_watch",
+      "id": "mcp.watch",
+      "json_output": false,
+      "min_version": null,
+      "related": [
+        "mcp.connect",
+        "mcp.apply"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Keep applying web-queued MCP changes as they arrive (Ctrl+C stops)",
+        "examples": [
+          "mcp watch --interval 5"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "watch",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": 5,
+            "deprecated": null,
+            "description": "Seconds between polls",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "interval",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 60,
+            "deprecated": null,
+            "description": "Seconds between automatic context snapshot uploads",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "snapshot_every",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Suppress stdout and log errors to mcp/companion.log (background mode)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "quiet",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp",
+        "pairing"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "test"
+      ],
+      "handler": "mcp_test",
+      "id": "mcp.test",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.doctor",
+        "mcp.selftest"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Run tools/list and a real call to verify the server works",
+        "examples": [
+          "mcp test",
+          "mcp test --clients cursor --upload"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "test",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Tool to call for the real test (default: a no-argument read-only status tool the profile advertises)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "tool",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Allow a mutating probe tool against a read-only registration",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "allow_writes",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Profile to use for the test",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "profile",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Verify the registered local config of these host clients instead of the CLI self-check: claude, cursor, codex, zed, opencode, vscode, gemini. Cannot be combined with --profile or --allow-writes.",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "clients",
+            "param_type": {
+              "items": {
+                "choices": [
+                  "claude",
+                  "cursor",
+                  "codex",
+                  "zed",
+                  "opencode",
+                  "vscode",
+                  "gemini"
+                ],
+                "type": "enum"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Upload the result as a connection receipt after the local probe (requires sign-in)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "upload",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "token"
+      ],
+      "handler": "mcp_token",
+      "id": "mcp.token",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.add",
+        "mcp.connect"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Mint an MCP bearer token from the cloud for this account",
+        "examples": [
+          "mcp token"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "token",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "logs"
+      ],
+      "handler": "mcp_logs",
+      "id": "mcp.logs",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.doctor"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show MCP server logs (agent events, lifecycle)",
+        "examples": [
+          "mcp logs --tail 50"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "logs",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Session to show logs for (default: all sessions)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "session",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 50,
+            "deprecated": null,
+            "description": "Number of events to show from the end",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "tail",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "profile",
+        "show"
+      ],
+      "handler": "mcp_profile_show",
+      "id": "mcp.profile.show",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.profile.set"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show the current active MCP profile",
+        "examples": [
+          "mcp profile show"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "show",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "profile",
+        "set"
+      ],
+      "handler": "mcp_profile_set",
+      "id": "mcp.profile.set",
+      "json_output": false,
+      "min_version": null,
+      "related": [
+        "mcp.profile.show"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Set the active MCP profile",
+        "examples": [
+          "mcp profile set code"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "set",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Profile name",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "profile",
+            "param_type": {
+              "choices": [
+                "micro",
+                "memory",
+                "coord",
+                "code",
+                "full",
+                "agent"
+              ],
+              "type": "enum"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "exposes"
+      ],
+      "handler": "mcp_exposes",
+      "id": "mcp.exposes",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.profile.show"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show what tools each profile advertises",
+        "examples": [
+          "mcp exposes"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "exposes",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Output as JSON",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "json",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "restart"
+      ],
+      "handler": "mcp_restart",
+      "id": "mcp.restart",
+      "json_output": false,
+      "min_version": null,
+      "related": [
+        "mcp.serve"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Restart the MCP server",
+        "examples": [
+          "mcp restart"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "restart",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Server name (for HTTP servers)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "server",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Force restart even if not running",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "force",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
         "profile": null
       },
       "streaming": false,

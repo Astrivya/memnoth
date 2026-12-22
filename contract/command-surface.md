@@ -4339,7 +4339,10 @@ memnoth mcp add --clients claude,cursor,codex --profile code
 - `--profile` (enum) — Tool profile to register. Defaults to memory for --local, full otherwise. (default: "")
 - `--url` (string) — Server endpoint. Defaults to the configured URL (default: "")
 - `--token` (string) — Bearer token for the client's header. Defaults to $MEMNOTH_MCP_TOKEN. Never written to memnoth's own config. (default: "")
+- `--token_env` (string) — Name of an env var the host should read the token from, for hosts with documented indirection (Codex); avoids writing the token into the client config (default: "")
 - `--local` (bool) — Register a local stdio server against this vault instead of the cloud endpoint (default: false)
+- `--team` (string) — Team vault to register a shared team vault path instead of the personal vault; requires --local (default: "")
+- `--db` (string) — Vault path for local registration. Defaults to the configured vault (default: "")
 - `--allow_writes` (bool) — Allow a local server to write beliefs; read-only otherwise (default: false)
 - `--dry_run` (bool) — Show what would be written without touching a file (default: false)
 
@@ -4365,6 +4368,7 @@ memnoth mcp call kg_status --args '{}'
 
 - `--args` (json) — Arguments as a JSON object. Defaults to {{}} (default: {})
 - `--profile` (string) — Profile that gates the call (default: "")
+- `--allow_writes` (bool) — Allow a mutating tool against a read-only registration (default: false)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
 
@@ -4381,6 +4385,320 @@ memnoth mcp selftest
 ```
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp manifest`
+
+Print the machine-readable host manifest (one row per supported agent)
+
+**Examples:**
+
+```bash
+memnoth mcp manifest --compact
+```
+
+**Optional arguments:**
+
+- `--compact` (bool) — Emit compact JSON (default is pretty) (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp remove`
+
+Remove a client's MCP registration
+
+**Examples:**
+
+```bash
+memnoth mcp remove --clients cursor --token
+```
+
+**Required arguments:**
+
+- `--clients` (array) — Clients to remove: claude, cursor, codex, zed, opencode, vscode. Comma-separated, or repeat the flag. Omit to remove from every detected client.
+
+**Optional arguments:**
+
+- `--token` (bool) — Also remove the token from the client's config (default: false)
+- `--dry_run` (bool) — Show what would be removed without touching a file (default: false)
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
+### `memnoth mcp list`
+
+List all registered MCP clients
+
+**Aliases:** `clients`
+
+**Examples:**
+
+```bash
+memnoth mcp list
+```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp activity`
+
+Show local MCP tool calls recorded by this machine's servers
+
+**Examples:**
+
+```bash
+memnoth mcp activity
+```
+
+**Optional arguments:**
+
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp sync`
+
+Sync local MCP daily call counts to the cloud
+
+**Examples:**
+
+```bash
+memnoth mcp sync
+```
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp apply`
+
+Apply MCP changes queued from the web MCP page to this device
+
+**Examples:**
+
+```bash
+memnoth mcp apply
+```
+
+**Optional arguments:**
+
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp connect`
+
+Pair this computer with your account and keep it in sync in the background
+
+Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage.
+
+**Examples:**
+
+```bash
+memnoth mcp connect ABC123
+```
+
+```bash
+memnoth mcp connect 'memnoth://connect?code=ABC123'
+```
+
+**Optional arguments:**
+
+- `--code` (string) — Pairing code or memnoth://connect?code=... link from the web (default: "")
+- `--name` (string) — Friendly name shown on the web (defaults to this computer's OS) (default: "")
+- `--project` (string) — Project this computer reports to (defaults to this workspace's project) (default: "")
+- `--foreground` (bool) — Run the companion watcher in this process instead of in the background (does not write a background PID) (default: false)
+- `--interval` (integer) — Seconds between polls for web-queued changes (default: 5)
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp disconnect`
+
+Stop the background companion and unpair this computer
+
+**Examples:**
+
+```bash
+memnoth mcp disconnect
+```
+
+**Optional arguments:**
+
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp watch`
+
+Keep applying web-queued MCP changes as they arrive (Ctrl+C stops)
+
+**Examples:**
+
+```bash
+memnoth mcp watch --interval 5
+```
+
+**Optional arguments:**
+
+- `--interval` (integer) — Seconds between polls (default: 5)
+- `--snapshot_every` (integer) — Seconds between automatic context snapshot uploads (default: 60)
+- `--quiet` (bool) — Suppress stdout and log errors to mcp/companion.log (background mode) (default: false)
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp test`
+
+Run tools/list and a real call to verify the server works
+
+**Examples:**
+
+```bash
+memnoth mcp test
+```
+
+```bash
+memnoth mcp test --clients cursor --upload
+```
+
+**Required arguments:**
+
+- `--clients` (array) — Verify the registered local config of these host clients instead of the CLI self-check: claude, cursor, codex, zed, opencode, vscode, gemini. Cannot be combined with --profile or --allow-writes.
+
+**Optional arguments:**
+
+- `--tool` (string) — Tool to call for the real test (default: a no-argument read-only status tool the profile advertises) (default: "")
+- `--allow_writes` (bool) — Allow a mutating probe tool against a read-only registration (default: false)
+- `--profile` (string) — Profile to use for the test (default: "")
+- `--upload` (bool) — Upload the result as a connection receipt after the local probe (requires sign-in) (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp token`
+
+Mint an MCP bearer token from the cloud for this account
+
+**Examples:**
+
+```bash
+memnoth mcp token
+```
+
+**Optional arguments:**
+
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp logs`
+
+Show MCP server logs (agent events, lifecycle)
+
+**Examples:**
+
+```bash
+memnoth mcp logs --tail 50
+```
+
+**Optional arguments:**
+
+- `--session` (string) — Session to show logs for (default: all sessions) (default: "")
+- `--tail` (integer) — Number of events to show from the end (default: 50)
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp profile show`
+
+Show the current active MCP profile
+
+**Examples:**
+
+```bash
+memnoth mcp profile show
+```
+
+**Optional arguments:**
+
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp profile set`
+
+Set the active MCP profile
+
+**Examples:**
+
+```bash
+memnoth mcp profile set code
+```
+
+**Required arguments:**
+
+- `--profile` (enum) — Profile name
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
+### `memnoth mcp exposes`
+
+Show what tools each profile advertises
+
+**Examples:**
+
+```bash
+memnoth mcp exposes
+```
+
+**Optional arguments:**
+
+- `--json` (bool) — Output as JSON (default: false)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth mcp restart`
+
+Restart the MCP server
+
+**Examples:**
+
+```bash
+memnoth mcp restart
+```
+
+**Optional arguments:**
+
+- `--server` (string) — Server name (for HTTP servers) (default: "")
+- `--force` (bool) — Force restart even if not running (default: false)
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
 ---
 

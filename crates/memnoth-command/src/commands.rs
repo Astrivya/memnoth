@@ -747,7 +747,10 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     ParamSpec::enum_opt("profile", "Tool profile to register. Defaults to memory for --local, full otherwise.", vec!["micro".into(), "memory".into(), "coord".into(), "code".into(), "full".into(), "agent".into()], ""),
                     ParamSpec::string_opt("url", "Server endpoint. Defaults to the configured URL", ""),
                     ParamSpec::string_opt("token", "Bearer token for the client's header. Defaults to $MEMNOTH_MCP_TOKEN. Never written to memnoth's own config.", ""),
+                    ParamSpec::string_opt("token_env", "Name of an env var the host should read the token from, for hosts with documented indirection (Codex); avoids writing the token into the client config", ""),
                     ParamSpec::bool("local", "Register a local stdio server against this vault instead of the cloud endpoint"),
+                    ParamSpec::string_opt("team", "Team vault to register a shared team vault path instead of the personal vault; requires --local", ""),
+                    ParamSpec::string_opt("db", "Vault path for local registration. Defaults to the configured vault", ""),
                     ParamSpec::bool("allow_writes", "Allow a local server to write beliefs; read-only otherwise"),
                     ParamSpec::bool("dry_run", "Show what would be written without touching a file"),
                 ],
@@ -788,6 +791,10 @@ pub fn build_p0_registry() -> RegistryBuilder {
                         .positional(0),
                     ParamSpec::json_opt("args", "Arguments as a JSON object. Defaults to {{}}"),
                     ParamSpec::string_opt("profile", "Profile that gates the call", ""),
+                    ParamSpec::bool(
+                        "allow_writes",
+                        "Allow a mutating tool against a read-only registration",
+                    ),
                 ],
                 overlay: OverlayType::None,
                 danger: DangerLevel::Safe,
@@ -837,6 +844,559 @@ pub fn build_p0_registry() -> RegistryBuilder {
             min_version: None,
             tags: vec!["mcp".into()],
             related: vec!["mcp.doctor".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.manifest".into(),
+            cli_path: vec!["mcp".into(), "manifest".into()],
+            slash: SlashSpec {
+                name: "manifest".into(),
+                palette: None,
+                description:
+                    "Print the machine-readable host manifest (one row per supported agent)".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool(
+                    "compact",
+                    "Emit compact JSON (default is pretty)",
+                )],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp manifest --compact".into()],
+            },
+            handler: "mcp_manifest".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.doctor".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.remove".into(),
+            cli_path: vec!["mcp".into(), "remove".into()],
+            slash: SlashSpec {
+                name: "remove".into(),
+                palette: None,
+                description: "Remove a client's MCP registration".into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::array(
+                        "clients",
+                        "Clients to remove: claude, cursor, codex, zed, opencode, vscode. Comma-separated, or repeat the flag. Omit to remove from every detected client.",
+                        ParamType::Enum { choices: vec!["claude".into(), "cursor".into(), "codex".into(), "zed".into(), "opencode".into(), "vscode".into()] },
+                    ),
+                    ParamSpec::bool("token", "Also remove the token from the client's config"),
+                    ParamSpec::bool("dry_run", "Show what would be removed without touching a file"),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp remove --clients cursor --token".into()],
+            },
+            handler: "mcp_remove".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.add".into(), "mcp.list".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.list".into(),
+            cli_path: vec!["mcp".into(), "list".into()],
+            slash: SlashSpec {
+                name: "list".into(),
+                palette: None,
+                description: "List all registered MCP clients".into(),
+                long_description: None,
+                params: vec![],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec!["clients".into()],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp list".into()],
+            },
+            handler: "mcp_list".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.doctor".into(), "mcp.add".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.activity".into(),
+            cli_path: vec!["mcp".into(), "activity".into()],
+            slash: SlashSpec {
+                name: "activity".into(),
+                palette: None,
+                description: "Show local MCP tool calls recorded by this machine's servers".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp activity".into()],
+            },
+            handler: "mcp_activity".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.sync".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.sync".into(),
+            cli_path: vec!["mcp".into(), "sync".into()],
+            slash: SlashSpec {
+                name: "sync".into(),
+                palette: None,
+                description: "Sync local MCP daily call counts to the cloud".into(),
+                long_description: None,
+                params: vec![],
+                overlay: OverlayType::None,
+                danger: DangerLevel::CloudWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp sync".into()],
+            },
+            handler: "mcp_sync".into(),
+            json_output: false,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.activity".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.apply".into(),
+            cli_path: vec!["mcp".into(), "apply".into()],
+            slash: SlashSpec {
+                name: "apply".into(),
+                palette: None,
+                description: "Apply MCP changes queued from the web MCP page to this device".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp apply".into()],
+            },
+            handler: "mcp_apply".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.watch".into(), "mcp.connect".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.connect".into(),
+            cli_path: vec!["mcp".into(), "connect".into()],
+            slash: SlashSpec {
+                name: "connect".into(),
+                palette: None,
+                description: "Pair this computer with your account and keep it in sync in the background"
+                    .into(),
+                long_description: Some(
+                    "Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage."
+                        .into(),
+                ),
+                params: vec![
+                    ParamSpec::string_opt("code", "Pairing code or memnoth://connect?code=... link from the web", "").positional(0),
+                    ParamSpec::string_opt("name", "Friendly name shown on the web (defaults to this computer's OS)", ""),
+                    ParamSpec::string_opt("project", "Project this computer reports to (defaults to this workspace's project)", ""),
+                    ParamSpec::bool("foreground", "Run the companion watcher in this process instead of in the background (does not write a background PID)"),
+                    ParamSpec::integer_opt("interval", "Seconds between polls for web-queued changes", 5),
+                    ParamSpec::bool("json", "Output as JSON"),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::CloudWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec![
+                    "mcp connect ABC123".into(),
+                    "mcp connect 'memnoth://connect?code=ABC123'".into(),
+                ],
+            },
+            handler: "mcp_connect".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into(), "pairing".into()],
+            related: vec!["mcp.disconnect".into(), "mcp.watch".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.disconnect".into(),
+            cli_path: vec!["mcp".into(), "disconnect".into()],
+            slash: SlashSpec {
+                name: "disconnect".into(),
+                palette: None,
+                description: "Stop the background companion and unpair this computer".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                overlay: OverlayType::None,
+                danger: DangerLevel::CloudWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp disconnect".into()],
+            },
+            handler: "mcp_disconnect".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into(), "pairing".into()],
+            related: vec!["mcp.connect".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.watch".into(),
+            cli_path: vec!["mcp".into(), "watch".into()],
+            slash: SlashSpec {
+                name: "watch".into(),
+                palette: None,
+                description: "Keep applying web-queued MCP changes as they arrive (Ctrl+C stops)"
+                    .into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::integer_opt("interval", "Seconds between polls", 5),
+                    ParamSpec::integer_opt(
+                        "snapshot_every",
+                        "Seconds between automatic context snapshot uploads",
+                        60,
+                    ),
+                    ParamSpec::bool(
+                        "quiet",
+                        "Suppress stdout and log errors to mcp/companion.log (background mode)",
+                    ),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp watch --interval 5".into()],
+            },
+            handler: "mcp_watch".into(),
+            json_output: false,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into(), "pairing".into()],
+            related: vec!["mcp.connect".into(), "mcp.apply".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.test".into(),
+            cli_path: vec!["mcp".into(), "test".into()],
+            slash: SlashSpec {
+                name: "test".into(),
+                palette: None,
+                description: "Run tools/list and a real call to verify the server works".into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::string_opt("tool", "Tool to call for the real test (default: a no-argument read-only status tool the profile advertises)", ""),
+                    ParamSpec::bool("allow_writes", "Allow a mutating probe tool against a read-only registration"),
+                    ParamSpec::string_opt("profile", "Profile to use for the test", ""),
+                    ParamSpec::array(
+                        "clients",
+                        "Verify the registered local config of these host clients instead of the CLI self-check: claude, cursor, codex, zed, opencode, vscode, gemini. Cannot be combined with --profile or --allow-writes.",
+                        ParamType::Enum { choices: vec!["claude".into(), "cursor".into(), "codex".into(), "zed".into(), "opencode".into(), "vscode".into(), "gemini".into()] },
+                    ),
+                    ParamSpec::bool("upload", "Upload the result as a connection receipt after the local probe (requires sign-in)"),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp test".into(), "mcp test --clients cursor --upload".into()],
+            },
+            handler: "mcp_test".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.doctor".into(), "mcp.selftest".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.token".into(),
+            cli_path: vec!["mcp".into(), "token".into()],
+            slash: SlashSpec {
+                name: "token".into(),
+                palette: None,
+                description: "Mint an MCP bearer token from the cloud for this account".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                overlay: OverlayType::None,
+                danger: DangerLevel::CloudWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp token".into()],
+            },
+            handler: "mcp_token".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.add".into(), "mcp.connect".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.logs".into(),
+            cli_path: vec!["mcp".into(), "logs".into()],
+            slash: SlashSpec {
+                name: "logs".into(),
+                palette: None,
+                description: "Show MCP server logs (agent events, lifecycle)".into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::string_opt(
+                        "session",
+                        "Session to show logs for (default: all sessions)",
+                        "",
+                    ),
+                    ParamSpec::integer_opt("tail", "Number of events to show from the end", 50),
+                    ParamSpec::bool("json", "Output as JSON"),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp logs --tail 50".into()],
+            },
+            handler: "mcp_logs".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.doctor".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.profile.show".into(),
+            cli_path: vec!["mcp".into(), "profile".into(), "show".into()],
+            slash: SlashSpec {
+                name: "show".into(),
+                palette: None,
+                description: "Show the current active MCP profile".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp profile show".into()],
+            },
+            handler: "mcp_profile_show".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.profile.set".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.profile.set".into(),
+            cli_path: vec!["mcp".into(), "profile".into(), "set".into()],
+            slash: SlashSpec {
+                name: "set".into(),
+                palette: None,
+                description: "Set the active MCP profile".into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::enum_param(
+                        "profile",
+                        "Profile name",
+                        vec![
+                            "micro".into(),
+                            "memory".into(),
+                            "coord".into(),
+                            "code".into(),
+                            "full".into(),
+                            "agent".into(),
+                        ],
+                    )
+                    .positional(0),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp profile set code".into()],
+            },
+            handler: "mcp_profile_set".into(),
+            json_output: false,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.profile.show".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.exposes".into(),
+            cli_path: vec!["mcp".into(), "exposes".into()],
+            slash: SlashSpec {
+                name: "exposes".into(),
+                palette: None,
+                description: "Show what tools each profile advertises".into(),
+                long_description: None,
+                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp exposes".into()],
+            },
+            handler: "mcp_exposes".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.profile.show".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.restart".into(),
+            cli_path: vec!["mcp".into(), "restart".into()],
+            slash: SlashSpec {
+                name: "restart".into(),
+                palette: None,
+                description: "Restart the MCP server".into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::string_opt("server", "Server name (for HTTP servers)", ""),
+                    ParamSpec::bool("force", "Force restart even if not running"),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["mcp restart".into()],
+            },
+            handler: "mcp_restart".into(),
+            json_output: false,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into()],
+            related: vec!["mcp.serve".into()],
         })
         .unwrap();
 
