@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The web MCP page now mirrors `/mcps` and can queue safe local changes.** In `/mcps`, `u` uploads the selected host's check with its state, scope, profile and device; `U` uploads the non-sensitive context snapshot (every host row and local server name/state); `A` applies changes queued from the web page for this device with the same local writers `/mcps` uses and reports applied/failed results back. `memnoth mcp apply` runs one pass, and `memnoth mcp watch` keeps applying queued changes as they arrive. Snapshots and checks carry only names, states, versions and timestamps — never paths, launch commands, environment values, arguments, results or credentials.
+- **MCP usage is visible by client, server and tool.** Local `mcp-activity.jsonl` rows are reduced to content-free daily aggregates (calls, errors, total/max/p95 latency) and synced to `POST /api/v1/mcp/usage`; agent-routed third-party `mcp_call` runs now record their server, verdict and measured latency. Local/stdio MCP stays free — this is observability, not credits.
+- **The chat agent can inspect and change coding-agent MCP hosts.** `mcp_hosts` reports each supported host's Memnoth registration state without reading secrets, and `mcp_host_control` connects, disconnects, enables, disables or checks one host behind an approval card using the same writers as `/mcps`.
+- **One-click MCP pairing starts a background companion.** `mn mcp connect [CODE]` accepts a raw pairing code or a `memnoth://connect?code=...` link (auto-signing-in when needed), pairs this computer, uploads its first context snapshot, starts a detached `mn mcp watch` companion, and keeps device presence, snapshots and usage fresh while applying web-queued changes automatically; `mn mcp disconnect` stops the companion and unpairs the device. The companion sends only a hashed install fingerprint, a friendly device name, platform, CLI version, project id, pairing code and heartbeat - never hostname, paths, usernames or credentials.
+
 ### Changed
 
 - **Turn footers are shorter and quieter.** Settled answers show only elapsed time, tool count, compact token total and one clickable `evidence ▸` affordance; plain replies with no tool calls have no footer, throughput and belief counts move into the Evidence overlay, and `cut at token limit` stays visible when it applies.

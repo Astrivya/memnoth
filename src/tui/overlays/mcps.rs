@@ -762,6 +762,13 @@ pub struct McpsOverlay {
     /// `(y, x_start, x_end)` of the `[get token]` span in the last frame, so
     /// a click on it mints exactly as `g` does.
     token_zone: Option<(u16, u16, u16)>,
+    /// Human target for MCP context/check uploads: signed-in account, org and
+    /// project (or org-wide / signed out).
+    know_target: String,
+    /// Last upload summary, shown in the Hosts inspector.
+    know_last: Option<String>,
+    /// An MCP check or context upload running off the UI thread.
+    know_rx: Option<Receiver<Result<(String, String), String>>>,
 }
 
 impl McpsOverlay {
@@ -1120,6 +1127,19 @@ impl McpsOverlay {
                 self.registrations = scoped_registrations;
                 self.connect_states = states;
             }
+            self.know_target = match crate::auth::signed_in_identity() {
+                Some(identity) => {
+                    let org = if identity.org_name.trim().is_empty() {
+                        "no org".to_string()
+                    } else {
+                        identity.org_name
+                    };
+                    let project =
+                        crate::report::project_id(&ctx).unwrap_or_else(|| "org-wide".to_string());
+                    format!("{} · {} · {}", identity.email, org, project)
+                }
+                None => "signed out — sign in, then upload".to_string(),
+            };
             self.graph_line = Some(match crate::kg::status(&ctx) {
                 Ok(status) if status.indexed => {
                     format!(
@@ -1841,6 +1861,10 @@ impl McpsOverlay {
                 if let Some(ctx) = &self.ctx {
                     fields.push(("Vault", short_path(&ctx.vault_path.display().to_string())));
                 }
+                fields.push(("MCP target", self.know_target.clone()));
+                if let Some(last) = &self.know_last {
+                    fields.push(("MCP upload", last.clone()));
+                }
                 if let (Some(ctx), Some(home), Some(kind)) = (
                     &self.ctx,
                     crate::mcp::clients::home_dir(),
@@ -1893,7 +1917,7 @@ impl McpsOverlay {
                     subtitle: format!("coding agent · {scope} scope · {state}"),
                     summary,
                     fields,
-                    note: "Enter connects, repairs, or enables. Space turns it on/off (native switch, or a parked entry where the host has no switch field). x disconnects only the memnoth entry. s toggles scope. v verifies the handshake. i indexes this workspace.".to_string(),
+                    note: "Enter connects, repairs, or enables. Space turns it on/off (native switch, or a parked entry where the host has no switch field). v runs the full check. u uploads this host check to MCP. U uploads the full context snapshot. x disconnects only the memnoth entry. s toggles scope. i indexes this workspace.".to_string(),
                 })
             }
             // Handled by the Live pre-branch above; the compiler cannot see
@@ -2789,6 +2813,157 @@ impl McpsOverlay {
         }
     }
 
+    /// `u` on Hosts: publish the selected host's full check to the MCP surface.
+    fn upload_selected_host_check(&mut self, app: &mut App) {
+        if self.know_rx.is_some() {
+            self.note = Some("An MCP upload is already running.".into());
+            return;
+        }
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to upload; this section is empty.".into());
+            return;
+        };
+        let Some(kind) = ClientKind::from_name(&name) else {
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so no check can be uploaded.".into());
+            return;
+        };
+        if !app.signed_in() {
+            self.note = Some(
+                "MCP upload needs cloud sign-in. Signing in now; press u again when ready.".into(),
+            );
+            crate::tui::start_login(app, &ctx);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.know_rx = Some(rx);
+        self.note = Some(format!("Checking and uploading {name} to MCP…"));
+        std::thread::spawn(move || {
+            let result = crate::mcp::upload_host_check(&ctx, kind)
+                .map(|receipt| {
+                    (
+                        format!("{name} uploaded to MCP"),
+                        format!(
+                            "{} · handshake {} · profile {}",
+                            receipt.id, receipt.handshake.status, receipt.tool_profile
+                        ),
+                    )
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    /// `U` on Hosts: publish the full `/mcps` context snapshot (all hosts plus
+    /// local server names/state) for the selected project scope.
+    fn upload_context_snapshot(&mut self, app: &mut App) {
+        if self.know_rx.is_some() {
+            self.note = Some("An MCP upload is already running.".into());
+            return;
+        }
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so no MCP context can be uploaded.".into());
+            return;
+        };
+        if !app.signed_in() {
+            self.note = Some(
+                "MCP upload needs cloud sign-in. Signing in now; press U again when ready.".into(),
+            );
+            crate::tui::start_login(app, &ctx);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.know_rx = Some(rx);
+        self.note = Some("Uploading MCP context…".into());
+        std::thread::spawn(move || {
+            let result = crate::mcp::upload_context_snapshot(&ctx)
+                .map(|snapshot| {
+                    (
+                        "MCP context uploaded".to_string(),
+                        format!(
+                            "{} hosts · {} servers · {} · {}",
+                            snapshot.hosts.len(),
+                            snapshot.servers.len(),
+                            snapshot.project.as_deref().unwrap_or("org-wide"),
+                            snapshot.id
+                        ),
+                    )
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    /// `A` on Hosts: pull web-queued MCP changes for this device, apply them
+    /// locally and report results back to the MCP page.
+    fn apply_remote_actions(&mut self, app: &mut App) {
+        if self.know_rx.is_some() {
+            self.note = Some("An MCP upload or apply is already running.".into());
+            return;
+        }
+        let Some(ctx) = self.ctx.clone() else {
+            self.note =
+                Some("No workspace context, so no queued MCP changes can be applied.".into());
+            return;
+        };
+        if !app.signed_in() {
+            self.note = Some("Applying web changes needs cloud sign-in.".into());
+            crate::tui::start_login(app, &ctx);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.know_rx = Some(rx);
+        self.note = Some("Applying MCP changes queued from the web…".into());
+        std::thread::spawn(move || {
+            let result = crate::mcp::apply_remote_actions(&ctx)
+                .map(|report| {
+                    let title = if report.applied == 0 && report.failed == 0 && report.skipped == 0
+                    {
+                        "No web MCP changes pending".to_string()
+                    } else if report.applied == 0 && report.failed == 0 {
+                        format!("MCP apply · {} pending for another project", report.skipped)
+                    } else {
+                        format!(
+                            "MCP apply · {} applied · {} failed{}",
+                            report.applied,
+                            report.failed,
+                            if report.skipped > 0 {
+                                format!(" · {} for another project", report.skipped)
+                            } else {
+                                String::new()
+                            }
+                        )
+                    };
+                    let detail = report
+                        .results
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} {} {}: {}",
+                                if row.ok { "ok" } else { "failed" },
+                                row.kind,
+                                row.target,
+                                row.detail
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    (
+                        title,
+                        if detail.is_empty() {
+                            format!("device {}", report.device_key)
+                        } else {
+                            detail
+                        },
+                    )
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
     /// `i` on the Connect-host tab: index this workspace in-process, on a
     /// worker thread, through the same `kg::index` the CLI verb calls.
     fn index_workspace_selected(&mut self) {
@@ -3523,7 +3698,9 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Char('u') if !ctrl && !self.searching => {
-                if let Some(url) = self.docs_target() {
+                if self.tab == Tab::Hosts {
+                    self.upload_selected_host_check(app);
+                } else if let Some(url) = self.docs_target() {
                     match crate::auth::copy_to_clipboard(&url) {
                         Ok(()) => app.notify(
                             format!("Documentation URL copied: {url}"),
@@ -3535,6 +3712,18 @@ impl Overlay for McpsOverlay {
                     }
                 } else {
                     self.note = Some("The selected row has no documentation URL.".into());
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('U') if !ctrl && !self.searching => {
+                if self.tab == Tab::Hosts {
+                    self.upload_context_snapshot(app);
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('A') if !ctrl && !self.searching => {
+                if self.tab == Tab::Hosts {
+                    self.apply_remote_actions(app);
                 }
                 OverlayAction::None
             }
@@ -3846,6 +4035,26 @@ impl Overlay for McpsOverlay {
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         if !self.visible {
             return;
+        }
+        if let Some(rx) = self.know_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok((title, detail))) => {
+                    self.note = None;
+                    self.know_last = Some(detail.clone());
+                    self.outcome = Some(Outcome::done(title).wrote(detail));
+                }
+                Ok(Err(error)) => {
+                    self.note = None;
+                    self.outcome = Some(
+                        Outcome::warn("MCP upload failed")
+                            .failed(error.chars().take(240).collect::<String>()),
+                    );
+                }
+                Err(TryRecvError::Empty) => self.know_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.note = Some("MCP upload ended without a result.".into());
+                }
+            }
         }
         if let Some(rx) = self.probe_rx.take() {
             match rx.try_recv() {
@@ -4395,13 +4604,9 @@ impl Overlay for McpsOverlay {
                 ""
             };
             let footer = if plain {
-                format!(
-                    "up/down  space on/off  enter connect  x off  s scope  v verify{token_hint}  ? keys"
-                )
+                format!("up/down space enter x s  v check  u upload  U sync{token_hint}  ? keys")
             } else {
-                format!(
-                    "↑↓  space on/off  enter connect  x off  s scope  v verify{token_hint}  ? keys"
-                )
+                format!("↑↓ space enter x s  v check  u upload  U sync{token_hint}  ? keys")
             };
             frame.render_widget(
                 Paragraph::new(footer)
@@ -4623,7 +4828,16 @@ impl Overlay for McpsOverlay {
                 ),
                 ("x", "disconnect: removes only the memnoth entry"),
                 ("s", "toggle project/user scope (hosts that support it)"),
-                ("v", "verify this host's handshake: initialize + tools/list"),
+                ("v", "run the full local check for this host"),
+                ("u", "upload this host's check and context to the MCP page"),
+                (
+                    "U",
+                    "upload the full /mcps context snapshot (hosts and servers)",
+                ),
+                (
+                    "A",
+                    "apply MCP changes queued from the web page to this device",
+                ),
                 ("i", "index this workspace graph"),
                 ("d", "probe every registered host"),
                 ("p", "copy the host config path"),

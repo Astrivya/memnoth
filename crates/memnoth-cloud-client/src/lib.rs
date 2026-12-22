@@ -1242,6 +1242,107 @@ impl CloudClient {
         Self::handle_response(self.post("mcp/connection-receipts", receipt)?)
     }
 
+    /// POST /api/v1/mcp/snapshots — upload one non-sensitive `/mcps`
+    /// context snapshot (all host rows plus local server names/state).
+    pub fn upload_mcp_context_snapshot(
+        &self,
+        snapshot: &types::McpContextSnapshotUpload,
+    ) -> CloudResult<types::McpContextSnapshotUpload> {
+        Self::handle_response(self.post("mcp/snapshots", snapshot)?)
+    }
+
+    /// POST /api/v1/mcp/usage — upload daily MCP usage dimension aggregates.
+    pub fn sync_mcp_usage(
+        &self,
+        upload: &types::McpUsageUpload,
+    ) -> CloudResult<types::McpUsageUploadResult> {
+        Self::handle_response(self.post("mcp/usage", upload)?)
+    }
+
+    /// GET /api/v1/mcp/actions?device=…&status=pending — desired local actions.
+    pub fn mcp_actions(
+        &self,
+        device: Option<&str>,
+        status: Option<&str>,
+    ) -> CloudResult<types::McpActionsResponse> {
+        let mut query = Vec::new();
+        if let Some(device) = device.filter(|value| !value.trim().is_empty()) {
+            query.push(format!("device={}", urlencoding(device)));
+        }
+        if let Some(status) = status.filter(|value| !value.trim().is_empty()) {
+            query.push(format!("status={}", urlencoding(status)));
+        }
+        let path = if query.is_empty() {
+            "mcp/actions".to_string()
+        } else {
+            format!("mcp/actions?{}", query.join("&"))
+        };
+        Self::handle_response(self.get(&path)?)
+    }
+
+    /// POST /api/v1/mcp/actions/{id}/result — report local apply outcome.
+    pub fn complete_mcp_action(
+        &self,
+        id: &str,
+        result: &types::McpActionResultRequest,
+    ) -> CloudResult<types::WireMcpAction> {
+        let path = format!("mcp/actions/{}/result", urlencoding(id));
+        Self::handle_response(self.post(&path, result)?)
+    }
+
+    /// POST /api/v1/mcp/devices/connect-code — mint a one-time pairing code.
+    pub fn create_mcp_connect_code(
+        &self,
+        project: Option<&str>,
+    ) -> CloudResult<types::McpConnectCodeResponse> {
+        let request = types::McpConnectCodeRequest {
+            project: project
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        };
+        Self::handle_response(self.post("mcp/devices/connect-code", &request)?)
+    }
+
+    /// GET /api/v1/mcp/devices/connect-code/{code} — poll a pairing code.
+    pub fn mcp_connect_code_status(
+        &self,
+        code: &str,
+    ) -> CloudResult<types::McpConnectCodeStatusResponse> {
+        let path = format!("mcp/devices/connect-code/{}", urlencoding(code));
+        Self::handle_response(self.get(&path)?)
+    }
+
+    /// POST /api/v1/mcp/devices/claim — pair this computer with a code.
+    pub fn claim_mcp_device(
+        &self,
+        request: &types::McpDeviceClaimRequest,
+    ) -> CloudResult<types::McpDevice> {
+        Self::handle_response(self.post("mcp/devices/claim", request)?)
+    }
+
+    /// POST /api/v1/mcp/devices/register — pair this computer while signed in.
+    pub fn register_mcp_device(
+        &self,
+        request: &types::McpDeviceRegisterRequest,
+    ) -> CloudResult<types::McpDevice> {
+        Self::handle_response(self.post("mcp/devices/register", request)?)
+    }
+
+    /// POST /api/v1/mcp/devices/heartbeat — keep one paired computer online.
+    pub fn heartbeat_mcp_device(
+        &self,
+        request: &types::McpDeviceHeartbeatRequest,
+    ) -> CloudResult<types::McpDevice> {
+        Self::handle_response(self.post("mcp/devices/heartbeat", request)?)
+    }
+
+    /// DELETE /api/v1/mcp/devices/{device_key} — unpair one computer.
+    pub fn delete_mcp_device(&self, device_key: &str) -> CloudResult<serde_json::Value> {
+        let path = format!("mcp/devices/{}", urlencoding(device_key));
+        Self::handle_response(self.delete(&path)?)
+    }
+
     /// GET /api/v1/orgs — every org this credential can see.
     pub fn organizations(&self) -> CloudResult<OrganizationsResponse> {
         Self::handle_response(self.get("orgs")?)
@@ -1623,6 +1724,19 @@ impl CloudClient {
             unmatched_local: local_receipts.len(),
         })
     }
+}
+
+/// Query/path-segment encoding for the small MCP action client calls.
+fn urlencoding(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

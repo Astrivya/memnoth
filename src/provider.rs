@@ -1893,6 +1893,7 @@ pub fn requires_approval(name: &str) -> bool {
             | "run_command"
             | "mcp_add"
             | "mcp_call"
+            | "mcp_host_control"
             | "web_search"
             | "web_fetch"
     )
@@ -2421,6 +2422,7 @@ impl<'a> Toolbox<'a> {
                  then retry"
             );
         }
+        let started = std::time::Instant::now();
         let outcome = match self.mcp_client(&server) {
             Ok(client) => client.call(&tool, arguments),
             // A client that could not even be reached must not stay pooled: the
@@ -2432,9 +2434,15 @@ impl<'a> Toolbox<'a> {
         })
         .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
         // The shared ledger answers "which clients called memnoth?"; the agent
-        // is one of those clients. Only the server, tool and verdict are
-        // recorded — arguments and results are the caller's content.
-        crate::agent_mcp::record_call(self.ctx, &server_name, &tool, !outcome.is_error);
+        // is one of those clients. Only the server, tool, verdict and duration
+        // are recorded — arguments and results are the caller's content.
+        crate::agent_mcp::record_call_with_ms(
+            self.ctx,
+            &server_name,
+            &tool,
+            !outcome.is_error,
+            started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        );
         if outcome.is_error {
             let text = outcome.text();
             bail!(
@@ -2533,6 +2541,48 @@ impl<'a> Toolbox<'a> {
                 .or(server.url.as_deref())
                 .unwrap_or("no endpoint")
         ))
+    }
+
+    /// Report how Memnoth MCP is registered in each supported coding-agent
+    /// host on this machine. Content-free: names and states only.
+    fn mcp_hosts(&mut self) -> Result<String> {
+        let snapshot = crate::mcp::build_context_snapshot(self.ctx)?;
+        let hosts: Vec<Value> = snapshot
+            .hosts
+            .into_iter()
+            .map(|host| {
+                let client = crate::mcp::ClientKind::from_name(&host.harness)
+                    .map(|kind| kind.name().to_string())
+                    .unwrap_or_else(|| host.harness.clone());
+                json!({
+                    "client": client,
+                    "harness": host.harness,
+                    "state": host.state,
+                    "enabled": host.enabled,
+                    "parked": host.parked,
+                    "detected": host.detected,
+                    "scope": host.scope,
+                    "profile": host.profile,
+                    "transport": host.transport,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "hosts": hosts,
+            "profile": "code",
+            "note": "Point-in-time local config state. Use mcp_host_control to connect, disconnect, enable, disable or check one host; those changes ask the person first and are written with the same local writers as /mcps."
+        }))
+        .context("serialize MCP host report")
+    }
+
+    /// Change one coding agent's Memnoth MCP registration through the same
+    /// local writers `/mcps` and `mcp apply` use.
+    fn mcp_host_control(&mut self, input: &Value) -> Result<String> {
+        let action = text_arg("mcp_host_control", input, "action")?;
+        let client = text_arg("mcp_host_control", input, "client")?;
+        let kind = crate::mcp::ClientKind::from_name(&client)
+            .with_context(|| format!("unknown MCP host `{client}`"))?;
+        crate::mcp::apply_local_mcp_action(self.ctx, &action, kind.name(), &json!({}))
     }
 
     /// Mint a hosted MCP bearer through `mn mcp token` and hand back only the
@@ -2836,6 +2886,8 @@ impl<'a> Toolbox<'a> {
                 "vault_asof" => Some("vault_asof"),
                 "vault_contradictions" => Some("vault_contradictions"),
                 "vault_remember" => Some("vault_remember"),
+                "mcp_hosts" => Some("mcp_hosts"),
+                "mcp_host_control" => Some("mcp_host_control"),
                 _ => None,
             }
         };
@@ -3411,6 +3463,24 @@ impl<'a> Toolbox<'a> {
                 }
                 self.confirm(&approval_for(name, input))?;
                 return self.mcp_add(input);
+            }
+            "mcp_hosts" => return self.mcp_hosts(),
+            "mcp_host_control" => {
+                let action = text_arg(name, input, "action")?;
+                let client = text_arg(name, input, "client")?;
+                if !matches!(
+                    action.as_str(),
+                    "connect" | "disconnect" | "enable" | "disable" | "check"
+                ) {
+                    bail!(
+                        "mcp_host_control action must be connect, disconnect, enable, disable or check"
+                    );
+                }
+                if crate::mcp::ClientKind::from_name(&client).is_none() {
+                    bail!("unknown MCP host `{client}`; call `mcp_hosts` for the client names");
+                }
+                self.confirm(&approval_for(name, input))?;
+                return self.mcp_host_control(input);
             }
             "read_file" => {
                 let path = text_arg(name, input, "path")?;
@@ -4060,6 +4130,18 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             body: "Write this full file content inside the workspace?".to_string(),
             classification: ApprovalClassification::Allow,
         },
+        "mcp_host_control" => ApprovalRequest {
+            tool: "mcp_host_control",
+            title: format!(
+                "{} Memnoth MCP in {}",
+                input["action"].as_str().unwrap_or("change"),
+                input["client"].as_str().unwrap_or("?")
+            ),
+            body: "Apply this MCP host change with the same local writer `/mcps` uses? \
+                   Secrets and existing config entries are left untouched."
+                .to_string(),
+            classification: ApprovalClassification::Allow,
+        },
         "mcp_add" => {
             // The card shows the executable and its arguments, and the
             // *names* of any env vars / headers it will carry — never their
@@ -4613,6 +4695,33 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                     "token_env": { "type": "string", "description": "Name of the environment variable holding the bearer token; the token itself is never written to config." }
                 },
                 "required": ["name"]
+            }),
+        ),
+        (
+            "mcp_hosts",
+            "Report how Memnoth MCP is registered in each supported coding-agent host on this machine: claude (Claude Code), cursor, codex, zed, opencode, vscode and gemini. Shows state (connected, disabled, not_connected, not_installed, needs_repair, unreadable), scope, profile, transport and whether the host is detected. Read-only; use `mcp_host_control` to change one.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        (
+            "mcp_host_control",
+            "Connect, disconnect, enable, disable or check Memnoth MCP in one coding-agent host on this machine. The person must approve; changes use the same local writers as `/mcps` and `memnoth mcp apply`. Call `mcp_hosts` for the exact client names and current state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["connect", "disconnect", "enable", "disable", "check"],
+                        "description": "Change to apply to the host's Memnoth MCP entry."
+                    },
+                    "client": {
+                        "type": "string",
+                        "description": "Host name: claude, cursor, codex, zed, opencode, vscode or gemini."
+                    }
+                },
+                "required": ["action", "client"]
             }),
         ),
         (
@@ -5235,6 +5344,19 @@ fn tools_hint(tools: &[&str]) -> String {
             tip.push_str("call mcp_call with a JSON object; ");
         }
         tip.push_str("never invent a server or tool");
+        tips.push(trim_tip(tip));
+    }
+    if has("mcp_hosts") || has("mcp_host_control") {
+        let mut tip = String::from("Coding-agent hosts: ");
+        if has("mcp_hosts") {
+            tip.push_str(
+                "call mcp_hosts before claiming whether Memnoth MCP is connected in a host; ",
+            );
+        }
+        if has("mcp_host_control") {
+            tip.push_str("use mcp_host_control for connect, disconnect, disable, enable or check (one approval card, same writers as /mcps) rather than editing client configs by hand; ");
+        }
+        tip.push_str("do not expose tokens or rewrite unrelated MCP entries");
         tips.push(trim_tip(tip));
     }
     if has("web_search") || has("web_fetch") {
@@ -8416,6 +8538,8 @@ mod tests {
                     | "mcp_list"
                     | "mcp_call"
                     | "mcp_add"
+                    | "mcp_hosts"
+                    | "mcp_host_control"
                     | "web_search"
                     | "web_fetch"
             ) || verb_for(name, &input).is_ok();
@@ -8433,6 +8557,8 @@ mod tests {
         assert!(requires_approval("write_file"));
         assert!(requires_approval("mcp_add"));
         assert!(requires_approval("mcp_call"));
+        assert!(requires_approval("mcp_host_control"));
+        assert!(!requires_approval("mcp_hosts"));
         assert!(requires_approval("web_search"));
         assert!(requires_approval("web_fetch"));
         for read_only in [
@@ -9974,6 +10100,8 @@ mod tests {
         assert!(full.contains("write_file"), "{full}");
         assert!(full.contains("mcp_list"), "{full}");
         assert!(full.contains("ask_user"), "{full}");
+        assert!(full.contains("mcp_hosts"), "{full}");
+        assert!(full.contains("mcp_host_control"), "{full}");
 
         let narrow = tools_hint(&["read_file", "delegate"]);
         assert!(
@@ -9984,7 +10112,38 @@ mod tests {
         assert!(!narrow.contains("vault_recall"), "{narrow}");
         assert!(!narrow.contains("kg_explore"), "{narrow}");
         assert!(!narrow.contains("mcp_list"), "{narrow}");
+        assert!(!narrow.contains("mcp_hosts"), "{narrow}");
         assert!(!narrow.contains("write_file"), "{narrow}");
+    }
+
+    #[test]
+    fn mcp_host_control_validates_before_it_asks_for_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let bad_action = tools
+            .call(
+                "mcp_host_control",
+                &json!({ "action": "launch", "client": "cursor" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad_action.contains("must be connect"), "{bad_action}");
+        let bad_client = tools
+            .call(
+                "mcp_host_control",
+                &json!({ "action": "connect", "client": "not-a-host" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(bad_client.contains("unknown MCP host"), "{bad_client}");
+        let request = approval_for(
+            "mcp_host_control",
+            &json!({ "action": "connect", "client": "cursor" }),
+        );
+        assert_eq!(request.tool, "mcp_host_control");
+        assert!(request.title.contains("connect"), "{}", request.title);
+        assert!(request.title.contains("cursor"), "{}", request.title);
     }
 
     #[test]
@@ -10097,7 +10256,7 @@ mod tests {
                         "{name}"
                     );
                 }
-                "mcp_add" | "mcp_call" => {
+                "mcp_add" | "mcp_call" | "mcp_host_control" => {
                     assert!(description.contains("approve"), "{name} must stay gated");
                 }
                 _ => {}

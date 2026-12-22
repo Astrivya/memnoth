@@ -2718,6 +2718,31 @@ fn key_source_value_from_serde(value: &serde_json::Value) -> Result<crate::key_s
     })
 }
 
+/// `mn mcp connect` must not make a person run `mn auth login` first in the
+/// normal path: reuse the stored credential, or start the device login once
+/// when there is a terminal to show the one-time link in.
+fn ensure_mcp_signed_in(ctx: &AppContext) -> Result<()> {
+    if crate::cloud::signed_in_client(ctx).is_ok() {
+        return Ok(());
+    }
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        anyhow::bail!("not signed in. Run `mn auth login` first, then retry `mn mcp connect`.");
+    }
+    login(
+        ctx,
+        &crate::cli::AuthLoginArgs {
+            no_browser: false,
+            with_token: None,
+            client_name: Some("memnoth-cli".to_string()),
+            tier: None,
+        },
+    )
+    .context("sign-in failed; run `mn auth login`, then retry `mn mcp connect`")?;
+    crate::cloud::signed_in_client(ctx)
+        .context("sign-in did not store a usable credential; run `mn auth login`")?;
+    Ok(())
+}
+
 pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
     match verb {
         Verb::Session(args) => match &args.action {
@@ -3446,6 +3471,148 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     text,
                     serde_json::json!({ "accepted_days": accepted }),
                 ))
+            }
+            McpCommand::Apply { json: _ } => {
+                let report =
+                    mcp::apply_remote_actions(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let mut text = format!(
+                    "mcp apply · device {}\n  {} applied · {} failed\n",
+                    report.device_key, report.applied, report.failed
+                );
+                if report.skipped > 0 {
+                    text.push_str(&format!(
+                        "  {} skipped for another project (run there to apply)\n",
+                        report.skipped
+                    ));
+                }
+                for row in &report.results {
+                    text.push_str(&format!(
+                        "  {} {} {}\n    {}\n",
+                        if row.ok { "ok" } else { "failed" },
+                        row.kind,
+                        row.target,
+                        row.detail
+                    ));
+                }
+                let data = serde_json::to_value(&report)
+                    .context("serialize MCP apply report")
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let outcome = Outcome::new("mcp.apply", text, data);
+                Ok(if report.failed > 0 {
+                    Outcome {
+                        exit_code: ExitCode::Unexpected as u8,
+                        ..outcome
+                    }
+                } else {
+                    outcome
+                })
+            }
+            McpCommand::Connect {
+                code,
+                name,
+                project,
+                foreground,
+                interval,
+                json,
+            } => {
+                ensure_mcp_signed_in(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let device =
+                    mcp::pair_device(ctx, code.as_deref(), name.as_deref(), project.as_deref())
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let mut warnings: Vec<String> = Vec::new();
+                let mut snapshot_uploaded = false;
+                match mcp::upload_context_snapshot(ctx) {
+                    Ok(_) => snapshot_uploaded = true,
+                    Err(error) => warnings.push(format!("snapshot upload failed: {error:#}")),
+                }
+                let _ = crate::report::sync_local_mcp(ctx);
+                let interval = (*interval).max(1);
+                let mut companion_pid: Option<u32> = None;
+                if let Err(error) = mcp::stop_companion(ctx) {
+                    warnings.push(format!("old companion was not replaced cleanly: {error:#}"));
+                }
+                if !*foreground {
+                    let pid = mcp::spawn_companion(ctx, interval)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                    companion_pid = Some(pid);
+                }
+                let device_name = device.device_name.clone();
+                let mut text = format!(
+                    "Connected this computer ({device_name}). Memnoth will finish setting up your agents and apply changes automatically."
+                );
+                text.push_str(&format!("\n  device  {}", device.device_key));
+                if let Some(project) = &device.project {
+                    text.push_str(&format!("\n  project {project}"));
+                }
+                if let Some(pid) = companion_pid {
+                    text.push_str(&format!(
+                        "\n  companion running in the background (pid {pid})"
+                    ));
+                } else {
+                    text.push_str("\n  companion running in this terminal");
+                }
+                for warning in &warnings {
+                    text.push_str(&format!("\n  warning: {warning}"));
+                }
+                let data = serde_json::json!({
+                    "device": device,
+                    "companion_pid": companion_pid,
+                    "foreground": *foreground,
+                    "interval_seconds": interval,
+                    "snapshot_uploaded": snapshot_uploaded,
+                    "warnings": warnings,
+                });
+                if *foreground {
+                    if *json || ctx.json {
+                        let preview = Outcome::new("mcp.connect", text.clone(), data.clone());
+                        crate::output::emit(true, &preview);
+                    } else {
+                        println!("{text}");
+                    }
+                    mcp::run_watch(ctx, interval, 60, false)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                    Ok(Outcome::new("mcp.connect", text, data))
+                } else {
+                    let mut outcome = Outcome::new("mcp.connect", text, data);
+                    if *json && !ctx.json {
+                        crate::output::emit(true, &outcome);
+                        outcome.text.clear();
+                    }
+                    Ok(outcome)
+                }
+            }
+            McpCommand::Disconnect { json } => {
+                let report = mcp::disconnect(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let mut text = String::from("Disconnected this computer.");
+                if report.companion_stopped {
+                    text.push_str("\n  stopped the background companion");
+                } else {
+                    text.push_str("\n  no background companion was running");
+                }
+                if report.cloud_deleted {
+                    text.push_str("\n  removed this computer from your account");
+                }
+                if let Some(detail) = &report.detail {
+                    text.push_str(&format!("\n  {detail}"));
+                }
+                let data = serde_json::to_value(&report)
+                    .context("serialize MCP disconnect report")
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let mut outcome = Outcome::new("mcp.disconnect", text, data);
+                if *json && !ctx.json {
+                    crate::output::emit(true, &outcome);
+                    outcome.text.clear();
+                }
+                Ok(outcome)
+            }
+            McpCommand::Watch {
+                interval,
+                snapshot_every,
+                quiet,
+            } => {
+                mcp::run_watch(ctx, *interval, *snapshot_every, *quiet)
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                Ok(Outcome::new("mcp.watch", "", serde_json::json!({})))
             }
             McpCommand::Test {
                 tool,

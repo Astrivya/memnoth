@@ -323,6 +323,11 @@ pub fn forget_tools_in(home: &Path, server: &str) -> Result<()> {
 /// agent is a first-class MCP client, and the ledger's "which client called?"
 /// question must include its own calls rather than showing them as `unknown`.
 pub fn record_call(ctx: &AppContext, server: &str, tool: &str, ok: bool) {
+    record_call_with_ms(ctx, server, tool, ok, 0);
+}
+
+/// Record one agent-routed third-party MCP call with its measured latency.
+pub fn record_call_with_ms(ctx: &AppContext, server: &str, tool: &str, ok: bool, ms: u64) {
     let path = ctx.home.join("mcp-activity.jsonl");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -338,9 +343,10 @@ pub fn record_call(ctx: &AppContext, server: &str, tool: &str, ok: bool) {
         "client_version": env!("CARGO_PKG_VERSION"),
         "workspace": crate::stats::workspace_key(&ctx.root),
         "at_ms": at_ms,
+        "server": server,
         "tool": format!("{server}.{tool}"),
         "ok": ok,
-        "ms": 0,
+        "ms": ms,
     });
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)

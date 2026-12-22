@@ -230,7 +230,7 @@ impl provider::Approver for PolicyApprover {
         self.mode_refusal = None;
         // External systems are a different consent: connecting an MCP server or
         // calling one can reach beyond this workspace, whatever the mode says.
-        if matches!(request.tool, "mcp_add" | "mcp_call") {
+        if matches!(request.tool, "mcp_add" | "mcp_call" | "mcp_host_control") {
             return self.screen.approve(request);
         }
         let local_write = matches!(

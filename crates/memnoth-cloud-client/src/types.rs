@@ -27,6 +27,150 @@ pub struct ConnectionReceiptUpload {
     pub safe_retrieval: Option<SafeRetrievalUpload>,
     pub expected_denial: Option<ExpectedDenialUpload>,
     pub last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_version: Option<u32>,
+}
+
+/// One non-sensitive host row from `/mcps`, uploaded to the web MCP surface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpContextHostUpload {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected: Option<bool>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub parked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+}
+
+/// One server row from `Servers`, names and state only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpContextServerUpload {
+    pub name: String,
+    pub source: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// Latest `/mcps` context snapshot for one device and project scope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpContextSnapshotUpload {
+    pub id: String,
+    pub device_key: String,
+    pub cli_version: String,
+    pub project: Option<String>,
+    pub captured_at: String,
+    pub hosts: Vec<McpContextHostUpload>,
+    #[serde(default)]
+    pub servers: Vec<McpContextServerUpload>,
+}
+
+/// One local MCP usage day/dimension aggregate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUsageRecord {
+    pub day: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub reporter_id: String,
+    pub client: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    pub server: String,
+    pub tool: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub total_ms: u64,
+    pub max_ms: u64,
+    pub p95_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUsageUpload {
+    pub records: Vec<McpUsageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUsageUploadResult {
+    pub accepted: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUsageAggregate {
+    pub day: String,
+    pub project: Option<String>,
+    pub client: String,
+    pub client_version: Option<String>,
+    pub server: String,
+    pub tool: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub total_ms: u64,
+    pub max_ms: u64,
+    pub p95_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUsageResponse {
+    pub server_version: String,
+    pub generated_at: String,
+    pub status: String,
+    pub detail: String,
+    pub days: u32,
+    pub total_calls: u64,
+    pub total_errors: u64,
+    pub records: Vec<McpUsageAggregate>,
+}
+
+/// One web-queued desired action to apply on a local device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireMcpAction {
+    pub id: String,
+    pub device_key: String,
+    pub project: Option<String>,
+    pub kind: String,
+    pub target: String,
+    pub payload: serde_json::Value,
+    pub status: String,
+    pub detail: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpActionsResponse {
+    pub server_version: String,
+    pub generated_at: String,
+    pub status: String,
+    pub detail: String,
+    pub actions: Vec<WireMcpAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpActionResultRequest {
+    pub device_key: String,
+    pub status: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1132,6 +1276,91 @@ pub struct VaultImportResult {
     pub errors: Vec<VaultImportError>,
     #[serde(default)]
     pub beliefs: Vec<VaultBelief>,
+}
+
+/// One computer paired to this account through the web MCP surface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDevice {
+    pub device_key: String,
+    pub device_name: String,
+    pub platform: String,
+    pub cli_version: String,
+    pub project: Option<String>,
+    pub paired_at: String,
+    pub last_seen_at: String,
+    pub online: bool,
+}
+
+/// Every computer paired to this account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDeviceListResponse {
+    pub server_version: String,
+    pub generated_at: String,
+    pub devices: Vec<McpDevice>,
+}
+
+/// Ask for a one-time web pairing code for this computer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectCodeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// One-time pairing code, its expiry, and what to run or open with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectCodeResponse {
+    pub code: String,
+    pub expires_at: String,
+    pub expires_in_seconds: u64,
+    pub command: String,
+    pub deep_link: String,
+}
+
+/// Whether a one-time pairing code has been claimed, and by which device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConnectCodeStatusResponse {
+    pub code: String,
+    pub status: String,
+    pub device: Option<McpDevice>,
+}
+
+/// Pair this computer by claiming a one-time code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDeviceClaimRequest {
+    pub code: String,
+    pub device_key: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub cli_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Pair this computer without a code (signed-in one-click path).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDeviceRegisterRequest {
+    pub device_key: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub cli_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Keep one paired computer's presence fresh.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDeviceHeartbeatRequest {
+    pub device_key: String,
+    #[serde(default)]
+    pub cli_version: String,
+    #[serde(default)]
+    pub platform: String,
 }
 
 /// Generic error response from the API.

@@ -124,20 +124,155 @@ fn local_mcp_daily_counts(home: &std::path::Path, now_ms: i64) -> Vec<(String, i
         .collect()
 }
 
-/// Sync the local MCP activity ledger's daily counts to the control plane.
+/// Local MCP ledger rows reduced to the safe usage dimensions the web MCP
+/// page reads: day, client, server, tool, calls/errors, latency. No arguments,
+/// results, prompts, paths, or secrets leave the machine.
+fn local_mcp_usage_records(
+    home: &std::path::Path,
+    project: Option<String>,
+    reporter_id: &str,
+    now_ms: i64,
+) -> Vec<memnoth_cloud_client::types::McpUsageRecord> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Bucket {
+        calls: u64,
+        errors: u64,
+        total_ms: u64,
+        max_ms: u64,
+        latencies: Vec<u64>,
+    }
+    let Ok(text) = std::fs::read_to_string(crate::stats::activity_path(home)) else {
+        return Vec::new();
+    };
+    let today = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|at| at.date_naive())
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let first = today - chrono::Duration::days(29);
+    let mut buckets: BTreeMap<(String, String, Option<String>, String, String), Bucket> =
+        BTreeMap::new();
+    for line in text.lines() {
+        let Ok(call) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(at_ms) = call.get("at_ms").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(at) = chrono::DateTime::from_timestamp_millis(at_ms) else {
+            continue;
+        };
+        let day = at.date_naive();
+        if day < first || day > today {
+            continue;
+        }
+        let client = call
+            .get("client")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let client_version = call
+            .get("client_version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let mut server = call
+            .get("server")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("memnoth")
+            .to_string();
+        let mut tool = call
+            .get("tool")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        // Agent-routed third-party calls used to encode `server.tool` in one
+        // string; split it when the explicit server field is absent.
+        if server == "memnoth" && call.get("server").is_none() {
+            if let Some((prefix, rest)) = tool.split_once('.')
+                && !prefix.is_empty()
+                && !rest.is_empty()
+            {
+                server = prefix.to_string();
+                tool = rest.to_string();
+            }
+        } else if server != "memnoth" {
+            let prefix = format!("{server}.");
+            if let Some(rest) = tool.strip_prefix(&prefix) {
+                tool = rest.to_string();
+            }
+        }
+        let ok = call
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let ms = call
+            .get("ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let key = (
+            day.format("%Y-%m-%d").to_string(),
+            client,
+            client_version,
+            server,
+            tool,
+        );
+        let bucket = buckets.entry(key).or_default();
+        bucket.calls = bucket.calls.saturating_add(1);
+        if !ok {
+            bucket.errors = bucket.errors.saturating_add(1);
+        }
+        bucket.total_ms = bucket.total_ms.saturating_add(ms);
+        bucket.max_ms = bucket.max_ms.max(ms);
+        bucket.latencies.push(ms);
+    }
+    buckets
+        .into_iter()
+        .map(
+            |((day, client, client_version, server, tool), mut bucket)| {
+                bucket.latencies.sort_unstable();
+                let n = bucket.latencies.len();
+                let index = ((n * 95).div_ceil(100)).saturating_sub(1);
+                let p95_ms = bucket.latencies.get(index).copied().unwrap_or(0);
+                memnoth_cloud_client::types::McpUsageRecord {
+                    day,
+                    project: project.clone(),
+                    reporter_id: reporter_id.to_string(),
+                    client,
+                    client_version,
+                    server,
+                    tool,
+                    calls: bucket.calls,
+                    errors: bucket.errors,
+                    total_ms: bucket.total_ms,
+                    max_ms: bucket.max_ms,
+                    p95_ms,
+                }
+            },
+        )
+        .collect()
+}
+
+/// Sync the local MCP activity ledger's daily counts and safe usage rollups
+/// to the control plane.
 ///
 /// Runs in addition to session reports so calls made by external MCP hosts
-/// (OpenCode, Claude Code, Codex, Cursor, ...) are visible even when no TUI
-/// session is open. Idempotent: the server keeps a high-water mark per
-/// installation and UTC day, so re-sending the seven-day window cannot double
-/// count. Errors are logged to `report.log` like every other report.
+/// (OpenCode, Claude Code, Codex, Cursor, ...) and agent-routed third-party
+/// MCP calls are visible even when no TUI session is open. Daily totals stay
+/// idempotent through the ingest high-water mark; usage snapshots replace the
+/// same day/dimension row. Errors are logged to `report.log`.
 pub fn sync_local_mcp(ctx: &AppContext) -> usize {
     if !ctx.config().telemetry_enabled() || !signed_in(ctx) {
         return 0;
     }
     let now = memnoth_session::now_ms();
     let counts = local_mcp_daily_counts(&ctx.home, now);
-    if counts.is_empty() {
+    let usage = local_mcp_usage_records(&ctx.home, project_id(ctx), &instance_id(ctx), now);
+    if counts.is_empty() && usage.is_empty() {
         return 0;
     }
     let client = match crate::sync::get_cloud_client(ctx) {
@@ -148,33 +283,48 @@ pub fn sync_local_mcp(ctx: &AppContext) -> usize {
         }
     };
     let reporter = instance_id(ctx);
-    let events = counts
-        .iter()
-        .map(|(day, calls)| {
-            let mut extra = serde_json::Map::new();
-            extra.insert("reporter_id".to_string(), json!(reporter));
-            extra.insert("day".to_string(), json!(day));
-            extra.insert("calls".to_string(), json!(calls));
-            IngestEvent {
-                event_id: format!("local-mcp-{reporter}-{day}-{calls}"),
-                kind: "local_mcp_daily".to_string(),
-                surface: "cli".to_string(),
-                session_id: None,
-                at_ms: now,
-                extra,
-            }
-        })
-        .collect::<Vec<_>>();
-    match client.ingest_batch(&BatchIngestRequest { events }) {
-        Ok(result) => result.accepted as usize,
-        Err(error) => {
-            append_log(
+    let mut accepted = 0usize;
+    if !counts.is_empty() {
+        let events = counts
+            .iter()
+            .map(|(day, calls)| {
+                let mut extra = serde_json::Map::new();
+                extra.insert("reporter_id".to_string(), json!(reporter));
+                extra.insert("day".to_string(), json!(day));
+                extra.insert("calls".to_string(), json!(calls));
+                IngestEvent {
+                    event_id: format!("local-mcp-{reporter}-{day}-{calls}"),
+                    kind: "local_mcp_daily".to_string(),
+                    surface: "cli".to_string(),
+                    session_id: None,
+                    at_ms: now,
+                    extra,
+                }
+            })
+            .collect::<Vec<_>>();
+        match client.ingest_batch(&BatchIngestRequest { events }) {
+            Ok(result) => accepted = result.accepted as usize,
+            Err(error) => append_log(
                 Some(ctx),
                 &format!("POST /api/v1/ingest/batch local MCP sync failed: {error}"),
-            );
-            0
+            ),
         }
     }
+    if !usage.is_empty() {
+        // Upload in bounded batches so a large local ledger stays reliable.
+        for chunk in usage.chunks(500) {
+            let upload = memnoth_cloud_client::types::McpUsageUpload {
+                records: chunk.to_vec(),
+            };
+            if let Err(error) = client.sync_mcp_usage(&upload) {
+                append_log(
+                    Some(ctx),
+                    &format!("POST /api/v1/mcp/usage local MCP usage sync failed: {error}"),
+                );
+            }
+        }
+    }
+    accepted
 }
 
 /// Report the current aggregate graph snapshot after an explicit index. This
@@ -827,6 +977,71 @@ mod tests {
             counts,
             vec![("2026-12-18".to_string(), 2), ("2026-12-20".to_string(), 1)]
         );
+    }
+
+    #[test]
+    fn local_mcp_usage_groups_by_client_server_tool_and_computes_p95() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let now: i64 = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let row =
+            |at_ms: i64, client: &str, tool: &str, ok: bool, ms: u64, server: Option<&str>| {
+                json!({
+                    "schema": 2, "client": client, "at_ms": at_ms,
+                    "server": server, "tool": tool, "ok": ok, "ms": ms
+                })
+                .to_string()
+            };
+        let text = [
+            row(now - 60_000, "opencode", "mem_search", true, 10, None),
+            row(now - 30_000, "opencode", "mem_search", true, 100, None),
+            row(now - 20_000, "claude-code", "mem_search", false, 20, None),
+            row(
+                now - 10_000,
+                "memnoth",
+                "context7.docs",
+                true,
+                50,
+                Some("context7"),
+            ),
+        ]
+        .join("\n");
+        std::fs::write(home.join("mcp-activity.jsonl"), text).unwrap();
+        let mut rows =
+            super::local_mcp_usage_records(home, Some("project-a".into()), "reporter-a", now);
+        rows.sort_by(|left, right| {
+            left.client
+                .cmp(&right.client)
+                .then(left.server.cmp(&right.server))
+        });
+        assert_eq!(rows.len(), 3);
+        let opencode = rows
+            .iter()
+            .find(|row| row.client == "opencode")
+            .expect("opencode bucket");
+        assert_eq!(opencode.server, "memnoth");
+        assert_eq!(opencode.tool, "mem_search");
+        assert_eq!(opencode.calls, 2);
+        assert_eq!(opencode.errors, 0);
+        assert_eq!(opencode.total_ms, 110);
+        assert_eq!(opencode.max_ms, 100);
+        assert_eq!(opencode.p95_ms, 100);
+        assert_eq!(opencode.day, "2026-12-20");
+        assert_eq!(opencode.project.as_deref(), Some("project-a"));
+        let claude = rows
+            .iter()
+            .find(|row| row.client == "claude-code")
+            .expect("claude bucket");
+        assert_eq!(claude.errors, 1);
+        let third_party = rows
+            .iter()
+            .find(|row| row.server == "context7")
+            .expect("third-party bucket");
+        assert_eq!(third_party.client, "memnoth");
+        assert_eq!(third_party.tool, "docs");
+        assert_eq!(third_party.calls, 1);
     }
 
     /// The row a session becomes: cumulative while it runs, closed when it ends.

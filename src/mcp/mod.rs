@@ -299,6 +299,14 @@ pub struct HostTestReport {
     pub config_path: String,
     /// Registered command and arguments (env values are not printed).
     pub command: String,
+    /// Host state observed when the check started.
+    pub host_state: String,
+    /// Whether the host's own switch had the entry enabled.
+    pub enabled: Option<bool>,
+    /// Whether the entry was parked by Memnoth rather than native-disabled.
+    pub parked: bool,
+    /// Scope the entry lives at.
+    pub scope: Option<String>,
     /// The probe report from launching that stored configuration.
     pub report: TestReport,
 }
@@ -4310,37 +4318,66 @@ pub fn test_registered_client(
     let home = clients::home_dir()
         .context("cannot determine the home directory that holds client configs")?;
     let config_path = kind.config_path_for(&home, Some(&ctx.root));
-    let launch = clients::registered_launch(kind, &home, Some(&ctx.root)).with_context(|| {
-        format!(
-            "no local stdio `memnoth` registration found for {} in {}; register it with `mn mcp add --local --clients {}`",
+    let (status, registration) =
+        clients::status_with_registration(kind, &home, Some(&ctx.root), &ctx.mcp_url());
+    let parked = status.detail.starts_with("disabled") && status.detail.contains("parked");
+    let host_state = if !status.ok || status.detail.starts_with("unreadable") {
+        "unreadable"
+    } else if parked {
+        "parked"
+    } else if status.detail.starts_with("disabled") {
+        "disabled"
+    } else if !status.registered {
+        "not_connected"
+    } else if registration.as_ref().is_some_and(|entry| {
+        entry.transport == crate::mcp::clients::Transport::Stdio && !entry.command_exists
+    }) {
+        "needs_repair"
+    } else {
+        "connected"
+    };
+    let scope = if status.path.is_empty() {
+        None
+    } else if std::path::Path::new(&status.path).starts_with(&ctx.root) {
+        Some("project".to_string())
+    } else {
+        Some("user".to_string())
+    };
+    if host_state == "not_connected" {
+        bail!(
+            "no local stdio `memnoth` registration found for {} in {}; register it with `mn mcp add --local --profile code --clients {}`",
             kind.name(),
             config_path.display(),
             kind.name()
-        )
-    })?;
+        );
+    }
     let harness = harness_label(kind).to_string();
-    let command = launch.argv.join(" ");
-    let cwd = clients::launch_cwd_for(&launch, &ctx.root);
-    let requested = tool.unwrap_or_default().to_string();
-    let profile_name = launch
-        .env
-        .get("MEMNOTH_MCP_PROFILE")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.chars().take(32).collect::<String>())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| ctx.profile());
-    let profile_name = profile_name.chars().take(32).collect::<String>();
-    let read_only = launch
-        .env
-        .get("MEMNOTH_MCP_READ_ONLY")
-        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"));
     let url = format!("stdio://{}", kind.name());
     let server_label = format!(
         "{} registered config · {}",
         kind.name(),
         config_path.display()
     );
+    let requested = tool.unwrap_or_default().to_string();
+    let enabled = if parked {
+        Some(false)
+    } else {
+        registration.as_ref().and_then(|entry| entry.enabled)
+    };
+    let raw_launch = if host_state == "connected" {
+        clients::registered_launch(kind, &home, Some(&ctx.root))
+    } else {
+        None
+    };
+    let profile_name = raw_launch
+        .as_ref()
+        .and_then(|launch| launch.env.get("MEMNOTH_MCP_PROFILE"))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(32).collect::<String>())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ctx.profile());
+    let profile_name = profile_name.chars().take(32).collect::<String>();
     let failed = |error: String| TestReport {
         tools_list_ok: false,
         tool_count: 0,
@@ -4356,13 +4393,42 @@ pub fn test_registered_client(
         profile: profile_name.clone(),
         expected_denial: None,
     };
-    let host = |report: TestReport| HostTestReport {
+    let scope_text = scope.clone();
+    let host_with = |command: String, report: TestReport| HostTestReport {
         client: kind.name().to_string(),
         harness: harness.clone(),
         config_path: config_path.display().to_string(),
-        command: command.clone(),
+        command,
+        host_state: host_state.to_string(),
+        enabled,
+        parked,
+        scope: scope_text.clone(),
         report,
     };
+    let Some(launch) = raw_launch else {
+        let detail = match host_state {
+            "parked" => {
+                "host has Memnoth parked (disabled) — enable it before checking".to_string()
+            }
+            "disabled" => {
+                "host has Memnoth switched off in its own config — enable it before checking"
+                    .to_string()
+            }
+            "unreadable" => format!("host config is unreadable: {}", status.detail),
+            "needs_repair" => {
+                "registered command is missing on this machine — reconnect it".to_string()
+            }
+            _ => "no local stdio Memnoth registration is present".to_string(),
+        };
+        return Ok(host_with(String::new(), failed(detail)));
+    };
+    let command = launch.argv.join(" ");
+    let cwd = clients::launch_cwd_for(&launch, &ctx.root);
+    let read_only = launch
+        .env
+        .get("MEMNOTH_MCP_READ_ONLY")
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"));
+    let host = |report: TestReport| host_with(command.clone(), report);
 
     let Some(program) = launch.argv.first() else {
         bail!("registered {} entry has no command", kind.name());
@@ -4528,12 +4594,16 @@ const MAX_RECEIPT_DETAIL_BYTES: usize = 480;
 /// same project would otherwise overwrite each other's receipt. The machine
 /// identity is hashed so the wire id carries no hostname, while re-verifying on
 /// one machine updates its own row.
-fn receipt_id(harness: &str, profile: &str, project: Option<&str>, machine: &str) -> String {
+pub fn machine_key(machine: &str) -> String {
     let digest = blake3::hash(machine.as_bytes()).to_hex().to_string();
+    digest[..12].to_string()
+}
+
+fn receipt_id(harness: &str, profile: &str, project: Option<&str>, machine: &str) -> String {
     format!(
         "{harness}:{profile}:{}:{}",
         project.unwrap_or("org"),
-        &digest[..12]
+        machine_key(machine)
     )
     .chars()
     .take(160)
@@ -4557,7 +4627,875 @@ pub fn upload_receipt_for_client(
     ctx: &AppContext,
     host: &HostTestReport,
 ) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
-    upload_receipt_for_harness(ctx, &host.report, &host.harness)
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let machine = crate::report::instance_id(ctx);
+    let mut receipt = build_receipt_upload(
+        &host.report,
+        &host.harness,
+        crate::report::project_id(ctx),
+        &machine,
+        chrono::Utc::now().to_rfc3339(),
+    );
+    receipt.host_enabled = host.enabled;
+    receipt.host_scope = host.scope.clone();
+    receipt.device_key = Some(machine_key(&machine));
+    receipt.check_version = Some(1);
+    if host.state_is_not_ready() && receipt.handshake.status == "failed" {
+        receipt.handshake.detail = match host.host_state.as_str() {
+            "parked" => "host has Memnoth parked (disabled); no handshake was run".to_string(),
+            "disabled" => {
+                "host has Memnoth switched off in its own config; no handshake was run".to_string()
+            }
+            "unreadable" => "host config could not be read; no handshake was run".to_string(),
+            "needs_repair" => "registered command is missing; no handshake was run".to_string(),
+            _ => receipt.handshake.detail,
+        };
+    }
+    Ok(client.upload_connection_receipt(&receipt)?)
+}
+
+impl HostTestReport {
+    /// Whether the host could not be tested because it was not in a runnable
+    /// state (disabled, parked, unreadable, needs repair).
+    pub fn state_is_not_ready(&self) -> bool {
+        matches!(
+            self.host_state.as_str(),
+            "disabled" | "parked" | "unreadable" | "needs_repair"
+        )
+    }
+}
+
+/// Upload the selected host's full check, labelled for the web MCP surface.
+pub fn upload_host_check(
+    ctx: &AppContext,
+    kind: ClientKind,
+) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
+    let host = test_registered_client(ctx, kind, None)?;
+    upload_receipt_for_client(ctx, &host)
+}
+
+/// Build the non-sensitive `/mcps` context snapshot for the web MCP surface.
+pub fn build_context_snapshot(
+    ctx: &AppContext,
+) -> Result<memnoth_cloud_client::types::McpContextSnapshotUpload> {
+    let home = clients::home_dir().context("cannot determine the home directory")?;
+    build_context_snapshot_at(ctx, &home)
+}
+
+fn build_context_snapshot_at(
+    ctx: &AppContext,
+    home: &std::path::Path,
+) -> Result<memnoth_cloud_client::types::McpContextSnapshotUpload> {
+    let workspace = Some(ctx.root.as_path());
+    let detected: Vec<ClientKind> = clients::detect(home);
+    let project = crate::report::project_id(ctx);
+    let device_key = machine_key(&crate::report::instance_id(ctx));
+    let mut hosts = Vec::with_capacity(ClientKind::ALL.len());
+    for kind in ClientKind::ALL {
+        let (status, registration) =
+            clients::status_with_registration(kind, home, workspace, &ctx.mcp_url());
+        let parked = status.detail.starts_with("disabled") && status.detail.contains("parked");
+        let state = if !status.ok || status.detail.starts_with("unreadable") {
+            "unreadable"
+        } else if parked || status.detail.starts_with("disabled") {
+            "disabled"
+        } else if status.registered {
+            if registration.as_ref().is_some_and(|entry| {
+                entry.transport == clients::Transport::Stdio && !entry.command_exists
+            }) {
+                "needs_repair"
+            } else {
+                "connected"
+            }
+        } else if detected.contains(&kind) {
+            "not_connected"
+        } else {
+            "not_installed"
+        };
+        let scope = if status.path.is_empty() {
+            None
+        } else if std::path::Path::new(&status.path).starts_with(&ctx.root) {
+            Some("project".to_string())
+        } else {
+            Some("user".to_string())
+        };
+        let launch = clients::registered_launch(kind, home, workspace);
+        let profile = launch
+            .as_ref()
+            .and_then(|launch| launch.env.get("MEMNOTH_MCP_PROFILE"))
+            .cloned()
+            .unwrap_or_else(|| "none".to_string());
+        let enabled = if parked {
+            Some(false)
+        } else {
+            registration.as_ref().and_then(|entry| entry.enabled)
+        };
+        let transport = registration
+            .as_ref()
+            .map(|entry| match entry.transport {
+                clients::Transport::Stdio => "stdio",
+                clients::Transport::Http => "http",
+            })
+            .unwrap_or("none");
+        hosts.push(memnoth_cloud_client::types::McpContextHostUpload {
+            harness: harness_label(kind).to_string(),
+            detected: Some(detected.contains(&kind)),
+            state: state.to_string(),
+            enabled,
+            parked,
+            scope,
+            profile,
+            transport: transport.to_string(),
+            receipt_id: None,
+        });
+    }
+    let mut servers = Vec::new();
+    let mut by_name: BTreeMap<String, Vec<&clients::DiscoveredServer>> = BTreeMap::new();
+    let discovered = clients::discover_servers(home, workspace);
+    for server in &discovered {
+        by_name.entry(server.name.clone()).or_default().push(server);
+    }
+    for (name, rows) in by_name {
+        let mut host_names: Vec<String> = rows.iter().map(|row| row.host.clone()).collect();
+        host_names.sort();
+        host_names.dedup();
+        let on = rows.iter().any(|row| row.enabled == Some(true));
+        let off = rows.iter().any(|row| row.enabled == Some(false));
+        let unknown = rows.iter().any(|row| row.enabled.is_none());
+        let state = match (on, off, unknown) {
+            (true, false, false) => "on",
+            (false, true, false) => "off",
+            (false, false, true) => "unknown",
+            _ => "mixed",
+        };
+        servers.push(memnoth_cloud_client::types::McpContextServerUpload {
+            name,
+            source: "host".to_string(),
+            hosts: host_names,
+            state: state.to_string(),
+            enabled: match state {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            },
+        });
+    }
+    if let Ok(agent_servers) = crate::agent_mcp::all(ctx) {
+        for server in agent_servers {
+            servers.push(memnoth_cloud_client::types::McpContextServerUpload {
+                name: server.name,
+                source: "agent".to_string(),
+                hosts: vec!["memnoth-agent".to_string()],
+                state: if server.enabled { "on" } else { "off" }.to_string(),
+                enabled: Some(server.enabled),
+            });
+        }
+    }
+    let id = format!(
+        "device:{device_key}:project:{}",
+        project.as_deref().unwrap_or("org")
+    );
+    Ok(memnoth_cloud_client::types::McpContextSnapshotUpload {
+        id,
+        device_key,
+        cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        project,
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        hosts,
+        servers,
+    })
+}
+
+/// Upload one `/mcps` context snapshot to the web MCP surface.
+pub fn upload_context_snapshot(
+    ctx: &AppContext,
+) -> Result<memnoth_cloud_client::types::McpContextSnapshotUpload> {
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let snapshot = build_context_snapshot(ctx)?;
+    Ok(client.upload_mcp_context_snapshot(&snapshot)?)
+}
+
+/// One web-queued action's local outcome.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppliedMcpAction {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Result of applying web-queued MCP actions for this device.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct McpApplyReport {
+    pub device_key: String,
+    pub applied: usize,
+    pub failed: usize,
+    /// Pending actions bound to a different project than this workspace.
+    #[serde(default)]
+    pub skipped: usize,
+    pub results: Vec<AppliedMcpAction>,
+}
+
+/// Pull pending MCP changes for this device from the control plane, apply each
+/// locally with the same writers `/mcps` uses, and report results back.
+pub fn apply_remote_actions(ctx: &AppContext) -> Result<McpApplyReport> {
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let device_key = machine_key(&crate::report::instance_id(ctx));
+    let pending = client.mcp_actions(Some(&device_key), Some("pending"))?;
+    let mut report = McpApplyReport {
+        device_key: device_key.clone(),
+        ..McpApplyReport::default()
+    };
+    let current_project = crate::report::project_id(ctx);
+    for action in pending.actions {
+        if let Some(action_project) = action.project.as_deref()
+            && current_project.as_deref() != Some(action_project)
+        {
+            // Leave another project's action pending for a CLI run in that
+            // project; applying it here would write the wrong workspace.
+            report.skipped += 1;
+            continue;
+        }
+        let outcome = apply_one_action(ctx, &action);
+        let (ok, detail) = match outcome {
+            Ok(detail) => (true, detail),
+            Err(error) => (false, format!("{error:#}")),
+        };
+        let result = memnoth_cloud_client::types::McpActionResultRequest {
+            device_key: device_key.clone(),
+            status: if ok { "applied" } else { "failed" }.to_string(),
+            detail: detail.chars().take(480).collect(),
+        };
+        if let Err(error) = client.complete_mcp_action(&action.id.to_string(), &result) {
+            // Keep the local result visible even when the result upload failed;
+            // the action stays pending and idempotently reapplies next time.
+            report.results.push(AppliedMcpAction {
+                id: action.id.clone(),
+                kind: action.kind.clone(),
+                target: action.target.clone(),
+                ok: false,
+                detail: format!("{detail} (result upload failed: {error})"),
+            });
+            report.failed += 1;
+            continue;
+        }
+        if ok {
+            report.applied += 1;
+        } else {
+            report.failed += 1;
+        }
+        report.results.push(AppliedMcpAction {
+            id: action.id,
+            kind: action.kind,
+            target: action.target,
+            ok,
+            detail,
+        });
+    }
+    Ok(report)
+}
+
+/// Device fingerprint for this installation: the anonymous install id is
+/// hashed so the wire value carries no hostname or machine label.
+pub fn device_key(ctx: &AppContext) -> String {
+    machine_key(&crate::report::instance_id(ctx))
+}
+
+/// Friendly, PII-free default name for a paired computer.
+pub fn default_device_name() -> String {
+    let label = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other if !other.is_empty() => other,
+        _ => "Desktop",
+    };
+    format!("{label} computer")
+}
+
+fn device_platform() -> String {
+    std::env::consts::OS.to_string()
+}
+
+fn normalize_device_name(name: Option<&str>) -> String {
+    let cleaned: String = name
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = cleaned.chars().take(80).collect();
+    if cleaned.is_empty() {
+        default_device_name()
+    } else {
+        cleaned
+    }
+}
+
+fn normalize_project(ctx: &AppContext, project: Option<&str>) -> Option<String> {
+    project
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::report::project_id(ctx))
+}
+
+/// Accept a raw pairing code or a deep link (`memnoth://connect?code=...`)
+/// and return the canonical uppercase code.
+pub fn parse_connect_code(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("pairing code is empty; pass the code or link from the web");
+    }
+    let has_query = trimmed.contains('?');
+    let looks_like_link = trimmed.contains("://") || trimmed.starts_with("memnoth:");
+    let candidate = if has_query && looks_like_link {
+        let (_, query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+        let query = query.split('#').next().unwrap_or(query);
+        let mut found = None;
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key.eq_ignore_ascii_case("code") {
+                let decoded = percent_decode(value)?;
+                if !decoded.trim().is_empty() {
+                    found = Some(decoded);
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| anyhow::anyhow!("pairing link has no code parameter"))?
+    } else if looks_like_link {
+        bail!("pairing link has no code parameter");
+    } else {
+        percent_decode(trimmed)?
+    };
+    let code = candidate.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        bail!("pairing code is empty; pass the code or link from the web");
+    }
+    if code.len() > 128
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("invalid pairing code: expected letters, digits or dashes");
+    }
+    Ok(code)
+}
+
+fn percent_decode(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                bail!("invalid percent escape in pairing code");
+            }
+            let high = hex_nibble(bytes[index + 1])
+                .ok_or_else(|| anyhow::anyhow!("invalid percent escape in pairing code"))?;
+            let low = hex_nibble(bytes[index + 2])
+                .ok_or_else(|| anyhow::anyhow!("invalid percent escape in pairing code"))?;
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out)
+        .ok()
+        .context("pairing code is not valid UTF-8")
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Pair this computer through a one-time code or the signed-in one-click path.
+pub fn pair_device(
+    ctx: &AppContext,
+    code: Option<&str>,
+    name: Option<&str>,
+    project: Option<&str>,
+) -> Result<memnoth_cloud_client::types::McpDevice> {
+    use memnoth_cloud_client::types::{McpDeviceClaimRequest, McpDeviceRegisterRequest};
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let device_key = device_key(ctx);
+    let device_name = normalize_device_name(name);
+    let platform = device_platform();
+    let cli_version = env!("CARGO_PKG_VERSION").to_string();
+    let project = normalize_project(ctx, project);
+    match code {
+        Some(raw) => {
+            let code = parse_connect_code(raw)?;
+            let request = McpDeviceClaimRequest {
+                code,
+                device_key,
+                device_name,
+                platform,
+                cli_version,
+                project,
+            };
+            Ok(client.claim_mcp_device(&request)?)
+        }
+        None => {
+            let request = McpDeviceRegisterRequest {
+                device_key,
+                device_name,
+                platform,
+                cli_version,
+                project,
+            };
+            Ok(client.register_mcp_device(&request)?)
+        }
+    }
+}
+
+/// Where the background companion's PID is recorded.
+pub fn companion_pid_path(ctx: &AppContext) -> PathBuf {
+    ctx.home.join("mcp").join("companion.pid")
+}
+
+/// Where the quiet background companion appends errors.
+pub fn companion_log_path(ctx: &AppContext) -> PathBuf {
+    ctx.home.join("mcp").join("companion.log")
+}
+
+/// Maximum size of `mcp/companion.log` before it is truncated.
+pub const COMPANION_LOG_LIMIT_BYTES: u64 = 256 * 1024;
+
+/// Append one timestamped, bounded line to the companion log.
+pub fn append_companion_log(path: &Path, message: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.len() >= COMPANION_LOG_LIMIT_BYTES
+    {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path);
+    }
+    let bounded: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(1000)
+        .collect();
+    let line = format!("{} {}\n", chrono::Utc::now().to_rfc3339(), bounded.trim());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("cannot append to {}", path.display()))
+}
+
+fn watch_log(ctx: &AppContext, quiet: bool, message: &str) {
+    if quiet {
+        let _ = append_companion_log(&companion_log_path(ctx), message);
+    } else {
+        eprintln!("mcp watch: {message}");
+    }
+}
+
+/// Whether an image name is the CLI binary the companion runs as.
+fn pid_image_is_companion(image: &str) -> bool {
+    let base = image
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(image)
+        .trim()
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(base, "memnoth" | "mn")
+}
+
+/// Stop the background companion recorded in `companion.pid`, if one is
+/// running. Only the recorded PID is signalled, and only after its image is
+/// verified to be this CLI, so a reused PID is never killed.
+pub fn stop_companion(ctx: &AppContext) -> Result<bool> {
+    let path = companion_pid_path(ctx);
+    let Some(pid) = read_pid(&path) else {
+        let _ = std::fs::remove_file(&path);
+        return Ok(false);
+    };
+    if !pid_alive(pid) {
+        let _ = std::fs::remove_file(&path);
+        return Ok(false);
+    }
+    match pid_image_name(pid) {
+        Some(image) if !pid_image_is_companion(&image) => {
+            let _ = std::fs::remove_file(&path);
+            return Ok(false);
+        }
+        Some(_) => {}
+        None => {
+            let _ = std::fs::remove_file(&path);
+            return Ok(false);
+        }
+    }
+    std::process::Command::new(kill_program())
+        .args(kill_args(pid, true))
+        .output()
+        .with_context(|| format!("cannot stop companion PID {pid}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if pid_alive(pid) {
+        bail!(
+            "companion PID {pid} is still running after {}",
+            kill_program()
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(true)
+}
+
+/// Start the detached background companion watcher and record its PID.
+pub fn spawn_companion(ctx: &AppContext, interval: u64) -> Result<u32> {
+    let exe = std::env::current_exe()
+        .context("cannot find the memnoth executable to start the companion")?;
+    let interval = interval.max(1).to_string();
+    let mut command = Command::new(exe);
+    command
+        .arg("mcp")
+        .arg("watch")
+        .arg("--interval")
+        .arg(&interval)
+        .arg("--quiet");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().context("cannot start the MCP companion")?;
+    let pid = child.id();
+    if let Err(error) = record_pid(&companion_pid_path(ctx), pid) {
+        let _ = child.kill();
+        return Err(error);
+    }
+    Ok(pid)
+}
+
+/// Result of `memnoth mcp disconnect`.
+#[derive(Debug, Clone, Serialize)]
+pub struct McpDisconnectReport {
+    pub device_key: String,
+    pub companion_stopped: bool,
+    pub cloud_deleted: bool,
+    pub detail: Option<String>,
+}
+
+/// Stop the local companion and unpair this computer in the cloud.
+pub fn disconnect(ctx: &AppContext) -> Result<McpDisconnectReport> {
+    let device_key = device_key(ctx);
+    let companion_stopped = stop_companion(ctx)?;
+    let mut cloud_deleted = false;
+    let mut detail = None;
+    match crate::cloud::signed_in_client(ctx) {
+        Ok(client) => match client.delete_mcp_device(&device_key) {
+            Ok(_) => cloud_deleted = true,
+            Err(error) => detail = Some(format!("cloud unpair failed: {error}")),
+        },
+        Err(_) => {
+            detail = Some("not signed in; stopped the local companion only".to_string());
+        }
+    }
+    Ok(McpDisconnectReport {
+        device_key,
+        companion_stopped,
+        cloud_deleted,
+        detail,
+    })
+}
+
+/// Companion loop: heartbeat, apply queued actions, and refresh the context
+/// snapshot automatically until the process is stopped.
+pub fn run_watch(ctx: &AppContext, interval: u64, snapshot_every: u64, quiet: bool) -> Result<()> {
+    let interval = interval.max(1);
+    let snapshot_every = snapshot_every.max(1);
+    let device_key = device_key(ctx);
+    let cli_version = env!("CARGO_PKG_VERSION").to_string();
+    let platform = device_platform();
+    let mut client: Option<memnoth_cloud_client::CloudClient> = None;
+    let mut announced = false;
+    let mut last_snapshot: Option<Instant> = None;
+    let mut tick: u64 = 0;
+    loop {
+        tick = tick.saturating_add(1);
+        if client.is_none() {
+            match crate::cloud::signed_in_client(ctx) {
+                Ok(signed_in) => client = Some(signed_in),
+                Err(error) => {
+                    watch_log(ctx, quiet, &format!("not signed in: {error:#}"));
+                    std::thread::sleep(Duration::from_secs(interval));
+                    continue;
+                }
+            }
+        }
+        let mut auth_failed = false;
+        if let Some(active) = client.as_ref() {
+            let request = memnoth_cloud_client::types::McpDeviceHeartbeatRequest {
+                device_key: device_key.clone(),
+                cli_version: cli_version.clone(),
+                platform: platform.clone(),
+            };
+            match active.heartbeat_mcp_device(&request) {
+                Ok(_) => {}
+                Err(memnoth_cloud_client::CloudError::NotFound(_)) => {
+                    // The server forgot this device: re-register on the signed-in path.
+                    let register = memnoth_cloud_client::types::McpDeviceRegisterRequest {
+                        device_key: device_key.clone(),
+                        device_name: default_device_name(),
+                        platform: platform.clone(),
+                        cli_version: cli_version.clone(),
+                        project: crate::report::project_id(ctx),
+                    };
+                    match active.register_mcp_device(&register) {
+                        Ok(_) => {}
+                        Err(memnoth_cloud_client::CloudError::AuthError(message)) => {
+                            auth_failed = true;
+                            watch_log(ctx, quiet, &format!("re-register failed (auth): {message}"));
+                        }
+                        Err(error) => {
+                            watch_log(ctx, quiet, &format!("re-register failed: {error}"));
+                        }
+                    }
+                }
+                Err(memnoth_cloud_client::CloudError::AuthError(message)) => {
+                    auth_failed = true;
+                    watch_log(ctx, quiet, &format!("heartbeat failed (auth): {message}"));
+                }
+                Err(error) => {
+                    watch_log(ctx, quiet, &format!("heartbeat failed: {error}"));
+                }
+            }
+        }
+        if auth_failed {
+            client = None;
+        }
+        let mut applied_this_tick = false;
+        match apply_remote_actions(ctx) {
+            Ok(report) => {
+                if !announced && !quiet {
+                    println!(
+                        "mcp watch · device {} · polling every {interval}s (Ctrl+C to stop)",
+                        report.device_key
+                    );
+                    announced = true;
+                }
+                if report.applied > 0 || report.failed > 0 {
+                    applied_this_tick = true;
+                    if !quiet {
+                        println!(
+                            "mcp apply · {} applied · {} failed",
+                            report.applied, report.failed
+                        );
+                        for row in &report.results {
+                            println!(
+                                "  {} {} {}\n    {}",
+                                if row.ok { "ok" } else { "failed" },
+                                row.kind,
+                                row.target,
+                                row.detail
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                watch_log(ctx, quiet, &format!("apply failed: {error:#}"));
+            }
+        }
+        let snapshot_due = applied_this_tick
+            || match last_snapshot {
+                None => true,
+                Some(at) => at.elapsed() >= Duration::from_secs(snapshot_every),
+            };
+        if snapshot_due {
+            match upload_context_snapshot(ctx) {
+                Ok(_) => last_snapshot = Some(Instant::now()),
+                Err(error) => {
+                    watch_log(ctx, quiet, &format!("snapshot failed: {error:#}"));
+                }
+            }
+        }
+        if tick.is_multiple_of(12) {
+            let _ = crate::report::sync_local_mcp(ctx);
+        }
+        std::thread::sleep(Duration::from_secs(interval));
+    }
+}
+
+fn apply_one_action(
+    ctx: &AppContext,
+    action: &memnoth_cloud_client::types::WireMcpAction,
+) -> Result<String> {
+    apply_local_mcp_action(ctx, &action.kind, &action.target, &action.payload)
+}
+
+/// Apply one MCP change with the same local writers `/mcps` uses. Shared by
+/// web-queued actions (`mcp apply`) and the chat agent's host tool.
+pub fn apply_local_mcp_action(
+    ctx: &AppContext,
+    kind: &str,
+    target: &str,
+    payload: &Value,
+) -> Result<String> {
+    match kind {
+        "connect" => {
+            let kind = ClientKind::from_name(target)
+                .with_context(|| format!("unknown host `{target}`"))?;
+            let status =
+                add_local_to_client(ctx, kind, Profile::Code, Some(&ctx.root), false, None)?;
+            if !status.ok || !status.registered {
+                bail!("{}: {}", status.client, status.detail);
+            }
+            Ok(format!(
+                "connected {} at profile code ({} scope)",
+                kind.name(),
+                if kind.supports_project_scope() {
+                    "project"
+                } else {
+                    "user"
+                }
+            ))
+        }
+        "disconnect" => {
+            let kind = ClientKind::from_name(target)
+                .with_context(|| format!("unknown host `{target}`"))?;
+            let mut scopes: Vec<Option<std::path::PathBuf>> = vec![Some(ctx.root.clone())];
+            if kind.supports_project_scope() {
+                scopes.push(None);
+            }
+            let mut removed = false;
+            let mut lines = Vec::new();
+            for workspace in scopes {
+                let status = remove_from_client(ctx, kind, workspace.as_deref(), None)?;
+                if status.ok {
+                    removed = true;
+                    lines.push(status.detail);
+                } else {
+                    bail!("{}", status.detail);
+                }
+            }
+            if removed {
+                Ok(lines.join("; "))
+            } else {
+                Ok(format!("no {:?} registration was present", kind.name()))
+            }
+        }
+        "enable" | "disable" => {
+            let client = ClientKind::from_name(target)
+                .with_context(|| format!("unknown host `{target}`"))?;
+            let home = clients::home_dir().context("cannot locate the home directory")?;
+            let enabled = kind == "enable";
+            let path = clients::set_enabled(client, &home, Some(&ctx.root), enabled)?;
+            Ok(format!(
+                "{} {} in {}",
+                client.name(),
+                if enabled { "enabled" } else { "disabled" },
+                path
+            ))
+        }
+        "check" => {
+            let kind = ClientKind::from_name(target)
+                .with_context(|| format!("unknown host `{target}`"))?;
+            let receipt = upload_host_check(ctx, kind)?;
+            Ok(format!(
+                "checked {} · {} · receipt {}",
+                kind.name(),
+                receipt.handshake.status,
+                receipt.id
+            ))
+        }
+        "sync_snapshot" => {
+            let snapshot = upload_context_snapshot(ctx)?;
+            Ok(format!(
+                "synced snapshot {} ({} hosts, {} servers)",
+                snapshot.id,
+                snapshot.hosts.len(),
+                snapshot.servers.len()
+            ))
+        }
+        "agent_server_toggle" => {
+            let enabled = payload
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .context("agent_server_toggle requires payload.enabled")?;
+            let path = crate::agent_mcp::set_enabled(ctx, target, enabled)?;
+            Ok(format!(
+                "agent server `{target}` {} ({})",
+                if enabled { "enabled" } else { "disabled" },
+                path.display()
+            ))
+        }
+        "agent_server_remove" => {
+            let removed = crate::agent_mcp::remove_at(&crate::agent_mcp::path(ctx), target)?;
+            Ok(if removed {
+                format!("agent server `{target}` removed")
+            } else {
+                format!("agent server `{target}` was not configured")
+            })
+        }
+        "agent_server_add" => {
+            let input_name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(target);
+            let name = if input_name.trim().is_empty() {
+                target
+            } else {
+                input_name
+            };
+            let url = payload.get("url").and_then(Value::as_str);
+            let command = payload.get("command").and_then(Value::as_str);
+            let args: Vec<String> = payload
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let server = crate::agent_mcp::add(ctx, name, command, args, BTreeMap::new(), url)?;
+            Ok(format!(
+                "agent server `{}` added ({})",
+                server.name,
+                if server.url.is_some() {
+                    "http"
+                } else {
+                    "stdio"
+                }
+            ))
+        }
+        other => bail!("unsupported MCP action kind `{other}`"),
+    }
 }
 
 fn upload_receipt_for_harness(
@@ -4566,13 +5504,16 @@ fn upload_receipt_for_harness(
     harness: &str,
 ) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
     let client = crate::cloud::signed_in_client(ctx)?;
-    let receipt = build_receipt_upload(
+    let machine = crate::report::instance_id(ctx);
+    let mut receipt = build_receipt_upload(
         report,
         harness,
         crate::report::project_id(ctx),
-        &crate::report::instance_id(ctx),
+        &machine,
         chrono::Utc::now().to_rfc3339(),
     );
+    receipt.device_key = Some(machine_key(&machine));
+    receipt.check_version = Some(1);
     Ok(client.upload_connection_receipt(&receipt)?)
 }
 
@@ -4673,6 +5614,10 @@ fn build_receipt_upload(
         // A receipt upload is not a telemetry check-in. Leaving this absent is
         // more honest than duplicating verified_at and implying live presence.
         last_seen_at: None,
+        host_enabled: None,
+        host_scope: None,
+        device_key: None,
+        check_version: None,
     }
 }
 
@@ -5679,6 +6624,81 @@ mod tests {
         assert!(first.len() <= 160);
     }
 
+    #[test]
+    fn context_snapshot_rows_cover_hosts_without_carrying_paths_or_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let ctx = upstream_header_ctx(root.path(), home.path());
+
+        let empty = build_context_snapshot_at(&ctx, home.path()).unwrap();
+        let cursor = empty
+            .hosts
+            .iter()
+            .find(|host| host.harness == "cursor")
+            .expect("cursor row");
+        assert_eq!(cursor.state, "not_installed");
+        assert_eq!(cursor.detected, Some(false));
+
+        let cursor_dir = home.path().join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let config = json!({
+            "mcpServers": {
+                "memnoth": {
+                    "command": exe.display().to_string(),
+                    "args": ["serve", "--local"],
+                    "env": {
+                        "MEMNOTH_MCP_PROFILE": "code",
+                        "MEMNOTH_MCP_READ_ONLY": "1"
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            cursor_dir.join("mcp.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let snapshot = build_context_snapshot_at(&ctx, home.path()).unwrap();
+        let cursor = snapshot
+            .hosts
+            .iter()
+            .find(|host| host.harness == "cursor")
+            .expect("cursor row");
+        assert_eq!(cursor.state, "connected");
+        assert_eq!(cursor.transport, "stdio");
+        assert_eq!(cursor.scope.as_deref(), Some("user"));
+        assert_eq!(cursor.profile, "code");
+        assert_eq!(cursor.enabled, Some(true));
+
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        let text = wire.to_string();
+        assert!(!text.contains("mcp.json"), "path leaked: {text}");
+        assert!(
+            !text.contains(&exe.display().to_string().replace('\\', "\\\\")),
+            "command leaked: {text}"
+        );
+        for host in wire["hosts"].as_array().unwrap() {
+            let object = host.as_object().unwrap();
+            for forbidden in ["command", "args", "env", "path", "url", "headers", "token"] {
+                assert!(
+                    !object.contains_key(forbidden),
+                    "unexpected {forbidden}: {host}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_header_ctx_rejects_nothing_and_sets_temp_home() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let ctx = upstream_header_ctx(root.path(), home.path());
+        assert_eq!(ctx.home, home.path());
+        assert_eq!(ctx.root, root.path());
+    }
+
     fn upstream_header_ctx(root: &Path, home: &Path) -> AppContext {
         AppContext {
             root: root.to_path_buf(),
@@ -6425,5 +7445,87 @@ mod receipt_upload_tests {
         assert!(receipt.discovered_tools.is_empty());
         assert!(receipt.project.is_none());
         assert!(receipt.id.starts_with("memnoth-cli:memory:org:"));
+    }
+
+    #[test]
+    fn connect_code_accepts_raw_codes_and_deep_links() {
+        assert_eq!(parse_connect_code("abc123").unwrap(), "ABC123");
+        assert_eq!(parse_connect_code("  ab-12  ").unwrap(), "AB-12");
+        assert_eq!(
+            parse_connect_code("memnoth://connect?code=abc123").unwrap(),
+            "ABC123"
+        );
+        assert_eq!(
+            parse_connect_code("memnoth://connect?source=web&code=ab%2D12#top").unwrap(),
+            "AB-12"
+        );
+        assert!(parse_connect_code("").is_err());
+        assert!(parse_connect_code("   ").is_err());
+        assert!(parse_connect_code("memnoth://connect?foo=bar").is_err());
+        assert!(parse_connect_code("bad code").is_err());
+    }
+
+    #[test]
+    fn companion_log_is_bounded_and_keeps_the_latest_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp").join("companion.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![b'x'; COMPANION_LOG_LIMIT_BYTES as usize + 10]).unwrap();
+        append_companion_log(&path, "network error\nsecond line").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("network error second line"));
+        assert_eq!(text.lines().count(), 1);
+        assert!(
+            std::fs::metadata(&path).unwrap().len() < COMPANION_LOG_LIMIT_BYTES,
+            "the oversized log must be truncated before appending"
+        );
+        append_companion_log(&path, "next error").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn companion_pid_identity_only_matches_this_cli() {
+        assert!(pid_image_is_companion("memnoth.exe"));
+        assert!(pid_image_is_companion("mn.exe"));
+        assert!(pid_image_is_companion(r"C:\Program Files\memnoth\mn.exe"));
+        assert!(pid_image_is_companion("/usr/local/bin/memnoth"));
+        assert!(!pid_image_is_companion("memnoth-mcp.exe"));
+        assert!(!pid_image_is_companion("notepad.exe"));
+        assert!(!pid_image_is_companion("memnoth-helper"));
+    }
+
+    #[test]
+    fn stop_companion_never_signals_a_foreign_recorded_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = AppContext {
+            root: dir.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: home.clone(),
+            vault_path: home.join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: home.join("graph.db"),
+            sessions_dir: home.join("sessions"),
+            config_path: home.join("config.toml"),
+            config: Default::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        };
+        let path = companion_pid_path(&ctx);
+        record_pid(&path, std::process::id()).unwrap();
+        // The test process is not `memnoth`/`mn`, so its reused PID must be
+        // rejected and the stale record removed without killing the process.
+        assert!(!stop_companion(&ctx).unwrap());
+        assert!(!path.exists(), "stale companion PID record removed");
+        assert_eq!(
+            companion_pid_path(&ctx),
+            home.join("mcp").join("companion.pid")
+        );
     }
 }

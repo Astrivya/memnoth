@@ -7327,6 +7327,50 @@ pub enum McpCommand {
     },
     /// Sync local MCP daily call counts to the cloud.
     Sync,
+    /// Apply MCP changes queued from the web MCP page to this device.
+    Apply {
+        /// Output as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Pair this computer with your account and keep it in sync in the background.
+    Connect {
+        /// Pairing code or `memnoth://connect?code=...` link from the web.
+        code: Option<String>,
+        /// Friendly name shown on the web (defaults to this computer's OS).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Project this computer reports to (defaults to this workspace's project).
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<String>,
+        /// Run the companion watcher in this process instead of in the background.
+        #[arg(long)]
+        foreground: bool,
+        /// Seconds between polls for web-queued changes.
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+        /// Output as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Stop the background companion and unpair this computer.
+    Disconnect {
+        /// Output as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Keep applying web-queued MCP changes as they arrive (Ctrl+C stops).
+    Watch {
+        /// Seconds between polls.
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+        /// Seconds between automatic context snapshot uploads.
+        #[arg(long, default_value_t = 60)]
+        snapshot_every: u64,
+        /// Suppress stdout and log errors to `mcp/companion.log` (background mode).
+        #[arg(long)]
+        quiet: bool,
+    },
     /// Run tools/list and a real call to verify the server works.
     Test {
         /// Tool to call for the real test (default: a no-argument read-only

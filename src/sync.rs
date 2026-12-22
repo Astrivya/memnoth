@@ -1167,14 +1167,68 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
     },
     OutboundPath {
         name: "local MCP call counts",
-        endpoint: "POST /api/v1/sessions",
-        when: "TUI session lifecycle, with the session row",
-        gate: "same gate as the session report; these counts are sent in every privacy mode",
+        endpoint: "POST /api/v1/ingest/batch (kind local_mcp_daily)",
+        when: "TUI session lifecycle, `mn mcp serve`, `mn mcp sync`, and `mn cloud sync`",
+        gate: "privacy.telemetry_enabled and a signed-in CLI",
         fields: &[
-            "call count for this workspace",
-            "error count",
-            "ranked tool names",
-            "no arguments, results, paths or client identities",
+            "anonymous install id",
+            "UTC day",
+            "call count",
+            "no tool names, arguments, results, paths or client identities",
+        ],
+    },
+    OutboundPath {
+        name: "MCP usage aggregates",
+        endpoint: "POST /api/v1/mcp/usage",
+        when: "TUI session lifecycle, `mn mcp serve`, `mn mcp sync`, and `mn cloud sync`",
+        gate: "privacy.telemetry_enabled and a signed-in CLI",
+        fields: &[
+            "UTC day",
+            "project id",
+            "anonymous install id",
+            "client name and version",
+            "server and tool names",
+            "calls, errors and latency summaries",
+            "no arguments, results, prompts, paths or credentials",
+        ],
+    },
+    OutboundPath {
+        name: "MCP context snapshots",
+        endpoint: "POST /api/v1/mcp/snapshots",
+        when: "`u` or `U` in `/mcps`, or a queued `sync_snapshot` action applied locally",
+        gate: "explicit upload key or explicit command; signed-in CLI",
+        fields: &[
+            "device fingerprint and CLI version",
+            "project id",
+            "host rows (harness, state, enabled, parked, scope, profile, transport, detected)",
+            "server names, source, state and host labels",
+            "no config paths, launch commands, environment values, arguments, results or credentials",
+        ],
+    },
+    OutboundPath {
+        name: "MCP queued actions",
+        endpoint: "GET/POST /api/v1/mcp/actions, DELETE /api/v1/mcp/actions/{id}, and POST /api/v1/mcp/actions/{id}/result",
+        when: "`mn mcp apply`, `mn mcp watch`, or `A` in `/mcps`",
+        gate: "signed-in CLI and an explicit command or keystroke",
+        fields: &[
+            "device fingerprint and project id",
+            "action kind and target client or server",
+            "non-secret payload (enabled, URL, command, args; never headers, tokens or env)",
+            "local applied or failed status and bounded detail",
+        ],
+    },
+    OutboundPath {
+        name: "MCP device pairing",
+        endpoint: "POST /api/v1/mcp/devices/connect-code, POST /api/v1/mcp/devices/claim, POST /api/v1/mcp/devices/register, POST /api/v1/mcp/devices/heartbeat, GET /api/v1/mcp/devices/connect-code/{code}, DELETE /api/v1/mcp/devices/{device_key}",
+        when: "`mn mcp connect`, `mn mcp watch`, or `mn mcp disconnect`",
+        gate: "explicit command and a signed-in CLI",
+        fields: &[
+            "device fingerprint (hashed anonymous install id) and friendly device name",
+            "platform and CLI version",
+            "project id",
+            "pairing code on claim",
+            "online heartbeat",
+            "no hostname, paths, usernames or credentials",
         ],
     },
     OutboundPath {
@@ -1429,6 +1483,10 @@ mod tests {
             "hosted MCP request",
             "update check",
             "local MCP call counts",
+            "MCP usage aggregates",
+            "MCP context snapshots",
+            "MCP queued actions",
+            "MCP device pairing",
             "web research",
             "model provider",
             "MCP registration",
@@ -1456,6 +1514,41 @@ mod tests {
             .unwrap();
         assert!(hosted_mcp.endpoint.starts_with("POST /mcp"));
         assert!(hosted_mcp.fields.contains(&"tool arguments"));
+
+        let mcp_snapshots = OUTBOUND_PATHS
+            .iter()
+            .find(|path| path.name == "MCP context snapshots")
+            .unwrap();
+        assert!(mcp_snapshots.endpoint.contains("/api/v1/mcp/snapshots"));
+        assert!(
+            mcp_snapshots
+                .fields
+                .iter()
+                .any(|field| field.contains("no config paths"))
+        );
+
+        let mcp_actions = OUTBOUND_PATHS
+            .iter()
+            .find(|path| path.name == "MCP queued actions")
+            .unwrap();
+        assert!(
+            mcp_actions
+                .fields
+                .iter()
+                .any(|field| field.contains("never headers"))
+        );
+
+        let mcp_pairing = OUTBOUND_PATHS
+            .iter()
+            .find(|path| path.name == "MCP device pairing")
+            .unwrap();
+        assert!(mcp_pairing.endpoint.contains("/api/v1/mcp/devices/claim"));
+        assert!(
+            mcp_pairing
+                .fields
+                .iter()
+                .any(|field| field.contains("no hostname"))
+        );
 
         let update = OUTBOUND_PATHS
             .iter()
