@@ -463,14 +463,14 @@ fn draw_cd_picker(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let len = picker.entries.len();
-    if len == 0 {
-        return;
-    }
-    let selected = picker.selected.min(len - 1);
+    let selected = picker.selected.min(len.saturating_sub(1));
     let start = selected
         .saturating_sub(VISIBLE - 1)
         .min(len.saturating_sub(VISIBLE));
     let mut text = format!("/cd\n\n{}\n\n", crate::cd::display(&picker.root));
+    if len == 0 {
+        text.push_str("no subdirectories here\n");
+    }
     for (index, path) in picker.entries.iter().enumerate().skip(start).take(VISIBLE) {
         let name = path
             .file_name()
@@ -480,11 +480,17 @@ fn draw_cd_picker(frame: &mut Frame, area: Rect, app: &App) {
         text.push_str(&name);
         text.push_str("/\n");
     }
-    text.push_str(&format!(
-        "\n{} of {}\n↑↓ move · enter open · esc cancel\n",
-        selected + 1,
-        len
-    ));
+    // The reset row is the way back to the launch folder after any number of
+    // moves. It is named with the folder itself, so the key is not a guess,
+    // and it is left out when the session never left that folder.
+    let reset = (!app.launch_root.as_os_str().is_empty() && app.launch_root != picker.root)
+        .then(|| format!("r reset to {}\n", crate::cd::display(&app.launch_root)));
+    text.push('\n');
+    if len > 0 {
+        text.push_str(&format!("{} of {}\n", selected + 1, len));
+    }
+    text.push_str(&reset.unwrap_or_default());
+    text.push_str("↑↓ move · enter open · esc cancel\n");
     draw_approval(frame, area, &text, "DIRECTORY · choose a folder");
 }
 
@@ -3736,6 +3742,23 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// The reset row is named with the folder it returns to, so the key is not
+    /// a guess. The row is the `/cd` reset button from the issue: it goes back
+    /// to the folder the session was launched from.
+    #[test]
+    fn the_cd_card_names_the_reset_key_and_the_launch_folder() {
+        let mut app = App::new("s", false);
+        app.launch_root = std::path::PathBuf::from("E:/projects/memnoth");
+        app.cd_picker = Some(crate::tui::app::CdPicker {
+            root: std::path::PathBuf::from("E:/projects/memnoth/src"),
+            entries: vec![std::path::PathBuf::from("E:/projects/memnoth/src/tui")],
+            selected: 0,
+        });
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("r reset to"), "{text}");
+        assert!(text.contains("projects"), "{text}");
     }
 
     #[test]

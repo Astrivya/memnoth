@@ -452,7 +452,12 @@ fn inline_cd(
         // Bare `/cd` lists the folders a person can move into. It never means
         // "go home": the session stays put until one row is chosen.
         let entries = crate::cd::directory_candidates(ctx, "");
-        if entries.is_empty() {
+        // A folder with no subfolders still gets the card when there is a
+        // launch folder to reset to: the way back must not depend on the
+        // folder you are stuck in having children.
+        let reset_available =
+            !app.launch_root.as_os_str().is_empty() && app.launch_root != ctx.root;
+        if entries.is_empty() && !reset_available {
             app.push(
                 EntryRole::Info,
                 format!(
@@ -730,6 +735,9 @@ enum CdPickerAction {
     Up,
     Down,
     Open,
+    /// Back to the folder the session was launched from, whatever `/cd` did
+    /// since. `r` is the reset key the card names.
+    Reset,
     Cancel,
     Keep,
 }
@@ -743,6 +751,7 @@ fn cd_picker_action(key: &KeyEvent) -> CdPickerAction {
         KeyCode::Up => CdPickerAction::Up,
         KeyCode::Down => CdPickerAction::Down,
         KeyCode::Enter => CdPickerAction::Open,
+        KeyCode::Char('r' | 'R') => CdPickerAction::Reset,
         KeyCode::Esc => CdPickerAction::Cancel,
         _ => CdPickerAction::Keep,
     }
@@ -785,7 +794,7 @@ fn copy_selection(app: &mut App, text: &str) {
 fn handle_composer_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) -> bool {
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if app.begin_composer_mouse_selection(mouse.column, mouse.row) {
+            if app.click_composer_mouse(mouse.column, mouse.row, crate::session::now_ms()) {
                 app.reset_selection();
                 app.rail_selection_anchor = None;
                 app.rail_selection = None;
@@ -797,11 +806,18 @@ fn handle_composer_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) -> 
             }
         }
         MouseEventKind::Drag(MouseButton::Left) if app.composer_anchor.is_some() => {
+            // A drag after a double click is a new range, not the word any more.
+            app.composer_word_selected = false;
             app.extend_composer_mouse_selection(mouse.column, mouse.row);
             true
         }
         MouseEventKind::Up(MouseButton::Left) if app.composer_anchor.is_some() => {
-            app.extend_composer_mouse_selection(mouse.column, mouse.row);
+            // A double click's word stays selected; a plain press collapses to
+            // the released cell, which is already the press cell.
+            if !app.composer_word_selected {
+                app.extend_composer_mouse_selection(mouse.column, mouse.row);
+            }
+            app.composer_word_selected = false;
             if let Some(text) = app.finish_composer_mouse_selection() {
                 copy_selection(app, &text);
             }
@@ -1444,17 +1460,34 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     let palette = crate::tui::theme::startup_palette(stored_theme);
     crate::tui::theme::init_palette(palette);
     app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
+    // Where this process opened, before any restore moves the session. The
+    // bare `/cd` list keeps it as the one `r reset` row, so a person who moved
+    // around can always get back to the folder the terminal opened in.
+    let launch_root = ctx.root.clone();
+    app.launch_root = launch_root.clone();
+    // The launch folder stays part of the workspace boundary for the whole
+    // session. Without it, the first `/cd` would leave it outside and the
+    // `r reset` row (or `/cd ..` back to it) would ask for trust again.
+    if !ctx.added_roots.contains(&launch_root) {
+        ctx.added_roots.push(launch_root.clone());
+    }
     app.seed(&session);
     // A resumed session remembers where it last worked. Restore that root only
-    // when it is still a readable, trusted directory; a folder that was moved
-    // or deleted falls back to the launch root with a visible warning rather
-    // than starting in a path that no longer exists.
+    // when it is still a readable, trusted directory *within the project the
+    // terminal opened in*; a folder that was moved or deleted falls back to the
+    // launch root with a visible warning rather than starting in a path that no
+    // longer exists, and a folder from another project is left alone so the
+    // terminal's own directory is what opens.
     if resumed && let Some(saved) = store.load_cwd(name) {
         match crate::cd::saved_root(ctx, &saved) {
             // Already at the launch root (compared canonically, so a saved
             // canonical spelling of a symlinked `--root` counts): no warning,
             // and no `previous_root` invented for a move that never happened.
             crate::cd::SavedRoot::Current => {}
+            // The saved folder is another project's. The terminal's directory
+            // wins and nothing is said: this is the ordinary case of opening a
+            // second project, not a problem to report.
+            crate::cd::SavedRoot::Elsewhere(_) => {}
             crate::cd::SavedRoot::Restore(restored) => {
                 ctx.retarget(restored);
                 app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
@@ -2240,6 +2273,22 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                             CdPickerAction::Open => {
                                 if let Some(path) = picker.entries.get(picker.selected) {
                                     let raw = path.to_string_lossy().into_owned();
+                                    begin_cd(&mut app, ctx, &store, &session, &raw);
+                                }
+                            }
+                            // Reset is the card's button back to the folder
+                            // the terminal opened in. It takes the ordinary
+                            // `/cd` commit, so the trust checks and the saved
+                            // working directory stay one behaviour, not two.
+                            CdPickerAction::Reset => {
+                                let launch = app.launch_root.clone();
+                                if launch.as_os_str().is_empty() {
+                                    app.push(
+                                        EntryRole::Info,
+                                        "no launch folder recorded — start memnoth from the folder you want to return to, or use /cd <path>",
+                                    );
+                                } else {
+                                    let raw = launch.to_string_lossy().into_owned();
                                     begin_cd(&mut app, ctx, &store, &session, &raw);
                                 }
                             }
@@ -8333,6 +8382,36 @@ mod tests {
         assert!(app.cd_picker.is_none());
     }
 
+    /// The way back must not depend on the folder having children: a leaf
+    /// folder still opens the card when there is a launch folder to reset to.
+    #[test]
+    fn bare_cd_in_a_leaf_folder_still_offers_the_reset_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = dir.path().join("project");
+        let leaf = launch.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("README.md"), "no folders here").unwrap();
+        let mut ctx = context(&leaf);
+        let mut app = App::new("s", false);
+        app.launch_root = launch.clone();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let session = Session::new(crate::session::SESSION_MODEL);
+        inline_cd(
+            &mut app,
+            &mut ctx,
+            &store,
+            &session,
+            "/cd",
+            &crate::cli::CdArgs::default(),
+        );
+        let picker = app
+            .cd_picker
+            .as_ref()
+            .expect("the card must open for the reset row");
+        assert!(picker.entries.is_empty());
+        assert_eq!(picker.root, leaf);
+    }
+
     #[test]
     fn cd_picker_keys_open_or_cancel_the_list() {
         let key = |code, modifiers| KeyEvent::new(code, modifiers);
@@ -8347,6 +8426,11 @@ mod tests {
         assert_eq!(
             cd_picker_action(&key(KeyCode::Enter, KeyModifiers::NONE)),
             CdPickerAction::Open
+        );
+        assert_eq!(
+            cd_picker_action(&key(KeyCode::Char('r'), KeyModifiers::NONE)),
+            CdPickerAction::Reset,
+            "r is the card's reset key"
         );
         assert_eq!(
             cd_picker_action(&key(KeyCode::Esc, KeyModifiers::NONE)),

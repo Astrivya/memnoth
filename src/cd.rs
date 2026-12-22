@@ -926,8 +926,23 @@ pub enum SavedRoot {
     Current,
     /// Restore this canonical folder as the root.
     Restore(PathBuf),
+    /// The saved folder belongs to another project: it is neither the launch
+    /// folder nor a folder inside it. The launch folder wins and nothing is
+    /// said, because a session that opens in the folder the terminal sat in
+    /// has nothing to explain.
+    Elsewhere(PathBuf),
     /// The saved folder cannot be used; the reason names the next action.
     Unavailable(String),
+}
+
+/// Whether `saved` is `launch` itself or a folder inside it.
+///
+/// Compared component by component on canonical paths, so `C:\project` does
+/// not contain `C:\project-two`. A folder *above* the launch folder is not
+/// included: starting memnoth in `project/src` must open `project/src`, not
+/// the parent a previous `/cd ..` left behind.
+fn within_launch(saved: &Path, launch: &Path) -> bool {
+    saved == launch || saved.starts_with(launch)
 }
 
 /// Decide a saved working directory against the launch context.
@@ -937,9 +952,18 @@ pub enum SavedRoot {
 /// non-canonical `--root` would warn "no longer available" about the folder
 /// the session is already in. Deleted folders and folders whose trust was
 /// forgotten fall back to the launch root with the reason attached.
+///
+/// A saved folder outside the launch folder's own tree is [`SavedRoot::Elsewhere`]:
+/// memnoth was started in another project, and opening the old project there
+/// would ignore the folder the terminal opened in. Inside the launch folder
+/// the saved folder still wins, so a `/cd src` from yesterday survives a
+/// relaunch from the project root.
 pub fn saved_root(ctx: &AppContext, saved: &Path) -> SavedRoot {
     match resolve(ctx, &saved.to_string_lossy()) {
         Ok(resolved) if resolved.canonical == canonical_of(&ctx.root) => SavedRoot::Current,
+        Ok(resolved) if !within_launch(&resolved.canonical, &canonical_of(&ctx.root)) => {
+            SavedRoot::Elsewhere(resolved.canonical)
+        }
         Ok(resolved) if trust::is_trusted(&resolved.canonical) => {
             SavedRoot::Restore(resolved.canonical)
         }
@@ -1547,12 +1571,33 @@ mod tests {
             }
             other_outcome => panic!("deleted folder must be Unavailable, got {other_outcome:?}"),
         }
-        // Present but never trusted on this machine.
+        // Present but in another project: the launch folder wins, silently,
+        // whether or not the other folder is trusted. Opening it would ignore
+        // the folder the terminal opened in (the reported workspace bug).
         match saved_root(&ctx, &other) {
-            SavedRoot::Unavailable(reason) => {
-                assert!(reason.contains("not trusted"), "{reason}")
+            SavedRoot::Elsewhere(found) => {
+                assert_eq!(found, fs::canonicalize(&other).unwrap())
             }
-            other_outcome => panic!("untrusted folder must be Unavailable, got {other_outcome:?}"),
+            other_outcome => panic!("another project must be Elsewhere, got {other_outcome:?}"),
+        }
+        // A folder inside the launch tree is the same project, so it is never
+        // Elsewhere: it is restored, or refused when it is not trusted here.
+        let inside = root.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        match saved_root(&ctx, &inside) {
+            SavedRoot::Restore(restored) => {
+                assert_eq!(restored, fs::canonicalize(&inside).unwrap())
+            }
+            SavedRoot::Unavailable(reason) => assert!(reason.contains("not trusted"), "{reason}"),
+            other_outcome => panic!("a subfolder must stay in the project, got {other_outcome:?}"),
+        }
+        // A folder *above* the launch folder is not the same project either:
+        // launching in `inside` must open `inside`, not the parent left behind
+        // by an earlier `/cd ..`.
+        let ctx_inside = ctx_with_root(&inside);
+        match saved_root(&ctx_inside, &root) {
+            SavedRoot::Elsewhere(_) => {}
+            other_outcome => panic!("a parent folder must be Elsewhere, got {other_outcome:?}"),
         }
     }
 
