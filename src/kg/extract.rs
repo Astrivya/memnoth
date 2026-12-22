@@ -132,8 +132,62 @@ fn is_exported(language: &str, line: &str, container: Option<&str>) -> bool {
 /// A brace-delimited declaration detector: one line in, one symbol out.
 type Detect = fn(&str, i32) -> Option<(String, &'static str)>;
 
+fn count_braces(line: &str) -> (i32, i32) {
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut in_string = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_string {
+            match ch {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            // Stop at `//` line comments,
+            '/' if chars.peek() == Some(&'/') => break,
+            // Handle char literals like `'{'` or `'}'` without tripping on Rust lifetimes (`'a`)
+            '\'' => {
+                if let Some(&next) = chars.peek()
+                    && (next == '{' || next == '}')
+                {
+                    let mut lookahead = chars.clone();
+                    lookahead.next(); // skip '{' or '}'
+                    if lookahead.peek() == Some(&'\'') {
+                        chars.next(); // consume '{' or '}'
+                        chars.next(); // consume closing '\''
+                    }
+                }
+            }
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
 /// Walk a brace language, pairing each declaration with the line its brace closes on.
 fn brace_extract(text: &str, detect: Detect, language: &str) -> Vec<ExtractedSymbol> {
+    brace_extract_with_depth(text, detect, language).0
+}
+
+/// The same walk, also returning the final brace depth.
+///
+/// Tests use the depth to observe unbalanced braces (for example a `}` inside
+/// a string literal) that the scanner counts as real braces.
+fn brace_extract_with_depth(
+    text: &str,
+    detect: Detect,
+    language: &str,
+) -> (Vec<ExtractedSymbol>, i32) {
     struct Frame {
         index: usize,
         parent_depth: i32,
@@ -153,8 +207,7 @@ fn brace_extract(text: &str, detect: Detect, language: &str) -> Vec<ExtractedSym
             continue;
         }
 
-        let opens = raw.matches('{').count() as i32;
-        let closes = raw.matches('}').count() as i32;
+        let (opens, closes) = count_braces(raw);
         let before = depth;
         let container = frames.last().map(|frame| frame.name.clone());
 
@@ -177,7 +230,7 @@ fn brace_extract(text: &str, detect: Detect, language: &str) -> Vec<ExtractedSym
             }
         }
 
-        depth += opens - closes;
+        depth = (depth + opens - closes).max(0);
 
         // Close every frame whose body ended on this line. `>=` (not `>`) is what
         // lets a one-line `fn f() {}` close on the line it opened.
@@ -198,7 +251,7 @@ fn brace_extract(text: &str, detect: Detect, language: &str) -> Vec<ExtractedSym
     for frame in frames {
         symbols[frame.index].end_line = last_line.max(symbols[frame.index].line);
     }
-    symbols
+    (symbols, depth)
 }
 
 struct Patterns {
@@ -785,5 +838,122 @@ mod tests {
         assert_eq!(language_for("README.md"), "other");
         assert_eq!(language_for("src/main.rs"), "rust");
         assert_eq!(language_for("a/b.TSX"), "tsx");
+    }
+
+    #[test]
+    fn nested_rust_declarations_pair_braces_to_the_closing_line() {
+        let source = "pub struct MemoryEngine;\nimpl MemoryEngine {\n    pub fn open(path: &Path) -> Result<Self> {\n        todo!()\n    }\n    fn close(&mut self) {\n        self.open = false;\n    }\n}\n";
+        let symbols = brace_extract(source, detect_rust, "rust");
+
+        let surface = symbols
+            .iter()
+            .find(|symbol| symbol.name == "MemoryEngine" && symbol.kind == "struct")
+            .expect("struct MemoryEngine");
+        assert_eq!(surface.line, 1);
+        assert_eq!(surface.end_line, 1);
+        assert_eq!(surface.container, None);
+        assert!(surface.exported);
+
+        let implementation = symbols
+            .iter()
+            .find(|symbol| symbol.name == "MemoryEngine" && symbol.kind == "impl")
+            .expect("impl MemoryEngine");
+        assert_eq!(implementation.line, 2);
+        assert_eq!(implementation.end_line, 9);
+        assert_eq!(implementation.container, None);
+        assert!(!implementation.exported);
+
+        let open = symbols
+            .iter()
+            .find(|symbol| symbol.name == "open")
+            .expect("open");
+        assert_eq!(open.kind, "fn");
+        assert_eq!(open.line, 3);
+        assert_eq!(open.end_line, 5);
+        assert_eq!(open.container.as_deref(), Some("MemoryEngine"));
+        assert!(open.exported);
+
+        let close = symbols
+            .iter()
+            .find(|symbol| symbol.name == "close")
+            .expect("close");
+        assert_eq!(close.kind, "fn");
+        assert_eq!(close.line, 6);
+        assert_eq!(close.end_line, 8);
+        assert_eq!(close.container.as_deref(), Some("MemoryEngine"));
+        assert!(!close.exported);
+    }
+
+    #[test]
+    fn one_line_declaration_closes_on_the_same_line() {
+        let source = "pub fn reset(&mut self) { self.value = 0; }\n";
+        let symbols = brace_extract(source, detect_rust, "rust");
+        assert_eq!(symbols.len(), 1);
+        let reset = &symbols[0];
+        assert_eq!(reset.name, "reset");
+        assert_eq!(reset.kind, "fn");
+        assert_eq!(reset.line, 1);
+        assert_eq!(reset.end_line, 1);
+        assert_eq!(reset.container, None);
+        assert!(reset.exported);
+    }
+
+    #[test]
+    fn unclosed_frame_at_eof_ends_on_the_last_line() {
+        let source = "fn outer() {\n    fn inner() {\n        let x = 1;";
+        let symbols = brace_extract(source, detect_rust, "rust");
+        let outer = symbols
+            .iter()
+            .find(|symbol| symbol.name == "outer")
+            .expect("outer");
+        let inner = symbols
+            .iter()
+            .find(|symbol| symbol.name == "inner")
+            .expect("inner");
+        assert_eq!(outer.line, 1);
+        assert_eq!(outer.end_line, 3);
+        assert_eq!(inner.line, 2);
+        assert_eq!(inner.end_line, 3);
+        assert_eq!(inner.container.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn stray_close_brace_in_string_keeps_frame_until_real_close() {
+        let source = "fn f() {\n    let s = \"}\";\n    println!(\"{s}\");\n}\n";
+        let symbols = extract("rust", source);
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        assert_eq!(f.line, 1);
+        assert_eq!(f.end_line, 4, "the real closing brace is on line 4");
+    }
+
+    #[test]
+    fn declaration_after_stray_string_brace_stays_contained() {
+        let source =
+            "fn f() {\n    let s = \"}\";\n    fn inside() {\n        let x = 1;\n    }\n}\n";
+        let symbols = extract("rust", source);
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        let inside = symbols
+            .iter()
+            .find(|symbol| symbol.name == "inside")
+            .expect("inside");
+        assert_eq!(f.end_line, 6);
+        assert_eq!(inside.line, 3);
+        assert_eq!(inside.end_line, 5);
+        assert_eq!(inside.container.as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn stray_open_brace_in_string_does_not_nest_following_declarations() {
+        let source = "fn f() {\n    let s = \"{\";\n    let x = 1;\n}\nfn after() {\n}\n";
+        let symbols = extract("rust", source);
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        let after = symbols
+            .iter()
+            .find(|symbol| symbol.name == "after")
+            .expect("after");
+        assert_eq!(f.end_line, 4);
+        assert_eq!(after.line, 5);
+        assert_eq!(after.end_line, 6);
+        assert_eq!(after.container, None);
     }
 }
