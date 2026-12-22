@@ -731,6 +731,28 @@ fi
 "$MNN" --version || fail "the installed binary does not run"
 "$MNSHORT" --version > /dev/null || fail "the installed mn alias does not run"
 
+# `memnoth://connect?code=...` one-click pairing links open the CLI with the
+# URL; register a per-user desktop handler on Linux desktops. Other systems
+# fall back to the copyable command in the console.
+if [ -n "${HOME:-}" ] && command -v xdg-mime > /dev/null 2>&1; then
+    apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    desktop_entry="$apps_dir/memnoth-url-handler.desktop"
+    if mkdir -p "$apps_dir" 2> /dev/null && cat > "$desktop_entry" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Memnoth
+Exec="$MNN" mcp connect "%u"
+Terminal=true
+NoDisplay=true
+MimeType=x-scheme-handler/memnoth;
+EOF
+    then
+        xdg-mime default memnoth-url-handler.desktop x-scheme-handler/memnoth > /dev/null 2>&1 || true
+        update-desktop-database "$apps_dir" > /dev/null 2>&1 || true
+        printf 'memnoth: registered memnoth:// pairing link handler\n'
+    fi
+fi
+
 # ---------------------------------------------------------------- PATH
 # Printing "add this to PATH" and hoping is how a fresh shell ends up with no
 # `mn`. Write one export into the profile the user's shell actually reads, so a

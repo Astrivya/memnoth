@@ -878,6 +878,28 @@ try {
         }
     }
 
+    # -------------------------------------------------------- register URL handler
+    # One-click pairing links use `memnoth://connect?code=...`; register the
+    # per-user protocol handler so the browser can open the CLI with the link.
+    if (-not $Preview) {
+        try {
+            $protoRoot = 'HKCU:\Software\Classes\memnoth'
+            New-Item -Path $protoRoot -Force | Out-Null
+            Set-ItemProperty -Path $protoRoot -Name '(default)' -Value 'URL:Memnoth pairing protocol'
+            New-ItemProperty -Path $protoRoot -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+            $protoCmd = Join-Path $protoRoot 'shell\open\command'
+            New-Item -Path $protoCmd -Force | Out-Null
+            $installedExe = Join-Path $installDir 'memnoth.exe'
+            Set-ItemProperty -Path $protoCmd -Name '(default)' -Value ('"' + $installedExe + '" mcp connect "%1"')
+            Write-UiOk 'url handler' 'memnoth://'
+            Write-Log 'Registered memnoth:// pairing link handler'
+        } catch {
+            Write-Log "Could not register the memnoth:// pairing link handler: $($_.Exception.Message)" 'Warn'
+        }
+    } else {
+        Write-Log "[Preview] Would register the memnoth:// pairing link handler"
+    }
+
     # -------------------------------------------------------- add to user PATH
     # Two different PATHs matter and both must be handled:
     #   * the registry's User value is what a NEW shell inherits, so it is the

@@ -99,6 +99,46 @@ pub fn metadata_url(resource: &str) -> String {
 /// explicit `MEMNOTH_MCP_ZITADEL_ISSUER`.
 pub const DEFAULT_ZITADEL_ISSUER: &str = "https://auth.astrivya.ai";
 
+/// `MEMNOTH_MCP_AUTHORIZATION_SERVER` — an explicit authorization server
+/// issuer (absolute HTTPS URL) advertised in `authorization_servers`. Accepts a
+/// comma-separated list; entries are advertised ahead of the issuers derived
+/// from the auth mode. Malformed values are ignored rather than sent to a
+/// client as a dead discovery URL.
+pub const AUTHORIZATION_SERVER_ENV: &str = "MEMNOTH_MCP_AUTHORIZATION_SERVER";
+
+/// Parse the explicit authorization-server list for
+/// [`AUTHORIZATION_SERVER_ENV`]. Pure, so the validation is testable without
+/// touching process environment.
+pub fn parse_authorization_servers(raw: &str) -> Vec<String> {
+    let mut servers = Vec::new();
+    for candidate in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(url) = url::Url::parse(candidate) else {
+            continue;
+        };
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            continue;
+        }
+        let normalized = candidate.trim_end_matches('/').to_string();
+        if !normalized.is_empty() && !servers.contains(&normalized) {
+            servers.push(normalized);
+        }
+    }
+    servers
+}
+
+fn configured_authorization_servers() -> Vec<String> {
+    std::env::var(AUTHORIZATION_SERVER_ENV)
+        .ok()
+        .map(|raw| parse_authorization_servers(&raw))
+        .unwrap_or_default()
+}
+
 /// Issuer identifiers that belong in `authorization_servers`.
 ///
 /// Two filters, both deliberate:
@@ -112,6 +152,12 @@ pub const DEFAULT_ZITADEL_ISSUER: &str = "https://auth.astrivya.ai";
 ///   A static-bearer-only install has no authorization server at all, and says
 ///   so by omitting the field rather than pointing clients at someone else's.
 pub fn authorization_servers(config: &AuthConfig) -> Vec<String> {
+    authorization_servers_with(config, &configured_authorization_servers())
+}
+
+/// [`authorization_servers`] with explicit extra issuers supplied by the
+/// caller, keeping the environment lookup out of the pure decision.
+pub fn authorization_servers_with(config: &AuthConfig, extra: &[String]) -> Vec<String> {
     let mut servers: Vec<String> = Vec::new();
     let zitadel_configured = config.zitadel_issuer.is_some()
         || config.zitadel_jwks_url.is_some()
@@ -137,7 +183,22 @@ pub fn authorization_servers(config: &AuthConfig) -> Vec<String> {
         .collect();
     servers.sort();
     servers.dedup();
-    servers
+    // Explicitly configured issuers win the front of the list (so a client
+    // picks Memnoth Cloud first), while the auth-mode-derived issuers stay
+    // sorted and deduplicated behind them.
+    let mut merged: Vec<String> = Vec::new();
+    for issuer in extra {
+        let normalized = issuer.trim().trim_end_matches('/').to_string();
+        if !normalized.is_empty() && !merged.contains(&normalized) {
+            merged.push(normalized);
+        }
+    }
+    for issuer in servers {
+        if !merged.contains(&issuer) {
+            merged.push(issuer);
+        }
+    }
+    merged
 }
 
 fn configured_scopes() -> Vec<String> {
@@ -314,6 +375,41 @@ mod tests {
             servers,
             vec!["https://auth.astrivya.ai", "https://custom.example.com"]
         );
+    }
+
+    #[test]
+    fn explicit_authorization_servers_are_validated_and_prepended() {
+        let parsed = parse_authorization_servers(
+            "https://cloud.example.com/api/v1/oauth/, https://other.example/,\
+             http://insecure.example, https://user@bad.example, https://bad.example/?x=1,\
+             not-a-url, https://cloud.example.com/api/v1/oauth",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "https://cloud.example.com/api/v1/oauth",
+                "https://other.example"
+            ]
+        );
+
+        let servers =
+            authorization_servers_with(&config(Some("https://auth.example.com"), None), &parsed);
+        assert_eq!(
+            servers,
+            vec![
+                "https://cloud.example.com/api/v1/oauth",
+                "https://other.example",
+                "https://auth.example.com"
+            ]
+        );
+        // An explicit issuer that duplicates the auth-mode issuer is not
+        // repeated and stays in front.
+        let deduped = authorization_servers_with(
+            &config(Some("https://auth.example.com"), None),
+            &["https://auth.example.com".to_string()],
+        );
+        assert_eq!(deduped, vec!["https://auth.example.com"]);
+        assert!(parse_authorization_servers("  ,  ").is_empty());
     }
 
     #[test]
