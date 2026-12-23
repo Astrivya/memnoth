@@ -4688,7 +4688,7 @@ fn build_context_snapshot_at(
 ) -> Result<memnoth_cloud_client::types::McpContextSnapshotUpload> {
     let workspace = Some(ctx.root.as_path());
     let detected: Vec<ClientKind> = clients::detect(home);
-    let project = crate::report::project_id(ctx).or_else(|| paired_project_at(home));
+    let project = crate::report::project_id(ctx).or_else(|| paired_project(ctx));
     let device_key = machine_key(&crate::report::instance_id(ctx));
     let mut hosts = Vec::with_capacity(ClientKind::ALL.len());
     for kind in ClientKind::ALL {
