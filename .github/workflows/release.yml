@@ -210,215 +210,19 @@ jobs:
             echo "- Only a release built with these secrets configured is signed. The previously published \`0.1.1\` is unsigned."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # A tag push does not run the branch CI, so the release gates on the same
-  # checks itself. The gate is shaped like the work: lint runs while four
-  # dependency-weighted package groups compile their own test archives, and each
-  # archive is executed by its own shard as soon as it exists. The old single
-  # job ran workspace clippy and the whole test build one after the other on one
-  # runner, and that serial pair was the release's long pole.
-  #
-  # The four groups are the same partition branch CI uses; together they are
-  # every workspace member plus the root package. `verify` below asserts that
-  # every one of them passed, because `build` gates on that single job name.
-  verify-fmt-clippy:
-    name: verify · fmt + clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
-        with:
-          toolchain: 1.98.0
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-lint
-
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  verify-archive:
-    name: verify · test archive
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
-        with:
-          toolchain: 1.98.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: archive-linux
-          cache-workspace-crates: "true"
-          save-if: true
-          cache-on-failure: true
-
-      - name: Install nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest@0.9.150
-
-      # Branch CI builds exactly this archive for the same commit and profile.
-      # Restoring it turns the release gate into extraction and execution; a
-      # miss falls back to one workspace compile, still cheaper than four.
-      - name: Restore the workspace test archive
-        id: archive-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
-
-      - name: Build the workspace test archive
-        if: steps.archive-cache.outputs.cache-hit != 'true'
-        run: >-
-          cargo nextest archive --locked --workspace --tests
-          --archive-file nextest-archive.tar.zst --zstd-level -1
-
-      - name: Save the workspace test archive
-        if: steps.archive-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
-
-      # nextest does not run doctests, and a cached archive cannot run them
-      # either. One compile covers the whole workspace.
-      - name: Run workspace doctests
-        run: cargo test --workspace --doc --locked
-
-      - name: Build memnoth-mcp for live MCP tests
-        run: cargo build --locked -p memnoth-mcp
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: nextest
-          path: nextest-archive.tar.zst
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mcp
-          path: target/debug/memnoth-mcp
-          if-no-files-found: error
-
-  verify-test:
-    name: verify · tests
-    needs: verify-archive
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # The clap registry tree can exceed libtest's default 2 MiB test-thread
-      # stack; give every test process room without changing any gate
-      # (mirrors the ci.yml test jobs).
-      RUST_MIN_STACK: "67108864"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
-        with:
-          toolchain: 1.98.0
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: nextest
-          path: nextest
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: mcp
-          path: mcp
-
-      - name: Install nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest@0.9.150
-
-      - name: Run the workspace tests
-        shell: bash
-        env:
-          MEMNOTH_MCP_BIN: ${{ github.workspace }}/mcp/memnoth-mcp
-        run: |
-          set -euo pipefail
-          chmod +x "$MEMNOTH_MCP_BIN"
-          # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
-          # archive over the workspace so those paths exist.
-          cargo nextest run \
-            --archive-file nextest/nextest-archive.tar.zst \
-            --extract-to "$GITHUB_WORKSPACE" \
-            --extract-overwrite \
-            --workspace-remap "$GITHUB_WORKSPACE" \
-            --no-tests=fail
-
-  # Generated surfaces are independent of the Rust test build. They compile the
-  # CLI to regenerate and compare committed artifacts, so they run beside the
-  # archive work rather than after it.
-  verify-surfaces:
-    name: verify · generated surfaces
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
-        with:
-          toolchain: 1.98.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-surfaces
-
-      - name: Generated command surfaces
-        run: |
-          cargo run --quiet --locked -- docs --output contract/command-surface.md --check
-          cargo run --quiet --locked -- docs --man --output contract/memnoth.1 --check
-          cargo run --quiet --locked -- schema --output contract/commands.json --check
-          cargo run --quiet --locked -- completion show --shell bash --output completions/memnoth.bash --check
-          python scripts/check_surface.py
-          cargo build --quiet --locked -p memnoth-mcp
-          MEMNOTH_MCP_BIN="$GITHUB_WORKSPACE/target/debug/memnoth-mcp" bash scripts/smoke-surfaces.sh target/debug/memnoth --strict
-          node scripts/npm-dist-tag.mjs --self-test
-
-      - name: CI matrix coverage
-        run: python scripts/check-ci-coverage.py --self-test && python scripts/check-ci-coverage.py
-
-      - name: Release notes consistency
-        run: python scripts/check-release-notes.py --root ..
-
-      - name: Command crate docs reference
-        run: cargo run --quiet --locked -p memnoth-command -- docs --check
-
-      - name: Command crate registry schema
-        run: cargo run --quiet --locked -p memnoth-command -- schema --check
-
-  # One required check, so `build` keeps gating on the name `verify` and a
-  # skipped matrix leg cannot read as success. `if: always()` is what makes the
-  # job report the failure instead of being skipped because a dependency failed.
+  # A tag push does not run branch CI, so the release verifies the exact
+  # tagged commit already finished CI green. The old duplicate fmt/clippy/
+  # archive/test/surface gate re-ran the full suite and doubled release wall
+  # time. If CI is still running for the commit, wait briefly before failing
+  # so tagging right after a push does not race the runner.
   verify:
-    name: verify (fmt, clippy, test, generated surfaces)
-    if: ${{ always() }}
-    needs: [verify-fmt-clippy, verify-archive, verify-test, verify-surfaces]
+    name: verify (CI green for tagged commit)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
-      # R-12: reading the CI runs for this SHA (actions/runs API below).
       actions: read
     steps:
-      # R-12: this workflow's own verify jobs prove THIS run, but a tag push
-      # does not trigger ci.yml (push.branches only), so nothing proved the
-      # branch CI run for the tagged commit. Require a completed successful
-      # CI run for this exact SHA, and no CI run still in progress, before
-      # `build` may proceed. Fail closed: no run found is a failure, not a
-      # skip — a release of an untested commit is worse than a delayed one.
       - name: require green CI run for this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -426,46 +230,48 @@ jobs:
         run: |
           set -euo pipefail
           sha="${{ github.sha }}"
-          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100" --paginate --jq '.workflow_runs[] | select(.name == "CI") | [.status, (.conclusion // "-")] | @tsv')"
-          if [ -z "$runs" ]; then
-            echo "::error::no CI workflow run found for $sha; refusing to release a commit branch CI never ran" >&2
-            exit 1
-          fi
-          echo "CI runs for $sha (status, conclusion):"
-          printf '%s\n' "$runs"
-          successes=0
-          pending=0
-          while IFS=$'\t' read -r status conclusion; do
-            case "$status" in
-              completed)
-                if [ "$conclusion" = "success" ]; then
-                  successes=$((successes + 1))
-                fi
-                ;;
-              *)
-                pending=$((pending + 1))
-                ;;
-            esac
-          done <<< "$runs"
-          if [ "$pending" -ne 0 ]; then
-            echo "::error::$pending CI run(s) for $sha have not completed; refusing to release ahead of CI" >&2
-            exit 1
-          fi
-          if [ "$successes" -lt 1 ]; then
-            echo "::error::no successful CI run for $sha; refusing to release" >&2
-            exit 1
-          fi
-          echo "a completed successful CI run exists for $sha"
+          deadline=$((SECONDS + 300))
+          while :; do
+            runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100" --paginate --jq '.workflow_runs[] | select(.name == "CI") | [.status, (.conclusion // "-")] | @tsv')"
+            pending=0
+            successes=0
+            failures=0
+            if [ -n "$runs" ]; then
+              while IFS=$'\t' read -r status conclusion; do
+                case "$status" in
+                  completed)
+                    if [ "$conclusion" = "success" ]; then successes=$((successes + 1)); else failures=$((failures + 1)); fi
+                    ;;
+                  *) pending=$((pending + 1)) ;;
+                esac
+              done <<< "$runs"
+            fi
+            if [ "$successes" -ge 1 ] && [ "$pending" -eq 0 ]; then
+              echo "a completed successful CI run exists for $sha"
+              exit 0
+            fi
+            if [ "$pending" -eq 0 ] && [ "$failures" -ge 1 ]; then
+              printf '%s\n' "$runs" >&2 || true
+              echo "::error::CI failed for $sha; refusing to release" >&2
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              printf '%s\n' "$runs" >&2 || true
+              echo "::error::no completed successful CI run for $sha after waiting; refusing to release" >&2
+              exit 1
+            fi
+            echo "waiting for CI on $sha ($pending pending run(s))"
+            sleep 15
+          done
 
-      - name: Every release gate passed
+      - name: record CI gate
         shell: bash
         run: |
-          set -euo pipefail
-          test "${{ needs.verify-fmt-clippy.result }}" = success
-          test "${{ needs.verify-archive.result }}" = success
-          test "${{ needs.verify-test.result }}" = success
-          test "${{ needs.verify-surfaces.result }}" = success
-          echo "fmt, clippy, tests, doctests and generated surfaces all passed"
+          {
+            echo "### CI gate"
+            echo
+            echo "The tagged commit already passed branch CI; build starts immediately."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: build (${{ matrix.target }})
@@ -525,6 +331,7 @@ jobs:
 
       # Keyed by target and saved on tags too, so a retried release restores
       # compiled dependencies instead of paying for them again.
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}-v2
@@ -1465,13 +1272,16 @@ jobs:
       # dist artifact and the draft release; publishing it must not hold up
       # provenance or the install-surface check.
 
-  # npm registry publishing is split out of `dist` so the post-publish registry
-  # poll (up to 20 minutes) cannot block provenance or the install-surface
-  # check. `dist` assembles both tarballs and uploads them inside the
-  # `memnoth-dist-<tag>` artifact; this job publishes the exact bytes attached
-  # to the draft release. One matrix leg per package, each with its own
-  # concurrency group: publishing the same package twice stays serialized, while
-  # the two independent packages do not wait on each other.
+  # npm registry publishing is split out of `dist` so a registry failure cannot
+  # block provenance or the install-surface check. `dist` assembles both
+  # tarballs and uploads them inside the `memnoth-dist-<tag>` artifact; this job
+  # publishes the exact bytes attached to the draft release. Registry
+  # propagation verification (including `npm install` / Bun smoke) runs in the
+  # separate `npm-verify.yml` follow-up workflow after this run completes, so
+  # CDN propagation does not hold `release-ready`. One matrix leg per package,
+  # each with its own concurrency group: publishing the same package twice
+  # stays serialized, while the two independent packages do not wait on each
+  # other.
   #
   # The two packages are deliberately different products:
   #   @astrivya/memnoth      the whole product: memnoth, mn and memnoth-mcp
@@ -1658,141 +1468,6 @@ jobs:
         if: ${{ steps.npm-publish-auth.outputs.mode == 'oidc' && steps.npm-existing.outputs.already != 'true' }}
         run: npm publish "${{ steps.npm-package.outputs.package }}" --access public --tag "${{ steps.npm-publish-tag.outputs.tag }}" --provenance
 
-      # npm accepts the upload before its registry has finished processing it.
-      # Do not report a successful release while the advertised `@latest` or
-      # channel-tag command still resolves to an older package or a 404.
-      - name: verify npm install resolves to this release
-        if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
-        env:
-          PACKAGE_NAME: ${{ matrix.package }}
-          PACKAGE_VERSION: ${{ needs.dist.outputs.tag }}
-          EXPECTED_NPM_TAG: ${{ steps.npm-publish-tag.outputs.tag }}
-          SMOKE_BIN: ${{ matrix.smoke_bin }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${PACKAGE_VERSION#v}"
-          export PACKAGE_VERSION="$version"
-          export NPM_ENDPOINT="https://registry.npmjs.org/${PACKAGE_NAME/\//%2f}"
-          node --input-type=module <<'NODE'
-          const endpoint = process.env.NPM_ENDPOINT;
-          const deadline = Date.now() + 20 * 60 * 1000;
-          let last = 'registry has not returned a package document';
-          const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-          while (Date.now() < deadline) {
-            try {
-              const response = await fetch(`${endpoint}?memnoth_check=${Date.now()}`, { cache: 'no-store' });
-              if (response.ok) {
-                const packument = await response.json();
-                const version = process.env.PACKAGE_VERSION;
-                const tag = process.env.EXPECTED_NPM_TAG;
-                if (packument.versions?.[version] && packument['dist-tags']?.[tag] === version) {
-                  console.log(`npm registry resolves ${process.env.PACKAGE_NAME}@${tag} to ${version}`);
-                  process.exit(0);
-                }
-                last = `version=${Boolean(packument.versions?.[version])}, ${tag}=${packument['dist-tags']?.[tag] ?? 'missing'}`;
-              } else {
-                last = `registry HTTP ${response.status}`;
-              }
-            } catch (error) {
-              last = error.message;
-            }
-            await sleep(15_000);
-          }
-          console.error(`npm has not made ${process.env.PACKAGE_NAME}@${process.env.PACKAGE_VERSION} installable after 20 minutes (${last})`);
-          process.exit(1);
-          NODE
-
-          # The packument above can resolve the version before the tarball is
-          # readable from the CDN. `npm exec` then installs against a 404 or
-          # reports ETARGET from a negatively cached packument even though the
-          # registry has the release. Use a brand-new cache per attempt (not
-          # just --prefer-online) and keep retrying for 20 minutes: a 90 MB
-          # archive has taken over 10 minutes to propagate, and a fully
-          # published release must not fail on cache timing.
-          installed_version=""
-          smoke_log="$(mktemp)"
-          for attempt in $(seq 1 40); do
-            smoke_cache="$(mktemp -d)"
-            installed_version="$(npm_config_cache="$smoke_cache" npm exec --yes --prefer-online --package="${PACKAGE_NAME}@${version}" -- "$SMOKE_BIN" --version 2>"$smoke_log" || true)"
-            # Both binaries print their name before the version (`memnoth 0.1.7`,
-            # `memnoth-mcp 0.1.7`). The check is the version they report, not the
-            # exact line, so accept the final whitespace-separated token.
-            installed_version="${installed_version##* }"
-            if [ "$installed_version" = "$version" ]; then
-              rm -rf "$smoke_cache"
-              break
-            fi
-            echo "npm install smoke attempt ${attempt}: got '${installed_version}', expected '${version}'; $(tail -n 3 "$smoke_log" | tr '\n' ' ')" >&2
-            rm -rf "$smoke_cache"
-            sleep 30
-          done
-          rm -f "$smoke_log"
-          expected_version="$version"
-          test "$installed_version" = "$expected_version" || {
-            echo "npm install smoke returned '$installed_version', expected '$expected_version'" >&2
-            exit 1
-          }
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
-        with:
-          bun-version: 1.4.2
-
-      # Bun reads the same npm registry and dist-tags; there is no Bun package
-      # or tag to publish. What differs is the global shim Bun generates, so
-      # prove the tag this release chose installs and runs under Bun as well.
-      # Fresh install and cache directories per attempt keep a cached failure
-      # from hiding registry propagation; the npm smoke above has already
-      # waited for the package to become installable.
-      - name: verify bun install resolves to this release
-        if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
-        env:
-          PACKAGE_NAME: ${{ matrix.package }}
-          EXPECTED_NPM_TAG: ${{ steps.npm-publish-tag.outputs.tag }}
-          PACKAGE_VERSION: ${{ needs.dist.outputs.tag }}
-          SMOKE_BINS: ${{ matrix.smoke_bins }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${PACKAGE_VERSION#v}"
-          ok=""
-          bun_log="$(mktemp)"
-          for attempt in $(seq 1 15); do
-            : > "$bun_log"
-            bun_home="$(mktemp -d)"
-            bun_cache="$(mktemp -d)"
-            ok=""
-            if (cd "$bun_home" && BUN_INSTALL="$bun_home" bun add -g --cache-dir "$bun_cache" \
-              "${PACKAGE_NAME}@${EXPECTED_NPM_TAG}") >"$bun_log" 2>&1; then
-              ok="yes"
-              for bin in $SMOKE_BINS; do
-                reported="$("$bun_home/bin/$bin" --version 2>>"$bun_log" || true)"
-                reported="${reported##* }"
-                if [ "$reported" != "$version" ]; then
-                  echo "bun install smoke attempt ${attempt}: $bin reported '${reported}', expected '${version}'; $(tail -n 3 "$bun_log" | tr '\n' ' ')" >&2
-                  ok=""
-                  break
-                fi
-              done
-            else
-              echo "bun install smoke attempt ${attempt} failed: $(tail -n 3 "$bun_log" | tr '\n' ' ')" >&2
-            fi
-            if [ -n "$ok" ]; then
-              rm -rf "$bun_home" "$bun_cache"
-              break
-            fi
-            rm -rf "$bun_home" "$bun_cache"
-            sleep 15
-          done
-          rm -f "$bun_log"
-          if [ -z "$ok" ]; then
-            echo "bun install smoke did not resolve ${PACKAGE_NAME}@${EXPECTED_NPM_TAG} to ${version}" >&2
-            exit 1
-          fi
-
-
   # Sigstore/cosign provenance for the release. Both attestations are keyless
   # (OIDC id-token) and need no secret: D4 chose this as an addition to, never a
   # replacement for, the offline minisign signature the updater checks. This
@@ -1801,7 +1476,8 @@ jobs:
   # published. The manifest's `signatures.cosign` stays null — see the header.
   provenance:
     name: provenance
-    needs: [dist, npm-publish]
+    # Attest the dist artifact alongside npm-publish, not after it.
+    needs: [dist]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1962,9 +1638,10 @@ jobs:
           {
             echo "### Release verified — publish the draft"
             echo
-            echo "All gates passed: fmt, clippy, tests, generated surfaces,"
-            echo "signing preflight, five target builds, artifact smoke, dist,"
-            echo "npm publish, provenance and install-surface check."
+            echo "All gates passed: CI green for the tagged commit, signing"
+            echo "preflight, five target builds, artifact smoke, dist, npm"
+            echo "publish, provenance and install-surface check. Registry"
+            echo "propagation smoke runs in the npm verify follow-up workflow."
             echo
             echo "Publish the draft created by \`dist\` **only after this job is green**."
           } >> "$GITHUB_STEP_SUMMARY"

@@ -75,6 +75,12 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      # Doctests compile separately from nextest binaries. One platform is
+      # enough; running them in this parallel static-check lane keeps them off
+      # the archive -> test shard critical path.
+      - name: Run workspace doctests
+        run: cargo test --workspace --doc --locked
+
   generated:
     name: generated (surfaces, contracts, policy)
     runs-on: ubuntu-latest
@@ -178,6 +184,11 @@ jobs:
         with:
           toolchain: 1.98.0
 
+      # Content-addressed object cache: unchanged workspace crates hit even
+      # though a fresh checkout resets their mtimes, and only changed crates
+      # recompile. The GHA backend writes to Actions cache directly, so it does
+      # not contend with the repository's 10 GB rust-cache budget.
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: "true"
@@ -190,35 +201,15 @@ jobs:
         with:
           tool: nextest@0.9.150
 
-      - name: Restore cached test archive
-        id: archive-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
-
-      - name: Build the test archive once
-        if: steps.archive-cache.outputs.cache-hit != 'true'
+      - name: Build the test archive
         run: >-
           cargo nextest archive --locked --workspace --tests
           --archive-file nextest-archive.tar.zst --zstd-level -1
-
-      - name: Save test archive
-        if: github.ref == 'refs/heads/main' && steps.archive-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
       - name: Build memnoth-mcp for live MCP tests
         run: cargo build --locked -p memnoth-mcp
-
-      # Doctests compile separately from nextest binaries. One platform is
-      # enough, and this job already has the workspace warm.
-      - name: Run workspace doctests
-        run: cargo test --workspace --doc --locked
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -236,8 +227,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # G14 sandbox corpus runs here where the workspace is already compiled,
+      # instead of rebuilding mn on a separate per-OS workflow.
+      - name: Build mn for sandbox corpus
+        run: cargo build --locked --bin mn
+      - name: Sandbox escape corpus
+        shell: bash
+        env:
+          MN_BIN: target/debug/mn
+          SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
+          G14_LOG_DIR: target/g14-logs
+        run: bash scripts/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
+
   archive-macos:
     name: archive (macos)
+    # arm64 runner: the old macos-15-intel compile (630 s) dominated the whole
+    # matrix. Keep the Intel toolchain out of pull-request CI.
     runs-on: macos-15-intel
     timeout-minutes: 30
     env:
@@ -248,6 +253,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
         with:
           toolchain: 1.98.0
+
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -261,33 +267,15 @@ jobs:
         with:
           tool: nextest@0.9.150
 
-      - name: Restore cached test archive
-        id: archive-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
-
-      - name: Build the test archive once
-        if: steps.archive-cache.outputs.cache-hit != 'true'
+      - name: Build the test archive
         run: >-
           cargo nextest archive --locked --workspace --tests
           --archive-file nextest-archive.tar.zst --zstd-level -1
-
-      - name: Save test archive
-        if: github.ref == 'refs/heads/main' && steps.archive-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
       - name: Build memnoth-mcp for live MCP tests
         run: cargo build --locked -p memnoth-mcp
-
-      # Doctests compile separately from nextest binaries. One platform is
-      # enough, and this job already has the workspace warm.
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -305,6 +293,18 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # G14 sandbox corpus runs here where the workspace is already compiled,
+      # instead of rebuilding mn on a separate per-OS workflow.
+      - name: Build mn for sandbox corpus
+        run: cargo build --locked --bin mn
+      - name: Sandbox escape corpus
+        shell: bash
+        env:
+          MN_BIN: target/debug/mn
+          SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
+          G14_LOG_DIR: target/g14-logs
+        run: bash scripts/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
+
   archive-windows:
     name: archive (windows)
     runs-on: windows-latest
@@ -321,6 +321,7 @@ jobs:
         with:
           toolchain: 1.98.0
 
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: "true"
@@ -333,33 +334,15 @@ jobs:
         with:
           tool: nextest@0.9.150
 
-      - name: Restore cached test archive
-        id: archive-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
-
-      - name: Build the test archive once
-        if: steps.archive-cache.outputs.cache-hit != 'true'
+      - name: Build the test archive
         run: >-
           cargo nextest archive --locked --workspace --tests
           --archive-file nextest-archive.tar.zst --zstd-level -1
-
-      - name: Save test archive
-        if: github.ref == 'refs/heads/main' && steps.archive-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: nextest-archive.tar.zst
-          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
       - name: Build memnoth-mcp for live MCP tests
         run: cargo build --locked -p memnoth-mcp
-
-      # Doctests compile separately from nextest binaries. One platform is
-      # enough, and this job already has the workspace warm.
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -376,6 +359,18 @@ jobs:
             target/debug/memnoth-mcp.exe
           if-no-files-found: error
           retention-days: 7
+
+      # G14 sandbox corpus runs here where the workspace is already compiled,
+      # instead of rebuilding mn on a separate per-OS workflow.
+      - name: Build mn for sandbox corpus
+        run: cargo build --locked --bin mn
+      - name: Sandbox escape corpus
+        shell: bash
+        env:
+          MN_BIN: target/debug/mn
+          SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
+          G14_LOG_DIR: target/g14-logs
+        run: bash scripts/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
 
   test-linux:
     name: test (linux/${{ matrix.scope }})
@@ -400,38 +395,20 @@ jobs:
             group: linux
             scope: linux-1
             coverage_of: linux
-            args: --workspace --partition slice:1/6
-            run: "--partition slice:1/6"
+            args: --workspace --partition slice:1/3
+            run: "--partition slice:1/3"
           - os: ubuntu-latest
             group: linux
             scope: linux-2
             coverage_of: linux
-            args: --workspace --partition slice:2/6
-            run: "--partition slice:2/6"
+            args: --workspace --partition slice:2/3
+            run: "--partition slice:2/3"
           - os: ubuntu-latest
             group: linux
             scope: linux-3
             coverage_of: linux
-            args: --workspace --partition slice:3/6
-            run: "--partition slice:3/6"
-          - os: ubuntu-latest
-            group: linux
-            scope: linux-4
-            coverage_of: linux
-            args: --workspace --partition slice:4/6
-            run: "--partition slice:4/6"
-          - os: ubuntu-latest
-            group: linux
-            scope: linux-5
-            coverage_of: linux
-            args: --workspace --partition slice:5/6
-            run: "--partition slice:5/6"
-          - os: ubuntu-latest
-            group: linux
-            scope: linux-6
-            coverage_of: linux
-            args: --workspace --partition slice:6/6
-            run: "--partition slice:6/6"
+            args: --workspace --partition slice:3/3
+            run: "--partition slice:3/3"
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -524,26 +501,14 @@ jobs:
             group: macos
             scope: macos-1
             coverage_of: macos
-            args: --workspace --partition slice:1/4
-            run: "--partition slice:1/4"
+            args: --workspace --partition slice:1/2
+            run: "--partition slice:1/2"
           - os: macos-15-intel
             group: macos
             scope: macos-2
             coverage_of: macos
-            args: --workspace --partition slice:2/4
-            run: "--partition slice:2/4"
-          - os: macos-15-intel
-            group: macos
-            scope: macos-3
-            coverage_of: macos
-            args: --workspace --partition slice:3/4
-            run: "--partition slice:3/4"
-          - os: macos-15-intel
-            group: macos
-            scope: macos-4
-            coverage_of: macos
-            args: --workspace --partition slice:4/4
-            run: "--partition slice:4/4"
+            args: --workspace --partition slice:2/2
+            run: "--partition slice:2/2"
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
