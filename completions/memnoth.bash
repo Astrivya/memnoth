@@ -8700,13 +8700,17 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__vault__subcmd__sync)
-            opts="-h --project --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --project --team --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --team)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

@@ -5206,17 +5206,24 @@ pub enum VaultCommand {
     Init,
     /// What the vault holds now: namespaces, counts, path, size.
     Status,
-    /// Sync local beliefs to the console `/vault` projection and pull edits back.
+    /// Sync local beliefs to the console `/vault` or team projection and pull edits back.
     ///
     /// This is the plaintext belief projection shown at `/vault`, not the
     /// encrypted whole-vault snapshot (`memnoth sync now/restore` with a
-    /// recovery phrase). It pushes local observations, pulls new or edited
-    /// cloud beliefs, and never deletes local data.
+    /// recovery phrase). `--team` targets one team's plaintext projection:
+    /// pushed observations are tagged with that team id and only that team's
+    /// beliefs are pulled. `--project` and `--team` are mutually exclusive.
+    /// Never deletes local data.
     Sync {
         /// Cloud project id to scope the synced beliefs to. Defaults to the
         /// selected project (`memnoth projects use` or `MEMNOTH_PROJECT_ID`).
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", conflicts_with = "team")]
         project: Option<String>,
+        /// Cloud team id to scope the synced beliefs to. Mutually exclusive
+        /// with `--project`; pushes team-tagged beliefs and pulls only that
+        /// team's plaintext projection.
+        #[arg(long, value_name = "ID", conflicts_with = "project")]
+        team: Option<String>,
     },
     /// Read-only proofs of the ten memory invariants (MI-1 … MI-10).
     ///

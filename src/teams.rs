@@ -71,8 +71,9 @@ fn team_vault_note(ctx: &AppContext) -> String {
 
 fn team_vault_note_for_home(home: &std::path::Path) -> String {
     format!(
-        "\nTeam vault (this machine): {}<name>/vault.db — local-only; hosted \
-         team-vault sync is not wired for it yet.\n",
+        "\nTeam vault (this machine): {}<name>/vault.db — local-only; hosted sync \
+         of this file is not wired yet. `mn vault sync --team <id>` syncs the \
+         plaintext team belief projection, not the encrypted org snapshot.\n",
         home.join("teams").display()
     )
 }
@@ -2617,6 +2618,8 @@ mod tests {
         assert!(text.contains("teams"), "{text}");
         assert!(text.contains("local-only"), "{text}");
         assert!(text.contains("not wired"), "{text}");
+        assert!(text.contains("plaintext team belief projection"), "{text}");
+        assert!(text.contains("not the encrypted org snapshot"), "{text}");
     }
 
     fn member(email: &str, org_role: &str) -> TeamMember {

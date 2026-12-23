@@ -1160,6 +1160,12 @@ pub struct VaultBelief {
     pub project_id: Option<String>,
     #[serde(default)]
     pub project_name: Option<String>,
+    /// Team that owns this belief when it is team-scoped.
+    #[serde(default)]
+    pub team_id: Option<String>,
+    /// Team display name returned alongside a team-scoped belief.
+    #[serde(default)]
+    pub team_name: Option<String>,
     pub entity_name: String,
     pub entity_kind: String,
     pub content: String,
@@ -1251,9 +1257,39 @@ pub struct VaultImportItem {
 pub struct VaultImportRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
     pub items: Vec<VaultImportItem>,
+}
+
+/// Request for `POST /api/v1/vault/beliefs` — create one belief.
+///
+/// Optional fields are omitted from the wire when absent, so a personal or
+/// project belief does not claim a team scope it was never given.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    pub entity_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_kind: Option<String>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
