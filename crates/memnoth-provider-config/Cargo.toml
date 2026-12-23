@@ -16,7 +16,7 @@ serde_json = "1"
 chrono = { version = "0.4", features = ["clock", "std"] }
 anyhow = "1"
 thiserror = "1"
-dirs = "5"
+dirs = "6"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 async-trait = "0.1"
 toml = "0.8"

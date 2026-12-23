@@ -23,7 +23,7 @@ serde_with = "3"
 # sigstore = "0.14"  // Temporarily disabled due to compilation issues in older versions
 semver = "1"
 thiserror = "1"
-dirs = "5"
+dirs = "6"
 toml = "0.8"
 # Release artifacts are archives, exactly what the installer unpacks: the
 # updater has to unpack the same file rather than run it as an executable.
