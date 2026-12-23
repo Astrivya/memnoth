@@ -2110,8 +2110,7 @@ pub fn outline(ctx: &AppContext, file: &str) -> Result<OutlineReport> {
     let paths = match_paths(&graph, &wanted);
 
     let rows = graph.symbols_in_paths(&paths).unwrap_or_default();
-    let mut taken = vec![false; rows.len()];
-    let symbols = nest_outline(&rows, &mut taken, None, 0);
+    let symbols = nest_outline(&rows);
 
     Ok(OutlineReport {
         file: if paths.len() == 1 {
@@ -2160,43 +2159,83 @@ fn graph_path_label(paths: &[String], fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Build the outline tree: a declaration becomes a child of whatever container
-/// is open at its line. `depth` is bounded because a scanner that mis-pairs one
-/// brace can produce a cycle (a symbol whose container is itself).
-fn nest_outline(
+/// Build the outline tree: a declaration becomes a child of the declaration
+/// that owns its container.
+///
+/// Bracketed languages give every declaration a `line..=end_line` range, so the
+/// owner is the *innermost* declaration with the container's name whose range
+/// contains the child. Two nested modules that share a name (`left::shared` and
+/// `right::shared`) no longer pool their children under the first one. When no
+/// range encloses the child (Ruby's scanner stops at the declaration line, and
+/// a mis-paired brace can cut a range short), the first declaration with the
+/// container's name wins, which is the old name-only match.
+fn nest_outline(rows: &[SymbolRow]) -> Vec<OutlineSymbol> {
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    let mut roots: Vec<usize> = Vec::new();
+    for index in 0..rows.len() {
+        if rows[index].container.is_none() {
+            roots.push(index);
+        } else if let Some(owner) = container_owner(rows, index) {
+            children[owner].push(index);
+        }
+    }
+    roots
+        .iter()
+        .map(|&index| build_outline(rows, &children, index, 0))
+        .collect()
+}
+
+/// The row that owns the container of `rows[index]`.
+///
+/// The innermost declaration whose name is the container and whose range
+/// encloses the row's line wins. A tie on equal ranges keeps the earlier row,
+/// which is the order the rows are read in.
+fn container_owner(rows: &[SymbolRow], index: usize) -> Option<usize> {
+    let container = rows[index].container.as_deref()?;
+    let line = rows[index].line;
+    let named = || {
+        rows.iter()
+            .enumerate()
+            .filter(move |(candidate_index, candidate)| {
+                *candidate_index != index && candidate.name == container
+            })
+    };
+    let enclosing = named()
+        .filter(|(_, candidate)| candidate.line <= line && line <= candidate.end_line)
+        .min_by_key(|(_, candidate)| candidate.end_line.saturating_sub(candidate.line))
+        .map(|(candidate_index, _)| candidate_index);
+    enclosing.or_else(|| named().next().map(|(candidate_index, _)| candidate_index))
+}
+
+/// One outline node and its descendants.
+///
+/// `depth` is bounded because deep nesting is not worth a stack overflow. Each
+/// row has at most one owner, so a cycle from a mis-paired brace is never
+/// reached from a root and cannot repeat a row.
+fn build_outline(
     rows: &[SymbolRow],
-    taken: &mut [bool],
-    parent: Option<&str>,
+    children: &[Vec<usize>],
+    index: usize,
     depth: usize,
-) -> Vec<OutlineSymbol> {
+) -> OutlineSymbol {
     const MAX_DEPTH: usize = 8;
-    if depth > MAX_DEPTH {
-        return Vec::new();
+    let row = &rows[index];
+    let nested = if depth >= MAX_DEPTH {
+        Vec::new()
+    } else {
+        children[index]
+            .iter()
+            .map(|&child| build_outline(rows, children, child, depth + 1))
+            .collect()
+    };
+    OutlineSymbol {
+        name: row.name.clone(),
+        kind: row.kind.clone(),
+        line: row.line,
+        end_line: row.end_line,
+        container: row.container.clone(),
+        children: nested,
     }
-    let mut out = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        if taken[index] {
-            continue;
-        }
-        let matches = match (parent, row.container.as_deref()) {
-            (None, None) => true,
-            (Some(wanted), Some(container)) => container == wanted,
-            _ => false,
-        };
-        if !matches {
-            continue;
-        }
-        taken[index] = true;
-        out.push(OutlineSymbol {
-            name: row.name.clone(),
-            kind: row.kind.clone(),
-            line: row.line,
-            end_line: row.end_line,
-            container: row.container.clone(),
-            children: nest_outline(rows, taken, Some(&row.name), depth + 1),
-        });
-    }
-    out
 }
 
 /// `memnoth kg tree` — symbol tree for a directory.
@@ -4466,6 +4505,93 @@ mod tests {
                 "{given:?} still finds the import: {:?}",
                 report.imports
             );
+        }
+    }
+
+    /// Issue #55: the outline paired a child with a parent by the parent's
+    /// *name*, so `left::shared` collected both functions and `right::shared`
+    /// came out empty. The parent's source range tells the two apart.
+    #[test]
+    fn outline_separates_nested_modules_that_share_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/repro.rs"),
+            "mod left {\n    mod shared {\n        fn alpha() {}\n    }\n}\nmod right {\n    mod shared {\n        fn beta() {}\n    }\n}\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+
+        let report = outline(&ctx, "src/repro.rs").unwrap();
+        let mut paths = Vec::new();
+        outline_paths(&report.symbols, "", &mut paths);
+        assert_eq!(
+            paths,
+            vec![
+                "left",
+                "left::shared",
+                "left::shared::alpha",
+                "right",
+                "right::shared",
+                "right::shared::beta",
+            ]
+        );
+    }
+
+    /// A `shared` inside another `shared` keeps its own children: the nearest
+    /// enclosing range owns the child, not the first range that matches.
+    #[test]
+    fn outline_gives_a_child_to_the_innermost_module_with_its_container_name() {
+        let module =
+            |name: &str, line: usize, end_line: usize, container: Option<&str>| SymbolRow {
+                name: name.to_string(),
+                kind: "mod".to_string(),
+                path: "src/repro.rs".to_string(),
+                line,
+                end_line,
+                container: container.map(str::to_string),
+                exported: false,
+            };
+        let function = |name: &str, line: usize, container: &str| SymbolRow {
+            name: name.to_string(),
+            kind: "fn".to_string(),
+            path: "src/repro.rs".to_string(),
+            line,
+            end_line: line,
+            container: Some(container.to_string()),
+            exported: false,
+        };
+        let rows = vec![
+            module("shared", 1, 6, None),
+            function("gamma", 2, "shared"),
+            module("shared", 3, 5, Some("shared")),
+            function("delta", 4, "shared"),
+        ];
+
+        let symbols = nest_outline(&rows);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "shared");
+        let children: Vec<&str> = symbols[0]
+            .children
+            .iter()
+            .map(|child| child.name.as_str())
+            .collect();
+        assert_eq!(children, vec!["gamma", "shared"]);
+        assert_eq!(symbols[0].children[1].children.len(), 1);
+        assert_eq!(symbols[0].children[1].children[0].name, "delta");
+    }
+
+    /// Every root-to-leaf path of an outline, written `a::b::c`.
+    fn outline_paths(symbols: &[OutlineSymbol], prefix: &str, paths: &mut Vec<String>) {
+        for symbol in symbols {
+            let path = if prefix.is_empty() {
+                symbol.name.clone()
+            } else {
+                format!("{prefix}::{}", symbol.name)
+            };
+            paths.push(path.clone());
+            outline_paths(&symbol.children, &path, paths);
         }
     }
 }

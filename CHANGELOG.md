@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`kg outline` keeps same-named nested modules apart.** A declaration joins the innermost declaration that owns its container by source range, so two `mod shared` blocks under different parents no longer pool their functions under the first one; languages without a reliable range keep the name-only match.
 - **Every coding agent can now disable and re-enable Memnoth MCP from `/mcps`.** OpenCode (nested `disabled` / legacy `enabled`), Claude Code (per-project `disabledMcpServers`) and Codex (`enabled = false`) flip the host's native switch; Cursor, Zed, VS Code and Gemini have no switch field, so disabling removes the entry from the host config and parks the exact JSON entry under `~/.memnoth/mcp-parked.json`, and enabling writes it back. OpenCode JSONC toggle and disconnect now splice the target field/entry so comments and peer servers survive, Claude's inspector states that its switch applies only to the current project, and a dev-run registration points at the stable `MEMNOTH_DEV_LAUNCHER` (`MEMNOTH_MCP_REGISTER_BIN` overrides; `MEMNOTH_MCP_BIN` stays the probe/test override) instead of a snapshot binary that a rebuild prunes.
 - **`write_file` follows the same approval matrix as `edit_file`.** Build and Debug turns run local workspace writes receipted without an approval card, Accept-edits and Auto waive them, Plan permits only its plan-document write, and a readonly delegate spec can no longer grant `write_file`.
 
