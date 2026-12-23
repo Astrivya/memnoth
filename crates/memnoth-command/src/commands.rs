@@ -6,7 +6,7 @@
 //!
 //! Categories:
 //! - Session: session lifecycle (start, resume, list, status, stop)
-//! - Vault: temporal vault (init, status, remember, recall, asof, history, contradictions)
+//! - Vault: temporal vault (init, status, sync, remember, recall, asof, history, contradictions)
 //! - Kg: code graph (index, status, impact, search)
 //! - Mcp: MCP server and clients (serve, doctor, add, call, selftest)
 //! - Diagnostics: doctor
@@ -237,6 +237,46 @@ pub fn build_p0_registry() -> RegistryBuilder {
             min_version: None,
             tags: vec!["vault".into()],
             related: vec!["vault.init".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "vault.sync".into(),
+            cli_path: vec!["vault".into(), "sync".into()],
+            slash: SlashSpec {
+                name: "sync".into(),
+                palette: Some("vault sync [--project ID]".into()),
+                description: "Sync local beliefs with the console /vault projection".into(),
+                long_description: Some(
+                    "Push local vault observations into the plaintext belief projection shown at the console `/vault` page and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase): it requires an account credential, accepts an optional cloud project id, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts."
+                        .into(),
+                ),
+                params: vec![ParamSpec::string_opt(
+                    "project",
+                    "Cloud project id to scope the synced beliefs to (default: selected project)",
+                    "",
+                )],
+                overlay: OverlayType::None,
+                danger: DangerLevel::CloudWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["vault".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec![
+                    "vault sync".into(),
+                    "vault sync --project 4f2a9c10-0000-4000-8000-000000000001".into(),
+                ],
+            },
+            handler: "vault_sync".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["vault".into(), "sync".into()],
+            related: vec!["vault.status".into(), "sync.now".into()],
         })
         .unwrap();
 

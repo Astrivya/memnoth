@@ -1504,6 +1504,7 @@ impl ScreenReaderOutput {
 /doctor                    paths, vault, graph, model, MCP, profiles
 /vault init                create the vault
 /vault status              what the vault holds
+/vault sync [--project ID] sync local beliefs with the console /vault projection
 /vault asof [--at WHEN] [--name N]   what was believed at an instant
 /vault history <name>      every version, with the reason it changed
 /vault contradictions [name]         beliefs explicitly contradicted

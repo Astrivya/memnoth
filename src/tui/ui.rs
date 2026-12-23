@@ -4258,6 +4258,11 @@ mod tests {
     fn a_description_wraps_so_the_whole_sentence_is_readable() {
         let mut app = App::new("s", false);
         typed(&mut app, "/vault");
+        // Recall is the row with the long description; scroll the fixed-height
+        // dropdown until it is the highlighted row so the whole wrap is drawn.
+        for _ in 0..4 {
+            app.slash.select_next();
+        }
         let text = screen(&mut app, 60, 24);
         assert!(text.contains("Search the vault"), "{text}");
         assert!(

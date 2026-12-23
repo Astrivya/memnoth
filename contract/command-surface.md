@@ -4125,6 +4125,30 @@ memnoth vault status
 
 ---
 
+### `memnoth vault sync`
+
+Sync local beliefs with the console /vault projection
+
+Push local vault observations into the plaintext belief projection shown at the console `/vault` page and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase): it requires an account credential, accepts an optional cloud project id, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts.
+
+**Examples:**
+
+```bash
+memnoth vault sync
+```
+
+```bash
+memnoth vault sync --project 4f2a9c10-0000-4000-8000-000000000001
+```
+
+**Optional arguments:**
+
+- `--project` (string) — Cloud project id to scope the synced beliefs to (default: selected project) (default: "")
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
 ### `memnoth vault remember`
 
 Record a fact, decision, lesson, gotcha, or correction

@@ -2871,6 +2871,7 @@ impl App {
         let action = words.next().unwrap_or_default();
         let row = match (verb, action) {
             ("/vault", "init") => VerbRow::new("vault", "creating vault"),
+            ("/vault", "sync") => VerbRow::new("vault", "syncing beliefs"),
             ("/vault", "remember") => VerbRow::new("vault", "writing belief"),
             ("/vault", "import") => VerbRow::new("vault", "reading beliefs"),
             ("/vault", _) => VerbRow::new("vault", "opening vault"),
@@ -8673,6 +8674,14 @@ fn parse_vault(args: &[String]) -> Parsed {
         "status" => Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Status,
         })),
+        "sync" => {
+            let (flags, _) = split_flags(rest);
+            Parsed::Run(Verb::Vault(VaultArgs {
+                action: VaultCommand::Sync {
+                    project: flags.get("project").cloned(),
+                },
+            }))
+        }
         "asof" => {
             let (flags, positional) = split_flags(rest);
             let at = flags
@@ -10605,7 +10614,7 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     false
 }
 
-const VAULT_USAGE: &str = "usage: /vault init|status|asof|history|contradictions|remember|recall|forget|correct|link|unlink|search|export|import|gc|prune|reindex|stats|backup|restore|audit|merge|duplicates|top|timeline|explain|graph";
+const VAULT_USAGE: &str = "usage: /vault init|status|sync [--project ID]|asof|history|contradictions|remember|recall|forget|correct|link|unlink|search|export|import|gc|prune|reindex|stats|backup|restore|audit|merge|duplicates|top|timeline|explain|graph";
 const SKILL_USAGE: &str = "usage: /skill add|list|remove|run|edit";
 const KG_USAGE: &str = "usage: /kg index|status|viz|impact|search|explore|refs|callers|callees|def|diff-impact|semdiff|callpath|outline|tree|review|tests-for|owners|dead-code|cycles|hotspots|unused-exports|deps|query|watch|serve";
 
@@ -11202,6 +11211,18 @@ mod tests {
             Parsed::Run(Verb::Vault(VaultArgs {
                 action: VaultCommand::Init
             }))
+        ));
+        assert!(matches!(
+            parse_line("/vault sync"),
+            Parsed::Run(Verb::Vault(VaultArgs {
+                action: VaultCommand::Sync { project: None }
+            }))
+        ));
+        assert!(matches!(
+            parse_line("/vault sync --project p1"),
+            Parsed::Run(Verb::Vault(VaultArgs {
+                action: VaultCommand::Sync { project: Some(ref id) }
+            })) if id == "p1"
         ));
         assert!(matches!(
             parse_line("/doctor"),

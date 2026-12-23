@@ -17,7 +17,8 @@ use crate::types::{
     CreditGrant, CreditLedgerEntry, CreditsResponse, Invite, InviteCreated, InvitesResponse,
     KeysResponse, McpTokenResponse, Me, Member, MemberAdded, MembersResponse, OrgEnvelope, OrgInfo,
     OrganizationInfo, OrganizationsResponse, ProjectGraphSyncStatus, ProjectInfo, ProjectsResponse,
-    Team, TeamDetail, TeamEnvelope, TeamsResponse,
+    Team, TeamDetail, TeamEnvelope, TeamsResponse, VaultBeliefList, VaultBeliefRetractRequest,
+    VaultBeliefUpdateRequest,
 };
 use crate::{CloudClient, ModelRow, UsageResponse};
 
@@ -865,4 +866,69 @@ fn a_deployment_root_and_an_api_base_both_name_the_same_base() {
         base("https://memnoth.astrivya.ai/api/v1"),
         "https://memnoth.astrivya.ai/api/v1/"
     );
+}
+
+/// The console vault list carries the complete belief row plus page metadata.
+/// A paged read must not lose fields the console displays beside content.
+#[test]
+fn vault_belief_list_parses_rows_and_page_metadata() {
+    let body = r#"{
+        "beliefs": [{
+            "id": "vbl_1",
+            "project_id": "p1",
+            "project_name": "payments",
+            "entity_name": "auth",
+            "entity_kind": "concept",
+            "content": "use httpOnly cookies",
+            "kind": "decision",
+            "confidence": 0.9,
+            "status": "open",
+            "revision": 2,
+            "valid_from": "2026-12-01T00:00:00Z",
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "source": "web",
+            "source_ref": null,
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": {},
+            "created_by_email": "dev@example.com",
+            "updated_by_email": "dev@example.com"
+        }],
+        "total": 7,
+        "limit": 5,
+        "offset": 5
+    }"#;
+    let list: VaultBeliefList = serde_json::from_str(body).expect("vault list must parse");
+    assert_eq!(list.total, 7);
+    assert_eq!(list.limit, 5);
+    assert_eq!(list.offset, 5);
+    assert_eq!(list.beliefs.len(), 1);
+    assert_eq!(list.beliefs[0].revision, 2);
+    assert_eq!(list.beliefs[0].project_name.as_deref(), Some("payments"));
+}
+
+/// Update and retract bodies are optional-field patches at a revision. An
+/// omitted field is not sent as null, which would look like clearing it.
+#[test]
+fn vault_update_and_retract_requests_omit_absent_fields() {
+    let update = VaultBeliefUpdateRequest {
+        expected_revision: 3,
+        content: Some("new text".into()),
+        reason: Some("corrected".into()),
+        ..VaultBeliefUpdateRequest::default()
+    };
+    let value = serde_json::to_value(&update).expect("update serialises");
+    assert_eq!(value["expected_revision"], 3);
+    assert_eq!(value["content"], "new text");
+    assert_eq!(value["reason"], "corrected");
+    assert!(value.get("entity_name").is_none());
+    assert!(value.get("confidence").is_none());
+
+    let retract = VaultBeliefRetractRequest {
+        expected_revision: 4,
+        reason: Some("superseded".into()),
+    };
+    let value = serde_json::to_value(&retract).expect("retract serialises");
+    assert_eq!(value["expected_revision"], 4);
+    assert_eq!(value["reason"], "superseded");
 }

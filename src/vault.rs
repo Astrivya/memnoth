@@ -4545,7 +4545,8 @@ pub fn render_vault_summary_text(path: &Path, facts: usize, receipts: usize) -> 
 /// content key; cloud beliefs are applied locally by content hash so a browser
 /// edit becomes a new observation with cloud provenance while local history is
 /// kept. Nothing runs in the background and nothing leaves the machine unless
-/// the caller invokes `mn sync now` or another explicit cloud action.
+/// the caller invokes `mn vault sync`, `mn sync now`, or another explicit cloud
+/// action.
 pub fn sync_cloud(
     ctx: &AppContext,
     project_override: Option<&str>,
@@ -4623,7 +4624,7 @@ pub fn sync_cloud_with_client(
                     "failed to push vault beliefs to cloud",
                 )
                 .with_cause(error.to_string())
-                .with_fix("check `mn auth status` and try `mn sync now` again")
+                .with_fix("check `mn auth status` and try `mn vault sync` again")
             })?;
         pushed += result.created;
         duplicates += result.duplicates;
@@ -4633,87 +4634,109 @@ pub fn sync_cloud_with_client(
         }
     }
 
-    // 2. Pull cloud beliefs and apply any fact this local vault does not already
-    //    hold as an open observation. The provenance names the cloud source and
-    //    belief id, so an edit made in the console is auditable locally too.
-    let list = client
-        .vault_beliefs(project.as_deref(), None, 5_000)
-        .map_err(|error| {
-            ErrorOutcome::new(
-                ExitCode::Unexpected,
-                "failed to pull vault beliefs from cloud",
-            )
-            .with_cause(error.to_string())
-            .with_fix("check `mn auth status` and try `mn sync now` again")
-        })?;
+    // 2. Pull every cloud belief page in the server's deterministic order and
+    //    apply any fact this local vault does not already hold as an open
+    //    observation. A non-open (retracted) cloud belief is counted and
+    //    skipped; local history is never deleted by this bridge. The provenance
+    //    names the cloud source and belief id, so a console edit is auditable
+    //    locally too.
+    const PAGE_LIMIT: i64 = 5_000;
     let mut pulled = 0usize;
     let mut skipped = 0usize;
     let mut retracted = 0usize;
-    for belief in list.beliefs {
-        if project.is_none() && belief.project_id.is_some() {
-            continue;
-        }
-        if belief.status != "open" {
-            retracted += 1;
-            continue;
-        }
-        let content = belief.content.trim();
-        if content.is_empty() {
-            continue;
-        }
-        let entity = engine
-            .find_entities_by_name(&belief.entity_name, now)
-            .map_err(|error| vault_failure("sync", "failed to look up a belief entity", error))?
-            .into_iter()
-            .next();
-        let entity_id = match entity {
-            Some(entity) => entity.id,
-            None => engine
-                .add_entity(
-                    EntityKind::from_label(&belief.entity_kind),
-                    &belief.entity_name,
+    let mut offset = 0i64;
+    loop {
+        let list = client
+            .vault_beliefs_page(project.as_deref(), None, None, PAGE_LIMIT, offset)
+            .map_err(|error| {
+                ErrorOutcome::new(
+                    ExitCode::Unexpected,
+                    "failed to pull vault beliefs from cloud",
+                )
+                .with_cause(error.to_string())
+                .with_fix("check `mn auth status` and try `mn vault sync` again")
+            })?;
+        let page_len = list.beliefs.len() as i64;
+        for belief in list.beliefs {
+            if project.is_none() && belief.project_id.is_some() {
+                continue;
+            }
+            if belief.status != "open" {
+                retracted += 1;
+                continue;
+            }
+            let content = belief.content.trim();
+            if content.is_empty() {
+                continue;
+            }
+            let entity = engine
+                .find_entities_by_name(&belief.entity_name, now)
+                .map_err(|error| vault_failure("sync", "failed to look up a belief entity", error))?
+                .into_iter()
+                .next();
+            let entity_id = match entity {
+                Some(entity) => entity.id,
+                None => engine
+                    .add_entity(
+                        EntityKind::from_label(&belief.entity_kind),
+                        &belief.entity_name,
+                        belief.confidence,
+                        now,
+                    )
+                    .map_err(|error| {
+                        vault_failure("sync", "failed to create a cloud belief entity", error)
+                    })?,
+            };
+            let existing = engine.observations_for(entity_id, now).map_err(|error| {
+                vault_failure("sync", "failed to read local observations", error)
+            })?;
+            if existing.iter().any(|observation| {
+                observation.content == content && observation.kind == belief.kind
+            }) {
+                skipped += 1;
+                continue;
+            }
+            let provenance = json!({
+                "user": belief.updated_by_email.clone().or(belief.created_by_email.clone()).unwrap_or_else(|| "cloud".to_string()),
+                "agent": "cloud",
+                "source": "console",
+                "belief_id": belief.id,
+                "revision": belief.revision,
+                "source_kind": belief.source,
+            });
+            let valid_from = chrono::DateTime::parse_from_rfc3339(&belief.valid_from)
+                .map(|when| when.timestamp_millis())
+                .unwrap_or(now);
+            engine
+                .ingest_observation_attributed(
+                    entity_id,
+                    content,
+                    &belief.kind,
                     belief.confidence,
-                    now,
+                    valid_from,
+                    &provenance.to_string(),
+                    Some(now),
                 )
                 .map_err(|error| {
-                    vault_failure("sync", "failed to create a cloud belief entity", error)
-                })?,
-        };
-        let existing = engine
-            .observations_for(entity_id, now)
-            .map_err(|error| vault_failure("sync", "failed to read local observations", error))?;
-        if existing
-            .iter()
-            .any(|observation| observation.content == content && observation.kind == belief.kind)
-        {
-            skipped += 1;
-            continue;
+                    vault_failure("sync", "failed to apply a cloud belief locally", error)
+                })?;
+            pulled += 1;
         }
-        let provenance = json!({
-            "user": belief.updated_by_email.clone().or(belief.created_by_email.clone()).unwrap_or_else(|| "cloud".to_string()),
-            "agent": "cloud",
-            "source": "console",
-            "belief_id": belief.id,
-            "revision": belief.revision,
-            "source_kind": belief.source,
-        });
-        let valid_from = chrono::DateTime::parse_from_rfc3339(&belief.valid_from)
-            .map(|when| when.timestamp_millis())
-            .unwrap_or(now);
-        engine
-            .ingest_observation_attributed(
-                entity_id,
-                content,
-                &belief.kind,
-                belief.confidence,
-                valid_from,
-                &provenance.to_string(),
-                Some(now),
-            )
-            .map_err(|error| {
-                vault_failure("sync", "failed to apply a cloud belief locally", error)
-            })?;
-        pulled += 1;
+        if page_len == 0 {
+            break;
+        }
+        offset = offset.saturating_add(page_len);
+        // The server echoes the limit it applied (it clamps what a caller
+        // sends). A short page or reaching the reported total ends the walk;
+        // a full page keeps going so beliefs past any fixed cap are not lost.
+        let page_limit = if list.limit > 0 {
+            list.limit
+        } else {
+            PAGE_LIMIT
+        };
+        if page_len < page_limit || offset >= list.total {
+            break;
+        }
     }
 
     let text = format!(
@@ -5465,5 +5488,163 @@ mod listing_tests {
         assert!(chain[0].valid_to.is_some());
         assert!(chain[1].valid_to.is_none());
         assert_eq!(chain[1].supersedes, Some(old));
+    }
+}
+
+#[cfg(test)]
+mod sync_cloud_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn context(dir: &std::path::Path) -> AppContext {
+        AppContext {
+            root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: dir.join("home"),
+            vault_path: dir.join("home").join("vault.db"),
+            namespace: "default".into(),
+            graph_path: dir.join("graph.db"),
+            sessions_dir: dir.join("home").join("sessions"),
+            config_path: dir.join("home").join("config.toml"),
+            exe_path: std::path::PathBuf::from("memnoth"),
+            config: crate::context::Config::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+        }
+    }
+
+    fn belief_json(id: &str, status: &str, content: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "project_id": null,
+            "project_name": null,
+            "entity_name": "ignored",
+            "entity_kind": "concept",
+            "content": content,
+            "kind": "fact",
+            "confidence": 0.9,
+            "status": status,
+            "revision": 1,
+            "valid_from": "2026-12-01T00:00:00Z",
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "source": "web",
+            "source_ref": null,
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": {},
+            "created_by_email": null,
+            "updated_by_email": null
+        })
+    }
+
+    #[test]
+    fn pull_walks_past_the_old_five_thousand_cap_and_counts_retracted_rows() {
+        // Every open belief has empty content, so applying the pages costs no
+        // local writes; the test is about the pagination boundary and the
+        // retracted counter, not engine insertion speed.
+        let page_one: Vec<_> = (0..5_000)
+            .map(|index| belief_json(&format!("b{index}"), "open", " "))
+            .collect();
+        let page_two = vec![belief_json("retracted", "retracted", "gone")];
+        let pages = [
+            serde_json::json!({
+                "beliefs": page_one,
+                "total": 5_001,
+                "limit": 5_000,
+                "offset": 0
+            })
+            .to_string(),
+            serde_json::json!({
+                "beliefs": page_two,
+                "total": 5_001,
+                "limit": 5_000,
+                "offset": 5_000
+            })
+            .to_string(),
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake cloud");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("fake cloud address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let started = Instant::now();
+            while requests.len() < pages.len() && started.elapsed() < Duration::from_secs(10) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut raw = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            let read = stream.read(&mut chunk).unwrap_or(0);
+                            if read == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&chunk[..read]);
+                            if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&raw);
+                        requests.push(text.lines().next().unwrap_or("").to_string());
+                        let body = &pages[requests.len() - 1];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            requests
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("memnoth-vault-sync-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        let mut client =
+            memnoth_cloud_client::CloudClient::with_base_url(&format!("http://{address}")).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let outcome = sync_cloud_with_client(&ctx, &client, None).expect("vault sync");
+        let requests = server.join().expect("fake cloud thread");
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "both pages must be requested: {requests:?}"
+        );
+        assert!(
+            requests[0].starts_with("GET /api/v1/vault/beliefs?limit=5000 "),
+            "{:?}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /api/v1/vault/beliefs?limit=5000&offset=5000 "),
+            "{:?}",
+            requests[1]
+        );
+        assert_eq!(outcome.data["pull_applied"], 0);
+        assert_eq!(outcome.data["retracted_skipped"], 1);
+        assert_eq!(outcome.data["project_id"], serde_json::Value::Null);
+        let text = outcome.text;
+        assert!(text.contains("retracted skipped"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

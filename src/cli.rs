@@ -6,7 +6,7 @@
 //! ```text
 //! memnoth                              # the session (TUI)
 //! memnoth --resume payments            # a named session, resumed
-//! memnoth vault init|status|asof|history|contradictions|remember|recall
+//! memnoth vault init|status|sync|asof|history|contradictions|remember|recall
 //! memnoth kg index|status|impact|search
 //! memnoth mcp serve|doctor|add|call|selftest
 //! memnoth doctor
@@ -5206,6 +5206,18 @@ pub enum VaultCommand {
     Init,
     /// What the vault holds now: namespaces, counts, path, size.
     Status,
+    /// Sync local beliefs to the console `/vault` projection and pull edits back.
+    ///
+    /// This is the plaintext belief projection shown at `/vault`, not the
+    /// encrypted whole-vault snapshot (`memnoth sync now/restore` with a
+    /// recovery phrase). It pushes local observations, pulls new or edited
+    /// cloud beliefs, and never deletes local data.
+    Sync {
+        /// Cloud project id to scope the synced beliefs to. Defaults to the
+        /// selected project (`memnoth projects use` or `MEMNOTH_PROJECT_ID`).
+        #[arg(long, value_name = "ID")]
+        project: Option<String>,
+    },
     /// Read-only proofs of the ten memory invariants (MI-1 … MI-10).
     ///
     /// A violated rule, or a proof that could not run, exits non-zero: a check

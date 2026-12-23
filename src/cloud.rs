@@ -21,11 +21,19 @@ pub fn run(ctx: &AppContext, args: &CloudArgs) -> Result<Outcome> {
     }
 }
 
+/// JSON form of a credits response: every field the wire carried, not just the
+/// headline balance. The text view stays compact; scripts get grants, ledger,
+/// expiry window and totals.
+fn credits_json(credits: &memnoth_cloud_client::CreditsResponse) -> serde_json::Value {
+    serde_json::to_value(credits)
+        .unwrap_or_else(|_| json!({ "balance_micros": credits.balance_micros }))
+}
+
 /// `mn cloud credits` — balance, grants and expiry.
 fn credits(ctx: &AppContext, _args: &crate::cli::CreditsArgs) -> Result<Outcome> {
     let client = get_cloud_client(ctx)?;
     let credits = client.credits().context("Failed to fetch credits info")?;
-    let data = json!({ "balance_micros": credits.balance_micros });
+    let data = credits_json(&credits);
     let text = format!(
         "Credits: ${:.4} USD\n",
         credits.balance_micros as f64 / 1_000_000.0
@@ -180,6 +188,7 @@ fn billing(ctx: &AppContext, _args: &BillingArgs) -> Result<Outcome> {
             "plan": org.plan,
         })),
         "entitlements": entitlements,
+        "credits": credits_json(&credits),
     });
 
     let mut text = format!(
@@ -254,5 +263,22 @@ mod tests {
             render_cloud_status_text(false, false),
             "cloud configured=false signed_in=false"
         );
+    }
+
+    #[test]
+    fn credits_json_keeps_grants_and_ledger_beside_balance() {
+        let credits: memnoth_cloud_client::CreditsResponse = serde_json::from_value(json!({
+            "balance_micros": 1_250_000,
+            "burned_micros": 200,
+            "window_days": 30,
+            "grants": [{ "id": "grant_1", "amount_micros": 1_250_000 }],
+            "ledger": [{ "id": "entry_1", "kind": "debit", "amount_micros": -200 }]
+        }))
+        .expect("credits response");
+        let data = credits_json(&credits);
+        assert_eq!(data["balance_micros"], 1_250_000);
+        assert_eq!(data["grants"][0]["id"], "grant_1");
+        assert_eq!(data["ledger"][0]["kind"], "debit");
+        assert!(data.get("expiring_micros").is_some());
     }
 }
