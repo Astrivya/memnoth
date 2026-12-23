@@ -1819,7 +1819,7 @@ memnoth mcp disconnect
 
 ### `memnoth mcp watch`
 
-Keep applying web-queued MCP changes as they arrive (Ctrl+C stops)
+Keep applying web-queued MCP changes and refresh expiring hosted host tokens (Ctrl+C stops)
 
 **Examples:**
 
@@ -1870,17 +1870,62 @@ memnoth mcp test --clients cursor --upload
 
 Mint an MCP bearer token from the cloud for this account
 
+Mints a hosted MCP bearer for the signed-in account. Optional `--project` and `--team` context is carried into the token claims and omitted from the request body when absent.
+
 **Examples:**
 
 ```bash
 memnoth mcp token
 ```
 
+```bash
+memnoth mcp token --project 4f2a9c10-0000-4000-8000-000000000001
+```
+
+```bash
+memnoth mcp token --team 7c9d1e20-0000-4000-8000-000000000002
+```
+
 **Optional arguments:**
 
+- `--project` (string) — Cloud project id to bind into the token claims (default: "")
+- `--team` (string) — Cloud team id to bind into the token claims (default: "")
 - `--json` (bool) — Output as JSON (default: false)
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth mcp refresh`
+
+Refresh stored hosted-MCP bearer tokens in host configs
+
+Mints one fresh hosted MCP token (with optional `--project`/`--team` context) and rewrites only the stored Authorization bearer for host entries already pointing at the hosted endpoint. Local stdio entries, non-hosted URLs and environment-variable token indirection are reported skipped and left untouched; the token is never printed. `mcp refresh` is the explicit refresh path for opaque tokens and hosts whose stored JWT is not near expiry; OAuth-capable hosts can instead use rotating refresh tokens. The `mcp watch` companion refreshes stored hosted JWTs shortly before expiry.
+
+**Examples:**
+
+```bash
+memnoth mcp refresh
+```
+
+```bash
+memnoth mcp refresh --clients cursor,codex
+```
+
+```bash
+memnoth mcp refresh --project 4f2a9c10-0000-4000-8000-000000000001
+```
+
+**Required arguments:**
+
+- `--clients` (array) — Hosts to inspect: claude, cursor, codex, zed, opencode, vscode, gemini. Comma-separated, or repeat the flag. Omit to inspect every detected host.
+
+**Optional arguments:**
+
+- `--project` (string) — Cloud project id to bind into the refreshed token claims (default: "")
+- `--team` (string) — Cloud team id to bind into the refreshed token claims (default: "")
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `Cloud`
 
 ---
 

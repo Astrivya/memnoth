@@ -57,6 +57,12 @@ pub struct AuthContext {
     /// token carries none (e.g. tokens minted before the claim existed,
     /// and always for `static_bearer`).
     pub team_ids: Vec<String>,
+    /// Selected project claim carried by a hosted MCP token, when minted with
+    /// project context. `None` for legacy/unscoped tokens and static bearer.
+    pub project_id: Option<String>,
+    /// Selected team claim carried by a hosted MCP token, when minted with
+    /// team context. `None` for legacy/unscoped tokens and static bearer.
+    pub team_id: Option<String>,
     /// When the token expires. `None` for `static_bearer`.
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -168,21 +174,29 @@ pub fn may_access_team_vault(ctx: &AuthContext) -> bool {
 }
 
 /// The tenant key a team-vault token routes to: the org scope the control
-/// plane minted into the token (`org:<slug>`), suffixed `+team`.
+/// plane minted into the token (`org:<slug>`), suffixed `+team`, and the
+/// selected team id when the token carries one.
 ///
-/// The token carries the org but no team id, so hosted routing is org-keyed,
-/// not per-team-id: every team in the org shares one hosted team vault file.
-/// `None` when the team scope is absent or no org scope is present — the
-/// caller then falls back to its per-user key (or refuses, per its gate),
-/// never to an org guessed from anything else.
-pub fn team_vault_tenant_key(scopes: &[String]) -> Option<String> {
+/// A token with an explicit `team_id` claim routes to its own team vault
+/// (`org:<slug>+team:<team_id>`), so two teams in one org do not share a file.
+/// A legacy token with no `team_id` keeps the org-keyed shared team-vault key
+/// (`org:<slug>+team`). `None` when the team scope is absent or no org scope is
+/// present — the caller then falls back to its per-user key (or refuses, per
+/// its gate), never to an org guessed from anything else.
+pub fn team_vault_tenant_key_for(scopes: &[String], team_id: Option<&str>) -> Option<String> {
     if !scopes.iter().any(|s| s == TEAM_VAULT_SCOPE) {
         return None;
     }
-    scopes
-        .iter()
-        .find(|s| s.starts_with("org:"))
-        .map(|org| format!("{org}+team"))
+    let org = scopes.iter().find(|s| s.starts_with("org:"))?;
+    match team_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(team_id) => Some(format!("{org}+team:{team_id}")),
+        None => Some(format!("{org}+team")),
+    }
+}
+
+/// Legacy org-keyed team-vault routing key (no selected team claim).
+pub fn team_vault_tenant_key(scopes: &[String]) -> Option<String> {
+    team_vault_tenant_key_for(scopes, None)
 }
 
 #[cfg(test)]
@@ -214,5 +228,41 @@ mod tests {
             "a team scope with no org cannot name a tenant vault"
         );
         assert_eq!(team_vault_tenant_key(&[]), None);
+    }
+
+    #[test]
+    fn an_explicit_selected_team_gets_its_own_team_vault_key() {
+        let scopes = vec![
+            "org:acme".to_string(),
+            "mcp:read".to_string(),
+            TEAM_VAULT_SCOPE.to_string(),
+        ];
+        assert_eq!(
+            team_vault_tenant_key_for(&scopes, Some("team_a")).as_deref(),
+            Some("org:acme+team:team_a")
+        );
+        assert_eq!(
+            team_vault_tenant_key_for(&scopes, Some("team_b")).as_deref(),
+            Some("org:acme+team:team_b")
+        );
+        assert_ne!(
+            team_vault_tenant_key_for(&scopes, Some("team_a")),
+            team_vault_tenant_key_for(&scopes, Some("team_b"))
+        );
+        assert_eq!(
+            team_vault_tenant_key_for(&scopes, None).as_deref(),
+            Some("org:acme+team"),
+            "legacy tokens keep the org-shared team vault"
+        );
+        assert_eq!(
+            team_vault_tenant_key_for(&scopes, Some("  ")),
+            Some("org:acme+team".to_string()),
+            "blank is not a selected team"
+        );
+        assert_eq!(
+            team_vault_tenant_key_for(&["org:acme".to_string()], Some("team_a")),
+            None,
+            "explicit team without the team scope still routes nowhere"
+        );
     }
 }

@@ -1,5 +1,5 @@
 {
-  "command_count": 219,
+  "command_count": 220,
   "commands": [
     {
       "cli_path": [
@@ -2344,7 +2344,7 @@
         ],
         "danger": "local_write",
         "deprecated": null,
-        "description": "Keep applying web-queued MCP changes as they arrive (Ctrl+C stops)",
+        "description": "Keep applying web-queued MCP changes and refresh expiring hosted host tokens (Ctrl+C stops)",
         "examples": [
           "mcp watch --interval 5"
         ],
@@ -2566,7 +2566,8 @@
       "min_version": null,
       "related": [
         "mcp.add",
-        "mcp.connect"
+        "mcp.connect",
+        "mcp.refresh"
       ],
       "slash": {
         "aliases": [],
@@ -2578,14 +2579,52 @@
         "deprecated": null,
         "description": "Mint an MCP bearer token from the cloud for this account",
         "examples": [
-          "mcp token"
+          "mcp token",
+          "mcp token --project 4f2a9c10-0000-4000-8000-000000000001",
+          "mcp token --team 7c9d1e20-0000-4000-8000-000000000002"
         ],
         "hidden": false,
-        "long_description": null,
+        "long_description": "Mints a hosted MCP bearer for the signed-in account. Optional `--project` and `--team` context is carried into the token claims and omitted from the request body when absent.",
         "name": "token",
         "overlay": "none",
         "palette": null,
         "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud project id to bind into the token claims",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud team id to bind into the token claims",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
           {
             "default": false,
             "deprecated": null,
@@ -2607,7 +2646,117 @@
       },
       "streaming": false,
       "tags": [
-        "mcp"
+        "mcp",
+        "auth"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "mcp",
+        "refresh"
+      ],
+      "handler": "mcp_refresh",
+      "id": "mcp.refresh",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "mcp.token",
+        "mcp.watch"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "mcp"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Refresh stored hosted-MCP bearer tokens in host configs",
+        "examples": [
+          "mcp refresh",
+          "mcp refresh --clients cursor,codex",
+          "mcp refresh --project 4f2a9c10-0000-4000-8000-000000000001"
+        ],
+        "hidden": false,
+        "long_description": "Mints one fresh hosted MCP token (with optional `--project`/`--team` context) and rewrites only the stored Authorization bearer for host entries already pointing at the hosted endpoint. Local stdio entries, non-hosted URLs and environment-variable token indirection are reported skipped and left untouched; the token is never printed. `mcp refresh` is the explicit refresh path for opaque tokens and hosts whose stored JWT is not near expiry; OAuth-capable hosts can instead use rotating refresh tokens. The `mcp watch` companion refreshes stored hosted JWTs shortly before expiry.",
+        "name": "refresh",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Hosts to inspect: claude, cursor, codex, zed, opencode, vscode, gemini. Comma-separated, or repeat the flag. Omit to inspect every detected host.",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "clients",
+            "param_type": {
+              "items": {
+                "choices": [
+                  "claude",
+                  "cursor",
+                  "codex",
+                  "zed",
+                  "opencode",
+                  "vscode",
+                  "gemini"
+                ],
+                "type": "enum"
+              },
+              "max_items": null,
+              "min_items": null,
+              "type": "array"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud project id to bind into the refreshed token claims",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud team id to bind into the refreshed token claims",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "mcp",
+        "auth"
       ],
       "timeout_secs": null
     },

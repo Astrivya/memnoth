@@ -114,6 +114,24 @@ async fn hs256_token_team_ids_reach_auth_context() {
 }
 
 #[tokio::test]
+async fn hs256_token_selected_project_and_team_reach_auth_context() {
+    let v = verifier();
+    let mut c = claims_base();
+    c["project_id"] = json!("proj-1");
+    c["team_id"] = json!("team-1");
+    let token = sign(c, SECRET, None);
+    let ctx = v.verify(Some(&bearer(&token))).await.unwrap();
+    assert_eq!(ctx.project_id.as_deref(), Some("proj-1"));
+    assert_eq!(ctx.team_id.as_deref(), Some("team-1"));
+
+    // Existing tokens without either claim stay valid and parse as unset.
+    let token = sign(claims_base(), SECRET, None);
+    let ctx = v.verify(Some(&bearer(&token))).await.unwrap();
+    assert!(ctx.project_id.is_none());
+    assert!(ctx.team_id.is_none());
+}
+
+#[tokio::test]
 async fn hs256_rejects_expired() {
     let v = verifier();
     let mut c = claims_base();

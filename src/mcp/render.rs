@@ -10,8 +10,8 @@ use crate::output::{ellipsize, rfc3339};
 use super::clients::ClientKind;
 use super::{
     AddReport, DoctorReport, ExposesReport, HostTestReport, ListReport, LogsReport,
-    ProfileSetReport, ProfileShowReport, RemoveReport, RestartReport, SelftestReport, TestReport,
-    TokenReport,
+    McpRefreshReport, ProfileSetReport, ProfileShowReport, RemoveReport, RestartReport,
+    SelftestReport, TestReport, TokenReport,
 };
 
 /// `memnoth mcp doctor`.
@@ -384,14 +384,48 @@ fn render_test_with_title(report: &TestReport, title: &str) -> String {
 pub fn render_token(report: &TokenReport) -> String {
     let mut text = String::new();
     text.push_str("mcp token\n");
-    text.push_str(&format!("  token       {}\n", ellipsize(&report.token, 24)));
+    text.push_str(&format!("  token       {}\n", report.token));
     text.push_str(&format!("  type        {}\n", report.token_type));
     text.push_str(&format!("  expires in  {}s\n", report.expires_in));
     text.push_str(&format!("  mcp url     {}\n", report.mcp_url));
+    if let Some(project) = &report.project_id {
+        text.push_str(&format!("  project     {project}\n"));
+    }
+    if let Some(team) = &report.team_id {
+        text.push_str(&format!("  team        {team}\n"));
+    }
     text.push_str(&format!(
         "  expires at  {}\n",
         rfc3339(report.expires_at_ms)
     ));
+    text
+}
+
+/// `memnoth mcp refresh`.
+pub fn render_refresh(report: &McpRefreshReport) -> String {
+    let mut text = String::new();
+    text.push_str("mcp refresh\n");
+    text.push_str(&format!("  endpoint   {}\n", report.endpoint));
+    if let Some(project) = &report.project_id {
+        text.push_str(&format!("  project    {project}\n"));
+    }
+    if let Some(team) = &report.team_id {
+        text.push_str(&format!("  team       {team}\n"));
+    }
+    text.push_str(&format!("  expires at {}\n", rfc3339(report.expires_at_ms)));
+    text.push_str(&format!(
+        "  updated    {}\n  skipped    {}\n  failed     {}\n",
+        report.updated, report.skipped, report.failed
+    ));
+    for row in &report.clients {
+        text.push_str(&format!(
+            "  {} {} ({})\n    {}\n",
+            row.status, row.client, row.path, row.detail
+        ));
+    }
+    if report.clients.is_empty() {
+        text.push_str("  no supported host configs found\n");
+    }
     text
 }
 

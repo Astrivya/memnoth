@@ -1039,12 +1039,41 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 }
                 Ok(outcome)
             }
-            McpCommand::Token { json: _ } => {
-                let report = mcp::token(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+            McpCommand::Token {
+                project,
+                team,
+                json: _,
+            } => {
+                let report = mcp::token_with_context(ctx, project.as_deref(), team.as_deref())
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 let data = serde_json::to_value(&report)
                     .context("serialize mcp token report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new("mcp.token", mcp::render_token(&report), data))
+            }
+            McpCommand::Refresh {
+                clients,
+                project,
+                team,
+            } => {
+                let report = mcp::refresh(
+                    ctx,
+                    mcp::RefreshOptions {
+                        client_names: clients,
+                        project: project.as_deref(),
+                        team: team.as_deref(),
+                        home: None,
+                    },
+                )
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let data = serde_json::to_value(&report)
+                    .context("serialize mcp refresh report")
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let mut outcome = Outcome::new("mcp.refresh", mcp::render_refresh(&report), data);
+                if report.failed > 0 {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::Logs {
                 session,

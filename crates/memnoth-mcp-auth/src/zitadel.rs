@@ -71,6 +71,12 @@ pub struct ZitadelClaims {
     /// serialization when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     team_ids: Vec<String>,
+    /// Selected project claim on a contextual hosted MCP token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    /// Selected team claim on a contextual hosted MCP token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    team_id: Option<String>,
 }
 
 impl ZitadelClaims {
@@ -127,6 +133,22 @@ impl Rs256Claims for ZitadelClaims {
     fn teams(&self) -> &[String] {
         &self.team_ids
     }
+
+    fn project_id(&self) -> Option<String> {
+        self.project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
+    fn team_id(&self) -> Option<String> {
+        self.team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
 }
 
 /// The ZITADEL RS256 verifier. Construct with
@@ -159,6 +181,8 @@ mod tests {
             ),
             resource_owner: Some("389241132254560268".into()),
             team_ids: Vec::new(),
+            project_id: None,
+            team_id: None,
         }
     }
 
@@ -184,6 +208,8 @@ mod tests {
             project_roles: None,
             resource_owner: None,
             team_ids: Vec::new(),
+            project_id: None,
+            team_id: None,
         };
         assert!(c.normalized_scopes().is_empty());
     }
@@ -202,6 +228,21 @@ mod tests {
         let old = r#"{"sub":"u","jti":"t","exp":4102444800}"#;
         let parsed: ZitadelClaims = serde_json::from_str(old).unwrap();
         assert!(parsed.teams().is_empty());
+        assert!(parsed.project_id().is_none());
+        assert!(parsed.team_id().is_none());
+    }
+
+    #[test]
+    fn zitadel_claims_project_and_team_id_round_trip() {
+        let mut c = claims_with_roles();
+        c.project_id = Some("proj-1".into());
+        c.team_id = Some("team-1".into());
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"project_id\":\"proj-1\""), "{json}");
+        assert!(json.contains("\"team_id\":\"team-1\""), "{json}");
+        let back: ZitadelClaims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.project_id().as_deref(), Some("proj-1"));
+        assert_eq!(back.team_id().as_deref(), Some("team-1"));
     }
 
     #[test]

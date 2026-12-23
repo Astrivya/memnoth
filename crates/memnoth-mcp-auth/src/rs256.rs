@@ -59,6 +59,16 @@ pub trait Rs256Claims: DeserializeOwned + Send + Sync {
     fn teams(&self) -> &[String] {
         &[]
     }
+
+    /// Selected project claim carried by a contextual hosted MCP token.
+    fn project_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Selected team claim carried by a contextual hosted MCP token.
+    fn team_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// RS256 JWT verifier against a remote JWKS. `Clone` is cheap (cache +
@@ -213,6 +223,8 @@ impl<C: Rs256Claims> Authenticator for Rs256JwtVerifier<C> {
         let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(claims.expires_at(), 0);
         let scopes = claims.normalized_scopes();
         let team_ids = claims.teams().to_vec();
+        let project_id = claims.project_id();
+        let team_id = claims.team_id();
         let user_id = claims.user_id();
         let token_id = claims.token_id();
         Ok(AuthContext {
@@ -221,6 +233,8 @@ impl<C: Rs256Claims> Authenticator for Rs256JwtVerifier<C> {
             token_id,
             scopes,
             team_ids,
+            project_id,
+            team_id,
             expires_at,
         })
     }

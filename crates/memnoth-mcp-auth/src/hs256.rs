@@ -94,6 +94,14 @@ struct Claims {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reservation_id: Option<String>,
+    /// Selected project claim on a contextual hosted MCP token. Additive and
+    /// omitted when absent so old token payloads are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    /// Selected team claim on a contextual hosted MCP token. Additive and
+    /// omitted when absent so old token payloads are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    team_id: Option<String>,
 }
 
 impl Claims {
@@ -262,6 +270,18 @@ impl Authenticator for Hs256UserJwtVerifier {
         // the same struct afterwards).
         let scopes = claims.normalized_scopes();
         let team_ids = claims.teams().to_vec();
+        let project_id = claims
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let team_id = claims
+            .team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let user_id = claims.sub;
         let token_id = claims.jti;
         Ok(AuthContext {
@@ -270,6 +290,8 @@ impl Authenticator for Hs256UserJwtVerifier {
             token_id: Some(token_id),
             scopes,
             team_ids,
+            project_id,
+            team_id,
             expires_at,
         })
     }
@@ -313,6 +335,8 @@ mod tests {
             scopes: Some(vec!["mcp:write".into(), "mcp:admin".into()]),
             team_ids: Vec::new(),
             reservation_id: None,
+            project_id: None,
+            team_id: None,
         };
         let s = c.normalized_scopes();
         assert_eq!(s, vec!["mcp:read", "mcp:write", "mcp:admin"]);
@@ -331,6 +355,8 @@ mod tests {
             scopes: None,
             team_ids: Vec::new(),
             reservation_id: None,
+            project_id: None,
+            team_id: None,
         };
         assert!(c.normalized_scopes().is_empty());
     }
@@ -348,6 +374,8 @@ mod tests {
             scopes: None,
             team_ids: vec!["team-a".into(), "team-b".into()],
             reservation_id: None,
+            project_id: None,
+            team_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(
@@ -372,6 +400,8 @@ mod tests {
             scopes: None,
             team_ids: Vec::new(),
             reservation_id: None,
+            project_id: None,
+            team_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("team_ids"), "{json}");
@@ -393,6 +423,43 @@ mod tests {
         assert_eq!(c.sub, "usr_old");
         assert_eq!(c.jti, "tok_old");
         assert!(c.teams().is_empty());
+        assert!(c.project_id.is_none());
+        assert!(c.team_id.is_none());
+    }
+
+    /// Selected project/team claims round-trip when present and are omitted
+    /// from serialization when absent.
+    #[test]
+    fn project_and_team_id_round_trip_when_present_and_omit_when_absent() {
+        let c = Claims {
+            sub: "u".into(),
+            jti: "j".into(),
+            exp: 0,
+            iat: None,
+            nbf: None,
+            scope: None,
+            scopes: None,
+            team_ids: Vec::new(),
+            reservation_id: None,
+            project_id: Some("proj-1".into()),
+            team_id: Some("team-1".into()),
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"project_id\":\"proj-1\""), "{json}");
+        assert!(json.contains("\"team_id\":\"team-1\""), "{json}");
+        let back: Claims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(back.team_id.as_deref(), Some("team-1"));
+
+        let mut empty = c.clone();
+        empty.project_id = None;
+        empty.team_id = None;
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(!json.contains("project_id"), "{json}");
+        assert!(!json.contains("team_id"), "{json}");
+        let old: Claims = serde_json::from_str(json.as_str()).unwrap();
+        assert!(old.project_id.is_none());
+        assert!(old.team_id.is_none());
     }
 
     /// `reservation_id` survives a serde round trip when present.
@@ -408,6 +475,8 @@ mod tests {
             scopes: None,
             team_ids: Vec::new(),
             reservation_id: Some("3f6d8c2e-0000-4000-8000-000000000001".into()),
+            project_id: None,
+            team_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(
@@ -437,6 +506,8 @@ mod tests {
             scopes: None,
             team_ids: Vec::new(),
             reservation_id: None,
+            project_id: None,
+            team_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("reservation_id"), "{json}");

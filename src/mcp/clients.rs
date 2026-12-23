@@ -953,9 +953,9 @@ pub(crate) fn embedded_bearer_expiry(authorization: &Option<String>) -> Option<i
     (exp <= now).then_some(exp)
 }
 
-/// Parse the `exp` claim of a JWT without verifying it — expiry display only,
+/// The payload claims of a JWT without verifying it — display/context only,
 /// never an authorization decision.
-pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
+pub(crate) fn jwt_claims(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
     let _header = parts.next()?;
     let payload = parts.next()?;
@@ -963,7 +963,13 @@ pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
         return None;
     }
     let bytes = base64url_decode(payload)?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Parse the `exp` claim of a JWT without verifying it — expiry display only,
+/// never an authorization decision.
+pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
+    let value = jwt_claims(token)?;
     value.get("exp").and_then(Value::as_i64).or_else(|| {
         value
             .get("exp")

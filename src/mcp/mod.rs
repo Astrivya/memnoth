@@ -49,8 +49,8 @@ pub use clients::{ClientKind, ClientStatus};
 use clients::{Entry, Registration, SERVER_NAME};
 pub use render::{
     render_add, render_call, render_doctor, render_exposes, render_host_test, render_list,
-    render_logs, render_profile_set, render_profile_show, render_remove, render_restart,
-    render_selftest, render_test, render_token,
+    render_logs, render_profile_set, render_profile_show, render_refresh, render_remove,
+    render_restart, render_selftest, render_test, render_token,
 };
 
 /// MCP Apps declarations owned by [`apps`]. The live tool catalogue belongs to
@@ -330,7 +330,6 @@ pub struct SelftestReport {
 }
 
 /// What `mcp token` returned.
-/// What `mcp token` returned.
 #[derive(Debug, Clone, Serialize)]
 pub struct TokenReport {
     /// The MCP access token.
@@ -341,8 +340,50 @@ pub struct TokenReport {
     pub expires_in: u64,
     /// MCP server URL.
     pub mcp_url: String,
+    /// Project context bound into the token claims, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Team context bound into the token claims, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
     /// Expiry timestamp (epoch milliseconds).
     pub expires_at_ms: i64,
+}
+
+/// One host's outcome from `mcp refresh`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HostTokenRefresh {
+    /// Canonical client name.
+    pub client: String,
+    /// Config file inspected or rewritten.
+    pub path: String,
+    /// `updated`, `skipped` or `failed`.
+    pub status: String,
+    /// What happened, without the bearer value.
+    pub detail: String,
+}
+
+/// What `mcp refresh` did across host configs. Never carries the token.
+#[derive(Debug, Clone, Serialize)]
+pub struct McpRefreshReport {
+    /// Hosted MCP endpoint the refreshed token is for.
+    pub endpoint: String,
+    /// Project context bound into the refreshed token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Team context bound into the refreshed token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// When the refreshed token expires (epoch milliseconds).
+    pub expires_at_ms: i64,
+    /// Number of configs whose stored bearer was updated.
+    pub updated: usize,
+    /// Number of configs skipped without writing (local, unregistered, env-backed...).
+    pub skipped: usize,
+    /// Number of configs that failed to update.
+    pub failed: usize,
+    /// Per-client outcomes.
+    pub clients: Vec<HostTokenRefresh>,
 }
 
 /// What `mcp logs` returned.
@@ -1724,6 +1765,29 @@ fn resolve_probe_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String,
             (name.clone(), resolved.unwrap_or_else(|| value.clone()))
         })
         .collect()
+}
+
+/// The env var name Codex's `env_http_headers` binds one header to, when the
+/// entry stores the indirection there instead of an inline header value.
+fn codex_env_http_header_name(path: &Path, header: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let root = toml::from_str::<toml::Value>(&text).ok()?;
+    let table = root
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .and_then(|servers| {
+            servers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(SERVER_NAME))
+                .map(|(_, value)| value)
+        })
+        .and_then(|server| server.get("env_http_headers"))
+        .and_then(toml::Value::as_table)?;
+    table
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(header))
+        .and_then(|(_, value)| value.as_str())
+        .map(str::to_string)
 }
 
 /// The upstream header values a Codex entry names by env var
@@ -5282,6 +5346,7 @@ pub fn run_watch(ctx: &AppContext, interval: u64, snapshot_every: u64, quiet: bo
     let mut client: Option<memnoth_cloud_client::CloudClient> = None;
     let mut announced = false;
     let mut last_snapshot: Option<Instant> = None;
+    let mut last_host_refresh_check: Option<Instant> = None;
     let mut tick: u64 = 0;
     loop {
         tick = tick.saturating_add(1);
@@ -5335,6 +5400,59 @@ pub fn run_watch(ctx: &AppContext, interval: u64, snapshot_every: u64, quiet: bo
         }
         if auth_failed {
             client = None;
+        }
+        // Refresh stored hosted host tokens shortly before their expiring JWT
+        // is due, preserving the token's project/team context. Checking at most
+        // once a minute keeps the companion loop cheap; opaque tokens (no
+        // readable `exp`) stay on the explicit `mn mcp refresh` path.
+        let check_host_refresh =
+            last_host_refresh_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+        if check_host_refresh {
+            last_host_refresh_check = Some(Instant::now());
+            if let Some(active) = client.as_ref()
+                && let Some(home) = clients::home_dir()
+                && let Some(claims) = hosted_host_token_due(ctx, &home)
+            {
+                let project = claim_string(&claims, "project_id")
+                    .or_else(|| crate::report::project_id(ctx))
+                    .or_else(|| paired_project(ctx));
+                let team = claim_string(&claims, "team_id");
+                let options = RefreshOptions {
+                    client_names: &[],
+                    project: project.as_deref(),
+                    team: team.as_deref(),
+                    home: Some(home.clone()),
+                };
+                match refresh_with_client(ctx, active, options, &home) {
+                    Ok(report) => {
+                        if report.updated > 0 || report.failed > 0 {
+                            watch_log(
+                                ctx,
+                                quiet,
+                                &format!(
+                                    "host token refresh: {} updated, {} skipped, {} failed",
+                                    report.updated, report.skipped, report.failed
+                                ),
+                            );
+                        }
+                        for row in &report.clients {
+                            if row.status == "failed" {
+                                watch_log(
+                                    ctx,
+                                    quiet,
+                                    &format!(
+                                        "host token refresh failed for {}: {}",
+                                        row.client, row.detail
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        watch_log(ctx, quiet, &format!("host token refresh failed: {error:#}"));
+                    }
+                }
+            }
         }
         let mut applied_this_tick = false;
         match apply_remote_actions(ctx) {
@@ -5668,17 +5786,40 @@ fn epoch_ms_of(rfc3339: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// Non-blank contextual id (project/team) from a CLI flag.
+fn context_id(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// Mint an MCP bearer through the same account credential path used by Cloud
 /// commands. The returned token is for the hosted MCP resource only.
-fn mint_mcp_token(ctx: &AppContext) -> Result<memnoth_cloud_client::McpTokenResponse> {
+fn mint_mcp_token(
+    ctx: &AppContext,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
+) -> Result<memnoth_cloud_client::McpTokenResponse> {
     crate::cloud::signed_in_client(ctx)?
-        .mcp_token()
+        .mcp_token_with_context(project_id, team_id)
         .context("failed to get MCP token")
 }
 
-/// `memnoth mcp token`.
+/// `memnoth mcp token` — legacy unscoped mint.
 pub fn token(ctx: &AppContext) -> Result<TokenReport> {
-    let minted = mint_mcp_token(ctx)?;
+    token_with_context(ctx, None, None)
+}
+
+/// `memnoth mcp token [--project ID] [--team ID]`.
+pub fn token_with_context(
+    ctx: &AppContext,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
+) -> Result<TokenReport> {
+    let project_id = context_id(project_id);
+    let team_id = context_id(team_id);
+    let minted = mint_mcp_token(ctx, project_id.as_deref(), team_id.as_deref())?;
     let deadline_ms = epoch_ms_of(&minted.expires_at);
     let now = chrono::Utc::now().timestamp_millis();
 
@@ -5689,8 +5830,288 @@ pub fn token(ctx: &AppContext) -> Result<TokenReport> {
         token_type: "Bearer".to_string(),
         expires_in: ((deadline_ms - now) / 1000).max(0) as u64,
         mcp_url: minted.endpoint,
+        project_id,
+        team_id,
         expires_at_ms: deadline_ms,
     })
+}
+
+/// Options for `memnoth mcp refresh`.
+pub struct RefreshOptions<'a> {
+    pub client_names: &'a [String],
+    pub project: Option<&'a str>,
+    pub team: Option<&'a str>,
+    /// Where host configs live; tests pass a temp home, the command uses HOME.
+    pub home: Option<PathBuf>,
+}
+
+/// `memnoth mcp refresh [--clients ...] [--project ID] [--team ID]` — mint one
+/// fresh contextual hosted token and update the stored bearer tokens in host
+/// configs already pointing at the hosted MCP endpoint.
+pub fn refresh(ctx: &AppContext, options: RefreshOptions<'_>) -> Result<McpRefreshReport> {
+    let home = match options.home.clone() {
+        Some(home) => home,
+        None => clients::home_dir()
+            .context("cannot find a home directory (set HOME or USERPROFILE); no client config can be updated")?,
+    };
+    let client = crate::cloud::signed_in_client(ctx)?;
+    refresh_with_client(ctx, &client, options, &home)
+}
+
+fn refresh_with_client(
+    ctx: &AppContext,
+    client: &memnoth_cloud_client::CloudClient,
+    options: RefreshOptions<'_>,
+    home: &Path,
+) -> Result<McpRefreshReport> {
+    let project_id = context_id(options.project);
+    let team_id = context_id(options.team);
+    let kinds = if options.client_names.is_empty() {
+        clients::detect(home)
+    } else {
+        ClientKind::parse_list(options.client_names)?
+    };
+    let minted = client
+        .mcp_token_with_context(project_id.as_deref(), team_id.as_deref())
+        .context("failed to get MCP token")?;
+    let expected_url = ctx.mcp_url();
+    let workspace = Some(ctx.root.as_path());
+    let mut rows = Vec::new();
+    for kind in kinds {
+        rows.push(refresh_host_entry(
+            kind,
+            home,
+            workspace,
+            &expected_url,
+            &minted.token,
+        ));
+    }
+    let updated = rows.iter().filter(|row| row.status == "updated").count();
+    let skipped = rows.iter().filter(|row| row.status == "skipped").count();
+    let failed = rows.iter().filter(|row| row.status == "failed").count();
+    Ok(McpRefreshReport {
+        endpoint: minted.endpoint,
+        project_id,
+        team_id,
+        expires_at_ms: epoch_ms_of(&minted.expires_at),
+        updated,
+        skipped,
+        failed,
+        clients: rows,
+    })
+}
+
+fn same_mcp_endpoint(left: &str, right: &str) -> bool {
+    left.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(right.trim().trim_end_matches('/'))
+}
+
+/// Replace the bearer so a failed write can never echo it into a report/log.
+fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(token, "<redacted>")
+    }
+}
+
+/// Refresh one host's stored Authorization bearer. Only an existing hosted
+/// HTTP entry with a literal stored bearer is rewritten; local stdio entries,
+/// non-hosted URLs and env/OAuth indirection are left untouched and reported.
+fn refresh_host_entry(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    expected_url: &str,
+    token: &str,
+) -> HostTokenRefresh {
+    let path = kind.config_path_for(home, workspace);
+    let row = |status: &str, detail: String| HostTokenRefresh {
+        client: kind.name().to_string(),
+        path: path.display().to_string(),
+        status: status.to_string(),
+        detail,
+    };
+    let Some(http) = clients::registered_http(kind, home, workspace) else {
+        let detail = if path.exists() {
+            "no HTTP MCP registration found for this host"
+        } else {
+            "no client config found"
+        };
+        return row("skipped", detail.to_string());
+    };
+    if !same_mcp_endpoint(&http.url, expected_url) {
+        return row(
+            "skipped",
+            format!(
+                "registered URL {} is not the hosted MCP endpoint {}",
+                http.url, expected_url
+            ),
+        );
+    }
+    if let Some(env_var) = http.token_env.as_deref() {
+        return row(
+            "skipped",
+            format!(
+                "bearer comes from environment variable {env_var}; token is not stored in this config"
+            ),
+        );
+    }
+    let Some((_, authorization)) = http
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    else {
+        if kind == ClientKind::Codex
+            && let Some(env_var) = codex_env_http_header_name(&path, "Authorization")
+        {
+            return row(
+                "skipped",
+                format!(
+                    "Authorization comes from env_http_headers variable {env_var}; token is not stored in this config"
+                ),
+            );
+        }
+        return row(
+            "skipped",
+            "registered without a stored Authorization header".to_string(),
+        );
+    };
+    if authorization_is_env_reference(authorization) {
+        return row(
+            "skipped",
+            "Authorization is an environment reference; token is not stored in this config"
+                .to_string(),
+        );
+    }
+
+    let entry = Entry::http(http.url.clone(), Some(token.to_string()));
+    let result = match kind {
+        ClientKind::Zed => {
+            add_zed_settings_named(home, workspace.unwrap_or(home), SERVER_NAME, &entry, false)
+                .and_then(|status| {
+                    if status.ok {
+                        Ok(())
+                    } else {
+                        bail!("{}", status.detail)
+                    }
+                })
+        }
+        ClientKind::Gemini => refresh_gemini_authorization(&path, token),
+        _ => clients::write_for_workspace(kind, home, workspace, &entry, false).map(|_| ()),
+    };
+    match result {
+        Ok(()) => row(
+            "updated",
+            "stored Authorization bearer refreshed".to_string(),
+        ),
+        Err(error) => row("failed", redact_token(&format!("{error:#}"), token)),
+    }
+}
+
+/// Gemini's config has a plain JSON header table, but its writer deliberately
+/// refuses new HTTP registrations. Refreshing an existing hand-written entry
+/// only replaces the Authorization value and preserves every peer entry.
+fn refresh_gemini_authorization(path: &Path, token: &str) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let servers = root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("`mcpServers` in {} is not an object", path.display()))?;
+    let key = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(SERVER_NAME))
+        .cloned()
+        .with_context(|| format!("no `{SERVER_NAME}` entry in {}", path.display()))?;
+    let entry = servers
+        .get_mut(&key)
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("the `{key}` entry in {} is not an object", path.display()))?;
+    let headers = entry
+        .entry("headers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| format!("`headers` in {} is not an object", path.display()))?;
+    let auth_key = headers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("authorization"))
+        .cloned()
+        .unwrap_or_else(|| "Authorization".to_string());
+    headers.insert(auth_key, json!(format!("Bearer {token}")));
+    let mut text =
+        serde_json::to_string_pretty(&root).context("cannot serialize the Gemini config")?;
+    text.push('\n');
+    clients::atomic_write(path, &text, true)
+}
+
+/// Whether a stored Authorization header is an environment reference,
+/// including the common `Bearer ${VAR}` spelling.
+fn authorization_is_env_reference(value: &str) -> bool {
+    header_reference(value).is_some()
+        || authorization_bearer(value).is_some_and(|token| header_reference(token).is_some())
+}
+
+/// The bearer token from an Authorization header value, case-insensitive.
+fn authorization_bearer(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|token| !token.is_empty())
+}
+
+/// A stored hosted-host bearer due for refresh within the watch companion's
+/// lead window. Returns that token's claims (unverified, display/context only)
+/// so the refresh preserves project/team context instead of dropping it.
+fn hosted_host_token_due(ctx: &AppContext, home: &Path) -> Option<Value> {
+    const REFRESH_LEAD_SECS: i64 = 15 * 60;
+    let expected_url = ctx.mcp_url();
+    let workspace = Some(ctx.root.as_path());
+    let now = chrono::Utc::now().timestamp();
+    for kind in ClientKind::ALL {
+        let Some(http) = clients::registered_http(kind, home, workspace) else {
+            continue;
+        };
+        if !same_mcp_endpoint(&http.url, &expected_url) || http.token_env.is_some() {
+            continue;
+        }
+        let Some((_, authorization)) = http
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        else {
+            continue;
+        };
+        if authorization_is_env_reference(authorization) {
+            continue;
+        }
+        let Some(token) = authorization_bearer(authorization) else {
+            continue;
+        };
+        let Some(claims) = clients::jwt_claims(token) else {
+            continue;
+        };
+        let Some(exp) = claims.get("exp").and_then(Value::as_i64) else {
+            continue;
+        };
+        if exp <= now + REFRESH_LEAD_SECS {
+            return Some(claims);
+        }
+    }
+    None
+}
+
+fn claim_string(claims: &Value, key: &str) -> Option<String> {
+    claims
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// `memnoth mcp add` - wrapper for commands.rs.
@@ -6265,6 +6686,299 @@ mod tests {
         assert!(kept.contains("fresh"));
         assert!(!kept.contains("old"));
         assert_eq!(kept.lines().count(), 1);
+    }
+
+    #[test]
+    fn refresh_rewrites_only_the_hosted_authorization_bearer_and_keeps_peers() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = ClientKind::Cursor.config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"peer":{"url":"https://peer.example/mcp","headers":{"Authorization":"Bearer peer-token"}},"memnoth":{"url":"https://mcp.example/mcp","headers":{"Authorization":"Bearer old-token","X-Trace":"1"},"timeout":5000}}}"#,
+        )
+        .unwrap();
+
+        let row = refresh_host_entry(
+            ClientKind::Cursor,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp/",
+            "new-token-value",
+        );
+
+        assert_eq!(row.status, "updated", "{}", row.detail);
+        assert!(
+            !row.detail.contains("new-token-value"),
+            "the report must not echo the bearer: {}",
+            row.detail
+        );
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcpServers"]["memnoth"]["headers"]["Authorization"],
+            "Bearer new-token-value"
+        );
+        assert_eq!(
+            root["mcpServers"]["memnoth"]["headers"]["X-Trace"], "1",
+            "unrelated headers survive"
+        );
+        assert_eq!(root["mcpServers"]["memnoth"]["timeout"], 5000);
+        assert_eq!(
+            root["mcpServers"]["peer"]["headers"]["Authorization"], "Bearer peer-token",
+            "peer entries are untouched"
+        );
+    }
+
+    #[test]
+    fn refresh_skips_env_backed_non_hosted_and_local_entries_without_writing() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = ClientKind::Cursor.config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"mcpServers":{"memnoth":{"url":"https://mcp.example/mcp","headers":{"Authorization":"${MEMNOTH_MCP_TOKEN}"}}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let row = refresh_host_entry(
+            ClientKind::Cursor,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-token-value",
+        );
+        assert_eq!(row.status, "skipped", "{}", row.detail);
+        assert!(
+            row.detail.contains("environment reference"),
+            "{}",
+            row.detail
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // A different local endpoint is not the hosted MCP registration.
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"memnoth":{"url":"http://127.0.0.1:7842/mcp","headers":{"Authorization":"Bearer local"}}}}"#,
+        )
+        .unwrap();
+        let row = refresh_host_entry(
+            ClientKind::Cursor,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-token-value",
+        );
+        assert_eq!(row.status, "skipped", "{}", row.detail);
+        assert!(
+            row.detail.contains("not the hosted MCP endpoint"),
+            "{}",
+            row.detail
+        );
+
+        // A local stdio registration has no stored HTTP bearer.
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"memnoth":{"command":"memnoth","args":["mcp","serve"]}}}"#,
+        )
+        .unwrap();
+        let row = refresh_host_entry(
+            ClientKind::Cursor,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-token-value",
+        );
+        assert_eq!(row.status, "skipped", "{}", row.detail);
+    }
+
+    #[test]
+    fn refresh_updates_codex_http_headers_and_skips_env_indirection() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = ClientKind::Codex.config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[mcp_servers.memnoth]\nurl = \"https://mcp.example/mcp\"\nhttp_headers = { Authorization = \"Bearer old-token\", X-Trace = \"1\" }\n\n[mcp_servers.peer]\nurl = \"https://peer.example/mcp\"\nhttp_headers = { Authorization = \"Bearer peer-token\" }\n",
+        )
+        .unwrap();
+
+        let row = refresh_host_entry(
+            ClientKind::Codex,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-codex-token",
+        );
+        assert_eq!(row.status, "updated", "{}", row.detail);
+        let written: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written["mcp_servers"]["memnoth"]["http_headers"]["Authorization"].as_str(),
+            Some("Bearer new-codex-token")
+        );
+        assert_eq!(
+            written["mcp_servers"]["memnoth"]["http_headers"]["X-Trace"].as_str(),
+            Some("1")
+        );
+        assert_eq!(
+            written["mcp_servers"]["peer"]["http_headers"]["Authorization"].as_str(),
+            Some("Bearer peer-token")
+        );
+
+        let env_backed = "[mcp_servers.memnoth]\nurl = \"https://mcp.example/mcp\"\nbearer_token_env_var = \"MEMNOTH_MCP_TOKEN\"\n";
+        std::fs::write(&path, env_backed).unwrap();
+        let row = refresh_host_entry(
+            ClientKind::Codex,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-codex-token",
+        );
+        assert_eq!(row.status, "skipped", "{}", row.detail);
+        assert!(row.detail.contains("MEMNOTH_MCP_TOKEN"), "{}", row.detail);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), env_backed);
+
+        let env_http = "[mcp_servers.memnoth]\nurl = \"https://mcp.example/mcp\"\nenv_http_headers = { Authorization = \"MEMNOTH_MCP_TOKEN\" }\n";
+        std::fs::write(&path, env_http).unwrap();
+        let row = refresh_host_entry(
+            ClientKind::Codex,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-codex-token",
+        );
+        assert_eq!(row.status, "skipped", "{}", row.detail);
+        assert!(row.detail.contains("env_http_headers"), "{}", row.detail);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), env_http);
+    }
+
+    #[test]
+    fn refresh_updates_gemini_headers_without_touching_other_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = ClientKind::Gemini.config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"peer":{"url":"https://peer.example/mcp"},"memnoth":{"url":"https://mcp.example/mcp","headers":{"Authorization":"Bearer old-token","X-Trace":"1"},"timeout":5000}}}"#,
+        )
+        .unwrap();
+        let row = refresh_host_entry(
+            ClientKind::Gemini,
+            home.path(),
+            Some(root.path()),
+            "https://mcp.example/mcp",
+            "new-gemini-token",
+        );
+        assert_eq!(row.status, "updated", "{}", row.detail);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written["mcpServers"]["memnoth"]["headers"]["Authorization"],
+            "Bearer new-gemini-token"
+        );
+        assert_eq!(written["mcpServers"]["memnoth"]["timeout"], 5000);
+        assert_eq!(
+            written["mcpServers"]["peer"]["url"],
+            "https://peer.example/mcp"
+        );
+    }
+
+    #[test]
+    fn watch_refresh_due_finds_only_hosted_near_expiry_jwts() {
+        fn base64url(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b = [
+                    chunk[0],
+                    chunk.get(1).copied().unwrap_or(0),
+                    chunk.get(2).copied().unwrap_or(0),
+                ];
+                let triple = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((triple >> 6) & 63) as usize] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(triple & 63) as usize] as char);
+                }
+            }
+            out
+        }
+        fn jwt(claims: &Value) -> String {
+            format!(
+                "{}.{}.sig",
+                base64url(b"{}"),
+                base64url(serde_json::to_string(claims).unwrap().as_bytes())
+            )
+        }
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let ctx = AppContext {
+            root: root.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: home.path().to_path_buf(),
+            vault_path: home.path().join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: home.path().join("graph.db"),
+            sessions_dir: home.path().join("sessions"),
+            config_path: home.path().join("config.toml"),
+            config: Default::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        };
+        let url = ctx.mcp_url();
+        let path = ClientKind::Cursor.config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let due = jwt(&json!({
+            "sub": "u",
+            "exp": now + 600,
+            "project_id": "proj-1",
+            "team_id": "team-1"
+        }));
+        std::fs::write(
+            &path,
+            json!({"mcpServers":{"memnoth":{"url":url,"headers":{"Authorization":format!("Bearer {due}")}}}})
+                .to_string(),
+        )
+        .unwrap();
+        let claims = hosted_host_token_due(&ctx, home.path()).expect("near-expiry token is due");
+        assert_eq!(
+            claim_string(&claims, "project_id").as_deref(),
+            Some("proj-1")
+        );
+        assert_eq!(claim_string(&claims, "team_id").as_deref(), Some("team-1"));
+
+        let fresh = jwt(&json!({"sub": "u", "exp": now + 3600}));
+        std::fs::write(
+            &path,
+            json!({"mcpServers":{"memnoth":{"url":url,"headers":{"Authorization":format!("Bearer {fresh}")}}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            hosted_host_token_due(&ctx, home.path()).is_none(),
+            "a host token far from expiry is not refreshed"
+        );
+
+        std::fs::write(
+            &path,
+            json!({"mcpServers":{"memnoth":{"url":url,"headers":{"Authorization":"Bearer ${MEMNOTH_MCP_TOKEN}"}}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            hosted_host_token_due(&ctx, home.path()).is_none(),
+            "env-backed authorization never triggers a refresh"
+        );
     }
 
     #[test]

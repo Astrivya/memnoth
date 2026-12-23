@@ -484,6 +484,9 @@ _memnoth() {
             memnoth__subcmd__mcp,profile)
                 cmd="memnoth__subcmd__mcp__subcmd__profile"
                 ;;
+            memnoth__subcmd__mcp,refresh)
+                cmd="memnoth__subcmd__mcp__subcmd__refresh"
+                ;;
             memnoth__subcmd__mcp,remove)
                 cmd="memnoth__subcmd__mcp__subcmd__remove"
                 ;;
@@ -4192,7 +4195,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__mcp)
-            opts="-h --root --vault --namespace --json --quiet --resume --help serve doctor add call selftest manifest remove list activity sync apply connect disconnect watch test token logs profile exposes restart"
+            opts="-h --root --vault --namespace --json --quiet --resume --help serve doctor add call selftest manifest remove list activity sync apply connect disconnect watch test token refresh logs profile exposes restart"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4701,6 +4704,48 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        memnoth__subcmd__mcp__subcmd__refresh)
+            opts="-h --clients --project --team --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --clients)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --team)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         memnoth__subcmd__mcp__subcmd__remove)
             opts="-h --clients --token --dry-run --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -4910,12 +4955,20 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__mcp__subcmd__token)
-            opts="-h --json --root --vault --namespace --quiet --resume --help"
+            opts="-h --project --team --json --root --vault --namespace --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --team)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

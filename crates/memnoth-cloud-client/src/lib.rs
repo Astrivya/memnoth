@@ -1494,8 +1494,31 @@ impl CloudClient {
     }
 
     /// POST /api/v1/mcp/token — a short-lived bearer for the hosted MCP endpoint.
+    ///
+    /// The legacy empty-body call stays valid. Use
+    /// [`Self::mcp_token_with_context`] when the token should carry selected
+    /// project and/or team claims.
     pub fn mcp_token(&self) -> CloudResult<McpTokenResponse> {
-        Self::handle_response(self.post("mcp/token", &serde_json::json!({}))?)
+        self.mcp_token_with_context(None, None)
+    }
+
+    /// POST /api/v1/mcp/token with optional project/team context.
+    ///
+    /// Absent context fields are omitted from the JSON body; supplying neither
+    /// posts `{}` exactly as [`Self::mcp_token`] always has.
+    pub fn mcp_token_with_context(
+        &self,
+        project_id: Option<&str>,
+        team_id: Option<&str>,
+    ) -> CloudResult<McpTokenResponse> {
+        let mut body = serde_json::Map::new();
+        if let Some(project_id) = project_id.map(str::trim).filter(|value| !value.is_empty()) {
+            body.insert("project_id".into(), serde_json::json!(project_id));
+        }
+        if let Some(team_id) = team_id.map(str::trim).filter(|value| !value.is_empty()) {
+            body.insert("team_id".into(), serde_json::json!(team_id));
+        }
+        Self::handle_response(self.post("mcp/token", &serde_json::Value::Object(body))?)
     }
 
     /// PATCH /api/v1/projects/{id} — rename, or change who can see it.
@@ -2325,6 +2348,88 @@ mod tests {
         assert_eq!(created.belief.team_id.as_deref(), Some("team_1"));
         assert_eq!(created.belief.team_name.as_deref(), Some("platform"));
         mock.assert();
+    }
+
+    #[test]
+    fn mcp_token_legacy_call_posts_an_empty_object() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/api/v1/mcp/token")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body("{}")
+            .with_status(200)
+            .with_body(
+                r#"{"token":"mcp-token","endpoint":"https://memnoth.astrivya.ai/mcp","expires_at":"2026-12-23T12:00:00Z"}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let minted = client.mcp_token().unwrap();
+
+        assert_eq!(minted.token, "mcp-token");
+        assert_eq!(minted.endpoint, "https://memnoth.astrivya.ai/mcp");
+        mock.assert();
+    }
+
+    #[test]
+    fn mcp_token_with_context_omits_absent_fields() {
+        let mut server = mockito::Server::new();
+        let project = server
+            .mock("POST", "/api/v1/mcp/token")
+            .match_header("authorization", "Bearer test-token")
+            .match_body(r#"{"project_id":"p1"}"#)
+            .with_status(200)
+            .with_body(
+                r#"{"token":"project-token","endpoint":"https://memnoth.astrivya.ai/mcp","expires_at":"2026-12-23T12:00:00Z"}"#,
+            )
+            .create();
+        let team = server
+            .mock("POST", "/api/v1/mcp/token")
+            .match_header("authorization", "Bearer test-token")
+            .match_body(r#"{"team_id":"team_1"}"#)
+            .with_status(200)
+            .with_body(
+                r#"{"token":"team-token","endpoint":"https://memnoth.astrivya.ai/mcp","expires_at":"2026-12-23T12:00:00Z"}"#,
+            )
+            .create();
+        let both = server
+            .mock("POST", "/api/v1/mcp/token")
+            .match_header("authorization", "Bearer test-token")
+            .match_body(r#"{"project_id":"p1","team_id":"team_1"}"#)
+            .with_status(200)
+            .with_body(
+                r#"{"token":"scoped-token","endpoint":"https://memnoth.astrivya.ai/mcp","expires_at":"2026-12-23T12:00:00Z"}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        assert_eq!(
+            client
+                .mcp_token_with_context(Some("p1"), None)
+                .unwrap()
+                .token,
+            "project-token"
+        );
+        assert_eq!(
+            client
+                .mcp_token_with_context(None, Some("team_1"))
+                .unwrap()
+                .token,
+            "team-token"
+        );
+        assert_eq!(
+            client
+                .mcp_token_with_context(Some("p1"), Some("team_1"))
+                .unwrap()
+                .token,
+            "scoped-token"
+        );
+        project.assert();
+        team.assert();
+        both.assert();
     }
 
     #[test]

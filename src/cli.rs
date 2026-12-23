@@ -5955,10 +5955,40 @@ pub enum McpCommand {
         upload: bool,
     },
     /// Mint an MCP bearer token from the cloud for this account.
+    ///
+    /// Optional `--project`/`--team` context binds contextual claims into the
+    /// hosted token; absent fields are omitted from the request body.
     Token {
+        /// Cloud project id to bind into the token claims.
+        #[arg(long, value_name = "ID")]
+        project: Option<String>,
+        /// Cloud team id to bind into the token claims.
+        #[arg(long, value_name = "ID")]
+        team: Option<String>,
         /// Output as JSON.
         #[arg(long, global = true)]
         json: bool,
+    },
+    /// Refresh stored hosted-MCP bearer tokens in host configs.
+    ///
+    /// Mints a fresh contextual token once and rewrites only the stored
+    /// Authorization bearer for host entries already registered against the
+    /// hosted MCP endpoint. Remote-token indirection (environment variables)
+    /// and local stdio entries are reported skipped, never rewritten.
+    /// `mcp watch` refreshes stored hosted JWTs shortly before expiry; hosts
+    /// using OAuth can use rotating refresh tokens instead.
+    Refresh {
+        /// Hosts to inspect: claude, cursor, codex, zed, opencode, vscode,
+        /// gemini. Comma-separated, or repeat the flag. Omit to inspect every
+        /// detected host.
+        #[arg(long, value_delimiter = ',', value_name = "CLIENT")]
+        clients: Vec<String>,
+        /// Cloud project id to bind into the refreshed token claims.
+        #[arg(long, value_name = "ID")]
+        project: Option<String>,
+        /// Cloud team id to bind into the refreshed token claims.
+        #[arg(long, value_name = "ID")]
+        team: Option<String>,
     },
     /// Show MCP server logs (agent events, lifecycle).
     Logs {

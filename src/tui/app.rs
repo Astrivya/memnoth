@@ -9596,9 +9596,29 @@ fn parse_mcp(args: &[String]) -> Parsed {
         // a durable record: the token would outlive its own expiry in the
         // session log. Terminal-only by default (D26).
         Some("token") => Parsed::Info(
-            "`mcp token` mints a bearer and prints it — run it in a terminal:\n  memnoth mcp token"
+            "`mcp token` mints a bearer and prints it — run it in a terminal:\n  memnoth mcp token [--project ID] [--team ID]"
                 .to_string(),
         ),
+        Some("refresh") => {
+            let (flags, _) = split_flags(&args[1..]);
+            Parsed::Run(Verb::Mcp(McpArgs {
+                action: McpCommand::Refresh {
+                    clients: flags
+                        .get("clients")
+                        .map(|value| {
+                            value
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|client| !client.is_empty())
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    project: flags.get("project").cloned(),
+                    team: flags.get("team").cloned(),
+                },
+            }))
+        }
         Some("list") => Parsed::Run(Verb::Mcp(McpArgs {
             action: McpCommand::List,
         })),
@@ -9634,7 +9654,7 @@ fn parse_mcp(args: &[String]) -> Parsed {
              stdio pipe; run them from a shell:\n  memnoth mcp serve"
                 .to_string(),
         ),
-        _ => Parsed::Usage("usage: /mcp <doctor|token|list|activity|test>".to_string()),
+        _ => Parsed::Usage("usage: /mcp <doctor|token|refresh|list|activity|test>".to_string()),
     }
 }
 
@@ -11261,6 +11281,22 @@ mod tests {
             Parsed::Run(Verb::Mcp(McpArgs {
                 action: McpCommand::Activity { json: false }
             }))
+        ));
+        assert!(matches!(
+            parse_line("/mcp refresh --clients cursor,codex --project p1 --team t1"),
+            Parsed::Run(Verb::Mcp(McpArgs {
+                action: McpCommand::Refresh {
+                    ref clients,
+                    ref project,
+                    ref team,
+                }
+            })) if clients == &vec!["cursor".to_string(), "codex".to_string()]
+                && project.as_deref() == Some("p1")
+                && team.as_deref() == Some("t1")
+        ));
+        assert!(matches!(
+            parse_line("/mcp token --project p1"),
+            Parsed::Info(ref message) if message.contains("memnoth mcp token")
         ));
         assert!(matches!(parse_line(":q"), Parsed::Quit));
         assert!(matches!(parse_line("/help"), Parsed::Help));

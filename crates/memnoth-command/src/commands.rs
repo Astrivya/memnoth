@@ -1169,7 +1169,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "watch".into(),
                 palette: None,
-                description: "Keep applying web-queued MCP changes as they arrive (Ctrl+C stops)"
+                description: "Keep applying web-queued MCP changes and refresh expiring hosted host tokens (Ctrl+C stops)"
                     .into(),
                 long_description: None,
                 params: vec![
@@ -1252,8 +1252,23 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 name: "token".into(),
                 palette: None,
                 description: "Mint an MCP bearer token from the cloud for this account".into(),
-                long_description: None,
-                params: vec![ParamSpec::bool("json", "Output as JSON")],
+                long_description: Some(
+                    "Mints a hosted MCP bearer for the signed-in account. Optional `--project` and `--team` context is carried into the token claims and omitted from the request body when absent."
+                        .into(),
+                ),
+                params: vec![
+                    ParamSpec::string_opt(
+                        "project",
+                        "Cloud project id to bind into the token claims",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "team",
+                        "Cloud team id to bind into the token claims",
+                        "",
+                    ),
+                    ParamSpec::bool("json", "Output as JSON"),
+                ],
                 overlay: OverlayType::None,
                 danger: DangerLevel::CloudWrite,
                 auth: AuthLevel::Cloud,
@@ -1262,15 +1277,82 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: false,
                 deprecated: None,
-                examples: vec!["mcp token".into()],
+                examples: vec![
+                    "mcp token".into(),
+                    "mcp token --project 4f2a9c10-0000-4000-8000-000000000001".into(),
+                    "mcp token --team 7c9d1e20-0000-4000-8000-000000000002".into(),
+                ],
             },
             handler: "mcp_token".into(),
             json_output: true,
             streaming: false,
             timeout_secs: None,
             min_version: None,
-            tags: vec!["mcp".into()],
-            related: vec!["mcp.add".into(), "mcp.connect".into()],
+            tags: vec!["mcp".into(), "auth".into()],
+            related: vec!["mcp.add".into(), "mcp.connect".into(), "mcp.refresh".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "mcp.refresh".into(),
+            cli_path: vec!["mcp".into(), "refresh".into()],
+            slash: SlashSpec {
+                name: "refresh".into(),
+                palette: None,
+                description: "Refresh stored hosted-MCP bearer tokens in host configs".into(),
+                long_description: Some(
+                    "Mints one fresh hosted MCP token (with optional `--project`/`--team` context) and rewrites only the stored Authorization bearer for host entries already pointing at the hosted endpoint. Local stdio entries, non-hosted URLs and environment-variable token indirection are reported skipped and left untouched; the token is never printed. `mcp refresh` is the explicit refresh path for opaque tokens and hosts whose stored JWT is not near expiry; OAuth-capable hosts can instead use rotating refresh tokens. The `mcp watch` companion refreshes stored hosted JWTs shortly before expiry."
+                        .into(),
+                ),
+                params: vec![
+                    ParamSpec::array(
+                        "clients",
+                        "Hosts to inspect: claude, cursor, codex, zed, opencode, vscode, gemini. Comma-separated, or repeat the flag. Omit to inspect every detected host.",
+                        ParamType::Enum {
+                            choices: vec![
+                                "claude".into(),
+                                "cursor".into(),
+                                "codex".into(),
+                                "zed".into(),
+                                "opencode".into(),
+                                "vscode".into(),
+                                "gemini".into(),
+                            ],
+                        },
+                    ),
+                    ParamSpec::string_opt(
+                        "project",
+                        "Cloud project id to bind into the refreshed token claims",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "team",
+                        "Cloud team id to bind into the refreshed token claims",
+                        "",
+                    ),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::Cloud,
+                profile: None,
+                categories: vec!["mcp".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec![
+                    "mcp refresh".into(),
+                    "mcp refresh --clients cursor,codex".into(),
+                    "mcp refresh --project 4f2a9c10-0000-4000-8000-000000000001".into(),
+                ],
+            },
+            handler: "mcp_refresh".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["mcp".into(), "auth".into()],
+            related: vec!["mcp.token".into(), "mcp.watch".into()],
         })
         .unwrap();
 

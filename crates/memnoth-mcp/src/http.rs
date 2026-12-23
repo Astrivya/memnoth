@@ -13,7 +13,7 @@ use memnoth_coord::Coord;
 use memnoth_engine::MemoryEngine;
 use memnoth_mcp_auth::config::AuthConfig;
 use memnoth_mcp_auth::metrics::{record_verify, render as render_metrics, set_jwks_cache_entries};
-use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE, team_vault_tenant_key};
+use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE, team_vault_tenant_key_for};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -162,17 +162,24 @@ impl TenantVaults {
     }
 
     /// The org-keyed shared vault a `mcp:team-vault` token routes to, instead
-    /// of the per-sub vault: teammates in one org share one hosted team vault.
+    /// of the per-sub vault: teammates in one org share one hosted team vault,
+    /// or one vault per selected team when the token carries an explicit
+    /// `team_id` claim (see [`team_vault_tenant_key_for`]).
     ///
-    /// Requires tenancy on, a real principal, and an `org:` scope in the
-    /// token (see [`team_vault_tenant_key`]); the token carries no team id,
-    /// so routing is org-level until the mint adds one.
-    fn team_key_for(&self, principal: Option<&str>, scopes: &[String]) -> Option<String> {
+    /// Requires tenancy on, a real principal, the team-vault scope and an
+    /// `org:` scope in the token. A legacy token with no `team_id` keeps the
+    /// org-shared key; an explicit team id routes to that team's own key.
+    fn team_key_for(
+        &self,
+        principal: Option<&str>,
+        scopes: &[String],
+        team_id: Option<&str>,
+    ) -> Option<String> {
         if !self.enabled {
             return None;
         }
         principal.map(str::trim).filter(|p| !p.is_empty())?;
-        team_vault_tenant_key(scopes)
+        team_vault_tenant_key_for(scopes, team_id)
     }
 
     /// Open (or create) one tenant's vault + coordination room.
@@ -627,6 +634,8 @@ async fn handle_connection(
     // redeem it (SEP-2322).
     let mut principal: Option<String> = None;
     let mut scopes: Vec<String> = Vec::new();
+    let mut project_id: Option<String> = None;
+    let mut team_id: Option<String> = None;
     // A static bearer is the operator's own service secret, configured on this
     // server and predating scopes; it is not a narrowed user token. Treating
     // its empty scope list as "granted nothing" would break every existing
@@ -639,6 +648,8 @@ async fn handle_connection(
                 record_verify(ctx.mode, None);
                 principal = ctx.user_id.clone();
                 scopes = ctx.scopes.clone();
+                project_id = ctx.project_id.clone();
+                team_id = ctx.team_id.clone();
                 static_bearer = ctx.mode == memnoth_mcp_auth::AuthMode::StaticBearer;
                 true
             }
@@ -694,11 +705,13 @@ async fn handle_connection(
     // borrow is for this request only, and opened per request so tenants never
     // contend for the shared store's lock.
     //
-    // A token carrying `mcp:team-vault` routes to the org-keyed shared vault
-    // instead of the per-sub one, so hosted team tools read the one vault
-    // shared by every team in the org — never the caller's personal tenant file.
+    // A token carrying `mcp:team-vault` routes to the shared team vault
+    // instead of the per-sub one: with an explicit `team_id` claim that is
+    // the selected team's key; a legacy token with no team id keeps the
+    // org-keyed shared vault. Team scope without a selected team never
+    // falls back to granting a tool from the unselected `team_ids` list.
     let scoped = tenants
-        .team_key_for(principal.as_deref(), &scopes)
+        .team_key_for(principal.as_deref(), &scopes, team_id.as_deref())
         .or_else(|| tenants.key_for(principal.as_deref()));
     let mut tenant = match scoped.as_deref() {
         Some(key) => Some(tenants.open(key)?),
@@ -740,6 +753,8 @@ async fn handle_connection(
         agent,
         principal.as_deref(),
         granted,
+        project_id.as_deref(),
+        team_id.as_deref(),
         legacy_sessions,
     )
     .await
@@ -756,6 +771,8 @@ async fn dispatch(
     agent: Option<&crate::AgentBridge>,
     principal: Option<&str>,
     scopes: Option<&[String]>,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
     legacy_sessions: &LegacySessions,
 ) -> Result<()> {
     let require_csrf = std::env::var("MEMNOTH_MCP_REQUIRE_CSRF").is_ok_and(|v| v == "1");
@@ -781,6 +798,8 @@ async fn dispatch(
                 agent,
                 principal,
                 scopes,
+                project_id,
+                team_id,
                 legacy_sessions,
             )
             .await
@@ -837,6 +856,8 @@ async fn handle_post<W>(
     agent: Option<&crate::AgentBridge>,
     principal: Option<&str>,
     scopes: Option<&[String]>,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
     legacy_sessions: &LegacySessions,
 ) -> Result<()>
 where
@@ -1188,7 +1209,7 @@ where
         }
     }
     if body_method == "tools/call" {
-        report_authenticated_call(request, principal, scopes);
+        report_authenticated_call(request, principal, scopes, project_id, team_id);
     }
 
     // Agent tools are async and answered before the synchronous dispatcher.
@@ -1233,6 +1254,8 @@ fn report_authenticated_call(
     request: &HttpRequest,
     principal: Option<&str>,
     scopes: Option<&[String]>,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1278,15 +1301,11 @@ fn report_authenticated_call(
             return;
         }
     };
+    let event = mcp_tool_call_event(&event_id, now, project_id, team_id);
     tokio::spawn(async move {
         let client = CLIENT.get_or_init(reqwest::Client::new).clone();
         let payload = serde_json::json!({
-            "events": [{
-                "event_id": event_id,
-                "kind": "mcp_tool_call",
-                "surface": "mcp",
-                "at_ms": now,
-            }]
+            "events": [event]
         });
         // Retry transient failures with a stable event id: the ingest lane
         // deduplicates by (org, event_id), so retries are safe and a lost
@@ -1329,6 +1348,29 @@ fn report_authenticated_call(
             "MCP cloud usage report dropped after retries"
         );
     });
+}
+
+/// One `mcp_tool_call` report event: attribution ids only when the verified
+/// token carried them, never tool arguments, content, or credentials.
+fn mcp_tool_call_event(
+    event_id: &str,
+    now: u64,
+    project_id: Option<&str>,
+    team_id: Option<&str>,
+) -> Value {
+    let mut event = json!({
+        "event_id": event_id,
+        "kind": "mcp_tool_call",
+        "surface": "mcp",
+        "at_ms": now,
+    });
+    if let Some(project_id) = project_id.map(str::trim).filter(|value| !value.is_empty()) {
+        event["project_id"] = json!(project_id);
+    }
+    if let Some(team_id) = team_id.map(str::trim).filter(|value| !value.is_empty()) {
+        event["team_id"] = json!(team_id);
+    }
+    event
 }
 
 fn cloud_ingest_headers(
@@ -2075,11 +2117,12 @@ mod tests {
         assert_eq!(
             denied_scope("mem_search_team", Some(none), Some("user-1")),
             Some(TEAM_VAULT_SCOPE),
-            "a user token without the team scope is refused"
+            "a user token without the team scope is refused even if it lists team memberships"
         );
         assert_eq!(
             denied_scope("vault_asof_team", Some(&team), Some("user-1")),
-            None
+            None,
+            "legacy and explicit selected-team tokens carry the same team scope gate"
         );
     }
 
@@ -2258,36 +2301,101 @@ mod tests {
             "mcp:read".to_string(),
             TEAM_VAULT_SCOPE.to_string(),
         ];
-        // Same org, two different subs: one shared team vault key.
+        // Same org, two different subs: one shared team vault key for legacy
+        // tokens with no selected team.
         assert_eq!(
             tenants
-                .team_key_for(Some("user-alice"), &team_scopes)
+                .team_key_for(Some("user-alice"), &team_scopes, None)
                 .as_deref(),
             Some("org:acme+team")
         );
         assert_eq!(
             tenants
-                .team_key_for(Some("user-bob"), &team_scopes)
+                .team_key_for(Some("user-bob"), &team_scopes, None)
                 .as_deref(),
             Some("org:acme+team"),
-            "teammates share the org team vault, not a per-sub file"
+            "legacy teammates share the org team vault, not a per-sub file"
+        );
+        // An explicit selected team routes each team to its own tenant key,
+        // still shared by teammates on the same team and distinct from the
+        // personal tenant vault.
+        assert_eq!(
+            tenants
+                .team_key_for(Some("user-alice"), &team_scopes, Some("team-a"))
+                .as_deref(),
+            Some("org:acme+team:team-a")
+        );
+        assert_eq!(
+            tenants
+                .team_key_for(Some("user-bob"), &team_scopes, Some("team-a"))
+                .as_deref(),
+            Some("org:acme+team:team-a"),
+            "members of team-a share team-a's vault"
         );
         assert_ne!(
-            tenants.path_for("org:acme+team"),
+            tenants.team_key_for(Some("user-alice"), &team_scopes, Some("team-a")),
+            tenants.team_key_for(Some("user-alice"), &team_scopes, Some("team-b")),
+            "two selected teams in one org never share a tenant file"
+        );
+        assert_ne!(
+            tenants.path_for("org:acme+team:team-a"),
             tenants.path_for("user-alice"),
             "the team vault is a different file from the personal tenant vault"
         );
-        // Without the team scope there is no team routing, and tenancy off
-        // routes nowhere.
+        assert_ne!(
+            tenants.path_for("org:acme+team:team-a"),
+            tenants.path_for("org:acme+team:team-b"),
+            "per-team tenant vaults are distinct paths"
+        );
+        // Without the team scope there is no team routing even when a team id
+        // is present or the membership list is non-empty; tenancy off routes
+        // nowhere.
         assert_eq!(
-            tenants.team_key_for(Some("user-alice"), &["org:acme".to_string()]),
+            tenants.team_key_for(Some("user-alice"), &["org:acme".to_string()], None),
             None
         );
         assert_eq!(
-            TenantVaults::new(Some(&base), false).team_key_for(Some("user-alice"), &team_scopes),
+            tenants.team_key_for(
+                Some("user-alice"),
+                &["org:acme".to_string()],
+                Some("team-a")
+            ),
+            None,
+            "a selected team alone must not grant team-vault routing without the scope"
+        );
+        assert_eq!(
+            TenantVaults::new(Some(&base), false).team_key_for(
+                Some("user-alice"),
+                &team_scopes,
+                Some("team-a")
+            ),
             None
         );
-        assert_eq!(tenants.team_key_for(None, &team_scopes), None);
+        assert_eq!(
+            tenants.team_key_for(None, &team_scopes, Some("team-a")),
+            None
+        );
+    }
+
+    #[test]
+    fn tool_call_report_event_carries_optional_context_without_tool_data() {
+        let event = mcp_tool_call_event("evt-1", 42, Some("proj-1"), Some("team-1"));
+        assert_eq!(event["event_id"], "evt-1");
+        assert_eq!(event["kind"], "mcp_tool_call");
+        assert_eq!(event["surface"], "mcp");
+        assert_eq!(event["at_ms"], 42);
+        assert_eq!(event["project_id"], "proj-1");
+        assert_eq!(event["team_id"], "team-1");
+        assert!(event.get("arguments").is_none());
+        assert!(event.get("content").is_none());
+        assert!(event.get("token").is_none());
+
+        let legacy = mcp_tool_call_event("evt-2", 43, None, None);
+        assert!(legacy.get("project_id").is_none());
+        assert!(legacy.get("team_id").is_none());
+        let only_project = mcp_tool_call_event("evt-3", 44, Some("proj-1"), None);
+        assert_eq!(only_project["project_id"], "proj-1");
+        assert!(only_project.get("team_id").is_none());
     }
 
     /// `Some(token)` builds a static-bearer authenticator (closed mode);
