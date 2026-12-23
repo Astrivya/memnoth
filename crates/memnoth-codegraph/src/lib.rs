@@ -549,7 +549,8 @@ pub fn codebases_under(root: &Path) -> Vec<String> {
 
 fn has_source_files(dir: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "rs", "py", "js", "ts", "go", "java", "cpp", "cc", "c", "h", "hpp", "astro",
+        "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "java", "cpp",
+        "cc", "c", "h", "hpp", "astro", "rb", "kt", "swift", "cs", "php",
     ];
     for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
         if entry.file_type().is_file()
@@ -987,7 +988,33 @@ pub fn is_call_shaped(source: &str, name: &str) -> bool {
     false
 }
 
-/// Extract symbols from source code (very basic implementation).
+/// Map a tree-sitter declaration node kind to the graph's kind label.
+fn graph_kind(tree_kind: &str) -> String {
+    match tree_kind {
+        "function_item"
+        | "function_declaration"
+        | "generator_function_declaration"
+        | "method_definition"
+        | "method_declaration"
+        | "function_definition"
+        | "constructor_declaration" => "function",
+        "class_declaration" | "class_specifier" | "class_definition" | "class" => "class",
+        "struct_item" | "struct_specifier" => "struct",
+        "interface_declaration" => "interface",
+        "trait_item" => "trait",
+        "enum_item" | "enum_declaration" => "enum",
+        "variable_declarator" | "const_item" | "variable_declaration" => "variable",
+        "type_alias_declaration" | "type_item" | "type_spec" => "type",
+        "mod_item" | "module" => "module",
+        "impl_item" => "impl",
+        "macro_definition" => "macro",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Extract symbols through the shared tree-sitter queries, with a lexical
+/// fallback for languages that have no grammar wired here.
 fn extract_symbols(
     content: &str,
     file: &str,
@@ -995,42 +1022,29 @@ fn extract_symbols(
     let mut symbols = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
 
-    // An `.astro` file declares what it declares in its frontmatter (and
-    // `<script>`), which the lexical shapes below cannot see: no line of an
-    // Astro component starts a declaration the way a Rust or Python file's
-    // does. The Astro grammar declares those ranges TypeScript injections,
-    // so read them through the tree-sitter extractor and shift nothing —
-    // its ranges already name rows of this file. Any failure falls through
-    // to the lexical scan, so a malformed `.astro` file still indexes (as
-    // a counted file with whatever the scan finds) instead of failing.
-    if file.to_ascii_lowercase().ends_with(".astro")
+    // Every supported language goes through the same tree-sitter extractor the
+    // CLI uses. This is what keeps `.tsx`/`.jsx` components from indexing as
+    // zero symbols; lexical scanning remains only as a fallback for a parse
+    // failure or a grammar this crate does not compile.
+    if let Some(language) = detect_language(Path::new(file))
+        && language != "unknown"
         && let Ok(parser) = tree_sitter::TreeSitter::new()
-        && let Ok(found) = parser.symbols("astro", content.as_bytes())
+        && let Ok(found) = parser.symbols(&language, content.as_bytes())
+        && !found.is_empty()
     {
+        let mut seen = std::collections::HashSet::new();
         for symbol in found {
-            let kind = match symbol.kind.as_str() {
-                "function_declaration" | "generator_function_declaration" | "method_definition" => {
-                    "function"
-                }
-                "class_declaration" => "class",
-                "interface_declaration" => "interface",
-                "variable_declarator" => "variable",
-                "enum_declaration" => "enum",
-                other => other,
+            let kind = graph_kind(&symbol.kind);
+            let qname = format!("{}::{}", file, symbol.name);
+            if !seen.insert(qname.clone()) {
+                continue;
             }
-            .to_string();
             let (start, end) = symbol.row_range;
             // graph spans are line ranges a snippet can slice, so a name
             // on one row occupies that row: `start..start + 1`.
             let span_end = (end + 1).max(start + 1);
             let signature = lines.get(start).map(|line| line.trim().to_string());
-            symbols.push((
-                format!("{}::{}", file, symbol.name),
-                kind,
-                start,
-                span_end,
-                signature,
-            ));
+            symbols.push((qname, kind, start, span_end, signature));
         }
         return symbols;
     }
@@ -1132,48 +1146,30 @@ fn detect_language(path: &Path) -> Option<String> {
         .map(|ext| match ext {
             "rs" => "rust",
             "py" => "python",
-            "js" | "ts" => "typescript",
+            "js" | "mjs" | "cjs" => "javascript",
+            "jsx" => "jsx",
+            "ts" | "mts" | "cts" => "typescript",
+            "tsx" => "tsx",
             "go" => "go",
             "java" => "java",
             "cpp" | "cc" | "cxx" => "cpp",
             "c" => "c",
             "h" | "hpp" => "cpp",
+            "rb" => "ruby",
             "astro" => "astro",
             _ => "unknown",
         })
         .map(String::from)
 }
 
-/// Build relations between symbols (placeholder).
-fn build_relations(store: &mut Store) -> Result<usize> {
-    let mut stmt = store
-        .conn
-        .prepare("SELECT id, file_path FROM symbols ORDER BY file_path, span_start")?;
-    let mut cursor = stmt.query(params![])?;
-
-    let mut last_id: Option<i64> = None;
-    let mut last_file: Option<String> = None;
-    let mut count = 0;
-
-    while let Some(row) = cursor.next()? {
-        let id: i64 = row.get(0)?;
-        let file: String = row.get(1)?;
-
-        if last_file.as_deref() == Some(&file)
-            && let Some(prev_id) = last_id
-        {
-            store.conn.execute(
-                    "INSERT OR IGNORE INTO relations (source_id, target_id, kind) VALUES (?, ?, 'calls')",
-                    params![prev_id, id],
-                )?;
-            count += 1;
-        }
-
-        last_id = Some(id);
-        last_file = Some(file);
-    }
-
-    Ok(count)
+/// Build relations between symbols.
+///
+/// The previous implementation inserted `calls` edges between adjacent
+/// declarations in a file, which was file order, not call relationships. Leave
+/// the relation table empty until real binding/call resolution exists so
+/// consumers cannot mistake a placeholder for a semantic edge.
+fn build_relations(_store: &mut Store) -> Result<usize> {
+    Ok(0)
 }
 
 /// Get a symbol snippet.
@@ -1966,6 +1962,72 @@ mod unified_collector_tests {
                 "frontmatter declaration `{expected}` is indexed: {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn tsx_and_jsx_files_index_their_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/Hero.tsx"),
+            "export interface Props { title: string }\nexport function Hero({ title }: Props) { return <h1>{title}</h1>; }\nexport const Badge = () => <span>ok</span>;\nexport enum Tone { Warm, Cool }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Card.jsx"),
+            "export default function App() { return <main />; }\nexport const Panel = () => <section />;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/util.ts"),
+            "export function helper(): number { return 1; }\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            detect_language(Path::new("Hero.tsx")).as_deref(),
+            Some("tsx")
+        );
+        assert_eq!(
+            detect_language(Path::new("Card.jsx")).as_deref(),
+            Some("jsx")
+        );
+
+        let mut store = open_store(&root.join("graph.db")).unwrap();
+        let report = index_full(&mut store, root).unwrap();
+        assert_eq!(report.files_processed, 3, "tsx/jsx files are indexed");
+        assert!(report.symbols_extracted >= 7);
+        let names: Vec<String> = store
+            .conn
+            .prepare("SELECT qname FROM symbols ORDER BY qname")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        for expected in ["Props", "Hero", "Badge", "Tone", "App", "Panel", "helper"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|qname| qname.ends_with(&format!("::{expected}"))),
+                "declaration `{expected}` is indexed: {names:?}"
+            );
+        }
+        let languages: Vec<(String, String)> = store
+            .conn
+            .prepare("SELECT path, language FROM files ORDER BY path")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            languages
+                .iter()
+                .any(|(path, lang)| path.ends_with("Hero.tsx") && lang == "tsx"),
+            "tsx files are labelled tsx: {languages:?}"
+        );
     }
 
     #[test]

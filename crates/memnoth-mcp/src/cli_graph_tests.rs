@@ -90,6 +90,40 @@ fn a_database_that_is_not_a_graph_has_no_graph() {
 }
 
 #[test]
+fn callpath_follows_container_scoped_mentions_between_declarations() {
+    let root = scratch("callpath");
+    let conn = create_current(&root);
+    conn.execute_batch(
+        "INSERT INTO symbols (path, name, kind, line, end_line, container, exported)
+              VALUES ('src/lib.rs', 'other', 'function', 1, 3, NULL, 1),
+                     ('src/lib.rs', 'caller', 'function', 5, 8, NULL, 1),
+                     ('src/lib.rs', 'callee', 'function', 10, 12, NULL, 1);
+         INSERT INTO refs (name, path, line, container)
+              VALUES ('caller', 'src/lib.rs', 2, 'other'),
+                     ('callee', 'src/lib.rs', 6, 'caller');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let graph = CliGraph::open(&root).expect("the graph opens");
+    let path = graph.callpath("other", "callee").unwrap();
+    assert_eq!(path["resolved"], true, "{path}");
+    assert_eq!(path["hops"], 2, "{path}");
+    let symbols: Vec<&str> = path["path"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["symbol"].as_str())
+        .collect();
+    assert_eq!(symbols, vec!["other", "caller", "callee"], "{path}");
+
+    let missing = graph.callpath("callee", "other").unwrap();
+    assert_eq!(missing["resolved"], false, "{missing}");
+    assert_eq!(missing["path"], json!([]));
+    assert_eq!(missing["hops"], 0);
+}
+
+#[test]
 fn the_current_schema_answers_search_and_provenance() {
     let root = scratch("current");
     let conn = create_current(&root);

@@ -175,9 +175,13 @@ impl TreeSitter {
                 let range = node.byte_range();
                 let start_line = node.start_position().row;
                 let end_line = node.end_position().row;
+                let kind = node
+                    .parent()
+                    .map(|parent| parent.kind().to_string())
+                    .unwrap_or_else(|| node.kind().to_string());
                 symbols.push(TreeSymbol {
                     name,
-                    kind: node.kind().to_string(),
+                    kind,
                     byte_range: (range.start, range.end),
                     row_range: (start_line, end_line),
                     precision: Precision::TreeSitter,
@@ -324,7 +328,7 @@ impl TreeSitter {
     fn query_for(&self, language: &str, kind: &str) -> Result<&Query> {
         let queries = self.queries.get_or_init(|| {
             let mut map = HashMap::new();
-            for lang in TOP_EIGHT_LANGUAGES {
+            for lang in TOP_EIGHT_LANGUAGES.iter().copied().chain(["tsx", "jsx"]) {
                 let mut lang_map = HashMap::new();
                 if let Ok(lang_ptr) = language_pointer(lang) {
                     let symbol_q = symbol_queries().get(lang).copied().unwrap_or("");
@@ -398,6 +402,7 @@ fn language_pointer(language: &str) -> Result<Language> {
         "python" => Ok(tree_sitter_python::LANGUAGE.into()),
         "typescript" => Ok(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "javascript" => Ok(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        "tsx" | "jsx" => Ok(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "go" => Ok(tree_sitter_go::LANGUAGE.into()),
         "java" => Ok(tree_sitter_java::LANGUAGE.into()),
         "cpp" => Ok(tree_sitter_cpp::LANGUAGE.into()),
@@ -445,6 +450,28 @@ fn symbol_queries() -> &'static HashMap<&'static str, &'static str> {
 (method_definition name: (property_identifier) @name)
 (interface_declaration name: (type_identifier) @name)
 (type_alias_declaration name: (type_identifier) @name)
+(variable_declarator name: (identifier) @name)
+(enum_declaration name: (identifier) @name)
+"#,
+            ),
+            (
+                "tsx",
+                r#"
+(function_declaration name: (identifier) @name)
+(class_declaration name: (type_identifier) @name)
+(method_definition name: (property_identifier) @name)
+(interface_declaration name: (type_identifier) @name)
+(type_alias_declaration name: (type_identifier) @name)
+(variable_declarator name: (identifier) @name)
+(enum_declaration name: (identifier) @name)
+"#,
+            ),
+            (
+                "jsx",
+                r#"
+(function_declaration name: (identifier) @name)
+(class_declaration name: (type_identifier) @name)
+(method_definition name: (property_identifier) @name)
 (variable_declarator name: (identifier) @name)
 "#,
             ),
@@ -519,6 +546,20 @@ fn reference_queries() -> &'static HashMap<&'static str, &'static str> {
             ),
             (
                 "typescript",
+                r#"
+(call_expression function: (identifier) @ref)
+(call_expression function: (member_expression property: (property_identifier) @ref))
+"#,
+            ),
+            (
+                "tsx",
+                r#"
+(call_expression function: (identifier) @ref)
+(call_expression function: (member_expression property: (property_identifier) @ref))
+"#,
+            ),
+            (
+                "jsx",
                 r#"
 (call_expression function: (identifier) @ref)
 (call_expression function: (member_expression property: (property_identifier) @ref))
@@ -606,6 +647,31 @@ mod eight_language_tests {
             parser
                 .references(language, source.as_bytes())
                 .unwrap_or_else(|error| panic!("{language} has no reference query: {error}"));
+        }
+    }
+
+    #[test]
+    fn tsx_and_jsx_extract_component_and_type_declarations() {
+        let parser = TreeSitter::new().expect("the query pool builds");
+        let tsx = "export interface Props { title: string }\nexport function Hero({ title }: Props) { return <h1>{title}</h1>; }\nexport const Badge = () => <span>ok</span>;\nexport enum Tone { Warm, Cool }\n";
+        let symbols = parser
+            .symbols("tsx", tsx.as_bytes())
+            .expect("the tsx query runs");
+        for name in ["Props", "Hero", "Badge", "Tone"] {
+            assert!(
+                symbols.iter().any(|symbol| symbol.name == name),
+                "tsx missing `{name}`: {symbols:?}"
+            );
+        }
+        let jsx = "export default function App() { return <main />; }\nexport const Panel = () => <section />;\n";
+        let symbols = parser
+            .symbols("jsx", jsx.as_bytes())
+            .expect("the jsx query runs");
+        for name in ["App", "Panel"] {
+            assert!(
+                symbols.iter().any(|symbol| symbol.name == name),
+                "jsx missing `{name}`: {symbols:?}"
+            );
         }
     }
 

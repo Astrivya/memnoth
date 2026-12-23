@@ -735,10 +735,19 @@ fn split_segments(command: &str) -> Vec<String> {
             }
             ';' => segments.push(std::mem::take(&mut current)),
             '&' => {
-                if chars.peek() == Some(&'&') {
+                let next = chars.peek().copied();
+                let prev = current.chars().last();
+                if next == Some('&') {
                     chars.next();
+                    segments.push(std::mem::take(&mut current));
+                } else if prev == Some('>') || prev == Some('<') || next == Some('>') {
+                    // Shell redirections (`2>&1`, `>&2`, `&>file`) are not
+                    // command separators; splitting them invented a bare fd
+                    // segment that tripped the compound-gap approval rule.
+                    current.push('&');
+                } else {
+                    segments.push(std::mem::take(&mut current));
                 }
-                segments.push(std::mem::take(&mut current));
             }
             '|' => {
                 if chars.peek() == Some(&'|') {
@@ -1039,6 +1048,16 @@ pub fn builtin_rules() -> Vec<Rule> {
     add("Bash", "cat *.key", Behavior::Ask);
     add("Bash", "cat *.env*", Behavior::Ask);
     add("Bash", "cat *credentials*", Behavior::Ask);
+    // Windows destructive commands must not fall through to the fail-open
+    // default for a single command that used to pass without asking.
+    add("Bash", "del *", Behavior::Ask);
+    add("Bash", "erase *", Behavior::Ask);
+    add("Bash", "rd *", Behavior::Ask);
+    add("Bash", "rmdir *", Behavior::Ask);
+    add("Bash", "Remove-Item *", Behavior::Ask);
+    add("Bash", "remove-item *", Behavior::Ask);
+    add("Bash", "format *", Behavior::Ask);
+    add("Bash", "diskpart*", Behavior::Ask);
 
     // --- Allow (never prompt; deny/ask still win via strictest-wins).
     add("Bash", "git status*", Behavior::Allow);
@@ -1057,6 +1076,35 @@ pub fn builtin_rules() -> Vec<Rule> {
     add("Bash", "cargo test *", Behavior::Allow);
     add("Bash", "cargo build *", Behavior::Allow);
     add("Bash", "cargo --version", Behavior::Allow);
+    add("Bash", "cargo check *", Behavior::Allow);
+    add("Bash", "cargo clippy *", Behavior::Allow);
+    add("Bash", "cargo fmt *", Behavior::Allow);
+    add("Bash", "npm test *", Behavior::Allow);
+    add("Bash", "npm run build *", Behavior::Allow);
+    add("Bash", "npm run lint *", Behavior::Allow);
+    add("Bash", "npm run typecheck *", Behavior::Allow);
+    add("Bash", "git add *", Behavior::Allow);
+    add("Bash", "git commit *", Behavior::Allow);
+    // Routine Windows cmd / PowerShell navigation and inspection commands:
+    // in a compound command (`cd /d repo && cargo test`) an unmatched segment
+    // becomes a compound-gap approval, so common safe verbs need allow rules.
+    add("Bash", "cd *", Behavior::Allow);
+    add("Bash", "chdir *", Behavior::Allow);
+    add("Bash", "dir *", Behavior::Allow);
+    add("Bash", "type *", Behavior::Allow);
+    add("Bash", "findstr *", Behavior::Allow);
+    add("Bash", "where *", Behavior::Allow);
+    add("Bash", "more *", Behavior::Allow);
+    add("Bash", "tree *", Behavior::Allow);
+    add("Bash", "ver", Behavior::Allow);
+    add("Bash", "hostname", Behavior::Allow);
+    add("Bash", "Get-ChildItem *", Behavior::Allow);
+    add("Bash", "Get-Content *", Behavior::Allow);
+    add("Bash", "Select-String *", Behavior::Allow);
+    add("Bash", "Get-Location *", Behavior::Allow);
+    add("Bash", "Test-Path *", Behavior::Allow);
+    add("Bash", "Get-Command *", Behavior::Allow);
+    add("Bash", "Write-Output *", Behavior::Allow);
 
     rules
 }
@@ -1266,6 +1314,63 @@ mod tests {
     fn compound_with_unknown_segment_asks() {
         let d = decide(&set(), "Bash", "git status; frobnicate --yes");
         assert!(matches!(d, RuleDecision::Ask { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn redirections_are_not_compound_separators() {
+        for cmd in [
+            "cargo test 2>&1",
+            "git status 2>&1",
+            "git status 2>&1 && cargo test",
+            "echo ok >&2",
+            "echo ok &> out.txt",
+        ] {
+            let d = decide(&set(), "Bash", cmd);
+            assert!(matches!(d, RuleDecision::Allow { .. }), "{cmd}: {d:?}");
+        }
+        let d = decide(&set(), "Bash", "git status & frobnicate --yes");
+        assert!(
+            matches!(d, RuleDecision::Ask { ref rule, .. } if rule == "builtin:compound-gap"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn routine_windows_and_check_commands_allow_in_compound() {
+        for cmd in [
+            "cd /d D:\\work && cargo test 2>&1",
+            "cd /d D:\\work && cargo check",
+            "cargo fmt --check && cargo clippy -- -D warnings",
+            "npm test && npm run build",
+            "git add . && git commit -m fix",
+            "dir /s /b",
+            "type Cargo.toml",
+            "findstr /n foo src\\lib.rs",
+            "where cargo",
+            "Get-ChildItem -Recurse",
+            "Select-String -Pattern foo",
+            "git status 2>&1 | findstr x",
+        ] {
+            let d = decide(&set(), "Bash", cmd);
+            assert!(matches!(d, RuleDecision::Allow { .. }), "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn windows_destructive_commands_ask() {
+        for cmd in [
+            "del /s /q build",
+            "del build /s /q",
+            "rd /s /q build",
+            "rmdir /s /q build",
+            "Remove-Item -Recurse -Force build",
+            "remove-item build",
+            "format C:",
+            "diskpart",
+        ] {
+            let d = decide(&set(), "Bash", cmd);
+            assert!(matches!(d, RuleDecision::Ask { .. }), "{cmd}: {d:?}");
+        }
     }
 
     #[test]

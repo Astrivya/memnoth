@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Routine Windows and compound commands no longer trigger approval cards.** Shell redirections (`2>&1`, `&>`) are no longer split as command separators, and the builtin allow list now covers routine Windows/PowerShell inspection, `cargo check/clippy/fmt`, `npm` scripts, and `git add/commit`; Windows recursive deletes, `format`, and `diskpart` ask instead of falling through.
+- **Bundled code graph extracts TypeScript, TSX, JSX, and JavaScript declarations.** `memnoth-codegraph` now uses the shared tree-sitter queries for supported files instead of only Astro and a tiny Rust/Python lexical scan, labels `.tsx`/`.jsx` accurately, and no longer fabricates placeholder `calls` edges from file order. MCP `kg_why` now answers path queries from the CLI graph too.
 - **`kg outline` keeps same-named nested modules apart.** A declaration joins the innermost declaration that owns its container by source range, so two `mod shared` blocks under different parents no longer pool their functions under the first one; languages without a reliable range keep the name-only match.
 - **A click anywhere in the composer moves the caret there.** Clicks on the gutter, past the end of a line or on an empty row place the caret at the nearest text position, and a double click selects the word under the pointer.
 - **A resumed session opens in the folder the terminal started in.** The saved working folder is restored only when it is the launch folder or a folder inside it, so a session that last ran in another project no longer replaces the directory the terminal opened in; a saved parent folder is ignored the same way.

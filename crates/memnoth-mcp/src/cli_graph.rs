@@ -381,6 +381,82 @@ impl CliGraph {
         vec!["?"; count].join(",")
     }
 
+    /// Shortest call path between two symbols (`kg_why`): BFS over the
+    /// container-scoped mention graph, the same lexical relation `callpath`
+    /// uses in the CLI. Names not declared in the graph resolve to nothing.
+    pub(crate) fn callpath(&self, from: &str, to: &str) -> Result<Value> {
+        use std::collections::{HashSet, VecDeque};
+
+        let from_names = self.names(from)?;
+        let to_names = self.names(to)?;
+        let mut path: Vec<String> = Vec::new();
+        if !from_names.is_empty() && !to_names.is_empty() {
+            let to_set: HashSet<String> = to_names.iter().cloned().collect();
+            let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
+            let mut visited: HashSet<String> = HashSet::new();
+            for name in &from_names {
+                if visited.insert(name.clone()) {
+                    queue.push_back((name.clone(), vec![name.clone()]));
+                }
+            }
+            let mut statement = self.conn.prepare(
+                "SELECT DISTINCT r.name FROM refs r
+                   JOIN symbols s ON s.name = r.name
+                  WHERE r.container = ?1 ORDER BY r.name",
+            )?;
+            while let Some((current, current_path)) = queue.pop_front() {
+                if to_set.contains(&current) {
+                    path = current_path;
+                    break;
+                }
+                let callees: Vec<String> = statement
+                    .query_map([&current], |row| row.get::<_, String>(0))?
+                    .flatten()
+                    .collect();
+                for callee in callees {
+                    if visited.insert(callee.clone()) {
+                        let mut next = current_path.clone();
+                        next.push(callee.clone());
+                        queue.push_back((callee, next));
+                    }
+                }
+                if queue.len() > 1000 {
+                    break;
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        for name in &path {
+            let def: Option<(String, String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT kind, path, line FROM symbols WHERE name = ?1
+                      ORDER BY path, line LIMIT 1",
+                    params![name],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            let (kind, file, line) = def.unwrap_or_default();
+            nodes.push(json!({
+                "symbol": name,
+                "kind": kind,
+                "file": file,
+                "line": line,
+            }));
+        }
+        Ok(json!({
+            "graph": "memnoth kg",
+            "from": from,
+            "to": to,
+            "resolved": !path.is_empty(),
+            "path": nodes,
+            "hops": path.len().saturating_sub(1),
+            "precision": "lexical",
+            "note": "path follows declaration-scoped mentions, not a resolved type/binding graph",
+            "indexed": self.provenance(),
+        }))
+    }
+
     /// Definitions and references for one symbol.
     ///
     /// `depth` above 1 adds the second hop the CLI offers: symbols declared in

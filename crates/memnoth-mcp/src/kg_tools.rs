@@ -1257,14 +1257,8 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let from = arg_str(args, "from")?;
             let to = arg_str(args, "to")?;
             let root = std::path::Path::new(&workspace);
-            if crate::cli_graph::CliGraph::open(root).is_some() {
-                return Ok(unsupported(
-                    "kg_why",
-                    "a path between two symbols needs directed call edges; this graph knows which files mention which names, not who calls whom",
-                    Some(
-                        "kg_impact on each end reports the files they share, which is the evidence a call path would be built from",
-                    ),
-                ));
+            if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
+                return graph.callpath(&from, &to);
             }
             let direction_arg = args
                 .get("direction")
