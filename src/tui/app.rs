@@ -1495,13 +1495,13 @@ impl ToolCard {
         }
     }
 
-    /// Whether a fresh card starts showing its full body. Code changes start
-    /// on a compact preview (the card itself still shows the first lines);
-    /// `o` opens the whole change. A failed shell run opens so its tail shows;
-    /// exhibits stay shut until asked.
+    /// Whether the card starts ready to read. Code changes are the point of
+    /// the turn, so edits and writes open the whole change; reads stay an
+    /// exhibit line, a passing shell run stays folded, and a failed run opens
+    /// so its error tail is on screen.
     pub fn default_expanded(&self, failed: bool) -> bool {
         match self {
-            ToolCard::Edit { .. } | ToolCard::Write { .. } => false,
+            ToolCard::Edit { .. } | ToolCard::Write { .. } => true,
             ToolCard::Read { .. } => false,
             ToolCard::Shell { .. } => failed,
         }
@@ -1531,6 +1531,10 @@ pub struct Entry {
     /// `expanded`: the summary opens the individual rows, and only a second
     /// click on a row opens that row's evidence.
     pub group_expanded: bool,
+    /// Whether the person explicitly toggled this entry's group. An edit
+    /// opens its Work group by default, but that default must not undo a
+    /// manual collapse later in the same turn.
+    pub group_touched: bool,
     /// Whether a delegated child settled as failed (agent rows only).
     pub agent_failed: bool,
     /// Provider run id of the delegated child this row tracks, so Started,
@@ -3482,6 +3486,7 @@ impl App {
                 live: false,
                 expanded: false,
                 group_expanded: false,
+                group_touched: false,
                 agent_failed: false,
                 agent_run_id: None,
                 duration_ms: None,
@@ -3760,6 +3765,7 @@ impl App {
             live: false,
             expanded: false,
             group_expanded: false,
+            group_touched: false,
             agent_failed: false,
             agent_run_id: None,
             duration_ms: None,
@@ -3798,6 +3804,7 @@ impl App {
                     live: true,
                     expanded: false,
                     group_expanded: false,
+                    group_touched: false,
                     agent_failed: false,
                     agent_run_id: None,
                     duration_ms: None,
@@ -3845,6 +3852,7 @@ impl App {
                     live: true,
                     expanded: false,
                     group_expanded: false,
+                    group_touched: false,
                     agent_failed: false,
                     agent_run_id: None,
                     duration_ms: None,
@@ -4058,9 +4066,35 @@ impl App {
         for entry_index in indices {
             if let Some(entry) = self.entries.get_mut(entry_index) {
                 entry.group_expanded = !open;
+                entry.group_touched = true;
             }
         }
         self.touch_visual();
+    }
+
+    /// A finished edit or write is the point of the turn, so open its Work
+    /// group instead of hiding the diff behind the summary. A manual collapse
+    /// in the same turn sets `group_touched` and wins over this default.
+    fn open_work_group_for_edit(&mut self, index: usize) {
+        if !self.tool_cards {
+            return;
+        }
+        let indices = self.turn_group_indices(index, TurnGroupKind::Work);
+        let Some(&first) = indices.first() else {
+            return;
+        };
+        if self
+            .entries
+            .get(first)
+            .is_some_and(|entry| entry.group_touched)
+        {
+            return;
+        }
+        for entry_index in indices {
+            if let Some(entry) = self.entries.get_mut(entry_index) {
+                entry.group_expanded = true;
+            }
+        }
     }
 
     /// Activate a click target recorded by the drawer.
@@ -4082,6 +4116,7 @@ impl App {
                     for entry_index in self.turn_group_indices(index, TurnGroupKind::Work) {
                         if let Some(entry) = self.entries.get_mut(entry_index) {
                             entry.group_expanded = true;
+                            entry.group_touched = true;
                         }
                     }
                     self.touch_visual();
@@ -4290,6 +4325,9 @@ impl App {
             {
                 entry.expanded = !open;
                 entry.group_expanded = !open;
+                if Self::is_work_role(entry.role) {
+                    entry.group_touched = true;
+                }
                 changed = true;
             }
         }
@@ -4631,10 +4669,19 @@ impl App {
                 _ => {}
             }
         }
+        let opens_work_group = matches!(
+            self.entries
+                .get(index)
+                .and_then(|entry| entry.card.as_ref()),
+            Some(ToolCard::Edit { .. } | ToolCard::Write { .. })
+        );
         if let Some(card) = self.entries[index].card.clone()
             && card.default_expanded(failed)
         {
             self.expanded_tools.insert(index);
+        }
+        if opens_work_group {
+            self.open_work_group_for_edit(index);
         }
         self.touch_visual();
     }
@@ -13472,8 +13519,12 @@ mod tests {
             })
         );
         assert!(
-            !app.expanded_tools.contains(&0),
-            "a claim starts on its compact preview; o opens the rest"
+            app.expanded_tools.contains(&0),
+            "an edit opens its full diff by default; o folds it"
+        );
+        assert!(
+            app.entries[0].group_expanded,
+            "the Work group holding an edit opens by default"
         );
     }
 
@@ -13574,9 +13625,11 @@ mod tests {
         app.start_tool_call("c1", "edit_file");
         app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
         app.finish_tool_call("c1", "edited a.rs", None);
-        assert!(!app.expanded_tools.contains(&0));
+        assert!(app.expanded_tools.contains(&0), "an edit starts expanded");
         assert!(app.toggle_latest_tool_card());
-        assert!(app.expanded_tools.contains(&0));
+        assert!(!app.expanded_tools.contains(&0), "o folds it back");
+        assert!(app.toggle_latest_tool_card());
+        assert!(app.expanded_tools.contains(&0), "o opens it again");
         assert!(app.adjust_latest_edit_fold(-0.25));
         assert_eq!(app.fold_pos.get(&0), Some(&0.75));
         assert!(app.adjust_latest_edit_fold(-5.0));
@@ -13609,34 +13662,26 @@ mod tests {
         let joined = body.join("\n");
         assert!(
             joined.contains("Work · 3 steps · 2 reads · 1 edit"),
-            "a turn collapses to one Work summary: {joined}"
+            "a turn carries one Work summary: {joined}"
         );
         assert!(
-            !joined.contains("Exhibit A"),
-            "cards stay inside the expanded Work group: {joined}"
+            joined.contains("Exhibit A — a.rs:1-9"),
+            "an edit opens the Work group by default: {joined}"
         );
-        assert!(app.toggle_detail(0), "the Work summary opens the group");
-        let opened: Vec<String> = app
-            .visual_lines(80)
-            .iter()
-            .map(|(_, line, _, _)| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
-        let opened = opened.join("\n");
-        assert!(opened.contains("Exhibit A — a.rs:1-9"), "{opened}");
-        assert!(opened.contains("Exhibit B — b.rs"), "{opened}");
-        assert!(opened.contains("edit a.rs"), "{opened}");
         assert!(
-            opened.contains("1 - x") && opened.contains("1 + y"),
-            "the diff is inline on the chat screen: {opened}"
+            joined.contains("Exhibit B — b.rs") && joined.contains("edit a.rs"),
+            "the edit is visible without a click: {joined}"
+        );
+        assert!(
+            joined.contains("1 - x") && joined.contains("1 + y"),
+            "the edit card renders expanded by default: {joined}"
         );
 
-        // With cards off, the opened group falls back to plain text rows.
-        app.set_tool_cards(false);
+        app.toggle_work_group(0);
+        assert!(
+            !app.entries[0].group_expanded,
+            "the open Work summary toggles the group"
+        );
         let folded: Vec<String> = app
             .visual_lines(80)
             .iter()
@@ -13647,8 +13692,40 @@ mod tests {
                     .collect::<String>()
             })
             .collect();
+        let folded = folded.join("\n");
         assert!(
-            folded.join("\n").contains("steps"),
+            folded.contains("Work · 3 steps"),
+            "the Work summary still stands: {folded}"
+        );
+        assert!(
+            !folded.contains("Exhibit A") && !folded.contains("edit a.rs"),
+            "the group folds as one: {folded}"
+        );
+
+        // A second edit in the same turn must not override the manual fold.
+        app.start_tool_call("e2", "edit_file");
+        app.append_tool_input("e2", r#"{"path":"a.rs","old":"z","new":"w"}"#);
+        app.finish_tool_call("e2", "edited a.rs", None);
+        assert!(
+            !app.entries[0].group_expanded,
+            "the explicit collapse still wins over the edit-open default"
+        );
+
+        // With cards off, the opened group falls back to plain text rows.
+        app.toggle_work_group(0);
+        app.set_tool_cards(false);
+        let text_only: Vec<String> = app
+            .visual_lines(80)
+            .iter()
+            .map(|(_, line, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            text_only.join("\n").contains("steps"),
             "the Work summary still stands"
         );
     }
@@ -13898,6 +13975,7 @@ mod tests {
             live: true,
             expanded: false,
             group_expanded: false,
+            group_touched: false,
             agent_failed: false,
             agent_run_id: None,
             duration_ms: None,

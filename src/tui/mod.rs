@@ -5416,6 +5416,7 @@ fn start_compact(
         live: true,
         expanded: false,
         group_expanded: false,
+        group_touched: false,
         agent_failed: false,
         agent_run_id: None,
         duration_ms: None,
@@ -10502,7 +10503,10 @@ mod tests {
         app.start_tool_call("c1", "edit_file");
         app.append_tool_input("c1", r#"{"path":"a.rs","old":"x","new":"y"}"#);
         app.finish_tool_call("c1", "edited a.rs", None);
-        assert!(!app.expanded_tools.contains(&0), "a card starts compact");
+        assert!(
+            app.expanded_tools.contains(&0),
+            "an edit card starts expanded"
+        );
         let root = std::path::Path::new(".");
 
         handle_key(
@@ -10510,14 +10514,14 @@ mod tests {
             KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
             root,
         );
-        assert!(app.expanded_tools.contains(&0), "o opens the newest card");
+        assert!(!app.expanded_tools.contains(&0), "o folds the newest card");
         assert!(app.input.is_empty(), "o did not type");
         handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
             root,
         );
-        assert!(!app.expanded_tools.contains(&0), "o folds it back");
+        assert!(app.expanded_tools.contains(&0), "o opens it again");
 
         // With a draft standing, o means what it always meant.
         app.input = "draft".to_string();
@@ -10529,7 +10533,7 @@ mod tests {
         );
         assert_eq!(app.input, "drafto", "o types into a draft");
         assert!(
-            !app.expanded_tools.contains(&0),
+            app.expanded_tools.contains(&0),
             "and does not fold the card"
         );
     }

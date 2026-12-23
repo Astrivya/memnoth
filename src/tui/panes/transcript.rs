@@ -814,6 +814,7 @@ mod tests {
             live: false,
             expanded: false,
             group_expanded: false,
+            group_touched: false,
             duration_ms: None,
             stats: None,
             turn_detail: None,
