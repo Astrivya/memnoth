@@ -366,16 +366,17 @@
         ],
         "danger": "cloud_write",
         "deprecated": null,
-        "description": "Sync local beliefs with the console /vault projection",
+        "description": "Sync local beliefs with the console /vault or team projection",
         "examples": [
           "vault sync",
-          "vault sync --project 4f2a9c10-0000-4000-8000-000000000001"
+          "vault sync --project 4f2a9c10-0000-4000-8000-000000000001",
+          "vault sync --team 7c9d1e20-0000-4000-8000-000000000002"
         ],
         "hidden": false,
-        "long_description": "Push local vault observations into the plaintext belief projection shown at the console `/vault` page and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase): it requires an account credential, accepts an optional cloud project id, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts.",
+        "long_description": "Push local vault observations into the plaintext belief projection shown at the console `/vault` page (or one team's plaintext team projection with `--team`) and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase). `--project` and `--team` are mutually exclusive: `--project` scopes to a cloud project, while `--team` tags pushed observations with that team id and pulls only that team's beliefs. Requires an account credential, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts.",
         "name": "sync",
         "overlay": "none",
-        "palette": "vault sync [--project ID]",
+        "palette": "vault sync [--project ID] [--team ID]",
         "params": [
           {
             "default": "",
@@ -385,6 +386,24 @@
             "hidden": false,
             "long": null,
             "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud team id to scope the synced beliefs to (mutually exclusive with --project)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
             "param_type": {
               "completions": null,
               "pattern": null,

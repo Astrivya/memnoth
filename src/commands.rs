@@ -133,7 +133,9 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Vault(args) => match &args.action {
             VaultCommand::Init => vault::init(ctx),
             VaultCommand::Status => vault::status(ctx),
-            VaultCommand::Sync { project } => vault::sync_cloud(ctx, project.as_deref()),
+            VaultCommand::Sync { project, team } => {
+                vault::sync_cloud_scoped(ctx, project.as_deref(), team.as_deref())
+            }
             VaultCommand::Invariants { json } => vault::invariants(ctx, *json),
             VaultCommand::AsOf {
                 at,

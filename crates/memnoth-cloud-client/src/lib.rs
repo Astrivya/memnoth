@@ -18,9 +18,24 @@ pub use types::{
     ProjectGraphSyncStatus, ProjectInfo, ProjectSettings, ProjectUsage, ProjectsResponse,
     RevokeKeyResponse, SessionReport, SyncManifestAck, SyncManifestList, SyncManifestSummary,
     SyncObjectAck, Team, TeamDetail, TeamEnvelope, TeamMember, TeamProject, TeamsResponse,
-    UpdateItem, UpdatesResponse, VaultBeliefDetail, VaultBeliefEnvelope, VaultBeliefList,
-    VaultBeliefRetractRequest, VaultBeliefUpdateRequest, VaultImportRequest, VaultImportResult,
+    UpdateItem, UpdatesResponse, VaultBeliefCreateRequest, VaultBeliefDetail, VaultBeliefEnvelope,
+    VaultBeliefList, VaultBeliefRetractRequest, VaultBeliefUpdateRequest, VaultImportRequest,
+    VaultImportResult,
 };
+
+/// Parameters for `GET /api/v1/vault/beliefs`.
+///
+/// `project` and `team` are separate scopes; callers should pass at most one.
+/// The server validates membership and project access.
+#[derive(Debug, Clone, Default)]
+pub struct VaultBeliefListParams {
+    pub project: Option<String>,
+    pub team: Option<String>,
+    pub query: Option<String>,
+    pub status: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
 
 /// Response from GET /api/v1/models
 /// Optional structured sections for a feedback report. Every field is omitted
@@ -1085,7 +1100,8 @@ impl CloudClient {
     /// GET /api/v1/vault/beliefs — the org's console-visible belief vault.
     ///
     /// Kept as the stable three-argument read; use [`Self::vault_beliefs_page`]
-    /// when filtering by status or paging beyond one response.
+    /// when filtering by status or paging beyond one response, and
+    /// [`Self::vault_beliefs_with_params`] for team scope.
     pub fn vault_beliefs(
         &self,
         project: Option<&str>,
@@ -1108,24 +1124,44 @@ impl CloudClient {
         limit: i64,
         offset: i64,
     ) -> CloudResult<VaultBeliefList> {
+        self.vault_beliefs_with_params(&VaultBeliefListParams {
+            project: project.map(str::to_string),
+            query: query.map(str::to_string),
+            status: status.map(str::to_string),
+            limit,
+            offset,
+            ..VaultBeliefListParams::default()
+        })
+    }
+
+    /// GET /api/v1/vault/beliefs — one page with an explicit project or team
+    /// scope. `team` narrows the read to that team's beliefs; omit both for
+    /// the org projection.
+    pub fn vault_beliefs_with_params(
+        &self,
+        params: &VaultBeliefListParams,
+    ) -> CloudResult<VaultBeliefList> {
         let mut url = self
             .base_url
             .join("vault/beliefs")
             .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
         {
             let mut pairs = url.query_pairs_mut();
-            if let Some(project) = project {
+            if let Some(project) = params.project.as_deref() {
                 pairs.append_pair("project", project);
             }
-            if let Some(query) = query {
+            if let Some(team) = params.team.as_deref() {
+                pairs.append_pair("team", team);
+            }
+            if let Some(query) = params.query.as_deref() {
                 pairs.append_pair("q", query);
             }
-            if let Some(status) = status {
+            if let Some(status) = params.status.as_deref() {
                 pairs.append_pair("status", status);
             }
-            pairs.append_pair("limit", &limit.to_string());
-            if offset > 0 {
-                pairs.append_pair("offset", &offset.to_string());
+            pairs.append_pair("limit", &params.limit.to_string());
+            if params.offset > 0 {
+                pairs.append_pair("offset", &params.offset.to_string());
             }
         }
         let response = self
@@ -1151,9 +1187,22 @@ impl CloudClient {
     }
 
     /// POST /api/v1/vault/beliefs — create one belief from the CLI.
+    ///
+    /// The body is passed through as JSON so callers can include optional
+    /// fields such as `team_id`; [`Self::create_vault_belief_request`] is the
+    /// typed form that omits absent optional fields.
     pub fn create_vault_belief(
         &self,
         request: &serde_json::Value,
+    ) -> CloudResult<VaultBeliefEnvelope> {
+        Self::handle_response(self.post("vault/beliefs", request)?)
+    }
+
+    /// POST /api/v1/vault/beliefs — create one belief from a typed request,
+    /// including optional `project_id` or `team_id` scope.
+    pub fn create_vault_belief_request(
+        &self,
+        request: &VaultBeliefCreateRequest,
     ) -> CloudResult<VaultBeliefEnvelope> {
         Self::handle_response(self.post("vault/beliefs", request)?)
     }
@@ -2180,6 +2229,101 @@ mod tests {
 
         assert_eq!(updated.belief.revision, 4);
         assert_eq!(updated.belief.content, "new text");
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_team_list_sends_team_param_and_reads_team_fields() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock(
+                "GET",
+                "/api/v1/vault/beliefs?team=team_1&limit=25&offset=5",
+            )
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(
+                r#"{"beliefs":[{"id":"vbl_1","project_id":null,"project_name":null,"team_id":"team_1","team_name":"platform","entity_name":"deploy","entity_kind":"concept","content":"manual deploys","kind":"decision","confidence":0.9,"status":"open","revision":1,"valid_from":"2026-12-01T00:00:00Z","recorded_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","source":"cli","source_ref":null,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provenance":{},"created_by_email":null,"updated_by_email":null}],"total":1,"limit":25,"offset":5}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let list = client
+            .vault_beliefs_with_params(&crate::VaultBeliefListParams {
+                team: Some("team_1".into()),
+                limit: 25,
+                offset: 5,
+                ..crate::VaultBeliefListParams::default()
+            })
+            .unwrap();
+
+        assert_eq!(list.beliefs[0].team_id.as_deref(), Some("team_1"));
+        assert_eq!(list.beliefs[0].team_name.as_deref(), Some("platform"));
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_import_sends_team_id_and_parse_result_team_fields() {
+        let mut server = mockito::Server::new();
+        let request = VaultImportRequest {
+            team_id: Some("team_1".into()),
+            items: vec![crate::types::VaultImportItem {
+                entity_name: "deploy".into(),
+                content: "manual deploys".into(),
+                ..crate::types::VaultImportItem::default()
+            }],
+            ..VaultImportRequest::default()
+        };
+        let body = serde_json::to_string(&request).unwrap();
+        let mock = server
+            .mock("POST", "/api/v1/vault/beliefs/import")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body(body.as_str())
+            .with_status(200)
+            .with_body(
+                r#"{"dry_run":false,"created":1,"duplicates":0,"invalid":0,"errors":[],"beliefs":[{"id":"vbl_1","project_id":null,"project_name":null,"team_id":"team_1","team_name":"platform","entity_name":"deploy","entity_kind":"concept","content":"manual deploys","kind":"fact","confidence":0.9,"status":"open","revision":1,"valid_from":"2026-12-01T00:00:00Z","recorded_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","source":"cli","source_ref":null,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provenance":{},"created_by_email":null,"updated_by_email":null}]}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let result = client.import_vault_beliefs(&request).unwrap();
+
+        assert_eq!(result.created, 1);
+        assert_eq!(result.beliefs[0].team_id.as_deref(), Some("team_1"));
+        assert_eq!(result.beliefs[0].team_name.as_deref(), Some("platform"));
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_create_typed_request_sends_team_id() {
+        let mut server = mockito::Server::new();
+        let request = VaultBeliefCreateRequest {
+            team_id: Some("team_1".into()),
+            entity_name: "deploy".into(),
+            content: "manual deploys".into(),
+            ..VaultBeliefCreateRequest::default()
+        };
+        let body = serde_json::to_string(&request).unwrap();
+        let mock = server
+            .mock("POST", "/api/v1/vault/beliefs")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body(body.as_str())
+            .with_status(200)
+            .with_body(
+                r#"{"belief":{"id":"vbl_1","project_id":null,"project_name":null,"team_id":"team_1","team_name":"platform","entity_name":"deploy","entity_kind":"concept","content":"manual deploys","kind":"fact","confidence":0.9,"status":"open","revision":1,"valid_from":"2026-12-01T00:00:00Z","recorded_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","source":"web","source_ref":null,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provenance":{},"created_by_email":null,"updated_by_email":null}}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let created = client.create_vault_belief_request(&request).unwrap();
+
+        assert_eq!(created.belief.team_id.as_deref(), Some("team_1"));
+        assert_eq!(created.belief.team_name.as_deref(), Some("platform"));
         mock.assert();
     }
 

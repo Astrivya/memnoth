@@ -590,9 +590,9 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
     let device = crate::report::instance_id(ctx);
     let bound_project_id = crate::report::project_id(ctx);
 
-    // The console-visible belief vault sync is explicit and does not need the
-    // encrypted-sync recovery phrase. Run it on every `sync now`, including on
-    // a machine that has not set up the encrypted vault snapshot.
+    // The console-visible plaintext belief projection sync is explicit and does
+    // not need the encrypted-sync recovery phrase. Run it on every `sync now`,
+    // including on a machine that has not set up the encrypted vault snapshot.
     let vault_sync =
         crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref())
             .map_err(|error| anyhow::anyhow!("vault console sync failed: {}", error.message))?;

@@ -4541,22 +4541,47 @@ pub fn render_vault_summary_text(path: &Path, facts: usize, receipts: usize) -> 
 /// edits/new beliefs back into this local vault.
 ///
 /// This is the explicit bridge between the local CLI vault and the console's
-/// `Vault` page. Local observations are deduplicated by a deterministic
-/// content key; cloud beliefs are applied locally by content hash so a browser
-/// edit becomes a new observation with cloud provenance while local history is
-/// kept. Nothing runs in the background and nothing leaves the machine unless
-/// the caller invokes `mn vault sync`, `mn sync now`, or another explicit cloud
-/// action.
+/// plaintext `Vault` belief projection. It is not the encrypted whole-vault
+/// snapshot (`mn sync now` / `mn sync restore` with a recovery phrase).
+/// Local observations are deduplicated by a deterministic content key; cloud
+/// beliefs are applied locally by content hash so a browser edit becomes a new
+/// observation with cloud provenance while local history is kept. Nothing runs
+/// in the background and nothing leaves the machine unless the caller invokes
+/// `mn vault sync`, `mn sync now`, or another explicit cloud action.
 pub fn sync_cloud(
     ctx: &AppContext,
     project_override: Option<&str>,
 ) -> Result<Outcome, ErrorOutcome> {
+    sync_cloud_scoped(ctx, project_override, None)
+}
+
+/// `mn vault sync [--project <id>] [--team <id>]` — explicit plaintext belief
+/// projection sync. `--project` and `--team` are mutually exclusive; team
+/// scope tags pushed observations with that team id and pulls only that
+/// team's beliefs. Neither is the encrypted whole-vault snapshot.
+pub fn sync_cloud_scoped(
+    ctx: &AppContext,
+    project_override: Option<&str>,
+    team_override: Option<&str>,
+) -> Result<Outcome, ErrorOutcome> {
+    let project_override = project_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let team_override = team_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if project_override.is_some() && team_override.is_some() {
+        return Err(ErrorOutcome::usage(
+            "--project and --team cannot be combined; choose one scope",
+        )
+        .with_fix("use either `mn vault sync --project <id>` or `mn vault sync --team <id>`"));
+    }
     let client = crate::cloud::signed_in_client(ctx).map_err(|error| {
         ErrorOutcome::new(ExitCode::Unexpected, "cannot sync the vault to the console")
             .with_cause(error.to_string())
             .with_fix("run `mn auth login` or set MEMNOTH_API_KEY")
     })?;
-    sync_cloud_with_client(ctx, &client, project_override)
+    sync_cloud_scoped_with_client(ctx, &client, project_override, team_override)
 }
 
 /// Same bridge with an already-authenticated client (`mn sync now` reuses one).
@@ -4565,11 +4590,38 @@ pub fn sync_cloud_with_client(
     client: &memnoth_cloud_client::CloudClient,
     project_override: Option<&str>,
 ) -> Result<Outcome, ErrorOutcome> {
-    let project = project_override
+    sync_cloud_scoped_with_client(ctx, client, project_override, None)
+}
+
+/// Team-aware variant of [`sync_cloud_with_client`]. Preserves the caller's
+/// project override and team override as separate scopes; team scope ignores
+/// the selected-project default and never sends a project id.
+pub fn sync_cloud_scoped_with_client(
+    ctx: &AppContext,
+    client: &memnoth_cloud_client::CloudClient,
+    project_override: Option<&str>,
+    team_override: Option<&str>,
+) -> Result<Outcome, ErrorOutcome> {
+    let project_override = project_override
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| crate::report::project_id(ctx));
+        .filter(|value| !value.is_empty());
+    let team_override = team_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if project_override.is_some() && team_override.is_some() {
+        return Err(ErrorOutcome::usage(
+            "--project and --team cannot be combined; choose one scope",
+        )
+        .with_fix("use either `mn vault sync --project <id>` or `mn vault sync --team <id>`"));
+    }
+    let team = team_override.map(str::to_string);
+    let project = if team.is_some() {
+        None
+    } else {
+        project_override
+            .map(str::to_string)
+            .or_else(|| crate::report::project_id(ctx))
+    };
     let engine = ctx.open_vault().map_err(|error| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to open the local vault")
             .with_cause(error.to_string())
@@ -4588,7 +4640,15 @@ pub fn sync_cloud_with_client(
                 continue;
             }
             let kind = observation["kind"].as_str().unwrap_or("fact");
-            let key_input = format!("cli:{}:{}:{}:{}", ctx.namespace, entity.name, kind, content);
+            let key_input = match team.as_deref() {
+                Some(team_id) => format!(
+                    "cli:team:{}:{}:{}:{}:{}",
+                    team_id, ctx.namespace, entity.name, kind, content
+                ),
+                None => {
+                    format!("cli:{}:{}:{}:{}", ctx.namespace, entity.name, kind, content)
+                }
+            };
             let digest = format!("{:x}", Sha256::digest(key_input.as_bytes()));
             let key = format!("cli:{digest}");
             items.push(memnoth_cloud_client::types::VaultImportItem {
@@ -4611,10 +4671,12 @@ pub fn sync_cloud_with_client(
     let mut duplicates = 0usize;
     let mut invalid = 0usize;
     let mut import_errors: Vec<String> = Vec::new();
+    let mut team_name: Option<String> = None;
     for chunk in items.chunks(500) {
         let result = client
             .import_vault_beliefs(&memnoth_cloud_client::VaultImportRequest {
                 project_id: project.clone(),
+                team_id: team.clone(),
                 dry_run: false,
                 items: chunk.to_vec(),
             })
@@ -4629,6 +4691,16 @@ pub fn sync_cloud_with_client(
         pushed += result.created;
         duplicates += result.duplicates;
         invalid += result.invalid;
+        if team_name.is_none() {
+            team_name = result.beliefs.iter().find_map(|belief| {
+                belief
+                    .team_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            });
+        }
         for error in result.errors {
             import_errors.push(format!("item {}: {}", error.index, error.error));
         }
@@ -4647,7 +4719,14 @@ pub fn sync_cloud_with_client(
     let mut offset = 0i64;
     loop {
         let list = client
-            .vault_beliefs_page(project.as_deref(), None, None, PAGE_LIMIT, offset)
+            .vault_beliefs_with_params(&memnoth_cloud_client::VaultBeliefListParams {
+                project: project.clone(),
+                team: team.clone(),
+                query: None,
+                status: None,
+                limit: PAGE_LIMIT,
+                offset,
+            })
             .map_err(|error| {
                 ErrorOutcome::new(
                     ExitCode::Unexpected,
@@ -4658,7 +4737,24 @@ pub fn sync_cloud_with_client(
             })?;
         let page_len = list.beliefs.len() as i64;
         for belief in list.beliefs {
-            if project.is_none() && belief.project_id.is_some() {
+            if let Some(team_id) = team.as_deref() {
+                if belief
+                    .team_id
+                    .as_deref()
+                    .is_some_and(|row_team| row_team != team_id)
+                {
+                    continue;
+                }
+                if team_name.is_none() {
+                    team_name = belief
+                        .team_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string);
+                }
+            }
+            if team.is_none() && project.is_none() && belief.project_id.is_some() {
                 continue;
             }
             if belief.status != "open" {
@@ -4739,21 +4835,31 @@ pub fn sync_cloud_with_client(
         }
     }
 
+    let scope = if team.is_some() {
+        "team"
+    } else if project.is_some() {
+        "project"
+    } else {
+        "org"
+    };
+    let scope_label = match (&team, &team_name, &project) {
+        (Some(id), Some(name), _) => format!("team {name} ({id})"),
+        (Some(id), None, _) => format!("team {id}"),
+        (None, _, Some(project)) => format!("project {project}"),
+        _ => "org-wide".to_string(),
+    };
     let text = format!(
-        "vault sync complete\n  pushed     {} new ({} already present, {} invalid)\n  pulled     {} applied ({} already local, {} retracted skipped)\n  project    {}",
-        pushed,
-        duplicates,
-        invalid,
-        pulled,
-        skipped,
-        retracted,
-        project.as_deref().unwrap_or("org-wide"),
+        "vault sync complete\n  pushed     {} new ({} already present, {} invalid)\n  pulled     {} applied ({} already local, {} retracted skipped)\n  scope      {}",
+        pushed, duplicates, invalid, pulled, skipped, retracted, scope_label
     );
     Ok(Outcome::new(
         "vault.sync",
         text,
         json!({
+            "scope": scope,
             "project_id": project,
+            "team_id": team,
+            "team_name": team_name,
             "pushed": pushed,
             "duplicates": duplicates,
             "invalid": invalid,
@@ -5542,6 +5648,63 @@ mod sync_cloud_tests {
         })
     }
 
+    fn team_belief_json(
+        id: &str,
+        status: &str,
+        content: &str,
+        team_id: &str,
+        team_name: &str,
+    ) -> serde_json::Value {
+        let mut belief = belief_json(id, status, content);
+        belief["team_id"] = serde_json::json!(team_id);
+        belief["team_name"] = serde_json::json!(team_name);
+        belief
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).unwrap_or(0);
+            if read == 0 {
+                break None;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break Some(position + 4);
+            }
+        };
+        if let Some(end) = header_end {
+            let headers = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while raw.len() < end + content_length {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            }
+        }
+        raw
+    }
+
+    fn write_json_response(stream: &mut std::net::TcpStream, body: &str) {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+    }
+
     #[test]
     fn pull_walks_past_the_old_five_thousand_cap_and_counts_retracted_rows() {
         // Every open belief has empty content, so applying the pages costs no
@@ -5643,8 +5806,161 @@ mod sync_cloud_tests {
         assert_eq!(outcome.data["pull_applied"], 0);
         assert_eq!(outcome.data["retracted_skipped"], 1);
         assert_eq!(outcome.data["project_id"], serde_json::Value::Null);
+        assert_eq!(outcome.data["team_id"], serde_json::Value::Null);
+        assert_eq!(outcome.data["scope"], "org");
         let text = outcome.text;
         assert!(text.contains("retracted skipped"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn team_scope_tags_pushes_and_pulls_only_that_teams_beliefs() {
+        let import_body = serde_json::json!({
+            "dry_run": false,
+            "created": 1,
+            "duplicates": 0,
+            "invalid": 0,
+            "errors": [],
+            "beliefs": [team_belief_json(
+                "b_created",
+                "open",
+                "local team fact",
+                "team_1",
+                "Platform"
+            )]
+        })
+        .to_string();
+        let page_body = serde_json::json!({
+            "beliefs": [
+                team_belief_json("b_team", "open", "remote team fact", "team_1", "Platform"),
+                team_belief_json("b_other", "open", "other team secret", "team_2", "Other"),
+                team_belief_json("b_retired", "retracted", "retired team fact", "team_1", "Platform")
+            ],
+            "total": 3,
+            "limit": 5_000,
+            "offset": 0
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake cloud");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("fake cloud address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let responses = [import_body, page_body];
+            let started = Instant::now();
+            while requests.len() < responses.len() && started.elapsed() < Duration::from_secs(10) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let raw = read_http_request(&mut stream);
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        let first_line = text.lines().next().unwrap_or("").to_string();
+                        let body = text
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body.to_string())
+                            .unwrap_or_default();
+                        requests.push((first_line, body));
+                        write_json_response(&mut stream, &responses[requests.len() - 1]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            requests
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("memnoth-vault-team-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        {
+            let engine = ctx.open_vault().expect("local vault");
+            let now = now_ms();
+            let entity = engine
+                .add_entity(EntityKind::Concept, "deploy", 0.9, now)
+                .expect("entity");
+            engine
+                .ingest_observation_attributed(
+                    entity,
+                    "local team fact",
+                    "decision",
+                    0.9,
+                    now,
+                    "{}",
+                    Some(now),
+                )
+                .expect("observation");
+        }
+        let mut client =
+            memnoth_cloud_client::CloudClient::with_base_url(&format!("http://{address}")).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let outcome =
+            sync_cloud_scoped_with_client(&ctx, &client, None, Some("team_1")).expect("vault sync");
+        let requests = server.join().expect("fake cloud thread");
+
+        assert_eq!(requests.len(), 2, "import then pull: {requests:?}");
+        assert!(
+            requests[0]
+                .0
+                .starts_with("POST /api/v1/vault/beliefs/import "),
+            "{:?}",
+            requests[0].0
+        );
+        let import: serde_json::Value =
+            serde_json::from_str(&requests[0].1).expect("import request body");
+        assert_eq!(import["team_id"], "team_1");
+        assert!(import.get("project_id").is_none(), "{import}");
+        assert_eq!(import["items"][0]["content"], "local team fact");
+        assert!(
+            requests[1]
+                .0
+                .starts_with("GET /api/v1/vault/beliefs?team=team_1&limit=5000 "),
+            "{:?}",
+            requests[1].0
+        );
+
+        assert_eq!(outcome.data["scope"], "team");
+        assert_eq!(outcome.data["team_id"], "team_1");
+        assert_eq!(outcome.data["team_name"], "Platform");
+        assert_eq!(outcome.data["project_id"], serde_json::Value::Null);
+        assert_eq!(outcome.data["pushed"], 1);
+        assert_eq!(outcome.data["pull_applied"], 1);
+        assert_eq!(outcome.data["retracted_skipped"], 1);
+        assert!(
+            outcome.text.contains("team Platform (team_1)"),
+            "{}",
+            outcome.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_and_team_scopes_are_rejected_together_before_network() {
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-vault-scope-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        let client =
+            memnoth_cloud_client::CloudClient::with_base_url("http://127.0.0.1:9").unwrap();
+        let error = sync_cloud_scoped_with_client(&ctx, &client, Some("p1"), Some("team_1"))
+            .expect_err("mutually exclusive scopes");
+        assert!(
+            error
+                .message
+                .contains("--project and --team cannot be combined"),
+            "{}",
+            error.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

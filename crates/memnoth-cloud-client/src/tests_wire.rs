@@ -17,8 +17,8 @@ use crate::types::{
     CreditGrant, CreditLedgerEntry, CreditsResponse, Invite, InviteCreated, InvitesResponse,
     KeysResponse, McpTokenResponse, Me, Member, MemberAdded, MembersResponse, OrgEnvelope, OrgInfo,
     OrganizationInfo, OrganizationsResponse, ProjectGraphSyncStatus, ProjectInfo, ProjectsResponse,
-    Team, TeamDetail, TeamEnvelope, TeamsResponse, VaultBeliefList, VaultBeliefRetractRequest,
-    VaultBeliefUpdateRequest,
+    Team, TeamDetail, TeamEnvelope, TeamsResponse, VaultBeliefCreateRequest, VaultBeliefList,
+    VaultBeliefRetractRequest, VaultBeliefUpdateRequest, VaultImportRequest,
 };
 use crate::{CloudClient, ModelRow, UsageResponse};
 
@@ -931,4 +931,99 @@ fn vault_update_and_retract_requests_omit_absent_fields() {
     let value = serde_json::to_value(&retract).expect("retract serialises");
     assert_eq!(value["expected_revision"], 4);
     assert_eq!(value["reason"], "superseded");
+}
+
+/// Team-scoped rows carry the team fields when the server returns them, and
+/// older or unscoped rows still parse without them.
+#[test]
+fn vault_belief_team_fields_are_optional_on_the_wire() {
+    let body = r#"{
+        "beliefs": [{
+            "id": "vbl_team",
+            "project_id": null,
+            "project_name": null,
+            "team_id": "team_1",
+            "team_name": "platform",
+            "entity_name": "deploy",
+            "entity_kind": "concept",
+            "content": "staging deploys are manual",
+            "kind": "decision",
+            "confidence": 0.9,
+            "status": "open",
+            "revision": 1,
+            "valid_from": "2026-12-01T00:00:00Z",
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "source": "cli",
+            "source_ref": "cli:abc",
+            "content_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "provenance": {},
+            "created_by_email": "dev@example.com",
+            "updated_by_email": null
+        }],
+        "total": 1,
+        "limit": 10,
+        "offset": 0
+    }"#;
+    let list: VaultBeliefList = serde_json::from_str(body).expect("team belief list parses");
+    assert_eq!(list.beliefs[0].team_id.as_deref(), Some("team_1"));
+    assert_eq!(list.beliefs[0].team_name.as_deref(), Some("platform"));
+
+    let legacy = r#"{
+        "beliefs": [{
+            "id": "vbl_org",
+            "project_id": null,
+            "project_name": null,
+            "entity_name": "deploy",
+            "entity_kind": "concept",
+            "content": "staging deploys are manual",
+            "kind": "decision",
+            "confidence": 0.9,
+            "status": "open",
+            "revision": 1,
+            "valid_from": "2026-12-01T00:00:00Z",
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-02T00:00:00Z",
+            "source": "cli",
+            "content_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "provenance": {}
+        }],
+        "total": 1,
+        "limit": 10,
+        "offset": 0
+    }"#;
+    let list: VaultBeliefList = serde_json::from_str(legacy).expect("legacy belief parses");
+    assert!(list.beliefs[0].team_id.is_none());
+    assert!(list.beliefs[0].team_name.is_none());
+}
+
+/// Import and create bodies omit absent optional scope fields instead of
+/// sending explicit nulls, and include `team_id` when a team scope is chosen.
+#[test]
+fn vault_import_and_create_requests_omit_absent_scope_fields() {
+    let import = VaultImportRequest {
+        team_id: Some("team_1".into()),
+        ..VaultImportRequest::default()
+    };
+    let value = serde_json::to_value(&import).expect("import serialises");
+    assert_eq!(value["team_id"], "team_1");
+    assert!(value.get("project_id").is_none());
+
+    let unscoped = VaultImportRequest::default();
+    let value = serde_json::to_value(&unscoped).expect("unscoped import serialises");
+    assert!(value.get("team_id").is_none());
+    assert!(value.get("project_id").is_none());
+
+    let create = VaultBeliefCreateRequest {
+        team_id: Some("team_1".into()),
+        entity_name: "deploy".into(),
+        content: "staging deploys are manual".into(),
+        ..VaultBeliefCreateRequest::default()
+    };
+    let value = serde_json::to_value(&create).expect("create serialises");
+    assert_eq!(value["team_id"], "team_1");
+    assert_eq!(value["entity_name"], "deploy");
+    assert!(value.get("project_id").is_none());
+    assert!(value.get("kind").is_none());
+    assert!(value.get("provenance").is_none());
 }

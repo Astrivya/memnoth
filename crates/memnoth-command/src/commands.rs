@@ -246,17 +246,25 @@ pub fn build_p0_registry() -> RegistryBuilder {
             cli_path: vec!["vault".into(), "sync".into()],
             slash: SlashSpec {
                 name: "sync".into(),
-                palette: Some("vault sync [--project ID]".into()),
-                description: "Sync local beliefs with the console /vault projection".into(),
+                palette: Some("vault sync [--project ID] [--team ID]".into()),
+                description: "Sync local beliefs with the console /vault or team projection"
+                    .into(),
                 long_description: Some(
-                    "Push local vault observations into the plaintext belief projection shown at the console `/vault` page and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase): it requires an account credential, accepts an optional cloud project id, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts."
+                    "Push local vault observations into the plaintext belief projection shown at the console `/vault` page (or one team's plaintext team projection with `--team`) and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase). `--project` and `--team` are mutually exclusive: `--project` scopes to a cloud project, while `--team` tags pushed observations with that team id and pulls only that team's beliefs. Requires an account credential, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts."
                         .into(),
                 ),
-                params: vec![ParamSpec::string_opt(
-                    "project",
-                    "Cloud project id to scope the synced beliefs to (default: selected project)",
-                    "",
-                )],
+                params: vec![
+                    ParamSpec::string_opt(
+                        "project",
+                        "Cloud project id to scope the synced beliefs to (default: selected project)",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "team",
+                        "Cloud team id to scope the synced beliefs to (mutually exclusive with --project)",
+                        "",
+                    ),
+                ],
                 overlay: OverlayType::None,
                 danger: DangerLevel::CloudWrite,
                 auth: AuthLevel::Cloud,
@@ -268,6 +276,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 examples: vec![
                     "vault sync".into(),
                     "vault sync --project 4f2a9c10-0000-4000-8000-000000000001".into(),
+                    "vault sync --team 7c9d1e20-0000-4000-8000-000000000002".into(),
                 ],
             },
             handler: "vault_sync".into(),
