@@ -132,44 +132,113 @@ fn is_exported(language: &str, line: &str, container: Option<&str>) -> bool {
 /// A brace-delimited declaration detector: one line in, one symbol out.
 type Detect = fn(&str, i32) -> Option<(String, &'static str)>;
 
-fn count_braces(line: &str) -> (i32, i32) {
+/// State that outlives one source line: block comments and strings can span
+/// lines, so braces inside them must never affect structural depth.
+#[derive(Default)]
+struct BraceScanState {
+    block_comment_depth: i32,
+    string: Option<StringScan>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringScan {
+    Double,
+    Backtick,
+    /// Rust raw string with this many `#` delimiters (`r#"..."#`); closes at
+    /// `"` followed by the same number of `#`.
+    Raw(usize),
+}
+
+fn count_braces(line: &str, state: &mut BraceScanState) -> (i32, i32) {
     let mut opens = 0i32;
     let mut closes = 0i32;
-    let mut in_string = false;
-    let mut chars = line.chars().peekable();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
 
-    while let Some(ch) = chars.next() {
-        if in_string {
-            match ch {
-                '\\' => {
-                    chars.next();
-                }
-                '"' => in_string = false,
-                _ => {}
+    while i < chars.len() {
+        let ch = chars[i];
+
+        if state.block_comment_depth > 0 {
+            if ch == '/' && chars.get(i + 1) == Some(&'*') {
+                state.block_comment_depth += 1;
+                i += 2;
+                continue;
             }
+            if ch == '*' && chars.get(i + 1) == Some(&'/') {
+                state.block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
             continue;
         }
+
+        if let Some(mode) = state.string {
+            match mode {
+                StringScan::Raw(hashes) => {
+                    if ch == '"' {
+                        let closes = (0..hashes).all(|h| chars.get(i + 1 + h) == Some(&'#'));
+                        if closes {
+                            state.string = None;
+                            i += 1 + hashes;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                StringScan::Double | StringScan::Backtick => {
+                    if ch == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if (mode == StringScan::Double && ch == '"')
+                        || (mode == StringScan::Backtick && ch == '`')
+                    {
+                        state.string = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
         match ch {
-            '"' => in_string = true,
-            // Stop at `//` line comments,
-            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                state.block_comment_depth = 1;
+                i += 2;
+                continue;
+            }
+            '"' => state.string = Some(StringScan::Double),
+            '`' => state.string = Some(StringScan::Backtick),
+            // Rust raw string start: `r"..."` / `r#"..."#` (also `br#""#`).
+            'r' | 'R' => {
+                let mut j = i + 1;
+                while chars.get(j) == Some(&'#') {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'"') {
+                    state.string = Some(StringScan::Raw(j - i - 1));
+                    i = j + 1;
+                    continue;
+                }
+            }
             // Handle char literals like `'{'` or `'}'` without tripping on Rust lifetimes (`'a`)
             '\'' => {
-                if let Some(&next) = chars.peek()
+                if let Some(&next) = chars.get(i + 1)
                     && (next == '{' || next == '}')
+                    && chars.get(i + 2) == Some(&'\'')
                 {
-                    let mut lookahead = chars.clone();
-                    lookahead.next(); // skip '{' or '}'
-                    if lookahead.peek() == Some(&'\'') {
-                        chars.next(); // consume '{' or '}'
-                        chars.next(); // consume closing '\''
-                    }
+                    i += 3;
+                    continue;
                 }
             }
             '{' => opens += 1,
             '}' => closes += 1,
             _ => {}
         }
+        i += 1;
     }
     (opens, closes)
 }
@@ -198,16 +267,17 @@ fn brace_extract_with_depth(
     let mut frames: Vec<Frame> = Vec::new();
     let mut depth: i32 = 0;
     let mut last_line = 0usize;
+    let mut scan_state = BraceScanState::default();
 
     for (offset, raw) in text.lines().enumerate() {
         let line_number = offset + 1;
         last_line = line_number;
         let trimmed = raw.trim();
+        let (opens, closes) = count_braces(raw, &mut scan_state);
         if trimmed.is_empty() {
             continue;
         }
 
-        let (opens, closes) = count_braces(raw);
         let before = depth;
         let container = frames.last().map(|frame| frame.name.clone());
 
@@ -590,7 +660,7 @@ fn extract_python(text: &str) -> Vec<ExtractedSymbol> {
         // further than the declaration.
         let mut end = offset + 1;
         for (next_offset, next) in lines.iter().enumerate().skip(offset + 1) {
-            if next.trim().is_empty() {
+            if next.trim().is_empty() || next.trim().starts_with('#') {
                 continue;
             }
             if indentation(next) <= indent {
@@ -955,5 +1025,62 @@ mod tests {
         assert_eq!(after.line, 5);
         assert_eq!(after.end_line, 6);
         assert_eq!(after.container, None);
+    }
+
+    #[test]
+    fn block_comments_and_nested_comments_ignore_braces() {
+        let source = "fn f() {\n    /* { /* } */ } */\n    let x = 1;\n}\nfn after() {}\n";
+        let (symbols, depth) = brace_extract_with_depth(source, detect_rust, "rust");
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        assert_eq!(f.end_line, 4);
+        let after = symbols
+            .iter()
+            .find(|symbol| symbol.name == "after")
+            .expect("after");
+        assert_eq!(after.container, None);
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn multiline_raw_strings_ignore_braces_until_their_closing_hash() {
+        let source = r##"fn f() {
+    let s = r#"
+}
+{
+"#;
+    let x = 1;
+}
+fn after() {
+}
+"##;
+        let (symbols, depth) = brace_extract_with_depth(source, detect_rust, "rust");
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        assert_eq!(f.end_line, 7, "raw string braces do not close f early");
+        let after = symbols
+            .iter()
+            .find(|symbol| symbol.name == "after")
+            .expect("after");
+        assert_eq!(after.line, 8);
+        assert_eq!(after.end_line, 9);
+        assert_eq!(after.container, None);
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn multiline_strings_and_template_literals_ignore_braces() {
+        let source =
+            "fn f() {\n    let s = \"a {\n} b\";\n    let t = `x {\n}`;\n    let y = 1;\n}\n";
+        let (symbols, depth) = brace_extract_with_depth(source, detect_rust, "rust");
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        assert_eq!(f.end_line, 7);
+        assert_eq!(depth, 0);
+    }
+
+    #[test]
+    fn python_comment_only_lines_do_not_end_a_body() {
+        let source = "def f():\n    x = 1\n# unindented comment\n    y = 2\n\ndef g():\n    pass\n";
+        let symbols = extract("python", source);
+        let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
+        assert_eq!(f.end_line, 4);
     }
 }

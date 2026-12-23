@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Code-graph brace scanning handles block comments, raw/multiline strings and template literals across lines**, and the Python extractor no longer ends a body on an unindented comment-only line.
 - **Routine Windows and compound commands no longer trigger approval cards.** Shell redirections (`2>&1`, `&>`) are no longer split as command separators, and the builtin allow list now covers routine Windows/PowerShell inspection, `cargo check/clippy/fmt`, `npm` scripts, and `git add/commit`; Windows recursive deletes, `format`, and `diskpart` ask instead of falling through.
 - **Bundled code graph extracts TypeScript, TSX, JSX, and JavaScript declarations.** `memnoth-codegraph` now uses the shared tree-sitter queries for supported files instead of only Astro and a tiny Rust/Python lexical scan, labels `.tsx`/`.jsx` accurately, and no longer fabricates placeholder `calls` edges from file order. MCP `kg_why` now answers path queries from the CLI graph too.
 - **`kg outline` keeps same-named nested modules apart.** A declaration joins the innermost declaration that owns its container by source range, so two `mod shared` blocks under different parents no longer pool their functions under the first one; languages without a reliable range keep the name-only match.
