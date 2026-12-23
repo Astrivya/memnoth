@@ -59,12 +59,12 @@ fn dash_help_lists_the_features_section() {
         "must lead with Commands:\n{text}"
     );
     assert!(
-        text.contains("Features (312):"),
-        "must list the tranche under Features:\n{text}"
+        text.contains("Features (17):"),
+        "must list the remaining features under Features:\n{text}"
     );
     assert!(
-        text.contains("org-hierarchy"),
-        "a tranche verb must be discoverable without knowing help --all:\n{text}"
+        text.contains("team-pack"),
+        "a feature verb must be discoverable without knowing help --all:\n{text}"
     );
 }
 
@@ -121,8 +121,8 @@ fn all_lists_every_verb_including_hidden_ones() {
             })
             .unwrap_or_else(|| panic!("help --all must list {verb}:\n{text}"))
     };
-    assert_eq!(line_for("ambient-consent"), "memnoth ambient-consent");
-    assert_eq!(line_for("claim-gate"), "memnoth claim-gate  (hidden)");
+    assert_eq!(line_for("team-pack"), "memnoth team-pack");
+    assert_eq!(line_for("bench"), "memnoth bench  (hidden)");
     // The registry lists `vault` only through its sub-paths, so the bare
     // core line is `vault status`.
     assert_eq!(line_for("vault status"), "memnoth vault status");
@@ -179,64 +179,27 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
         core, expected,
         "the core surface is twelve verbs; they head the help"
     );
-    // The wiring-wave tranche (F/HA/MC kernels from `org-hierarchy` onward)
-    // is visible under `Features:` so a user can discover it by browsing
-    // instead of knowing a name in advance. 312 verbs carry the features
-    // display order today; the five hidden receipt kernels below are not
-    // among them.
+    // The remaining feature verbs are visible under `Features:` so a user can
+    // discover them by browsing instead of knowing a name in advance.
     assert_eq!(
         features.len(),
-        312,
-        "tranche feature count changed; update this pin deliberately"
+        17,
+        "feature count changed; update this pin deliberately"
     );
     assert!(
-        features.contains(&"org-hierarchy".to_string()),
-        "the first tranche verb must be listed as a feature"
+        features.contains(&"team-pack".to_string()),
+        "a feature verb must be listed as a feature"
     );
-
-    // Five receipt kernels are evidence checkers over caller-supplied JSON,
-    // not browsable features: they stay hidden from --help (and still parse,
-    // and still appear in `help --all`).
-    for kernel in [
-        "claim-gate",
-        "identity-denial",
-        "billing-authority",
-        "mcp-audience",
-        "team-routing-check",
-    ] {
-        let verb = command
-            .find_subcommand(kernel)
-            .unwrap_or_else(|| panic!("{kernel} must still parse"));
-        assert!(
-            verb.is_hide_set(),
-            "{kernel} is a receipt kernel and must stay hidden"
-        );
-        assert!(
-            !features.contains(&kernel.to_string()),
-            "{kernel} must not be listed as a feature"
-        );
-    }
-
-    // The other receipt kernels are browsable features like the rest of the
-    // tranche: visible in --help under Features.
-    for kernel in [
-        "device-approval-receipt",
-        "credential-confinement-receipt",
-        "scim-org-scope-receipt",
-        "session-pk-receipt",
-        "paid-window-receipt",
-        "audit-dual-write-receipt",
-        "money-leak-receipt",
-        "erasure-receipt",
-        "shelf-diff",
-        "staged-restore",
-        "corruption-fixture",
-    ] {
-        assert!(
-            features.contains(&kernel.to_string()),
-            "{kernel} must be listed as a feature"
-        );
-    }
+    // The hidden raw-JSON kernels and team-routing-check are gone from the
+    // binary entirely.
+    assert!(
+        command.find_subcommand("team-routing-check").is_none(),
+        "team-routing-check must be removed"
+    );
+    assert!(
+        command.find_subcommand("staged-restore").is_none(),
+        "staged-restore must be removed"
+    );
 
     // The rendered top-level help carries both sections, core first, and
     // names every feature verb.
@@ -245,7 +208,7 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
         .find("Commands:")
         .expect("help must have a Commands section");
     let features_at = rendered
-        .find("Features (312):")
+        .find("Features (17):")
         .expect("help must have a Features section");
     assert!(
         commands_at < features_at,
