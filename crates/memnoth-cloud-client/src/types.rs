@@ -1278,6 +1278,36 @@ pub struct VaultImportResult {
     pub beliefs: Vec<VaultBelief>,
 }
 
+/// Request for `PATCH /api/v1/vault/beliefs/{id}` — replace named fields at
+/// `expected_revision` and append one revision.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefUpdateRequest {
+    pub expected_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request for `DELETE /api/v1/vault/beliefs/{id}` — soft-retract at
+/// `expected_revision`, keeping every earlier revision.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultBeliefRetractRequest {
+    pub expected_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// One computer paired to this account through the web MCP surface.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpDevice {

@@ -19,7 +19,7 @@ pub use types::{
     RevokeKeyResponse, SessionReport, SyncManifestAck, SyncManifestList, SyncManifestSummary,
     SyncObjectAck, Team, TeamDetail, TeamEnvelope, TeamMember, TeamProject, TeamsResponse,
     UpdateItem, UpdatesResponse, VaultBeliefDetail, VaultBeliefEnvelope, VaultBeliefList,
-    VaultImportRequest, VaultImportResult,
+    VaultBeliefRetractRequest, VaultBeliefUpdateRequest, VaultImportRequest, VaultImportResult,
 };
 
 /// Response from GET /api/v1/models
@@ -1083,11 +1083,30 @@ impl CloudClient {
     }
 
     /// GET /api/v1/vault/beliefs — the org's console-visible belief vault.
+    ///
+    /// Kept as the stable three-argument read; use [`Self::vault_beliefs_page`]
+    /// when filtering by status or paging beyond one response.
     pub fn vault_beliefs(
         &self,
         project: Option<&str>,
         query: Option<&str>,
         limit: i64,
+    ) -> CloudResult<VaultBeliefList> {
+        self.vault_beliefs_page(project, query, None, limit, 0)
+    }
+
+    /// GET /api/v1/vault/beliefs — one page with optional status filtering.
+    ///
+    /// `status` is `open` or `retracted`; `offset` is zero-based. The server
+    /// still owns validation and caps, so an unknown status comes back as a
+    /// typed client error rather than being silently rewritten here.
+    pub fn vault_beliefs_page(
+        &self,
+        project: Option<&str>,
+        query: Option<&str>,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
     ) -> CloudResult<VaultBeliefList> {
         let mut url = self
             .base_url
@@ -1101,7 +1120,13 @@ impl CloudClient {
             if let Some(query) = query {
                 pairs.append_pair("q", query);
             }
+            if let Some(status) = status {
+                pairs.append_pair("status", status);
+            }
             pairs.append_pair("limit", &limit.to_string());
+            if offset > 0 {
+                pairs.append_pair("offset", &offset.to_string());
+            }
         }
         let response = self
             .client
@@ -1131,6 +1156,35 @@ impl CloudClient {
         request: &serde_json::Value,
     ) -> CloudResult<VaultBeliefEnvelope> {
         Self::handle_response(self.post("vault/beliefs", request)?)
+    }
+
+    /// PATCH /api/v1/vault/beliefs/{id} — supersede fields at an expected revision.
+    pub fn update_vault_belief(
+        &self,
+        id: &str,
+        request: &VaultBeliefUpdateRequest,
+    ) -> CloudResult<VaultBeliefEnvelope> {
+        Self::handle_response(self.patch(&format!("vault/beliefs/{id}"), request)?)
+    }
+
+    /// DELETE /api/v1/vault/beliefs/{id} — soft-retract at an expected revision.
+    pub fn retract_vault_belief(
+        &self,
+        id: &str,
+        request: &VaultBeliefRetractRequest,
+    ) -> CloudResult<VaultBeliefEnvelope> {
+        let url = self
+            .base_url
+            .join(&format!("vault/beliefs/{id}"))
+            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        let response = self
+            .client
+            .delete(url)
+            .headers(self.headers())
+            .json(request)
+            .send()
+            .map_err(|e| CloudError::NetworkError(e.to_string()))?;
+        Self::handle_response(response)
     }
 
     /// POST /api/v1/instances/heartbeat - say this machine is alive.
@@ -2053,6 +2107,107 @@ mod tests {
 
         assert_eq!(minted.token, "mnn_svc_secret");
         assert_eq!(minted.scope, "read");
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_list_page_sends_status_limit_and_offset() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock(
+                "GET",
+                "/api/v1/vault/beliefs?project=p1&q=auth&status=open&limit=2&offset=4",
+            )
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(r#"{"beliefs":[],"total":9,"limit":2,"offset":4}"#)
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let list = client
+            .vault_beliefs_page(Some("p1"), Some("auth"), Some("open"), 2, 4)
+            .unwrap();
+
+        assert_eq!(list.total, 9);
+        assert_eq!(list.limit, 2);
+        assert_eq!(list.offset, 4);
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_beliefs_legacy_call_does_not_send_status_or_offset() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/api/v1/vault/beliefs?project=p1&q=auth&limit=10")
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(r#"{"beliefs":[],"total":0,"limit":10,"offset":0}"#)
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let list = client.vault_beliefs(Some("p1"), Some("auth"), 10).unwrap();
+
+        assert_eq!(list.total, 0);
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_update_patches_expected_revision_and_reads_new_revision() {
+        let mut server = mockito::Server::new();
+        let request = VaultBeliefUpdateRequest {
+            expected_revision: 3,
+            content: Some("new text".into()),
+            reason: Some("corrected".into()),
+            ..VaultBeliefUpdateRequest::default()
+        };
+        let body = serde_json::to_string(&request).unwrap();
+        let mock = server
+            .mock("PATCH", "/api/v1/vault/beliefs/vbl_1")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body(body.as_str())
+            .with_status(200)
+            .with_body(
+                r#"{"belief":{"id":"vbl_1","project_id":null,"project_name":null,"entity_name":"auth","entity_kind":"concept","content":"new text","kind":"fact","confidence":0.9,"status":"open","revision":4,"valid_from":"2026-12-01T00:00:00Z","recorded_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","source":"web","source_ref":null,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provenance":{},"created_by_email":null,"updated_by_email":"dev@example.com"}}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let updated = client.update_vault_belief("vbl_1", &request).unwrap();
+
+        assert_eq!(updated.belief.revision, 4);
+        assert_eq!(updated.belief.content, "new text");
+        mock.assert();
+    }
+
+    #[test]
+    fn vault_retract_sends_delete_with_expected_revision_and_reason() {
+        let mut server = mockito::Server::new();
+        let request = VaultBeliefRetractRequest {
+            expected_revision: 4,
+            reason: Some("superseded".into()),
+        };
+        let body = serde_json::to_string(&request).unwrap();
+        let mock = server
+            .mock("DELETE", "/api/v1/vault/beliefs/vbl_1")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body(body.as_str())
+            .with_status(200)
+            .with_body(
+                r#"{"belief":{"id":"vbl_1","project_id":null,"project_name":null,"entity_name":"auth","entity_kind":"concept","content":"new text","kind":"fact","confidence":0.9,"status":"retracted","revision":5,"valid_from":"2026-12-01T00:00:00Z","recorded_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","source":"web","source_ref":null,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provenance":{},"created_by_email":null,"updated_by_email":"dev@example.com"}}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let retracted = client.retract_vault_belief("vbl_1", &request).unwrap();
+
+        assert_eq!(retracted.belief.status, "retracted");
+        assert_eq!(retracted.belief.revision, 5);
         mock.assert();
     }
 }

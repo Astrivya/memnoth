@@ -745,6 +745,9 @@ _memnoth() {
             memnoth__subcmd__vault,status)
                 cmd="memnoth__subcmd__vault__subcmd__status"
                 ;;
+            memnoth__subcmd__vault,sync)
+                cmd="memnoth__subcmd__vault__subcmd__sync"
+                ;;
             memnoth__subcmd__worktree,clean)
                 cmd="memnoth__subcmd__worktree__subcmd__clean"
                 ;;
@@ -8405,7 +8408,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__vault)
-            opts="-h --root --vault --namespace --json --quiet --resume --help init status remember recall asof history contradictions"
+            opts="-h --root --vault --namespace --json --quiet --resume --help init status sync remember recall asof history contradictions"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8673,6 +8676,40 @@ _memnoth() {
                 return 0
             fi
             case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__vault__subcmd__sync)
+            opts="-h --project --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

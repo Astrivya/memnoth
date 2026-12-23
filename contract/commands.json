@@ -1,5 +1,5 @@
 {
-  "command_count": 218,
+  "command_count": 219,
   "commands": [
     {
       "cli_path": [
@@ -342,6 +342,66 @@
       "streaming": false,
       "tags": [
         "vault"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "vault",
+        "sync"
+      ],
+      "handler": "vault_sync",
+      "id": "vault.sync",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "vault.status",
+        "sync.now"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "vault"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Sync local beliefs with the console /vault projection",
+        "examples": [
+          "vault sync",
+          "vault sync --project 4f2a9c10-0000-4000-8000-000000000001"
+        ],
+        "hidden": false,
+        "long_description": "Push local vault observations into the plaintext belief projection shown at the console `/vault` page and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase): it requires an account credential, accepts an optional cloud project id, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts.",
+        "name": "sync",
+        "overlay": "none",
+        "palette": "vault sync [--project ID]",
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud project id to scope the synced beliefs to (default: selected project)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "vault",
+        "sync"
       ],
       "timeout_secs": null
     },

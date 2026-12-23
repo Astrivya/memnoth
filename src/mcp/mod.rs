@@ -83,7 +83,10 @@ pub struct DoctorReport {
     pub server_detail: String,
     /// Whether `MEMNOTH_MCP_TOKEN` is set. Never the value.
     pub token_present: bool,
-    /// Token expiry (epoch milliseconds), if available from cloud API.
+    /// Token expiry (epoch milliseconds), when known without a network call.
+    ///
+    /// `None` on hosts that do not read the hosted token's claims: `mcp
+    /// doctor` is a diagnostic and never mints a token to discover one.
     pub token_expires_at_ms: Option<i64>,
     /// Every client config that could be read.
     pub clients: Vec<ClientStatus>,
@@ -731,13 +734,11 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
     };
     let host_launches = probe_host_launches(ctx);
 
-    // Expiry comes from the same mint `mcp token` makes: the response carries
-    // the deadline as an RFC 3339 instant (`expires_at`), not a lifetime.
-    let token_expires_at_ms = memnoth_auth::account_key_sync().and_then(|_| {
-        mint_mcp_token(ctx)
-            .ok()
-            .map(|minted| epoch_ms_of(&minted.expires_at))
-    });
+    // `mcp doctor` is a diagnostic, not a token purchase: minting here would
+    // reserve hosted call budget (and consume wallet capacity) just to read an
+    // expiry. The expiry is shown by `mcp token`, the command that actually
+    // mints the bearer.
+    let token_expires_at_ms = None;
 
     let ok = server_ok != Some(false)
         && clients.iter().all(|client| client.ok)
