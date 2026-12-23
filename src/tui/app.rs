@@ -7416,7 +7416,6 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "mission" | "mission-board" => {
             Parsed::MissionOverlay((!args.is_empty()).then(|| args.join(" ")))
         }
-        "review-inbox" => parse_review_inbox(&args),
         "permissions" => Parsed::PermissionsOverlay,
         "feedback" => Parsed::FeedbackOverlay,
         "issue" | "bug" => Parsed::IssueOverlay,
@@ -8206,62 +8205,6 @@ fn parse_telemetry(args: &[String]) -> Parsed {
         })),
         _ => Parsed::Usage("usage: /telemetry <status|on|off>".to_string()),
     }
-}
-
-/// `/review-inbox --action <a> --id <id> --inbox '<json>'` — the decision
-/// line the inbox surface drafts, and the terminal verb's own shape.
-///
-/// `--inbox` takes the rest of the line: the JSON may be typed with spaces,
-/// and word-splitting it into flags would shred it. `--flag=value` forms
-/// are accepted for the single-token fields.
-fn parse_review_inbox(args: &[String]) -> Parsed {
-    let usage = || {
-        Parsed::Usage(
-            "usage: /review-inbox --action approve|decline|undo --id <id> --inbox '<json>'"
-                .to_string(),
-        )
-    };
-    let (mut action, mut id, mut inbox) = (None, None, None);
-    let mut index = 0;
-    while index < args.len() {
-        let token = args[index].as_str();
-        if let Some(value) = token.strip_prefix("--action=") {
-            action = Some(value.to_string());
-        } else if let Some(value) = token.strip_prefix("--id=") {
-            id = Some(value.to_string());
-        } else if token == "--action" {
-            action = args.get(index + 1).cloned();
-            index += 1;
-        } else if token == "--id" {
-            id = args.get(index + 1).cloned();
-            index += 1;
-        } else if token == "--inbox" {
-            inbox = Some(args[index + 1..].join(" "));
-            break;
-        } else if let Some(value) = token.strip_prefix("--inbox=") {
-            inbox = Some(
-                format!("{value} {}", args[index + 1..].join(" "))
-                    .trim()
-                    .to_string(),
-            );
-            break;
-        } else {
-            return usage();
-        }
-        index += 1;
-    }
-    let (Some(action), Some(id), Some(inbox)) = (action, id, inbox) else {
-        return usage();
-    };
-    if !["approve", "decline", "undo"].contains(&action.as_str()) || id.trim().is_empty() {
-        return usage();
-    }
-    let inbox = crate::tui::overlays::strip_one_quote_layer(inbox.trim()).to_string();
-    Parsed::Run(Verb::ReviewInbox(crate::cli::ReviewInboxArgs {
-        action,
-        id,
-        inbox,
-    }))
 }
 
 /// `/audit` and its subcommands. Bare `/audit` is the status surface; the
@@ -14156,9 +14099,12 @@ fn context_verify_and_exit_ramp_open_their_screens() {
 
 #[test]
 fn the_terminal_pointer_names_the_missing_arguments() {
-    let message = terminal_verb_message("team-rules");
-    assert!(message.contains("needs <rules>"), "{message}");
-    assert!(message.contains("memnoth team-rules <rules>"), "{message}");
+    let message = terminal_verb_message("context-verify");
+    assert!(message.contains("needs <session>"), "{message}");
+    assert!(
+        message.contains("memnoth context-verify <session>"),
+        "{message}"
+    );
     let generic = terminal_verb_message("no-such-verb");
     assert!(
         generic.contains("could not be run from that line"),
@@ -14168,21 +14114,6 @@ fn the_terminal_pointer_names_the_missing_arguments() {
 
 #[test]
 fn tranche_verbs_run_through_the_clap_fallback() {
-    // The dominant tranche shape: one JSON argument, typed with spaces.
-    // Word-splitting would hand clap two positionals; the remainder is
-    // passed whole, so the JSON reaches the verb intact.
-    let Parsed::Run(Verb::AmbientConsent(args)) =
-        parse_line("/ambient-consent {\"action\": \"list\"}")
-    else {
-        panic!("`/ambient-consent {{...}}` must parse to a runnable verb, not a terminal pointer");
-    };
-    assert_eq!(args.input, "{\"action\": \"list\"}");
-
-    let Parsed::Run(Verb::ClaimGate(args)) = parse_line("/claim-gate {\"claims\":[]}") else {
-        panic!("`/claim-gate {{...}}` must parse to a runnable verb");
-    };
-    assert_eq!(args.input, "{\"claims\":[]}");
-
     // Flag-style verbs parse word by word, exactly as `mn` parses them.
     let Parsed::Run(Verb::TeamPack(args)) =
         parse_line("/team-pack build --name cohort --owner owner-1")
@@ -14199,11 +14130,11 @@ fn tranche_verbs_run_through_the_clap_fallback() {
         args.action
     );
 
-    // Bare, where the verb requires its JSON argument, clap refuses the
-    // line: the typed terminal pointer is the fallback, not `Unknown`.
+    // Bare, where the verb needs its subcommand, clap refuses the line: the
+    // typed terminal pointer is the fallback, not `Unknown`.
     assert!(
-        matches!(parse_line("/claim-gate"), Parsed::TerminalVerb(_)),
-        "a bare `/claim-gate` has no argument to run with"
+        matches!(parse_line("/team-pack"), Parsed::TerminalVerb(_)),
+        "a bare `/team-pack` has no subcommand to run"
     );
 }
 

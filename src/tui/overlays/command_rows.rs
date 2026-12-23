@@ -195,6 +195,19 @@ const REASON_EVIDENCE_CHECKER: &str =
 const REASON_SESSION_SUPERSEDED: &str =
     "superseded by /sessions, the one surface for conversations";
 
+/// A raw-JSON advanced kernel: typeable with its argument and callable from
+/// the terminal, but not an interactive dropdown feature.
+const REASON_JSON_KERNEL: &str = "takes raw JSON — advanced command, not offered in the dropdown";
+
+/// Whether a projected registry row takes a JSON-typed parameter.
+fn has_json_param(row: &serde_json::Value) -> bool {
+    row["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|param| param["type"]["type"].as_str() == Some("json"))
+}
+
 fn cached() -> &'static Projection {
     static PROJECTION: std::sync::OnceLock<Projection> = std::sync::OnceLock::new();
     PROJECTION.get_or_init(build_projection)
@@ -203,13 +216,7 @@ fn cached() -> &'static Projection {
 /// Registry ids the palette deliberately does not offer: the P0 evidence
 /// checkers. They stay reachable by typing the verb with its argument, the
 /// same way `help --all` documents a hidden verb without listing it.
-const P0_EVIDENCE_CHECKERS: &[&str] = &[
-    "claim-gate",
-    "identity-denial",
-    "billing-authority",
-    "mcp-audience",
-    "team-routing-check",
-];
+const P0_EVIDENCE_CHECKERS: &[&str] = &[];
 
 fn build_projection() -> Projection {
     let registry = memnoth_command::build_p0_registry().build();
@@ -243,6 +250,24 @@ fn build_projection() -> Projection {
             skipped.push(SkippedRow {
                 command,
                 reason: REASON_EVIDENCE_CHECKER,
+            });
+            continue;
+        }
+        // A hidden row that takes raw JSON is an advanced kernel (evidence
+        // checkers, redaction/LSP/config helpers). It stays callable with its
+        // argument, but the dropdown offers interactive commands: a bare pick
+        // cannot supply caller JSON. Real screen-backed JSON rows (`dreaming`,
+        // `mission-board`) parse to an overlay and stay offered.
+        if row["hidden"].as_bool().unwrap_or(false)
+            && has_json_param(row)
+            && matches!(
+                crate::tui::app::parse_line_quietly(&insertable(&command)),
+                crate::tui::app::Parsed::Run(_) | crate::tui::app::Parsed::Usage(_)
+            )
+        {
+            skipped.push(SkippedRow {
+                command,
+                reason: REASON_JSON_KERNEL,
             });
             continue;
         }
@@ -747,6 +772,27 @@ mod tests {
         );
     }
 
+    /// The raw-JSON hidden kernels were removed from the registry entirely.
+    #[test]
+    fn no_hidden_raw_json_kernels_remain() {
+        let registry = memnoth_command::build_p0_registry().build();
+        let left: Vec<String> = registry
+            .all()
+            .filter(|spec| spec.slash.hidden)
+            .filter(|spec| {
+                spec.slash
+                    .params
+                    .iter()
+                    .any(|param| matches!(param.param_type, memnoth_command::ParamType::Json))
+            })
+            .map(|spec| spec.id.clone())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "hidden raw-JSON kernels still in the registry: {left:?}"
+        );
+    }
+
     #[test]
     fn the_default_shortlist_heads_stay_offered() {
         // The fixed empty-prompt shortlist (see `tui::slash`): no head on
@@ -822,8 +868,6 @@ mod tests {
     fn screen_backed_rows_stay_offered() {
         let projected = rows();
         for command in [
-            "/dreaming <JSON>",
-            "/mission-board <JSON>",
             "/set-theme default",
             "/set-screen-reader off",
             "/context-verify <session>",
