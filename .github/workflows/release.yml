@@ -23,12 +23,13 @@ name: release
 #   * the Windows archive is Authenticode-signed when a certificate is
 #     configured; without one it ships unsigned, which is the honest default.
 #
-# The minisign secret key is a GitHub Actions secret named
-# `MEMNOTH_MINISIGN_SECRET_KEY`. dist.sh reads that variable as a PATH to a key
-# file, not as the key itself, so this workflow writes the secret into a 0600
-# temp file and exports only the path. The matching PUBLIC key is public: it is
-# committed as `minisign.pub` in this repository, served by the site at
-# `/minisign.pub`, and compiled into every shipped binary as
+# The minisign secret key is a `release` GitHub Environment secret named
+# `MEMNOTH_MINISIGN_SECRET_KEY`. The environment accepts only v* tags, so a
+# workflow on a feature branch cannot read it. dist.sh reads that variable as a
+# PATH to a key file, not as the key itself, so this workflow writes the secret
+# into a 0600 temp file and exports only the path. The matching PUBLIC key is
+# public: it is committed as `minisign.pub` in this repository, served by the
+# site at `/minisign.pub`, and compiled into every shipped binary as
 # `MEMNOTH_MINISIGN_PUBKEY` so `mn update` verifies against it by default.
 #
 # SBOM (CycloneDX + SPDX) and SLSA provenance are generated for every
@@ -84,6 +85,10 @@ jobs:
   # in this repository.
   signing-preflight:
     name: signing preflight (fail closed)
+    # The release environment allows only v* tags. Its secret store is the
+    # only place signing credentials live, so a branch workflow cannot read
+    # them even if a collaborator edits a workflow on that branch.
+    environment: release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -258,7 +263,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install nextest
-        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: nextest@0.9.150
 
@@ -267,7 +272,7 @@ jobs:
       # miss falls back to one workspace compile, still cheaper than four.
       - name: Restore the workspace test archive
         id: archive-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: nextest-archive.tar.zst
           key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
@@ -280,7 +285,7 @@ jobs:
 
       - name: Save the workspace test archive
         if: steps.archive-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: nextest-archive.tar.zst
           key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
@@ -333,7 +338,7 @@ jobs:
           path: mcp
 
       - name: Install nextest
-        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: nextest@0.9.150
 
@@ -468,6 +473,7 @@ jobs:
     # (and therefore no release can be published) when a required signing
     # secret is absent.
     needs: [verify, signing-preflight]
+    environment: release
     runs-on: ${{ matrix.os }}
     env:
       # Compiled into every shipped binary by option_env! in memnoth-update, so
@@ -917,6 +923,7 @@ jobs:
   dist:
     name: dist bundle
     needs: [build, artifact-test]
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -1086,6 +1093,14 @@ jobs:
           tag_commit=$(git rev-parse "${GITHUB_REF}^{commit}")
           if [ "$tag_commit" != "$GITHUB_SHA" ]; then
             echo "tag $tag points to $tag_commit, but this run checks out $GITHUB_SHA" >&2
+            exit 1
+          fi
+
+          # A release tag must name a commit that landed on main. A green CI
+          # run on an unrelated feature branch is not enough to publish.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$tag_commit" FETCH_HEAD; then
+            echo "tag $tag points to $tag_commit, which is not an ancestor of origin/main" >&2
             exit 1
           fi
 
@@ -1466,6 +1481,9 @@ jobs:
   npm-publish:
     name: npm publish (${{ matrix.package }})
     needs: dist
+    # npm trusted publishing is bound to this environment; the OIDC exchange
+    # must happen from the protected v* tag deployment.
+    environment: release
     timeout-minutes: 35
     concurrency:
       group: memnoth-npm-publish-${{ matrix.package }}

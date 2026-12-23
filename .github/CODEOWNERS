@@ -1,0 +1,30 @@
+# Owners are matched by the most specific pattern, with the last matching
+# pattern winning when specificity ties. Teams must keep repository write
+# access for GitHub to accept their review as a CODEOWNER review.
+#
+# Default owners review ordinary product and library changes.
+*                                   @astrivya/memnoth-maintainers
+
+# Release, update and supply-chain surfaces need the release team.
+/.github/CODEOWNERS                 @astrivya/memnoth-release
+/.github/workflows/                 @astrivya/memnoth-release
+/.github/release.yml                @astrivya/memnoth-release
+/Cargo.toml                         @astrivya/memnoth-release
+/Cargo.lock                         @astrivya/memnoth-release
+/deny.toml                          @astrivya/memnoth-release
+/minisign.pub                       @astrivya/memnoth-release
+/crates/memnoth-update/             @astrivya/memnoth-release
+/scripts/check-ci-coverage.py       @astrivya/memnoth-release
+/scripts/check-dco.py               @astrivya/memnoth-release
+/scripts/check-signing-key.sh       @astrivya/memnoth-release
+/scripts/verify-release-signature.sh @astrivya/memnoth-release
+/scripts/dist.sh                    @astrivya/memnoth-release
+/scripts/install.sh                 @astrivya/memnoth-release
+/scripts/install.ps1                @astrivya/memnoth-release
+/scripts/check-install-surface.py   @astrivya/memnoth-release
+/scripts/assemble-npm-main.sh       @astrivya/memnoth-release
+/scripts/assemble-npm-mcp.sh        @astrivya/memnoth-release
+/scripts/test-assemble-npm-main.sh  @astrivya/memnoth-release
+/scripts/test-assemble-npm-mcp.sh   @astrivya/memnoth-release
+/scripts/npm-dist-tag.mjs           @astrivya/memnoth-release
+/scripts/bump-version.py            @astrivya/memnoth-release

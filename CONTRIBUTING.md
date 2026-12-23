@@ -87,7 +87,10 @@ which appends:
 Signed-off-by: Your Name <you@example.com>
 ```
 
-The full text is in `DCO.md`. Pull requests without sign-off cannot be merged.
+The full text is in `DCO.md`. The DCO check runs on every pull request and is
+required to merge: every non-merge commit must carry the trailer. Pull requests
+without sign-off cannot be merged, and squash merging is disabled because it can
+replace signed-off commits with a new commit that drops the trailer.
 
 ## Commit messages
 
@@ -128,11 +131,38 @@ applies.
 - [ ] `CHANGELOG.md` has an entry under `Unreleased` if behaviour changed.
 - [ ] Commits are signed off (`-s`).
 
-## Review
+## Review and merging
 
-One maintainer approval is required. We review for the rules above, for
-duplication, and for whether the change makes the next change harder. Expect
-questions rather than verdicts; "why this shape?" is not a rejection.
+One maintainer approval is required, and changes to release, workflow,
+dependency, installer, or updater paths also need approval from a code owner
+listed in `.github/CODEOWNERS`. We review for the rules above, for duplication,
+and for whether the change makes the next change harder. Expect questions rather
+than verdicts; "why this shape?" is not a rejection.
+
+`main` is protected. A pull request is required, required checks must pass, the
+branch must be up to date with `main`, conversations must be resolved, and the
+latest push needs an approval from someone other than the person who pushed it.
+Administrators do not bypass these rules; an emergency rule change is an
+audited temporary edit, not a permanent bypass.
+
+Use **Rebase and merge** to land a pull request. Merge commits and squash merges
+are disabled so `main` stays linear and every landed commit keeps its DCO
+sign-off. Delete the source branch after merge.
+
+Outside contributors use a fork and open a pull request; they do not need write
+access to the repository, and workflows from outside contributors wait for a
+maintainer's approval before running. Do not grant write access just to let a
+one-off contributor avoid a fork: write access can publish packages and read
+repository workflow secrets unless the secret is moved to a protected
+environment.
+
+## Release authority
+
+Only members of `@astrivya/memnoth-release` can create `v*` release tags. Tags
+are immutable once pushed: never move or delete a published tag; ship a new
+version instead. Release signing credentials live in the protected `release`
+GitHub Environment, which accepts deployments only from `v*` tags. A release
+tag must point to a commit that passed CI and is an ancestor of `main`.
 
 If a review goes quiet for more than a week, comment on the pull request. That
 is a process failure on our side, not a signal about your work.

@@ -1,0 +1,33 @@
+version: 2
+
+updates:
+  # Workflows are pinned to full commit SHAs; Dependabot keeps those pins
+  # current. Grouped so one review covers the routine bumps.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # Security updates are enabled at the repository level. Scheduled Cargo
+  # version updates are grouped to keep the review queue bounded.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:30"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch

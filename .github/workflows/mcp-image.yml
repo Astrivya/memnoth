@@ -114,7 +114,11 @@ jobs:
   publish-image:
     name: Publish linux/amd64 + linux/arm64 image
     needs: [test, publish, build-arm64]
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # Publishing :latest is production deployment. It is automatic only after
+    # a successful CI run on main, and manual dispatch is accepted only from
+    # main. The environment repeats that branch restriction at the deploy gate.
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    environment: production-mcp
     runs-on: ubuntu-latest
     timeout-minutes: 25
     # Under workflow_run, GITHUB_SHA is the default-branch HEAD at run time,
@@ -174,7 +178,8 @@ jobs:
   publish-stdio-image:
     name: Publish linux/amd64 + linux/arm64 stdio image
     needs: [test, publish, build-arm64]
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    environment: production-mcp
     runs-on: ubuntu-latest
     timeout-minutes: 25
     # Under workflow_run, GITHUB_SHA is the default-branch HEAD at run time,

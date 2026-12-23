@@ -1,0 +1,45 @@
+name: DCO
+
+# The repository uses the Developer Certificate of Origin, not a CLA (DCO.md).
+# Every non-merge commit in a pull request must carry a Signed-off-by trailer.
+# This job is a required check on main.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dco-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    name: DCO
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Run the base branch's checker when it exists, so a pull request cannot
+      # rewrite the script it is checked by. The fallback only covers the first
+      # pull request that introduces the script.
+      - name: Verify Signed-off-by on every commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          checker="$RUNNER_TEMP/check-dco.py"
+          if git cat-file -e "${BASE_SHA}:scripts/check-dco.py" 2>/dev/null; then
+            git show "${BASE_SHA}:scripts/check-dco.py" > "$checker"
+          else
+            cp scripts/check-dco.py "$checker"
+          fi
+          python3 "$checker" "$BASE_SHA" "$HEAD_SHA"
