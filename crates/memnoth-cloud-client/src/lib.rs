@@ -23,6 +23,94 @@ pub use types::{
     VaultImportResult,
 };
 
+/// Encrypted-sync namespace selected for manifest/object routes.
+///
+/// `/api/v1/sync/manifests*` and `/api/v1/sync/objects/*` take optional
+/// `project=<uuid>` or `team=<uuid>` query parameters, mutually exclusive.
+/// [`SyncScope::Org`] omits both and keeps the legacy org-wide snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SyncScope {
+    /// Legacy org-wide encrypted snapshot (no query parameter).
+    #[default]
+    Org,
+    /// One project's encrypted snapshot namespace (`?project=<id>`).
+    Project(String),
+    /// One team's encrypted snapshot namespace (`?team=<id>`).
+    Team(String),
+}
+
+impl SyncScope {
+    /// Build a scope from optional CLI project/team ids, rejecting the pair.
+    pub fn from_parts(project_id: Option<&str>, team_id: Option<&str>) -> CloudResult<Self> {
+        let project = project_id.map(str::trim).filter(|value| !value.is_empty());
+        let team = team_id.map(str::trim).filter(|value| !value.is_empty());
+        match (project, team) {
+            (Some(_), Some(_)) => Err(CloudError::ConfigError(
+                "project and team sync scopes are mutually exclusive".into(),
+            )),
+            (Some(project), None) => Ok(Self::Project(project.to_string())),
+            (None, Some(team)) => Ok(Self::Team(team.to_string())),
+            (None, None) => Ok(Self::Org),
+        }
+    }
+
+    /// Query parameter pairs this scope adds to a sync route.
+    fn query_pairs(&self) -> CloudResult<Vec<(&'static str, String)>> {
+        match self {
+            Self::Org => Ok(Vec::new()),
+            Self::Project(project) => {
+                let project = project.trim();
+                if project.is_empty() {
+                    return Err(CloudError::ConfigError(
+                        "sync project scope id is empty".into(),
+                    ));
+                }
+                Ok(vec![("project", project.to_string())])
+            }
+            Self::Team(team) => {
+                let team = team.trim();
+                if team.is_empty() {
+                    return Err(CloudError::ConfigError(
+                        "sync team scope id is empty".into(),
+                    ));
+                }
+                Ok(vec![("team", team.to_string())])
+            }
+        }
+    }
+
+    /// Whether this is the legacy org-wide scope.
+    pub fn is_org(&self) -> bool {
+        matches!(self, Self::Org)
+    }
+
+    /// Machine label for report fields.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Org => "org",
+            Self::Project(_) => "project",
+            Self::Team(_) => "team",
+        }
+    }
+
+    /// Scope identifier, when scoped.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Org => None,
+            Self::Project(id) | Self::Team(id) => Some(id),
+        }
+    }
+
+    /// Human label, safe to print in status/help output.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Org => "org-wide".to_string(),
+            Self::Project(id) => format!("project {id}"),
+            Self::Team(id) => format!("team {id}"),
+        }
+    }
+}
+
 /// Parameters for `GET /api/v1/vault/beliefs`.
 ///
 /// `project` and `team` are separate scopes; callers should pass at most one.
@@ -804,12 +892,37 @@ impl CloudClient {
         Self::handle_response(self.post("ingest/batch", request)?)
     }
 
-    /// GET /api/v1/sync/manifests?since=… — manifest metadata, never plaintext.
-    pub fn sync_manifests(&self, since: u64) -> CloudResult<SyncManifestList> {
+    /// Build one sync route URL with the scope query parameter(s) applied.
+    fn scoped_sync_url(&self, path: &str, scope: &SyncScope) -> CloudResult<Url> {
         let mut url = self
             .base_url
-            .join("sync/manifests")
+            .join(path)
             .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        let scope_pairs = scope.query_pairs()?;
+        if !scope_pairs.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in scope_pairs {
+                pairs.append_pair(name, &value);
+            }
+        }
+        Ok(url)
+    }
+
+    /// GET /api/v1/sync/manifests?since=… — manifest metadata, never plaintext.
+    ///
+    /// Legacy org-wide snapshot; use [`Self::sync_manifests_scoped`] for a
+    /// project or team namespace.
+    pub fn sync_manifests(&self, since: u64) -> CloudResult<SyncManifestList> {
+        self.sync_manifests_scoped(since, &SyncScope::Org)
+    }
+
+    /// GET /api/v1/sync/manifests?since=…[&project=…|&team=…] — scoped metadata.
+    pub fn sync_manifests_scoped(
+        &self,
+        since: u64,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncManifestList> {
+        let mut url = self.scoped_sync_url("sync/manifests", scope)?;
         url.query_pairs_mut()
             .append_pair("since", &since.to_string());
         let response = self
@@ -823,7 +936,18 @@ impl CloudClient {
 
     /// GET /api/v1/sync/manifests/{version} — the encrypted envelope.
     pub fn sync_manifest(&self, version: u64) -> CloudResult<Vec<u8>> {
-        let response = self.get(&format!("sync/manifests/{version}"))?;
+        self.sync_manifest_scoped(version, &SyncScope::Org)
+    }
+
+    /// GET /api/v1/sync/manifests/{version}[?project=…|?team=…].
+    pub fn sync_manifest_scoped(&self, version: u64, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+        let url = self.scoped_sync_url(&format!("sync/manifests/{version}"), scope)?;
+        let response = self
+            .client
+            .get(url)
+            .headers(self.headers())
+            .send()
+            .map_err(|e| CloudError::NetworkError(e.to_string()))?;
         Self::handle_bytes(response)
     }
 
@@ -837,10 +961,18 @@ impl CloudClient {
         ciphertext: &[u8],
         ciphertext_hash: &str,
     ) -> CloudResult<SyncManifestAck> {
-        let url = self
-            .base_url
-            .join(&format!("sync/manifests/{version}"))
-            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        self.put_sync_manifest_scoped(version, ciphertext, ciphertext_hash, &SyncScope::Org)
+    }
+
+    /// PUT /api/v1/sync/manifests/{version}[?project=…|?team=…].
+    pub fn put_sync_manifest_scoped(
+        &self,
+        version: u64,
+        ciphertext: &[u8],
+        ciphertext_hash: &str,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncManifestAck> {
+        let url = self.scoped_sync_url(&format!("sync/manifests/{version}"), scope)?;
         let mut headers = self.headers();
         headers.insert(
             CONTENT_TYPE,
@@ -863,16 +995,34 @@ impl CloudClient {
 
     /// GET /api/v1/sync/objects/{hash} — one encrypted object.
     pub fn sync_object(&self, hash: &str) -> CloudResult<Vec<u8>> {
-        let response = self.get(&format!("sync/objects/{hash}"))?;
+        self.sync_object_scoped(hash, &SyncScope::Org)
+    }
+
+    /// GET /api/v1/sync/objects/{hash}[?project=…|?team=…].
+    pub fn sync_object_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+        let url = self.scoped_sync_url(&format!("sync/objects/{hash}"), scope)?;
+        let response = self
+            .client
+            .get(url)
+            .headers(self.headers())
+            .send()
+            .map_err(|e| CloudError::NetworkError(e.to_string()))?;
         Self::handle_bytes(response)
     }
 
     /// PUT /api/v1/sync/objects/{hash} — one complete encrypted object.
     pub fn put_sync_object(&self, hash: &str, ciphertext: &[u8]) -> CloudResult<SyncObjectAck> {
-        let url = self
-            .base_url
-            .join(&format!("sync/objects/{hash}"))
-            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        self.put_sync_object_scoped(hash, ciphertext, &SyncScope::Org)
+    }
+
+    /// PUT /api/v1/sync/objects/{hash}[?project=…|?team=…] — one complete object.
+    pub fn put_sync_object_scoped(
+        &self,
+        hash: &str,
+        ciphertext: &[u8],
+        scope: &SyncScope,
+    ) -> CloudResult<SyncObjectAck> {
+        let url = self.scoped_sync_url(&format!("sync/objects/{hash}"), scope)?;
         let mut headers = self.headers();
         headers.insert(
             CONTENT_TYPE,
@@ -899,10 +1049,19 @@ impl CloudClient {
         offset: u64,
         total: u64,
     ) -> CloudResult<SyncObjectAck> {
-        let url = self
-            .base_url
-            .join(&format!("sync/objects/{hash}"))
-            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        self.put_sync_object_range_scoped(hash, chunk, offset, total, &SyncScope::Org)
+    }
+
+    /// PUT one resumable prefix of an object in a scoped namespace.
+    pub fn put_sync_object_range_scoped(
+        &self,
+        hash: &str,
+        chunk: &[u8],
+        offset: u64,
+        total: u64,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncObjectAck> {
+        let url = self.scoped_sync_url(&format!("sync/objects/{hash}"), scope)?;
         let mut headers = self.headers();
         headers.insert(
             CONTENT_TYPE,
@@ -929,10 +1088,12 @@ impl CloudClient {
     /// offset. `0` means the object is absent. This is what lets a retry resume
     /// instead of either restarting or guessing.
     pub fn sync_object_offset(&self, hash: &str) -> CloudResult<u64> {
-        let url = self
-            .base_url
-            .join(&format!("sync/objects/{hash}"))
-            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        self.sync_object_offset_scoped(hash, &SyncScope::Org)
+    }
+
+    /// HEAD /api/v1/sync/objects/{hash}[?project=…|?team=…].
+    pub fn sync_object_offset_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<u64> {
+        let url = self.scoped_sync_url(&format!("sync/objects/{hash}"), scope)?;
         let response = self
             .client
             .head(url)
@@ -1942,6 +2103,173 @@ mod tests {
         assert_eq!(ack.offset, 8);
         assert!(!ack.complete);
         mock.assert();
+    }
+
+    #[test]
+    fn sync_scope_rejects_project_and_team_together() {
+        assert_eq!(SyncScope::from_parts(None, None).unwrap(), SyncScope::Org);
+        assert_eq!(
+            SyncScope::from_parts(Some("  "), Some("")).unwrap(),
+            SyncScope::Org
+        );
+        assert_eq!(
+            SyncScope::from_parts(Some("p1"), None).unwrap(),
+            SyncScope::Project("p1".into())
+        );
+        assert_eq!(
+            SyncScope::from_parts(None, Some("t1")).unwrap(),
+            SyncScope::Team("t1".into())
+        );
+        let error = SyncScope::from_parts(Some("p1"), Some("t1")).unwrap_err();
+        assert!(error.to_string().contains("mutually exclusive"), "{error}");
+        assert!(matches!(
+            SyncScope::Project(" ".into()).query_pairs(),
+            Err(CloudError::ConfigError(_))
+        ));
+    }
+
+    #[test]
+    fn scoped_sync_routes_append_project_or_team_query_params() {
+        let mut server = mockito::Server::new();
+        let project = "11111111-1111-4111-8111-111111111111";
+        let team = "22222222-2222-4222-8222-222222222222";
+        let hash = "a".repeat(64);
+        let list_mock = server
+            .mock(
+                "GET",
+                format!("/api/v1/sync/manifests?project={project}&since=5").as_str(),
+            )
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(r#"{"manifests":[]}"#)
+            .create();
+        let manifest_mock = server
+            .mock(
+                "GET",
+                format!("/api/v1/sync/manifests/3?team={team}").as_str(),
+            )
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(b"ciphertext")
+            .create();
+        let put_manifest_mock = server
+            .mock(
+                "PUT",
+                format!("/api/v1/sync/manifests/4?project={project}").as_str(),
+            )
+            .match_header("content-type", "application/octet-stream")
+            .match_header("x-memnoth-ciphertext-hash", hash.as_str())
+            .match_body(b"manifest".to_vec())
+            .with_status(201)
+            .with_body(format!(
+                r#"{{"manifest":{{"version":4,"ciphertext_hash":"{hash}","size_bytes":8,"created_at":"2026-12-23T00:00:00Z"}}}}"#
+            ))
+            .create();
+        let object_mock = server
+            .mock(
+                "GET",
+                format!("/api/v1/sync/objects/{hash}?team={team}").as_str(),
+            )
+            .with_status(200)
+            .with_body(b"object")
+            .create();
+        let range_mock = server
+            .mock(
+                "PUT",
+                format!("/api/v1/sync/objects/{hash}?project={project}").as_str(),
+            )
+            .match_header("content-range", "bytes 4-7/12")
+            .match_body(b"data".to_vec())
+            .with_status(202)
+            .with_body(format!(
+                r#"{{"content_hash":"{hash}","size_bytes":12,"complete":false,"offset":8}}"#
+            ))
+            .create();
+        let head_mock = server
+            .mock(
+                "HEAD",
+                format!("/api/v1/sync/objects/{hash}?team={team}").as_str(),
+            )
+            .with_status(200)
+            .with_header("x-memnoth-upload-offset", "8")
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let project_scope = SyncScope::Project(project.to_string());
+        let team_scope = SyncScope::Team(team.to_string());
+        assert!(
+            client
+                .sync_manifests_scoped(5, &project_scope)
+                .unwrap()
+                .manifests
+                .is_empty()
+        );
+        assert_eq!(
+            client.sync_manifest_scoped(3, &team_scope).unwrap(),
+            b"ciphertext"
+        );
+        assert_eq!(
+            client
+                .put_sync_manifest_scoped(4, b"manifest", &hash, &project_scope)
+                .unwrap()
+                .manifest
+                .version,
+            4
+        );
+        assert_eq!(
+            client.sync_object_scoped(&hash, &team_scope).unwrap(),
+            b"object"
+        );
+        assert_eq!(
+            client
+                .put_sync_object_range_scoped(&hash, b"data", 4, 12, &project_scope)
+                .unwrap()
+                .offset,
+            8
+        );
+        assert_eq!(
+            client
+                .sync_object_offset_scoped(&hash, &team_scope)
+                .unwrap(),
+            8
+        );
+        list_mock.assert();
+        manifest_mock.assert();
+        put_manifest_mock.assert();
+        object_mock.assert();
+        range_mock.assert();
+        head_mock.assert();
+    }
+
+    #[test]
+    fn legacy_sync_routes_keep_the_org_query_shape() {
+        let mut server = mockito::Server::new();
+        let list_mock = server
+            .mock("GET", "/api/v1/sync/manifests?since=9")
+            .with_status(200)
+            .with_body(r#"{"manifests":[]}"#)
+            .create();
+        let put_manifest_mock = server
+            .mock("PUT", "/api/v1/sync/manifests/2")
+            .with_status(201)
+            .with_body(
+                r#"{"manifest":{"version":2,"ciphertext_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":1,"created_at":"2026-12-23T00:00:00Z"}}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+        assert!(client.sync_manifests(9).unwrap().manifests.is_empty());
+        assert_eq!(
+            client
+                .put_sync_manifest(2, b"x", &"a".repeat(64))
+                .unwrap()
+                .manifest
+                .version,
+            2
+        );
+        list_mock.assert();
+        put_manifest_mock.assert();
     }
 
     #[test]

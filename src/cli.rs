@@ -178,6 +178,10 @@ pub enum Verb {
     /// Authentication: login, logout, status, whoami.
     Auth(AuthArgs),
     /// Encrypted vault sync: status, now, pause, restore (beta).
+    ///
+    /// `now`, `status` and `restore` accept `--project <ID>` or `--team <ID>`
+    /// for a project/team encrypted snapshot namespace; omit both for the
+    /// legacy org-wide snapshot.
     #[command(hide = true)]
     Sync(SyncTopArgs),
     /// Team operations: join an organization via invite code.
@@ -4997,9 +5001,27 @@ pub enum SyncTopCommand {
     Restore(SyncRestoreArgs),
 }
 
+/// Project/team scope flags shared by encrypted-sync verbs.
+///
+/// Both omitted selects the legacy org-wide snapshot. The flags are mutually
+/// exclusive; the plaintext `/vault` belief projection uses
+/// `mn vault sync --project/--team` instead.
+#[derive(Debug, Args, Default)]
+pub struct SyncScopeArgs {
+    /// Cloud project id: encrypted snapshot namespace for that project.
+    #[arg(long, value_name = "ID", conflicts_with = "team")]
+    pub project: Option<String>,
+    /// Cloud team id: encrypted snapshot namespace for that team.
+    #[arg(long, value_name = "ID", conflicts_with = "project")]
+    pub team: Option<String>,
+}
+
 /// Arguments for `mn sync status`.
 #[derive(Debug, Args)]
-pub struct SyncStatusArgs {}
+pub struct SyncStatusArgs {
+    #[command(flatten)]
+    pub scope: SyncScopeArgs,
+}
 
 /// Arguments for `mn sync now`.
 #[derive(Debug, Args)]
@@ -5007,6 +5029,8 @@ pub struct SyncNowArgs {
     /// Recovery phrase. Falls back to MEMNOTH_SYNC_PHRASE.
     #[arg(long, value_name = "PHRASE")]
     pub phrase: Option<String>,
+    #[command(flatten)]
+    pub scope: SyncScopeArgs,
 }
 
 /// Arguments for `mn sync pause`.
@@ -5022,6 +5046,8 @@ pub struct SyncRestoreArgs {
     /// Replace a vault that exists locally.
     #[arg(long)]
     pub force: bool,
+    #[command(flatten)]
+    pub scope: SyncScopeArgs,
 }
 
 /// Arguments for `mn cloud profile`.

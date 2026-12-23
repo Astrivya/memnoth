@@ -36,6 +36,7 @@ use std::fmt;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use memnoth_cloud_client::SyncScope;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -146,6 +147,35 @@ pub fn project_graph_salt(org: &str, project: &str) -> OrgSalt {
     hasher.update(org.trim().to_ascii_lowercase().as_bytes());
     hasher.update(b"\0");
     hasher.update(project.trim().to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; SALT_BYTES];
+    bytes.copy_from_slice(&digest.as_bytes()[..SALT_BYTES]);
+    OrgSalt::from_bytes(bytes)
+}
+
+/// The KDF salt for one encrypted-sync namespace: the legacy org snapshot or
+/// one project/team scope. The same recovery phrase then derives a distinct
+/// key per scope, and project/team ids are domain-separated even when equal.
+pub fn sync_scope_salt(org: &str, scope: &SyncScope) -> OrgSalt {
+    match scope {
+        SyncScope::Org => OrgSalt::for_org(org),
+        SyncScope::Project(project) => {
+            scoped_sync_salt(b"memnoth-sync-project-salt-v1:", org, b"project", project)
+        }
+        SyncScope::Team(team) => {
+            scoped_sync_salt(b"memnoth-sync-team-salt-v1:", org, b"team", team)
+        }
+    }
+}
+
+fn scoped_sync_salt(domain: &[u8], org: &str, kind: &[u8], id: &str) -> OrgSalt {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(org.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(kind);
+    hasher.update(b"\0");
+    hasher.update(id.trim().to_ascii_lowercase().as_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0_u8; SALT_BYTES];
     bytes.copy_from_slice(&digest.as_bytes()[..SALT_BYTES]);
@@ -736,6 +766,36 @@ mod tests {
         assert_ne!(project, project_graph_salt("org-a", "project-b"));
         assert_ne!(project, project_graph_salt("org-b", "project-a"));
         assert_eq!(project, project_graph_salt("ORG-A", "PROJECT-A"));
+    }
+
+    #[test]
+    fn sync_scope_salts_are_org_and_scope_domain_separated() {
+        let org = sync_scope_salt("org-a", &SyncScope::Org);
+        let project = sync_scope_salt("org-a", &SyncScope::Project("scope-1".into()));
+        let team = sync_scope_salt("org-a", &SyncScope::Team("scope-1".into()));
+        assert_eq!(org, OrgSalt::for_org("org-a"));
+        assert_eq!(
+            project,
+            sync_scope_salt(" ORG-A ", &SyncScope::Project(" SCOPE-1 ".into()))
+        );
+        assert_ne!(org, project);
+        assert_ne!(org, team);
+        assert_ne!(
+            project, team,
+            "project and team scopes are domain-separated even with the same id"
+        );
+        assert_ne!(
+            project,
+            sync_scope_salt("org-a", &SyncScope::Project("scope-2".into()))
+        );
+        assert_ne!(
+            team,
+            sync_scope_salt("org-a", &SyncScope::Team("scope-2".into()))
+        );
+        assert_ne!(
+            project,
+            sync_scope_salt("org-b", &SyncScope::Project("scope-1".into()))
+        );
     }
 
     fn test_org_key() -> OrgKey {

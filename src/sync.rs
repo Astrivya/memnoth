@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cli::{PrivacyArgs, PrivacyCommand, SyncArgs, SyncTopArgs, SyncTopCommand};
 use crate::context::AppContext;
 use crate::output::Outcome;
-use memnoth_cloud_client::{CloudClient, HeartbeatRequest, SessionReport};
+use memnoth_cloud_client::{CloudClient, HeartbeatRequest, SessionReport, SyncScope};
 use memnoth_session::{Header, Message, Role, TurnReceipt, WriteReceipt};
 
 /// Sync queue file name
@@ -468,11 +468,27 @@ fn send_heartbeat(ctx: &AppContext, client: &CloudClient) -> Result<()> {
 /// [`run_sync`], which `mn cloud sync` still uses.
 pub fn run_sync_top(ctx: &AppContext, args: &SyncTopArgs) -> Result<Outcome> {
     match &args.action {
-        SyncTopCommand::Status(_) => sync_status(ctx),
-        SyncTopCommand::Now(args) => sync_now(ctx, args.phrase.as_deref()),
+        SyncTopCommand::Status(args) => {
+            let scope = resolve_sync_scope(&args.scope)?;
+            sync_status(ctx, &scope)
+        }
+        SyncTopCommand::Now(args) => {
+            let scope = resolve_sync_scope(&args.scope)?;
+            sync_now(ctx, args.phrase.as_deref(), &scope)
+        }
         SyncTopCommand::Pause(_) => sync_pause(ctx),
-        SyncTopCommand::Restore(args) => sync_restore(ctx, args.phrase.as_deref(), args.force),
+        SyncTopCommand::Restore(args) => {
+            let scope = resolve_sync_scope(&args.scope)?;
+            sync_restore(ctx, args.phrase.as_deref(), args.force, &scope)
+        }
     }
+}
+
+/// Resolve mutually exclusive `--project` / `--team` encrypted-sync scope.
+/// Both omitted keeps the legacy org-wide snapshot.
+fn resolve_sync_scope(scope: &crate::cli::SyncScopeArgs) -> Result<SyncScope> {
+    SyncScope::from_parts(scope.project.as_deref(), scope.team.as_deref())
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 fn sync_phrase(flag: Option<&str>) -> Result<String> {
@@ -495,8 +511,8 @@ fn sync_identity(ctx: &AppContext) -> Result<(CloudClient, String)> {
     Ok((client, org.slug))
 }
 
-fn sync_status(ctx: &AppContext) -> Result<Outcome> {
-    let paths = crate::sync_engine::SyncPaths::from_context(ctx);
+fn sync_status(ctx: &AppContext, scope: &SyncScope) -> Result<Outcome> {
+    let paths = crate::sync_engine::SyncPaths::from_context_scoped(ctx, scope)?;
     let state = crate::sync_engine::SyncState::load(&paths)?;
     let enabled = ctx
         .config()
@@ -504,9 +520,16 @@ fn sync_status(ctx: &AppContext) -> Result<Outcome> {
         .as_ref()
         .and_then(|sync| sync.enabled)
         .unwrap_or(false);
-    let project_graph = crate::report::project_id(ctx)
-        .map(|project| crate::project_graph_sync::local_status(ctx, &project))
-        .transpose()?;
+    // Project graph sync is a separate project-scoped route, not part of the
+    // org/project/team encrypted vault snapshot namespace. Keep its local
+    // status only for the legacy org-scoped sync surface.
+    let project_graph = if scope.is_org() {
+        crate::report::project_id(ctx)
+            .map(|project| crate::project_graph_sync::local_status(ctx, &project))
+            .transpose()?
+    } else {
+        None
+    };
     let graph_line = match &project_graph {
         Some(graph) => {
             let last_sync = graph
@@ -540,15 +563,22 @@ fn sync_status(ctx: &AppContext) -> Result<Outcome> {
                 },
             )
         }
-        None => "\n  graph       no cloud project selected".to_string(),
+        None if scope.is_org() => "\n  graph       no cloud project selected".to_string(),
+        None => String::new(),
+    };
+    let scope_line = if scope.is_org() {
+        String::new()
+    } else {
+        format!("\n  scope       {}", scope.label())
     };
     let text = format!(
-        "sync {}\n  generation  {}\n  manifest    {}\n  vault hash  {}\n  pending     {}{}",
+        "sync {}\n  generation  {}\n  manifest    {}\n  vault hash  {}\n  pending     {}{}{}",
         if enabled { "enabled" } else { "paused" },
         state.generation,
         state.manifest_hash.as_deref().unwrap_or("none"),
         state.vault_hash.as_deref().unwrap_or("none"),
         if state.pending.is_some() { "yes" } else { "no" },
+        scope_line,
         graph_line,
     );
     Ok(Outcome::new(
@@ -558,6 +588,9 @@ fn sync_status(ctx: &AppContext) -> Result<Outcome> {
             "enabled": enabled,
             "org": state.org,
             "device": state.device,
+            "scope": scope.kind(),
+            "scope_id": scope.id(),
+            "scope_label": scope.label(),
             "generation": state.generation,
             "manifest_hash": state.manifest_hash,
             "vault_hash": state.vault_hash,
@@ -581,7 +614,8 @@ fn sync_pause(ctx: &AppContext) -> Result<Outcome> {
     ))
 }
 
-fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
+fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result<Outcome> {
+    let paths = crate::sync_engine::SyncPaths::from_context_scoped(ctx, scope)?;
     let phrase = phrase
         .map(str::to_string)
         .or_else(|| std::env::var("MEMNOTH_SYNC_PHRASE").ok())
@@ -593,93 +627,135 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
     // The console-visible plaintext belief projection sync is explicit and does
     // not need the encrypted-sync recovery phrase. Run it on every `sync now`,
     // including on a machine that has not set up the encrypted vault snapshot.
+    // This is distinct from the encrypted project/team snapshot below
+    // (`mn vault sync --project/--team` is the explicit plaintext route).
     let vault_sync =
         crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref())
             .map_err(|error| anyhow::anyhow!("vault console sync failed: {}", error.message))?;
 
     let encrypted = if let Some(phrase) = phrase.as_deref() {
-        let paths = crate::sync_engine::SyncPaths::from_context(ctx);
         // Pull first: on a second machine the remote manifest is newer than the
         // local cursor, and pushing first would offer an empty or stale vault. A
         // local edit is merged additively, never overwritten without `restore --force`.
         let pulled = crate::sync_engine::pull(&paths, &client, phrase, &org, false)?;
         let pushed = crate::sync_engine::push(&paths, &client, phrase, &org, &device)?;
-        let project_graph = bound_project_id
-            .as_deref()
-            .map(|project| {
-                crate::project_graph_sync::sync_project(ctx, &client, phrase, &org, project)
-            })
-            .transpose()?;
+        // Project graph sync keeps its own project-scoped route and local
+        // cursor; it remains part of the legacy org-wide `sync now` only.
+        let project_graph = if scope.is_org() {
+            bound_project_id
+                .as_deref()
+                .map(|project| {
+                    crate::project_graph_sync::sync_project(ctx, &client, phrase, &org, project)
+                })
+                .transpose()?
+        } else {
+            None
+        };
         Some((pulled, pushed, project_graph))
     } else {
         None
     };
 
+    let scope_fields = || {
+        json!({
+            "scope": scope.kind(),
+            "scope_id": scope.id(),
+            "scope_label": scope.label(),
+        })
+    };
     let (text, data) = if let Some((pulled, pushed, project_graph)) = encrypted {
-        (
-            format!(
-                "sync complete: pulled generation {} ({} merged, {} conflicts), pushed generation {}{}; {}",
-                pulled.generation,
-                pulled.merged_events,
-                pulled.conflicts,
-                pushed.generation,
-                project_graph
-                    .as_ref()
-                    .map(|graph| format!(
+        let header = if scope.is_org() {
+            "sync complete".to_string()
+        } else {
+            format!("sync complete (scope: {})", scope.label())
+        };
+        let graph_note = if !scope.is_org() {
+            String::new()
+        } else {
+            project_graph
+                .as_ref()
+                .map(|graph| {
+                    format!(
                         "; graph for project {} {} v{}",
                         bound_project_id.as_deref().unwrap_or("?"),
                         graph.note,
                         graph.version
-                    ))
-                    .unwrap_or_else(|| {
-                        if bound_project_id.is_some() {
-                            String::new()
-                        } else {
-                            "; no project bound (mn projects use <id>), graph sync skipped"
-                                .to_string()
-                        }
-                    }),
-                vault_sync_text(&vault_sync.data)
-            ),
-            json!({
-                "project_id": bound_project_id,
-                "pulled": pulled.changed,
-                "merged_events": pulled.merged_events,
-                "conflicts": pulled.conflicts,
-                "pushed": pushed.changed,
-                "generation": pushed.generation,
-                "manifest_hash": pushed.manifest_hash,
-                "object_hash": pushed.object_hash,
-                "bytes_uploaded": pushed.bytes_uploaded,
-                "project_graph": project_graph.as_ref().map(|graph| json!({
-                    "changed": graph.changed,
-                    "version": graph.version,
-                    "bytes": graph.bytes,
-                    "note": graph.note,
-                })),
-                "vault_sync": vault_sync.data,
-            }),
-        )
-    } else {
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if bound_project_id.is_some() {
+                        String::new()
+                    } else {
+                        "; no project bound (mn projects use <id>), graph sync skipped".to_string()
+                    }
+                })
+        };
+        let mut data = json!({
+            "project_id": bound_project_id,
+            "pulled": pulled.changed,
+            "merged_events": pulled.merged_events,
+            "conflicts": pulled.conflicts,
+            "pushed": pushed.changed,
+            "generation": pushed.generation,
+            "manifest_hash": pushed.manifest_hash,
+            "object_hash": pushed.object_hash,
+            "bytes_uploaded": pushed.bytes_uploaded,
+            "project_graph": project_graph.as_ref().map(|graph| json!({
+                "changed": graph.changed,
+                "version": graph.version,
+                "bytes": graph.bytes,
+                "note": graph.note,
+            })),
+            "vault_sync": vault_sync.data,
+        });
+        if let Some(object) = data.as_object_mut()
+            && let Some(fields) = scope_fields().as_object()
+        {
+            object.extend(fields.clone());
+        }
         (
             format!(
-                "sync complete: encrypted vault sync skipped (no recovery phrase); {}",
+                "{header}: pulled generation {} ({} merged, {} conflicts), pushed generation {}{}; {}",
+                pulled.generation,
+                pulled.merged_events,
+                pulled.conflicts,
+                pushed.generation,
+                graph_note,
                 vault_sync_text(&vault_sync.data)
             ),
-            json!({
-                "project_id": bound_project_id,
-                "pulled": false,
-                "merged_events": 0,
-                "conflicts": 0,
-                "pushed": false,
-                "generation": 0,
-                "manifest_hash": null,
-                "object_hash": null,
-                "bytes_uploaded": 0,
-                "project_graph": null,
-                "encrypted_sync": "skipped: no recovery phrase or MEMNOTH_SYNC_PHRASE",
-                "vault_sync": vault_sync.data,
-            }),
+            data,
+        )
+    } else {
+        let header = if scope.is_org() {
+            "sync complete".to_string()
+        } else {
+            format!("sync complete (scope: {})", scope.label())
+        };
+        let mut data = json!({
+            "project_id": bound_project_id,
+            "pulled": false,
+            "merged_events": 0,
+            "conflicts": 0,
+            "pushed": false,
+            "generation": 0,
+            "manifest_hash": null,
+            "object_hash": null,
+            "bytes_uploaded": 0,
+            "project_graph": null,
+            "encrypted_sync": "skipped: no recovery phrase or MEMNOTH_SYNC_PHRASE",
+            "vault_sync": vault_sync.data,
+        });
+        if let Some(object) = data.as_object_mut()
+            && let Some(fields) = scope_fields().as_object()
+        {
+            object.extend(fields.clone());
+        }
+        (
+            format!(
+                "{header}: encrypted vault sync skipped (no recovery phrase); {}",
+                vault_sync_text(&vault_sync.data)
+            ),
+            data,
         )
     };
     Ok(Outcome::new("sync.now", text, data))
@@ -695,27 +771,53 @@ fn vault_sync_text(data: &serde_json::Value) -> String {
     )
 }
 
-fn sync_restore(ctx: &AppContext, phrase: Option<&str>, force: bool) -> Result<Outcome> {
+fn sync_restore(
+    ctx: &AppContext,
+    phrase: Option<&str>,
+    force: bool,
+    scope: &SyncScope,
+) -> Result<Outcome> {
     let phrase = sync_phrase(phrase)?;
+    let paths = crate::sync_engine::SyncPaths::from_context_scoped(ctx, scope)?;
     let (client, org) = sync_identity(ctx)?;
-    let paths = crate::sync_engine::SyncPaths::from_context(ctx);
     let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, force)?;
     let bound_project_id = crate::report::project_id(ctx);
-    let project_graph = bound_project_id
-        .as_deref()
-        .map(|project| {
-            crate::project_graph_sync::restore_project(ctx, &client, &phrase, &org, project)
-        })
-        .transpose()?;
-    Ok(Outcome::new(
-        "sync.restore",
+    let project_graph = if scope.is_org() {
+        bound_project_id
+            .as_deref()
+            .map(|project| {
+                crate::project_graph_sync::restore_project(ctx, &client, &phrase, &org, project)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let text = if scope.is_org() {
         if pulled.changed {
             format!("restored generation {} into the vault", pulled.generation)
         } else {
             "already at the newest generation".to_string()
-        },
+        }
+    } else if pulled.changed {
+        format!(
+            "restored generation {} into the vault (scope: {})",
+            pulled.generation,
+            scope.label()
+        )
+    } else {
+        format!(
+            "already at the newest generation (scope: {})",
+            scope.label()
+        )
+    };
+    Ok(Outcome::new(
+        "sync.restore",
+        text,
         json!({
             "project_id": bound_project_id,
+            "scope": scope.kind(),
+            "scope_id": scope.id(),
+            "scope_label": scope.label(),
             "changed": pulled.changed,
             "generation": pulled.generation,
             "bytes_written": pulled.bytes_written,
@@ -1085,6 +1187,19 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         ],
     },
     OutboundPath {
+        name: "encrypted vault sync",
+        endpoint: "GET/PUT /api/v1/sync/manifests* and /api/v1/sync/objects/*[?project=…|?team=…]",
+        when: "`mn sync now` or `mn sync restore` with a recovery phrase",
+        gate: "explicit encrypted-sync command; the recovery phrase stays local",
+        fields: &[
+            "encrypted vault snapshot",
+            "scope (org-wide, project_id, or team_id)",
+            "ciphertext_hash",
+            "size_bytes",
+            "version",
+        ],
+    },
+    OutboundPath {
         name: "project graph sync",
         endpoint: "GET/PUT /api/v1/projects/{id}/graph-sync",
         when: "`mn sync now` or `mn sync restore` for a selected Cloud project",
@@ -1436,6 +1551,73 @@ mod tests {
     }
 
     #[test]
+    fn resolve_sync_scope_defaults_to_org_and_rejects_both() {
+        let empty = crate::cli::SyncScopeArgs::default();
+        assert_eq!(resolve_sync_scope(&empty).unwrap(), SyncScope::Org);
+
+        let project = crate::cli::SyncScopeArgs {
+            project: Some("11111111-1111-4111-8111-111111111111".into()),
+            team: None,
+        };
+        assert_eq!(
+            resolve_sync_scope(&project).unwrap(),
+            SyncScope::Project("11111111-1111-4111-8111-111111111111".into())
+        );
+        let team = crate::cli::SyncScopeArgs {
+            project: None,
+            team: Some(" 22222222-2222-4222-8222-222222222222 ".into()),
+        };
+        assert_eq!(
+            resolve_sync_scope(&team).unwrap(),
+            SyncScope::Team("22222222-2222-4222-8222-222222222222".into())
+        );
+        let both = crate::cli::SyncScopeArgs {
+            project: Some("p".into()),
+            team: Some("t".into()),
+        };
+        assert!(
+            resolve_sync_scope(&both)
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive")
+        );
+    }
+
+    #[test]
+    fn sync_status_reports_the_selected_scope_without_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = AppContext {
+            root: dir.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: home.clone(),
+            vault_path: home.join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: home.join("graph.db"),
+            sessions_dir: home.join("sessions"),
+            config_path: home.join("config.toml"),
+            config: Default::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        };
+        let scope = SyncScope::Project("11111111-1111-4111-8111-111111111111".into());
+        let outcome = sync_status(&ctx, &scope).unwrap();
+        assert_eq!(outcome.data["scope"], "project");
+        assert_eq!(outcome.data["scope_id"], scope.id().unwrap());
+        assert_eq!(outcome.data["generation"], 0);
+        assert!(
+            outcome
+                .text
+                .contains("project 11111111-1111-4111-8111-111111111111")
+        );
+    }
+
+    #[test]
     fn render_sync_status_text_enabled_with_timestamp() {
         assert_eq!(
             render_sync_status_text(true, Some(1234)),
@@ -1475,6 +1657,7 @@ mod tests {
         for required in [
             "session report",
             "sync",
+            "encrypted vault sync",
             "heartbeat",
             "feedback",
             "hosted MCP usage metric",
@@ -1507,6 +1690,18 @@ mod tests {
         assert!(graph.endpoint.contains("/projects/{id}/graph-sync"));
         assert!(graph.fields.contains(&"encrypted graph snapshot"));
         assert!(!graph.fields.contains(&"recovery phrase"));
+
+        let encrypted_snapshot = OUTBOUND_PATHS
+            .iter()
+            .find(|path| path.name == "encrypted vault sync")
+            .unwrap();
+        assert!(encrypted_snapshot.endpoint.contains("?project="));
+        assert!(
+            encrypted_snapshot
+                .fields
+                .contains(&"encrypted vault snapshot")
+        );
+        assert!(!encrypted_snapshot.fields.contains(&"recovery phrase"));
 
         let hosted_mcp = OUTBOUND_PATHS
             .iter()

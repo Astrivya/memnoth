@@ -115,6 +115,7 @@ Global flags: `--root`, `--vault`, `--namespace`, `--json`, `--quiet`, `--trust-
 ```bash
 memnoth auth login          # optional account
 memnoth sync now            # encrypted vault sync; phrase is never stored
+memnoth sync now --project <id>  # project-scoped encrypted snapshot (or --team <id>)
 memnoth team                # local team commands, no account needed
 ```
 

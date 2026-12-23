@@ -3524,7 +3524,9 @@ memnoth skill edit deploy-check
 
 ### `memnoth sync status`
 
-Show the encrypted-sync cursor
+Show the encrypted-sync cursor (org, project, or team scope)
+
+Reads the local encrypted-snapshot cursor. With no scope flag it is the legacy org-wide snapshot; `--project ID` or `--team ID` selects one encrypted project/team namespace and its separate local state directory. This does not read the plaintext `/vault` belief projection (`mn vault sync --project/--team`).
 
 **Examples:**
 
@@ -3532,13 +3534,28 @@ Show the encrypted-sync cursor
 memnoth sync status
 ```
 
+```bash
+memnoth sync status --project 4f2a9c10-0000-4000-8000-000000000001
+```
+
+```bash
+memnoth sync status --team 7c9a1e20-0000-4000-8000-000000000002
+```
+
+**Optional arguments:**
+
+- `--project` (string) — Cloud project id: encrypted snapshot namespace for that project (default: "")
+- `--team` (string) — Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project) (default: "")
+
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
 
 ---
 
 ### `memnoth sync now`
 
-Pull the newest manifest, then push this vault
+Pull the newest encrypted manifest, then push this vault
+
+Encrypted whole-vault snapshot sync (`sync restore` decrypts it). With no scope flag it uses the legacy org-wide snapshot; `--project ID` or `--team ID` selects one project/team encrypted namespace, derives a domain-separated key from the recovery phrase, and keeps separate local state under `~/.memnoth/sync/scopes/{project,team}/<id>` while pushing/pulling through the scoped cloud endpoints. This is not the plaintext `/vault` belief projection (`mn vault sync`). The recovery phrase and ciphertext are never logged.
 
 **Examples:**
 
@@ -3546,9 +3563,19 @@ Pull the newest manifest, then push this vault
 memnoth sync now --phrase '…'
 ```
 
+```bash
+memnoth sync now --project 4f2a9c10-0000-4000-8000-000000000001 --phrase '…'
+```
+
+```bash
+memnoth sync now --team 7c9a1e20-0000-4000-8000-000000000002 --phrase '…'
+```
+
 **Optional arguments:**
 
 - `--phrase` (string) — Recovery phrase; falls back to MEMNOTH_SYNC_PHRASE (default: "")
+- `--project` (string) — Cloud project id: encrypted snapshot namespace for that project (default: "")
+- `--team` (string) — Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project) (default: "")
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -3570,7 +3597,9 @@ memnoth sync pause
 
 ### `memnoth sync restore`
 
-Restore this vault from the newest manifest
+Restore this vault from the newest encrypted manifest
+
+Decrypts and installs the newest encrypted whole-vault snapshot for the org (default) or one `--project`/`--team` scope. The scope uses the same domain-separated key and separate local cursor as `sync now`; the plaintext `/vault` belief projection is a different command (`mn vault sync`).
 
 **Examples:**
 
@@ -3578,10 +3607,20 @@ Restore this vault from the newest manifest
 memnoth sync restore --phrase '…' --force
 ```
 
+```bash
+memnoth sync restore --project 4f2a9c10-0000-4000-8000-000000000001 --phrase '…'
+```
+
+```bash
+memnoth sync restore --team 7c9a1e20-0000-4000-8000-000000000002 --phrase '…'
+```
+
 **Optional arguments:**
 
 - `--phrase` (string) — Recovery phrase; falls back to MEMNOTH_SYNC_PHRASE (default: "")
 - `--force` (bool) — Replace a vault that exists locally (default: false)
+- `--project` (string) — Cloud project id: encrypted snapshot namespace for that project (default: "")
+- `--team` (string) — Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project) (default: "")
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 

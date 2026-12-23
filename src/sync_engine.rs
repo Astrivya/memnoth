@@ -18,14 +18,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use memnoth_cloud_client::{
-    CloudClient, CloudResult, SyncManifestAck, SyncManifestList, SyncObjectAck,
+    CloudClient, CloudError, CloudResult, SyncManifestAck, SyncManifestList, SyncObjectAck,
+    SyncScope,
 };
 use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
 
 use crate::context::AppContext;
 use crate::sync_crypto::{
-    Manifest, ManifestBlob, NONCE_BYTES, OrgKey, OrgSalt, content_hash, decrypt, encrypt,
+    Manifest, ManifestBlob, NONCE_BYTES, OrgKey, content_hash, decrypt, encrypt, sync_scope_salt,
 };
 /// A 4 MiB chunk keeps a resume responsive without a second request per page.
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -38,18 +39,49 @@ const PENDING_MANIFEST: &str = "pending.manifest";
 pub struct SyncPaths {
     pub dir: PathBuf,
     pub vault: PathBuf,
+    /// Encrypted-sync namespace this local cursor belongs to.
+    pub scope: SyncScope,
 }
 
 impl SyncPaths {
+    /// Legacy org-wide paths (`~/.memnoth/sync/`).
     pub fn new(home: &Path, vault: &Path) -> Self {
         Self {
             dir: home.join("sync"),
             vault: vault.to_path_buf(),
+            scope: SyncScope::Org,
         }
+    }
+
+    /// Paths for one scoped encrypted namespace:
+    /// `~/.memnoth/sync/scopes/{project,team}/<id>/`.
+    pub fn for_scope(home: &Path, vault: &Path, scope: &SyncScope) -> Result<Self> {
+        let dir = match scope {
+            SyncScope::Org => home.join("sync"),
+            SyncScope::Project(id) => home
+                .join("sync")
+                .join("scopes")
+                .join("project")
+                .join(scope_component("project", id)?),
+            SyncScope::Team(id) => home
+                .join("sync")
+                .join("scopes")
+                .join("team")
+                .join(scope_component("team", id)?),
+        };
+        Ok(Self {
+            dir,
+            vault: vault.to_path_buf(),
+            scope: scope.clone(),
+        })
     }
 
     pub fn from_context(ctx: &AppContext) -> Self {
         Self::new(&ctx.home, &ctx.vault_path)
+    }
+
+    pub fn from_context_scoped(ctx: &AppContext, scope: &SyncScope) -> Result<Self> {
+        Self::for_scope(&ctx.home, &ctx.vault_path, scope)
     }
 
     fn state(&self) -> PathBuf {
@@ -63,6 +95,23 @@ impl SyncPaths {
     fn pending_manifest(&self) -> PathBuf {
         self.dir.join(PENDING_MANIFEST)
     }
+}
+
+/// One safe directory component for a scoped state path. Rejects traversal
+/// and separators instead of guessing a filename.
+fn scope_component(kind: &str, id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("{kind} sync scope id is empty");
+    }
+    if id.len() > 128
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        bail!("invalid {kind} sync scope id `{id}`: use letters, digits, `-` or `_`");
+    }
+    Ok(id.to_ascii_lowercase())
 }
 
 /// The local cursor. It is metadata only: no key, phrase, or plaintext manifest.
@@ -141,6 +190,11 @@ pub struct MergeOutcome {
 
 /// The network surface the engine needs. [`CloudClient`] is the production
 /// implementation; tests use an in-memory transport.
+///
+/// The unscoped methods are the legacy org snapshot. Scoped variants have
+/// fail-closed defaults so a test transport written before scopes keeps
+/// compiling and works for `SyncScope::Org`; a scoped namespace must be
+/// implemented explicitly (or use [`CloudClient`]).
 pub trait SyncTransport {
     fn list_manifests(&self, since: u64) -> CloudResult<SyncManifestList>;
     fn get_manifest(&self, version: u64) -> CloudResult<Vec<u8>>;
@@ -159,6 +213,78 @@ pub trait SyncTransport {
         offset: u64,
         total: u64,
     ) -> CloudResult<SyncObjectAck>;
+
+    fn list_manifests_scoped(
+        &self,
+        since: u64,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncManifestList> {
+        if scope.is_org() {
+            self.list_manifests(since)
+        } else {
+            Err(scoped_transport_unsupported(scope))
+        }
+    }
+
+    fn get_manifest_scoped(&self, version: u64, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+        if scope.is_org() {
+            self.get_manifest(version)
+        } else {
+            Err(scoped_transport_unsupported(scope))
+        }
+    }
+
+    fn put_manifest_scoped(
+        &self,
+        version: u64,
+        ciphertext: &[u8],
+        ciphertext_hash: &str,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncManifestAck> {
+        if scope.is_org() {
+            self.put_manifest(version, ciphertext, ciphertext_hash)
+        } else {
+            Err(scoped_transport_unsupported(scope))
+        }
+    }
+
+    fn get_object_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+        if scope.is_org() {
+            self.get_object(hash)
+        } else {
+            Err(scoped_transport_unsupported(scope))
+        }
+    }
+
+    fn object_offset_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<u64> {
+        if scope.is_org() {
+            self.object_offset(hash)
+        } else {
+            Err(scoped_transport_unsupported(scope))
+        }
+    }
+
+    fn put_object_range_scoped(
+        &self,
+        hash: &str,
+        chunk: &[u8],
+        offset: u64,
+        total: u64,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncObjectAck> {
+        if scope.is_org() {
+            self.put_object_range(hash, chunk, offset, total)
+        } else {
+            Err(scoped_transport_unsupported(scope))
+        }
+    }
+}
+
+fn scoped_transport_unsupported(scope: &SyncScope) -> CloudError {
+    CloudError::ConfigError(format!(
+        "this sync transport only supports the org-wide snapshot, not {}",
+        scope.label()
+    ))
 }
 
 impl SyncTransport for CloudClient {
@@ -196,6 +322,47 @@ impl SyncTransport for CloudClient {
     ) -> CloudResult<SyncObjectAck> {
         self.put_sync_object_range(hash, chunk, offset, total)
     }
+
+    fn list_manifests_scoped(
+        &self,
+        since: u64,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncManifestList> {
+        self.sync_manifests_scoped(since, scope)
+    }
+
+    fn get_manifest_scoped(&self, version: u64, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+        self.sync_manifest_scoped(version, scope)
+    }
+
+    fn put_manifest_scoped(
+        &self,
+        version: u64,
+        ciphertext: &[u8],
+        ciphertext_hash: &str,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncManifestAck> {
+        self.put_sync_manifest_scoped(version, ciphertext, ciphertext_hash, scope)
+    }
+
+    fn get_object_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+        self.sync_object_scoped(hash, scope)
+    }
+
+    fn object_offset_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<u64> {
+        self.sync_object_offset_scoped(hash, scope)
+    }
+
+    fn put_object_range_scoped(
+        &self,
+        hash: &str,
+        chunk: &[u8],
+        offset: u64,
+        total: u64,
+        scope: &SyncScope,
+    ) -> CloudResult<SyncObjectAck> {
+        self.put_sync_object_range_scoped(hash, chunk, offset, total, scope)
+    }
 }
 
 /// Push this machine's vault, resuming a persisted ciphertext if one exists.
@@ -230,7 +397,7 @@ pub fn push(
         });
     }
 
-    let key = OrgKey::derive(phrase, &OrgSalt::for_org(org))?;
+    let key = OrgKey::derive(phrase, &sync_scope_salt(org, &paths.scope))?;
     let (pending, object, manifest, resumed) =
         prepare_upload(paths, &state, &key, org, device, &plaintext_hash)?;
     if !resumed {
@@ -256,7 +423,7 @@ pub fn push(
             }
         };
 
-        let mut offset = transport.object_offset(object_hash)?;
+        let mut offset = transport.object_offset_scoped(object_hash, &paths.scope)?;
         if offset > object_bytes.len() as u64 {
             bail!(
                 "the server reports {} bytes for a {}-byte object",
@@ -270,11 +437,12 @@ pub fn push(
             let start = offset as usize;
             let end = (start + CHUNK_BYTES).min(object_bytes.len());
             let ack = transport
-                .put_object_range(
+                .put_object_range_scoped(
                     object_hash,
                     &object_bytes[start..end],
                     offset,
                     object_bytes.len() as u64,
+                    &paths.scope,
                 )
                 .map_err(|error| anyhow::anyhow!("encrypted object upload failed: {error}"))?;
             if ack.offset <= 0 || ack.offset as u64 <= offset {
@@ -290,7 +458,12 @@ pub fn push(
     }
 
     let ack = transport
-        .put_manifest(pending.version, &manifest, &pending.manifest_hash)
+        .put_manifest_scoped(
+            pending.version,
+            &manifest,
+            &pending.manifest_hash,
+            &paths.scope,
+        )
         .map_err(|error| anyhow::anyhow!("encrypted manifest upload failed: {error}"))?;
     if ack.manifest.version != pending.version as i64
         || ack.manifest.ciphertext_hash != pending.manifest_hash
@@ -335,7 +508,7 @@ pub fn pull(
 ) -> Result<PullOutcome> {
     let mut state = load_state(paths)?;
     let list = transport
-        .list_manifests(state.generation)
+        .list_manifests_scoped(state.generation, &paths.scope)
         .map_err(|error| anyhow::anyhow!("manifest list failed: {error}"))?;
     let Some(latest) = list
         .manifests
@@ -364,13 +537,13 @@ pub fn pull(
     }
 
     let envelope = transport
-        .get_manifest(latest.version as u64)
+        .get_manifest_scoped(latest.version as u64, &paths.scope)
         .map_err(|error| anyhow::anyhow!("manifest download failed: {error}"))?;
     if content_hash(&envelope) != latest.ciphertext_hash {
         bail!("the manifest ciphertext does not match its advertised hash");
     }
 
-    let key = OrgKey::derive(phrase, &OrgSalt::for_org(org))?;
+    let key = OrgKey::derive(phrase, &sync_scope_salt(org, &paths.scope))?;
     let manifest = Manifest::open(&key, &envelope).context("cannot open the sync manifest")?;
     if manifest.generation != latest.version as u64 {
         bail!(
@@ -387,7 +560,7 @@ pub fn pull(
     }
     let blob = &manifest.blobs[0];
     let object = transport
-        .get_object(&blob.hash)
+        .get_object_scoped(&blob.hash, &paths.scope)
         .map_err(|error| anyhow::anyhow!("object download failed: {error}"))?;
     if content_hash(&object) != blob.hash {
         bail!("the object ciphertext does not match its advertised hash");
@@ -1237,8 +1410,15 @@ mod tests {
     struct MemoryTransport {
         manifests: RefCell<BTreeMap<u64, (Vec<u8>, String)>>,
         objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        seen_scopes: RefCell<Vec<String>>,
         fail_manifest: Cell<bool>,
         quota: Cell<bool>,
+    }
+
+    impl MemoryTransport {
+        fn note_scope(&self, scope: &SyncScope) {
+            self.seen_scopes.borrow_mut().push(scope.label());
+        }
     }
 
     impl SyncTransport for MemoryTransport {
@@ -1258,12 +1438,26 @@ mod tests {
             Ok(SyncManifestList { manifests })
         }
 
+        fn list_manifests_scoped(
+            &self,
+            since: u64,
+            scope: &SyncScope,
+        ) -> CloudResult<SyncManifestList> {
+            self.note_scope(scope);
+            self.list_manifests(since)
+        }
+
         fn get_manifest(&self, version: u64) -> CloudResult<Vec<u8>> {
             self.manifests
                 .borrow()
                 .get(&version)
                 .map(|(bytes, _)| bytes.clone())
                 .ok_or_else(|| CloudError::NotFound("manifest".to_string()))
+        }
+
+        fn get_manifest_scoped(&self, version: u64, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+            self.note_scope(scope);
+            self.get_manifest(version)
         }
 
         fn put_manifest(
@@ -1299,12 +1493,28 @@ mod tests {
             })
         }
 
+        fn put_manifest_scoped(
+            &self,
+            version: u64,
+            ciphertext: &[u8],
+            ciphertext_hash: &str,
+            scope: &SyncScope,
+        ) -> CloudResult<SyncManifestAck> {
+            self.note_scope(scope);
+            self.put_manifest(version, ciphertext, ciphertext_hash)
+        }
+
         fn get_object(&self, hash: &str) -> CloudResult<Vec<u8>> {
             self.objects
                 .borrow()
                 .get(hash)
                 .cloned()
                 .ok_or_else(|| CloudError::NotFound("object".to_string()))
+        }
+
+        fn get_object_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<Vec<u8>> {
+            self.note_scope(scope);
+            self.get_object(hash)
         }
 
         fn object_offset(&self, hash: &str) -> CloudResult<u64> {
@@ -1314,6 +1524,11 @@ mod tests {
                 .get(hash)
                 .map(|bytes| bytes.len() as u64)
                 .unwrap_or(0))
+        }
+
+        fn object_offset_scoped(&self, hash: &str, scope: &SyncScope) -> CloudResult<u64> {
+            self.note_scope(scope);
+            self.object_offset(hash)
         }
 
         fn put_object_range(
@@ -1350,6 +1565,18 @@ mod tests {
                 complete: object.len() as u64 == total,
                 offset: object.len() as i64,
             })
+        }
+
+        fn put_object_range_scoped(
+            &self,
+            hash: &str,
+            chunk: &[u8],
+            offset: u64,
+            total: u64,
+            scope: &SyncScope,
+        ) -> CloudResult<SyncObjectAck> {
+            self.note_scope(scope);
+            self.put_object_range(hash, chunk, offset, total)
         }
     }
 
@@ -1515,6 +1742,111 @@ mod tests {
         let target_paths = SyncPaths::new(target.path(), &target_vault);
         assert!(pull(&target_paths, &transport, "phrase", "org:test", false).is_err());
         assert!(!target_vault.exists());
+    }
+
+    #[test]
+    fn sync_state_paths_are_scoped_and_reject_traversal() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = home.path().join("vault.db");
+        let org = SyncPaths::for_scope(home.path(), &vault, &SyncScope::Org).unwrap();
+        assert_eq!(org.dir, home.path().join("sync"));
+        let project = SyncPaths::for_scope(
+            home.path(),
+            &vault,
+            &SyncScope::Project(" 11111111-1111-4111-8111-111111111111 ".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            project.dir,
+            home.path()
+                .join("sync")
+                .join("scopes")
+                .join("project")
+                .join("11111111-1111-4111-8111-111111111111")
+        );
+        let team =
+            SyncPaths::for_scope(home.path(), &vault, &SyncScope::Team("Aa_Bb-12".into())).unwrap();
+        assert_eq!(
+            team.dir,
+            home.path()
+                .join("sync")
+                .join("scopes")
+                .join("team")
+                .join("aa_bb-12")
+        );
+        for bad in ["", "  ", "../escape", "a/b", "a\\b", ".."] {
+            assert!(
+                SyncPaths::for_scope(home.path(), &vault, &SyncScope::Project(bad.into())).is_err(),
+                "scope component {bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_push_pull_uses_scope_calls_and_distinct_keys() {
+        let source = tempfile::tempdir().unwrap();
+        let vault = source.path().join("vault.db");
+        make_vault(&vault);
+        let project = "11111111-1111-4111-8111-111111111111";
+        let project_scope = SyncScope::Project(project.into());
+        let org_paths = SyncPaths::new(source.path(), &vault);
+        let project_paths = SyncPaths::for_scope(source.path(), &vault, &project_scope).unwrap();
+
+        let org_transport = MemoryTransport::default();
+        let project_transport = MemoryTransport::default();
+        push(&org_paths, &org_transport, "phrase", "org:test", "laptop").unwrap();
+        push(
+            &project_paths,
+            &project_transport,
+            "phrase",
+            "org:test",
+            "laptop",
+        )
+        .unwrap();
+        assert!(
+            project_transport
+                .seen_scopes
+                .borrow()
+                .contains(&format!("project {project}")),
+            "the engine must call scoped transport methods"
+        );
+        let org_object = org_transport
+            .objects
+            .borrow()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let project_object = project_transport
+            .objects
+            .borrow()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_ne!(
+            org_object, project_object,
+            "the same phrase in two scopes must derive different ciphertext keys"
+        );
+        assert!(org_paths.dir.join("state.json").exists());
+        assert!(project_paths.dir.join("state.json").exists());
+
+        let target = tempfile::tempdir().unwrap();
+        let target_vault = target.path().join("vault.db");
+        let target_paths =
+            SyncPaths::for_scope(target.path(), &target_vault, &project_scope).unwrap();
+        pull(
+            &target_paths,
+            &project_transport,
+            "phrase",
+            "org:test",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&target_vault).unwrap(),
+            read_vault(&org_paths).unwrap()
+        );
     }
 
     #[test]

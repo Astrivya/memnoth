@@ -4436,16 +4436,55 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Show the encrypted-sync cursor",
+        "description": "Show the encrypted-sync cursor (org, project, or team scope)",
         "examples": [
-          "sync status"
+          "sync status",
+          "sync status --project 4f2a9c10-0000-4000-8000-000000000001",
+          "sync status --team 7c9a1e20-0000-4000-8000-000000000002"
         ],
         "hidden": true,
-        "long_description": null,
+        "long_description": "Reads the local encrypted-snapshot cursor. With no scope flag it is the legacy org-wide snapshot; `--project ID` or `--team ID` selects one encrypted project/team namespace and its separate local state directory. This does not read the plaintext `/vault` belief projection (`mn vault sync --project/--team`).",
         "name": "status",
         "overlay": "none",
         "palette": null,
-        "params": [],
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud project id: encrypted snapshot namespace for that project",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
         "profile": null
       },
       "streaming": false,
@@ -4475,12 +4514,14 @@
         ],
         "danger": "cloud_write",
         "deprecated": null,
-        "description": "Pull the newest manifest, then push this vault",
+        "description": "Pull the newest encrypted manifest, then push this vault",
         "examples": [
-          "sync now --phrase '…'"
+          "sync now --phrase '…'",
+          "sync now --project 4f2a9c10-0000-4000-8000-000000000001 --phrase '…'",
+          "sync now --team 7c9a1e20-0000-4000-8000-000000000002 --phrase '…'"
         ],
         "hidden": true,
-        "long_description": null,
+        "long_description": "Encrypted whole-vault snapshot sync (`sync restore` decrypts it). With no scope flag it uses the legacy org-wide snapshot; `--project ID` or `--team ID` selects one project/team encrypted namespace, derives a domain-separated key from the recovery phrase, and keeps separate local state under `~/.memnoth/sync/scopes/{project,team}/<id>` while pushing/pulling through the scoped cloud endpoints. This is not the plaintext `/vault` belief projection (`mn vault sync`). The recovery phrase and ciphertext are never logged.",
         "name": "now",
         "overlay": "none",
         "palette": null,
@@ -4493,6 +4534,42 @@
             "hidden": false,
             "long": null,
             "name": "phrase",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud project id: encrypted snapshot namespace for that project",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
             "param_type": {
               "completions": null,
               "pattern": null,
@@ -4571,12 +4648,14 @@
         ],
         "danger": "cloud_write",
         "deprecated": null,
-        "description": "Restore this vault from the newest manifest",
+        "description": "Restore this vault from the newest encrypted manifest",
         "examples": [
-          "sync restore --phrase '…' --force"
+          "sync restore --phrase '…' --force",
+          "sync restore --project 4f2a9c10-0000-4000-8000-000000000001 --phrase '…'",
+          "sync restore --team 7c9a1e20-0000-4000-8000-000000000002 --phrase '…'"
         ],
         "hidden": true,
-        "long_description": null,
+        "long_description": "Decrypts and installs the newest encrypted whole-vault snapshot for the org (default) or one `--project`/`--team` scope. The scope uses the same domain-separated key and separate local cursor as `sync now`; the plaintext `/vault` belief projection is a different command (`mn vault sync`).",
         "name": "restore",
         "overlay": "none",
         "palette": null,
@@ -4609,6 +4688,42 @@
             "name": "force",
             "param_type": {
               "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud project id: encrypted snapshot namespace for that project",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
             },
             "position": null,
             "positional": false,

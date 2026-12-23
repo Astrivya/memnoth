@@ -2329,9 +2329,24 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "status".into(),
                 palette: None,
-                description: "Show the encrypted-sync cursor".into(),
-                long_description: None,
-                params: vec![],
+                description: "Show the encrypted-sync cursor (org, project, or team scope)"
+                    .into(),
+                long_description: Some(
+                    "Reads the local encrypted-snapshot cursor. With no scope flag it is the legacy org-wide snapshot; `--project ID` or `--team ID` selects one encrypted project/team namespace and its separate local state directory. This does not read the plaintext `/vault` belief projection (`mn vault sync --project/--team`)."
+                        .into(),
+                ),
+                params: vec![
+                    ParamSpec::string_opt(
+                        "project",
+                        "Cloud project id: encrypted snapshot namespace for that project",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "team",
+                        "Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project)",
+                        "",
+                    ),
+                ],
                 overlay: OverlayType::None,
                 danger: DangerLevel::Safe,
                 auth: AuthLevel::Cloud,
@@ -2340,7 +2355,11 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: true,
                 deprecated: None,
-                examples: vec!["sync status".into()],
+                examples: vec![
+                    "sync status".into(),
+                    "sync status --project 4f2a9c10-0000-4000-8000-000000000001".into(),
+                    "sync status --team 7c9a1e20-0000-4000-8000-000000000002".into(),
+                ],
             },
             handler: "sync_status".into(),
             json_output: true,
@@ -2359,13 +2378,28 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "now".into(),
                 palette: None,
-                description: "Pull the newest manifest, then push this vault".into(),
-                long_description: None,
-                params: vec![ParamSpec::string_opt(
-                    "phrase",
-                    "Recovery phrase; falls back to MEMNOTH_SYNC_PHRASE",
-                    "",
-                )],
+                description: "Pull the newest encrypted manifest, then push this vault".into(),
+                long_description: Some(
+                    "Encrypted whole-vault snapshot sync (`sync restore` decrypts it). With no scope flag it uses the legacy org-wide snapshot; `--project ID` or `--team ID` selects one project/team encrypted namespace, derives a domain-separated key from the recovery phrase, and keeps separate local state under `~/.memnoth/sync/scopes/{project,team}/<id>` while pushing/pulling through the scoped cloud endpoints. This is not the plaintext `/vault` belief projection (`mn vault sync`). The recovery phrase and ciphertext are never logged."
+                        .into(),
+                ),
+                params: vec![
+                    ParamSpec::string_opt(
+                        "phrase",
+                        "Recovery phrase; falls back to MEMNOTH_SYNC_PHRASE",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "project",
+                        "Cloud project id: encrypted snapshot namespace for that project",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "team",
+                        "Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project)",
+                        "",
+                    ),
+                ],
                 overlay: OverlayType::None,
                 danger: DangerLevel::CloudWrite,
                 auth: AuthLevel::Cloud,
@@ -2374,7 +2408,11 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: true,
                 deprecated: None,
-                examples: vec!["sync now --phrase '…'".into()],
+                examples: vec![
+                    "sync now --phrase '…'".into(),
+                    "sync now --project 4f2a9c10-0000-4000-8000-000000000001 --phrase '…'".into(),
+                    "sync now --team 7c9a1e20-0000-4000-8000-000000000002 --phrase '…'".into(),
+                ],
             },
             handler: "sync_now".into(),
             json_output: true,
@@ -2423,8 +2461,11 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "restore".into(),
                 palette: None,
-                description: "Restore this vault from the newest manifest".into(),
-                long_description: None,
+                description: "Restore this vault from the newest encrypted manifest".into(),
+                long_description: Some(
+                    "Decrypts and installs the newest encrypted whole-vault snapshot for the org (default) or one `--project`/`--team` scope. The scope uses the same domain-separated key and separate local cursor as `sync now`; the plaintext `/vault` belief projection is a different command (`mn vault sync`)."
+                        .into(),
+                ),
                 params: vec![
                     ParamSpec::string_opt(
                         "phrase",
@@ -2432,6 +2473,16 @@ pub fn build_p0_registry() -> RegistryBuilder {
                         "",
                     ),
                     ParamSpec::bool("force", "Replace a vault that exists locally"),
+                    ParamSpec::string_opt(
+                        "project",
+                        "Cloud project id: encrypted snapshot namespace for that project",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "team",
+                        "Cloud team id: encrypted snapshot namespace for that team (mutually exclusive with --project)",
+                        "",
+                    ),
                 ],
                 overlay: OverlayType::None,
                 danger: DangerLevel::CloudWrite,
@@ -2441,7 +2492,11 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: true,
                 deprecated: None,
-                examples: vec!["sync restore --phrase '…' --force".into()],
+                examples: vec![
+                    "sync restore --phrase '…' --force".into(),
+                    "sync restore --project 4f2a9c10-0000-4000-8000-000000000001 --phrase '…'".into(),
+                    "sync restore --team 7c9a1e20-0000-4000-8000-000000000002 --phrase '…'".into(),
+                ],
             },
             handler: "sync_restore".into(),
             json_output: true,
