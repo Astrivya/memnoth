@@ -729,7 +729,7 @@ where
         elapsed_ms: start.elapsed().as_millis() as u64,
     });
 
-    report.relations_created = build_relations(store)?;
+    report.relations_created = build_relations(store, root)?;
 
     progress(&IndexProgress {
         phase: IndexPhase::Complete,
@@ -1162,14 +1162,131 @@ fn detect_language(path: &Path) -> Option<String> {
         .map(String::from)
 }
 
-/// Build relations between symbols.
-///
-/// The previous implementation inserted `calls` edges between adjacent
-/// declarations in a file, which was file order, not call relationships. Leave
-/// the relation table empty until real binding/call resolution exists so
-/// consumers cannot mistake a placeholder for a semantic edge.
-fn build_relations(_store: &mut Store) -> Result<usize> {
-    Ok(0)
+/// Build `calls` edges from the call expressions the shared tree-sitter
+/// extractor found, resolved to declarations in this graph. Files whose
+/// language has no tree-sitter reference query fall back to a lexical scan of
+/// each declaration body. The old placeholder connected adjacent declarations
+/// by file order; this only emits edges for source call sites.
+fn build_relations(store: &mut Store, root: &Path) -> Result<usize> {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    #[derive(Clone)]
+    struct Sym {
+        id: i64,
+        name: String,
+        file: String,
+        start: usize,
+        end: usize,
+    }
+
+    let mut stmt = store
+        .conn
+        .prepare("SELECT id, qname, file_path, span_start, span_end FROM symbols ORDER BY id")?;
+    let rows: Vec<Sym> = stmt
+        .query_map([], |row| {
+            let qname: String = row.get(1)?;
+            Ok(Sym {
+                id: row.get(0)?,
+                name: qname.rsplit("::").next().unwrap_or(&qname).to_string(),
+                file: row.get(2)?,
+                start: row.get::<_, i64>(3)?.max(0) as usize,
+                end: row.get::<_, i64>(4)?.max(0) as usize,
+            })
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, sym) in rows.iter().enumerate() {
+        by_name.entry(sym.name.clone()).or_default().push(idx);
+        by_file.entry(sym.file.clone()).or_default().push(idx);
+    }
+    let resolve = |name: &str, file: &str, source_id: i64| -> Option<i64> {
+        let candidates = by_name.get(name)?;
+        let same_file = candidates.iter().copied().find(|&idx| {
+            let sym = &rows[idx];
+            sym.file == file && sym.id != source_id
+        });
+        if let Some(idx) = same_file {
+            return Some(rows[idx].id);
+        }
+        if candidates.len() == 1 {
+            let sym = &rows[candidates[0]];
+            if sym.id != source_id {
+                return Some(sym.id);
+            }
+        }
+        None
+    };
+
+    let mut edges: HashSet<(i64, i64)> = HashSet::new();
+    let parser = tree_sitter::TreeSitter::new().ok();
+
+    for (file, indices) in &by_file {
+        let content = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        if content.is_empty() {
+            continue;
+        }
+        let lines: Vec<&str> = content.lines().collect();
+        let language = detect_language(Path::new(file)).unwrap_or_default();
+        let mut resolved = false;
+        if let Some(parser) = &parser
+            && language != "unknown"
+            && let Ok(refs) = parser.references(&language, content.as_bytes())
+        {
+            for reference in refs {
+                let line = reference.row_range.0;
+                let source = indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let sym = &rows[idx];
+                        sym.start <= line && line < sym.end
+                    })
+                    .min_by_key(|&idx| rows[idx].end.saturating_sub(rows[idx].start));
+                let Some(source_idx) = source else {
+                    continue;
+                };
+                let source = &rows[source_idx];
+                if let Some(target) = resolve(&reference.name, file, source.id) {
+                    edges.insert((source.id, target));
+                    resolved = true;
+                }
+            }
+        }
+        if !resolved {
+            for &source_idx in indices {
+                let source = &rows[source_idx];
+                let start = source.start.min(lines.len());
+                let end = source.end.min(lines.len());
+                for line in &lines[start..end] {
+                    for token in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                        if token.is_empty() || !line.contains(token) {
+                            continue;
+                        }
+                        if is_call_shaped(line, token)
+                            && let Some(target) = resolve(token, file, source.id)
+                        {
+                            edges.insert((source.id, target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    store.conn.execute("DELETE FROM relations", [])?;
+    let mut count = 0usize;
+    for (source, target) in edges {
+        let changed = store.conn.execute(
+            "INSERT OR IGNORE INTO relations (source_id, target_id, kind) VALUES (?1, ?2, 'calls')",
+            params![source, target],
+        )?;
+        count += changed;
+    }
+    Ok(count)
 }
 
 /// Get a symbol snippet.
@@ -1827,7 +1944,7 @@ mod unified_collector_tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join(file), "fn alpha() {}\nfn beta() { alpha(); }\n").unwrap();
         update_file(&mut store, root, file).unwrap();
-        build_relations(&mut store).unwrap();
+        build_relations(&mut store, root).unwrap();
         let before: i64 = store
             .conn
             .query_row("SELECT COUNT(*) FROM symbols", [], |row| row.get(0))

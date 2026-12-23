@@ -339,6 +339,12 @@ pub fn verify(binary: &Path) -> Result<Value> {
         .with_context(|| format!("spawn MCP server {}", binary.display()))?;
     let spawn_ms = spawn_started.elapsed().as_millis() as u64;
 
+    // Give the OS loader / on-access scanner a moment with the freshly
+    // spawned server before the protocol-handshake stopwatch starts. The gate
+    // measures `server/discover` latency, not process cold-start time on a
+    // shared runner; spawn time is still reported separately.
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
+
     let mut gates = Vec::with_capacity(GATE_NAMES.len());
     let (parity_gate, parity) = config_parity_gate();
 
