@@ -6,11 +6,12 @@
 //!
 //! Code changes read like a calm inline diff: a header names the operation,
 //! file and +/- counts, then line-numbered rows show the changed code with
-//! syntax tint from the theme tokens. Long changes keep a compact preview
-//! and open fully with `o`. `edit_file` carries a snippet rather than a
-//! whole file, so its line numbers are snippet-relative; a `write_file`
-//! card numbers the file it wrote. Under plain/NO_COLOR rendering, meaning
-//! is carried by the words, `+`/`-` signs and bold instead of colour.
+//! syntax tint from the theme tokens. Edits and writes open the full change (up
+//! to the expanded cap) and a Work group holding one opens with it; `o` folds
+//! the card. `edit_file` carries a snippet rather than a whole file, so its
+//! line numbers are snippet-relative; a `write_file` card numbers the file it
+//! wrote. Under plain/NO_COLOR rendering, meaning is carried by the words,
+//! `+`/`-` signs and bold instead of colour.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
