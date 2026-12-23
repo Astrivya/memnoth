@@ -4517,7 +4517,7 @@ memnoth mcp connect 'memnoth://connect?code=ABC123'
 - `--name` (string) — Friendly name shown on the web (defaults to this computer's OS) (default: "")
 - `--project` (string) — Project this computer reports to (defaults to this workspace's project) (default: "")
 - `--foreground` (bool) — Run the companion watcher in this process instead of in the background (does not write a background PID) (default: false)
-- `--interval` (integer) — Seconds between polls for web-queued changes (default: 5)
+- `--interval` (integer) — Seconds between polls for web-queued changes (default: 2)
 - `--json` (bool) — Output as JSON (default: false)
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
@@ -4554,7 +4554,7 @@ memnoth mcp watch --interval 5
 
 **Optional arguments:**
 
-- `--interval` (integer) — Seconds between polls (default: 5)
+- `--interval` (integer) — Seconds between polls (default: 2)
 - `--snapshot_every` (integer) — Seconds between automatic context snapshot uploads (default: 60)
 - `--quiet` (bool) — Suppress stdout and log errors to mcp/companion.log (background mode) (default: false)
 

@@ -2145,7 +2145,7 @@
             "short": null
           },
           {
-            "default": 5,
+            "default": 2,
             "deprecated": null,
             "description": "Seconds between polls for web-queued changes",
             "env": null,
@@ -2276,7 +2276,7 @@
         "palette": null,
         "params": [
           {
-            "default": 5,
+            "default": 2,
             "deprecated": null,
             "description": "Seconds between polls",
             "env": null,

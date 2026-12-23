@@ -1057,7 +1057,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     ParamSpec::string_opt("name", "Friendly name shown on the web (defaults to this computer's OS)", ""),
                     ParamSpec::string_opt("project", "Project this computer reports to (defaults to this workspace's project)", ""),
                     ParamSpec::bool("foreground", "Run the companion watcher in this process instead of in the background (does not write a background PID)"),
-                    ParamSpec::integer_opt("interval", "Seconds between polls for web-queued changes", 5),
+                    ParamSpec::integer_opt("interval", "Seconds between polls for web-queued changes", 2),
                     ParamSpec::bool("json", "Output as JSON"),
                 ],
                 overlay: OverlayType::None,
@@ -1124,7 +1124,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     .into(),
                 long_description: None,
                 params: vec![
-                    ParamSpec::integer_opt("interval", "Seconds between polls", 5),
+                    ParamSpec::integer_opt("interval", "Seconds between polls", 2),
                     ParamSpec::integer_opt(
                         "snapshot_every",
                         "Seconds between automatic context snapshot uploads",

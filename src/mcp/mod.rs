@@ -4688,7 +4688,7 @@ fn build_context_snapshot_at(
 ) -> Result<memnoth_cloud_client::types::McpContextSnapshotUpload> {
     let workspace = Some(ctx.root.as_path());
     let detected: Vec<ClientKind> = clients::detect(home);
-    let project = crate::report::project_id(ctx);
+    let project = crate::report::project_id(ctx).or_else(|| paired_project_at(home));
     let device_key = machine_key(&crate::report::instance_id(ctx));
     let mut hosts = Vec::with_capacity(ClientKind::ALL.len());
     for kind in ClientKind::ALL {
@@ -4847,7 +4847,7 @@ pub fn apply_remote_actions(ctx: &AppContext) -> Result<McpApplyReport> {
         device_key: device_key.clone(),
         ..McpApplyReport::default()
     };
-    let current_project = crate::report::project_id(ctx);
+    let current_project = crate::report::project_id(ctx).or_else(|| paired_project(ctx));
     for action in pending.actions {
         if let Some(action_project) = action.project.as_deref()
             && current_project.as_deref() != Some(action_project)
@@ -5032,7 +5032,7 @@ pub fn pair_device(
     let platform = device_platform();
     let cli_version = env!("CARGO_PKG_VERSION").to_string();
     let project = normalize_project(ctx, project);
-    match code {
+    let device = match code {
         Some(raw) => {
             let code = parse_connect_code(raw)?;
             let request = McpDeviceClaimRequest {
@@ -5043,7 +5043,7 @@ pub fn pair_device(
                 cli_version,
                 project,
             };
-            Ok(client.claim_mcp_device(&request)?)
+            client.claim_mcp_device(&request)?
         }
         None => {
             let request = McpDeviceRegisterRequest {
@@ -5053,14 +5053,52 @@ pub fn pair_device(
                 cli_version,
                 project,
             };
-            Ok(client.register_mcp_device(&request)?)
+            client.register_mcp_device(&request)?
         }
-    }
+    };
+    // Keep the project id chosen by the web pairing link with this device so
+    // snapshots, queued actions and re-registrations stay in the same project
+    // even when the CLI workspace has no project configured.
+    store_paired_project(ctx, device.project.as_deref());
+    Ok(device)
 }
 
 /// Where the background companion's PID is recorded.
 pub fn companion_pid_path(ctx: &AppContext) -> PathBuf {
     ctx.home.join("mcp").join("companion.pid")
+}
+
+/// Path of the claimed device's project id for this installation.
+pub fn paired_project_path(ctx: &AppContext) -> PathBuf {
+    ctx.home.join("mcp").join("device-project")
+}
+
+fn paired_project_at(home: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join("mcp").join("device-project")).ok()?;
+    let value = raw.trim();
+    if value.is_empty() || value.len() > 200 {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn paired_project(ctx: &AppContext) -> Option<String> {
+    paired_project_at(&ctx.home)
+}
+
+fn store_paired_project(ctx: &AppContext, project: Option<&str>) {
+    let path = paired_project_path(ctx);
+    match project.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(project) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, project);
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Where the quiet background companion appends errors.
@@ -5223,6 +5261,7 @@ pub fn disconnect(ctx: &AppContext) -> Result<McpDisconnectReport> {
             detail = Some("not signed in; stopped the local companion only".to_string());
         }
     }
+    let _ = std::fs::remove_file(paired_project_path(ctx));
     Ok(McpDisconnectReport {
         device_key,
         companion_stopped,
@@ -5271,7 +5310,7 @@ pub fn run_watch(ctx: &AppContext, interval: u64, snapshot_every: u64, quiet: bo
                         device_name: default_device_name(),
                         platform: platform.clone(),
                         cli_version: cli_version.clone(),
-                        project: crate::report::project_id(ctx),
+                        project: crate::report::project_id(ctx).or_else(|| paired_project(ctx)),
                     };
                     match active.register_mcp_device(&register) {
                         Ok(_) => {}

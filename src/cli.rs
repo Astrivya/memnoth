@@ -7347,7 +7347,7 @@ pub enum McpCommand {
         #[arg(long)]
         foreground: bool,
         /// Seconds between polls for web-queued changes.
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 2)]
         interval: u64,
         /// Output as JSON.
         #[arg(long, global = true)]
@@ -7362,7 +7362,7 @@ pub enum McpCommand {
     /// Keep applying web-queued MCP changes as they arrive (Ctrl+C stops).
     Watch {
         /// Seconds between polls.
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 2)]
         interval: u64,
         /// Seconds between automatic context snapshot uploads.
         #[arg(long, default_value_t = 60)]
