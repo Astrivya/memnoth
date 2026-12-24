@@ -29,7 +29,7 @@ const DEFAULT_CI_LEVEL: f64 = 0.95;
 /// Default number of paired repetitions.
 const DEFAULT_N: usize = 3;
 /// Default dataset directory, relative to the crate root.
-const DATASET_DIR: &str = "ci";
+const DATASET_DIR: &str = "ci/data";
 
 impl std::fmt::Display for Suite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -177,7 +177,7 @@ pub struct RunArgs {
     /// Benchmark suite to run.
     #[arg(long, value_enum, default_value = "mts")]
     pub suite: Suite,
-    /// Dataset JSONL file (defaults to ci/<suite>.jsonl).
+    /// Dataset JSONL file (defaults to ci/data/<suite>.jsonl).
     #[arg(long)]
     pub dataset: Option<PathBuf>,
     /// Model to evaluate (defaults to a pinned baseline).
@@ -779,6 +779,19 @@ fn build_ablation_matrix(result: &BenchResult) -> AblationMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_dataset_directory_holds_the_committed_suites() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(DATASET_DIR);
+        for suite in ["mts", "trs", "kg"] {
+            let path = dir.join(format!("{suite}.jsonl"));
+            assert!(
+                path.is_file(),
+                "missing committed suite: {}",
+                path.display()
+            );
+        }
+    }
 
     #[test]
     fn bootstrap_ci_returns_bounds() {

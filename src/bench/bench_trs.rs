@@ -285,7 +285,7 @@ pub fn verify(fixture_path: &Path) -> Result<Value> {
 
 /// `mn bench trs-verify` — non-zero when any deterministic case fails.
 pub fn run(verify_args: &crate::bench::TrsVerifyArgs) -> Result<Outcome> {
-    let default = Path::new("ci").join("trs-cases.json");
+    let default = Path::new("ci/data").join("trs-cases.json");
     let path = verify_args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
     let passed = data["passed"].as_u64().unwrap_or(0);
@@ -333,6 +333,12 @@ pub fn render_bench_trs_results(results: &[CaseResult]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_fixture_path_resolves_from_the_crate_root() {
+        let outcome = run(&crate::bench::TrsVerifyArgs { cases: None }).expect("default fixture");
+        assert_eq!(outcome.exit_code, 0, "default trs fixture failed the gate");
+    }
 
     #[test]
     fn the_committed_fixture_passes_against_the_engine() {

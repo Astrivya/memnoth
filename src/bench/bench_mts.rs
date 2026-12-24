@@ -731,7 +731,7 @@ fn summary_line(cases: usize, passed: usize, failed: usize, gate: &str) -> Strin
 
 /// `mn bench mts-verify` — non-zero when any deterministic case fails.
 pub fn run(args: &MtsVerifyArgs) -> Result<Outcome> {
-    let default = Path::new("ci").join("mts-cases.json");
+    let default = Path::new("ci/data").join("mts-cases.json");
     let path = args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
     // Saturating conversion: a count too large for `usize` is clamped, never
@@ -760,6 +760,12 @@ mod tests {
 
     fn fixture_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/mts-cases.json")
+    }
+
+    #[test]
+    fn default_fixture_path_resolves_from_the_crate_root() {
+        let outcome = run(&MtsVerifyArgs { cases: None }).expect("default fixture");
+        assert_eq!(outcome.exit_code, 0, "default mts fixture failed the gate");
     }
 
     #[test]

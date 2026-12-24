@@ -330,7 +330,7 @@ pub fn verify(fixture_path: &Path) -> Result<Value> {
 /// `mn bench repoqa-verify` — non-zero when a metric regresses against the
 /// committed baseline.
 pub fn run(args: &RepoQaVerifyArgs) -> Result<Outcome> {
-    let default = Path::new("ci").join("repoqa-cases.json");
+    let default = Path::new("ci/data").join("repoqa-cases.json");
     let path = args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
     let passed = data["gate"] == "pass";
@@ -365,6 +365,15 @@ mod tests {
 
     fn fixture_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/repoqa-cases.json")
+    }
+
+    #[test]
+    fn default_fixture_path_resolves_from_the_crate_root() {
+        let outcome = run(&RepoQaVerifyArgs { cases: None }).expect("default fixture");
+        assert_eq!(
+            outcome.exit_code, 0,
+            "default repoqa fixture failed the gate"
+        );
     }
 
     #[test]
