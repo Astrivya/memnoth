@@ -250,7 +250,7 @@ jobs:
     name: archive (macos)
     # arm64 runner: the old macos-15-intel compile (630 s) dominated the whole
     # matrix. Keep the Intel toolchain out of pull-request CI.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -488,7 +488,7 @@ jobs:
   test-macos:
     name: test (macos/${{ matrix.scope }})
     needs: archive-macos
-    runs-on: macos-15-intel
+    runs-on: macos-15
     # Execute-only: download, extract, run. A hang should fail in minutes, not
     # keep a runner for over an hour. The macOS runners are capacity-constrained
     # and both test slices need longer than the Linux/Windows execute budget;
@@ -504,13 +504,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15-intel
+          - os: macos-15
             group: macos
             scope: macos-1
             coverage_of: macos
             args: --workspace --partition slice:1/2
             run: "--partition slice:1/2"
-          - os: macos-15-intel
+          - os: macos-15
             group: macos
             scope: macos-2
             coverage_of: macos
@@ -748,13 +748,12 @@ jobs:
   #
   # The tree-sitter grammars are C/C++ sources compiled by each crate's
   # build.rs. The test matrix above compiles them with the host C compiler on
-  # Linux x86_64, macOS x86_64 (the macos-15-intel runner — there is no arm64
-  # macOS test host) and Windows MSVC. The release targets whose C toolchain
-  # no test host matches are aarch64 Linux and aarch64 macOS: this gate owns
-  # aarch64-unknown-linux-gnu here, and aarch64 macOS is cross-compiled from
-  # the Intel runner in release.yml, where its archive is checked
-  # structurally before anything is published. Eight crates, one cross image,
-  # instead of five runners per push.
+  # Linux x86_64, macOS arm64 (the macos-15 runner) and Windows MSVC. The
+  # release targets whose C toolchain no test host matches are aarch64 Linux
+  # and both Apple targets: this gate owns aarch64-unknown-linux-gnu here,
+  # and the Apple targets build on the Intel runner in release.yml, where
+  # the arm64 archive is checked structurally before anything is published.
+  # Eight crates, one cross image, instead of five runners per push.
   tree-sitter:
     name: tree-sitter (aarch64-linux cross)
     runs-on: ubuntu-latest
