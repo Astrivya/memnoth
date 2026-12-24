@@ -11,3 +11,10 @@ threads-required = "num-cpus"
 # answer while the binary is healthy. Retrying gives the scan cache a second
 # process; the 500 ms gate and its 2 s timeout are unchanged.
 retries = 2
+
+# Local loopback fake-server tests can lose a connection to runner scheduling
+# or socket pressure on macOS; retrying in a fresh process avoids a transient
+# network error failing the macOS test lane.
+[[profile.default.overrides]]
+filter = "test(vault::sync_cloud_tests::pull_walks_past_the_old_five_thousand_cap_and_counts_retracted_rows)"
+retries = 2

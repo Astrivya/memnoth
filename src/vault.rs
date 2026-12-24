@@ -5866,6 +5866,7 @@ mod sync_cloud_tests {
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(body.as_bytes());
         let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
     }
 
     #[test]
@@ -5905,6 +5906,11 @@ mod sync_cloud_tests {
             while requests.len() < pages.len() && started.elapsed() < Duration::from_secs(10) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // BSD/macOS can inherit O_NONBLOCK from the listener;
+                        // a large page body then hits WouldBlock mid-write and
+                        // truncates the response. Force blocking writes and a
+                        // graceful write-side shutdown before dropping.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut raw = Vec::new();
                         let mut chunk = [0u8; 1024];
@@ -5928,6 +5934,7 @@ mod sync_cloud_tests {
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(body.as_bytes());
                         let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -6017,6 +6024,7 @@ mod sync_cloud_tests {
             while requests.len() < responses.len() && started.elapsed() < Duration::from_secs(10) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let raw = read_http_request(&mut stream);
                         let text = String::from_utf8_lossy(&raw).to_string();
                         let first_line = text.lines().next().unwrap_or("").to_string();
