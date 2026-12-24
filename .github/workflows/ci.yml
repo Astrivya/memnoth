@@ -501,6 +501,12 @@ jobs:
       # stack; give every test process room without changing any gate.
       RUST_MIN_STACK: 67108864
     strategy:
+      # arm64 macOS runners are capacity-constrained: a second simultaneous
+      # slice can sit unacquired until GitHub's queue limit cancels it (main
+      # run 51575400493: macos-2 ran in 2m30s, macos-1 was cancelled after 15m
+      # without ever getting a runner). One slice at a time still finishes
+      # both in ~5 minutes and never asks for two arm64 runners at once.
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:

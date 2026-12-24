@@ -46,14 +46,18 @@ jobs:
       # --strict-platform + the Linux baseline path: ci/data/perf-baseline.json was
       # recorded on win32, and this job runs on ubuntu-latest. Comparing them
       # would report a platform difference as a regression (or silently skip
-      # the relative gate forever while appearing to run it). Until a Linux
-      # baseline is recorded ON ubuntu-latest and committed, this step fails
-      # closed naming exactly that. Generate it (never copy the win32 numbers
-      # across, never fabricate them) with:
+      # the relative gate forever while appearing to run it). The Linux baseline
+      # is recorded ON ubuntu-latest and committed at ci/data/perf-baseline-linux.json;
+      # re-record it (never copy the win32 numbers across, never fabricate them)
+      # on ubuntu-latest with:
       #   MN_BIN=./target/release/memnoth python3 scripts/bench/perf-budget.py --write \
       #     --baseline ci/data/perf-baseline-linux.json
-      # then commit ci/data/perf-baseline-linux.json. Absolute budgets from that
-      # file (its `budgets` object is the single source) apply either way.
+      # then commit it. Absolute budgets from that file (its `budgets` object is
+      # the single source) apply either way. Its tolerance is 0.5, not the 0.1
+      # default: two consecutive ubuntu-latest recordings of the same binary
+      # measured cold_start 6.6 vs 4.9 ms, help 6.1 vs 4.0 ms and doctor 16.0
+      # vs 11.2 ms (RSS 17.17 vs 17.05 MB), so run-to-run noise on 5-16 ms
+      # metrics exceeds 10%. The baseline keeps the slower sample.
       - name: Perf budget gate (W12-05)
         env:
           MN_BIN: ./target/release/memnoth
