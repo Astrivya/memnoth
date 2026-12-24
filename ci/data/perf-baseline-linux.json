@@ -1,0 +1,18 @@
+{
+  "profile": "release",
+  "platform": "linux",
+  "cold_start_ms": 33.5,
+  "help_ms": 30.9,
+  "doctor_ms": 2257.2,
+  "idle_rss_mb": 7.1875,
+  "tui_frame_ms_budget": 25.0,
+  "tui_frame_test": "a_frame_stays_inside_the_perf_budget (cargo test -p memnoth --lib)",
+  "recall_10k": "cargo bench -p memnoth-engine --bench recall",
+  "tolerance": 0.1,
+  "budgets": {
+    "cold_start_ms": 250.0,
+    "help_ms": 250.0,
+    "doctor_ms": 3500.0,
+    "idle_rss_mb": 64.0
+  }
+}
