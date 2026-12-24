@@ -1,7 +1,7 @@
 //! Sandbox telemetry: events and counters.
 //!
 //! Port note: the event/counter *shape* follows grok-build's
-//! `xai-grok-sandbox/src/types.rs` (see THIRD-PARTY-NOTICES.md),
+//! `xai-grok-sandbox/src/types.rs` (see the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`),
 //! reimplemented with memnoth naming and rule-engine fields.
 
 use std::sync::atomic::{AtomicU64, Ordering};

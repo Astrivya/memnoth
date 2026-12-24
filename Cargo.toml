@@ -175,3 +175,522 @@ license = "Apache-2.0"
 version = "0.3.1"
 repository = "https://github.com/astrivya/memnoth"
 homepage = "https://memnoth.astrivya.ai"
+
+# Integration tests are grouped by domain under tests/<domain>/ but each file
+# remains its own test crate. Explicit targets preserve the original target
+# names for `--test` and nextest filters, and keep includes at crate root.
+[[test]]
+name = "ask_verb"
+path = "tests/cli/ask_verb.rs"
+
+[[test]]
+name = "clean_commit_policy"
+path = "tests/cli/clean_commit_policy.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli/cli.rs"
+
+[[test]]
+name = "demo_verb"
+path = "tests/cli/demo_verb.rs"
+
+[[test]]
+name = "error_envelope_wire"
+path = "tests/cli/error_envelope_wire.rs"
+
+[[test]]
+name = "exit_code_table"
+path = "tests/cli/exit_code_table.rs"
+
+[[test]]
+name = "exit_codes"
+path = "tests/cli/exit_codes.rs"
+
+[[test]]
+name = "help_verb"
+path = "tests/cli/help_verb.rs"
+
+[[test]]
+name = "mission_board"
+path = "tests/cli/mission_board.rs"
+
+[[test]]
+name = "registry_parity"
+path = "tests/cli/registry_parity.rs"
+
+[[test]]
+name = "schema_verb"
+path = "tests/cli/schema_verb.rs"
+
+[[test]]
+name = "context_access_audit"
+path = "tests/context/context_access_audit.rs"
+
+[[test]]
+name = "context_compile_verb"
+path = "tests/context/context_compile_verb.rs"
+
+[[test]]
+name = "context_verify"
+path = "tests/context/context_verify.rs"
+
+[[test]]
+name = "context_verify_verb"
+path = "tests/context/context_verify_verb.rs"
+
+[[test]]
+name = "local_wiki"
+path = "tests/context/local_wiki.rs"
+
+[[test]]
+name = "memory_compiler"
+path = "tests/context/memory_compiler.rs"
+
+[[test]]
+name = "audit_chain"
+path = "tests/evidence/audit_chain.rs"
+
+[[test]]
+name = "data_trusts"
+path = "tests/evidence/data_trusts.rs"
+
+[[test]]
+name = "evidence_chain_e2e"
+path = "tests/evidence/evidence_chain_e2e.rs"
+
+[[test]]
+name = "evidence_links"
+path = "tests/evidence/evidence_links.rs"
+
+[[test]]
+name = "evidence_links_verb"
+path = "tests/evidence/evidence_links_verb.rs"
+
+[[test]]
+name = "evidence_packs"
+path = "tests/evidence/evidence_packs.rs"
+
+[[test]]
+name = "evidence_verb"
+path = "tests/evidence/evidence_verb.rs"
+
+[[test]]
+name = "exit_ramp_import"
+path = "tests/evidence/exit_ramp_import.rs"
+
+[[test]]
+name = "forget_proof"
+path = "tests/evidence/forget_proof.rs"
+
+[[test]]
+name = "ledger"
+path = "tests/evidence/ledger.rs"
+
+[[test]]
+name = "proof_summaries"
+path = "tests/evidence/proof_summaries.rs"
+
+[[test]]
+name = "receipt_beliefs"
+path = "tests/evidence/receipt_beliefs.rs"
+
+[[test]]
+name = "selective_disclosure"
+path = "tests/evidence/selective_disclosure.rs"
+
+[[test]]
+name = "mcp_activity"
+path = "tests/mcp/mcp_activity.rs"
+
+[[test]]
+name = "mcp_add"
+path = "tests/mcp/mcp_add.rs"
+
+[[test]]
+name = "mcp_evidence_tools"
+path = "tests/mcp/mcp_evidence_tools.rs"
+
+[[test]]
+name = "mcp_local_sidecar_observation"
+path = "tests/mcp/mcp_local_sidecar_observation.rs"
+
+[[test]]
+name = "mcp_onboarding_lifecycle"
+path = "tests/mcp/mcp_onboarding_lifecycle.rs"
+
+[[test]]
+name = "serve_auth"
+path = "tests/mcp/serve_auth.rs"
+
+[[test]]
+name = "agents_delegate_verbs"
+path = "tests/platform/agents_delegate_verbs.rs"
+
+[[test]]
+name = "causal_discovery"
+path = "tests/platform/causal_discovery.rs"
+
+[[test]]
+name = "confidence_calibration"
+path = "tests/platform/confidence_calibration.rs"
+
+[[test]]
+name = "config_explain"
+path = "tests/platform/config_explain.rs"
+
+[[test]]
+name = "counterfactual_verb"
+path = "tests/platform/counterfactual_verb.rs"
+
+[[test]]
+name = "destructive_no_tty"
+path = "tests/platform/destructive_no_tty.rs"
+
+[[test]]
+name = "digital_twin"
+path = "tests/platform/digital_twin.rs"
+
+[[test]]
+name = "doctor_fix"
+path = "tests/platform/doctor_fix.rs"
+
+[[test]]
+name = "dreaming"
+path = "tests/platform/dreaming.rs"
+
+[[test]]
+name = "env_file_verb"
+path = "tests/platform/env_file_verb.rs"
+
+[[test]]
+name = "expert_routing_verb"
+path = "tests/platform/expert_routing_verb.rs"
+
+[[test]]
+name = "external_import"
+path = "tests/platform/external_import.rs"
+
+[[test]]
+name = "glossary_verb"
+path = "tests/platform/glossary_verb.rs"
+
+[[test]]
+name = "hook_contract"
+path = "tests/platform/hook_contract.rs"
+
+[[test]]
+name = "incognito"
+path = "tests/platform/incognito.rs"
+
+[[test]]
+name = "key_inheritance"
+path = "tests/platform/key_inheritance.rs"
+
+[[test]]
+name = "local_custody"
+path = "tests/platform/local_custody.rs"
+
+[[test]]
+name = "meeting_memory"
+path = "tests/platform/meeting_memory.rs"
+
+[[test]]
+name = "model_profiles"
+path = "tests/platform/model_profiles.rs"
+
+[[test]]
+name = "motion_policy"
+path = "tests/platform/motion_policy.rs"
+
+[[test]]
+name = "oauth_vault"
+path = "tests/platform/oauth_vault.rs"
+
+[[test]]
+name = "outcome_learning"
+path = "tests/platform/outcome_learning.rs"
+
+[[test]]
+name = "pagination_follower"
+path = "tests/platform/pagination_follower.rs"
+
+[[test]]
+name = "policy_engine"
+path = "tests/platform/policy_engine.rs"
+
+[[test]]
+name = "prefetch_verb"
+path = "tests/platform/prefetch_verb.rs"
+
+[[test]]
+name = "provider"
+path = "tests/platform/provider.rs"
+
+[[test]]
+name = "red_team"
+path = "tests/platform/red_team.rs"
+
+[[test]]
+name = "regulatory_packs"
+path = "tests/platform/regulatory_packs.rs"
+
+[[test]]
+name = "retrieval_experiments"
+path = "tests/platform/retrieval_experiments.rs"
+
+[[test]]
+name = "retrieval_experiments_verb"
+path = "tests/platform/retrieval_experiments_verb.rs"
+
+[[test]]
+name = "security"
+path = "tests/platform/security.rs"
+
+[[test]]
+name = "setup_end_to_end"
+path = "tests/platform/setup_end_to_end.rs"
+
+[[test]]
+name = "subagent_shell_environment"
+path = "tests/platform/subagent_shell_environment.rs"
+
+[[test]]
+name = "telemetry_privacy"
+path = "tests/platform/telemetry_privacy.rs"
+
+[[test]]
+name = "toll_free_router"
+path = "tests/platform/toll_free_router.rs"
+
+[[test]]
+name = "watchdog_verb"
+path = "tests/platform/watchdog_verb.rs"
+
+[[test]]
+name = "clean_install_acceptance"
+path = "tests/release/clean_install_acceptance.rs"
+
+[[test]]
+name = "docs_check"
+path = "tests/release/docs_check.rs"
+
+[[test]]
+name = "docs_man"
+path = "tests/release/docs_man.rs"
+
+[[test]]
+name = "install_scripts"
+path = "tests/release/install_scripts.rs"
+
+[[test]]
+name = "m1_cold_timing_observation"
+path = "tests/release/m1_cold_timing_observation.rs"
+
+[[test]]
+name = "perf_budget_observation"
+path = "tests/release/perf_budget_observation.rs"
+
+[[test]]
+name = "release_docs_drift"
+path = "tests/release/release_docs_drift.rs"
+
+[[test]]
+name = "release_manifest"
+path = "tests/release/release_manifest.rs"
+
+[[test]]
+name = "startup_budget"
+path = "tests/release/startup_budget.rs"
+
+[[test]]
+name = "update_local_release"
+path = "tests/release/update_local_release.rs"
+
+[[test]]
+name = "update_signed_release"
+path = "tests/release/update_signed_release.rs"
+
+[[test]]
+name = "verify_release_signature"
+path = "tests/release/verify_release_signature.rs"
+
+[[test]]
+name = "version_surfaces"
+path = "tests/release/version_surfaces.rs"
+
+[[test]]
+name = "version_verb"
+path = "tests/release/version_verb.rs"
+
+[[test]]
+name = "cross_editor_twin"
+path = "tests/symbol/cross_editor_twin.rs"
+
+[[test]]
+name = "graph_compression"
+path = "tests/symbol/graph_compression.rs"
+
+[[test]]
+name = "harness_compat_matrix"
+path = "tests/symbol/harness_compat_matrix.rs"
+
+[[test]]
+name = "harness_compat_matrix_verb"
+path = "tests/symbol/harness_compat_matrix_verb.rs"
+
+[[test]]
+name = "incremental_index"
+path = "tests/symbol/incremental_index.rs"
+
+[[test]]
+name = "incremental_index_wire"
+path = "tests/symbol/incremental_index_wire.rs"
+
+[[test]]
+name = "kg_lsp_acceptance"
+path = "tests/symbol/kg_lsp_acceptance.rs"
+
+[[test]]
+name = "kg_precision_truth"
+path = "tests/symbol/kg_precision_truth.rs"
+
+[[test]]
+name = "lsp_diag_integration"
+path = "tests/symbol/lsp_diag_integration.rs"
+
+[[test]]
+name = "monorepo_sharding"
+path = "tests/symbol/monorepo_sharding.rs"
+
+[[test]]
+name = "symbol_conformance"
+path = "tests/symbol/symbol_conformance.rs"
+
+[[test]]
+name = "symbol_conformance_verb"
+path = "tests/symbol/symbol_conformance_verb.rs"
+
+[[test]]
+name = "symbol_query_ir"
+path = "tests/symbol/symbol_query_ir.rs"
+
+[[test]]
+name = "event_sync"
+path = "tests/sync/event_sync.rs"
+
+[[test]]
+name = "sync_conflicts"
+path = "tests/sync/sync_conflicts.rs"
+
+[[test]]
+name = "sync_conflicts_verb"
+path = "tests/sync/sync_conflicts_verb.rs"
+
+[[test]]
+name = "sync_crypto"
+path = "tests/sync/sync_crypto.rs"
+
+[[test]]
+name = "sync_epochs"
+path = "tests/sync/sync_epochs.rs"
+
+[[test]]
+name = "cloud_ops"
+path = "tests/team/cloud_ops.rs"
+
+[[test]]
+name = "customer_bundles"
+path = "tests/team/customer_bundles.rs"
+
+[[test]]
+name = "education_licensing"
+path = "tests/team/education_licensing.rs"
+
+[[test]]
+name = "memory_admin"
+path = "tests/team/memory_admin.rs"
+
+[[test]]
+name = "partner_federation"
+path = "tests/team/partner_federation.rs"
+
+[[test]]
+name = "team_context_search"
+path = "tests/team/team_context_search.rs"
+
+[[test]]
+name = "team_local_surface"
+path = "tests/team/team_local_surface.rs"
+
+[[test]]
+name = "team_pack_verb"
+path = "tests/team/team_pack_verb.rs"
+
+[[test]]
+name = "completion_check"
+path = "tests/tui/completion_check.rs"
+
+[[test]]
+name = "first_run_ux"
+path = "tests/tui/first_run_ux.rs"
+
+[[test]]
+name = "slash_hierarchy"
+path = "tests/tui/slash_hierarchy.rs"
+
+[[test]]
+name = "surfaces"
+path = "tests/tui/surfaces.rs"
+
+[[test]]
+name = "tui_acceptance_plan"
+path = "tests/tui/tui_acceptance_plan.rs"
+
+[[test]]
+name = "tui_pty"
+path = "tests/tui/tui_pty.rs"
+
+[[test]]
+name = "belief_events"
+path = "tests/vault/belief_events.rs"
+
+[[test]]
+name = "cache_purge"
+path = "tests/vault/cache_purge.rs"
+
+[[test]]
+name = "handoff_reconcile"
+path = "tests/vault/handoff_reconcile.rs"
+
+[[test]]
+name = "staged_restore"
+path = "tests/vault/staged_restore.rs"
+
+[[test]]
+name = "vault_asof_known"
+path = "tests/vault/vault_asof_known.rs"
+
+[[test]]
+name = "vault_export_roundtrip"
+path = "tests/vault/vault_export_roundtrip.rs"
+
+[[test]]
+name = "vault_history_windows"
+path = "tests/vault/vault_history_windows.rs"
+
+[[test]]
+name = "vault_invariants"
+path = "tests/vault/vault_invariants.rs"
+
+[[test]]
+name = "vault_invariants_cli"
+path = "tests/vault/vault_invariants_cli.rs"
+
+[[test]]
+name = "vault_prune_fk"
+path = "tests/vault/vault_prune_fk.rs"
+
+[[test]]
+name = "vault_schema_v5"
+path = "tests/vault/vault_schema_v5.rs"

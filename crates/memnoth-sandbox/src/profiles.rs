@@ -4,7 +4,7 @@
 //! strict | off`, named `Custom` profiles with `extends`, additive-only
 //! project merge, network inheritance, symlink-cautious grants) follows
 //! grok-build's `xai-grok-sandbox/src/profiles.rs` (see
-//! THIRD-PARTY-NOTICES.md), reimplemented as a pure policy engine: resolving
+//! the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`), reimplemented as a pure policy engine: resolving
 //! a profile yields data, never kernel state. Enforcement plans per OS live
 //! in [`crate::backend`].
 //!

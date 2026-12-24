@@ -3,7 +3,7 @@
 //! Port note: the deny model (exact paths vs glob patterns, fail-closed
 //! validation, resolve/sort/dedup, symlink-target masking) follows
 //! grok-build's `xai-grok-sandbox/src/deny/{mod,glob}.rs`
-//! (see THIRD-PARTY-NOTICES.md), reimplemented on `walkdir` + `globset` so
+//! (see the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`), reimplemented on `walkdir` + `globset` so
 //! the crate builds and enforces identically on every OS including Windows.
 //! macOS Seatbelt-regex emission and Linux bwrap re-exec are phase 2; v1
 //! expands globs to concrete paths at resolve time on all platforms.

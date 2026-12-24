@@ -21,7 +21,7 @@ fn run(cases: &str) -> std::process::Output {
 
 #[test]
 fn the_committed_deterministic_suite_passes_without_a_model() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/handoff-cases.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/handoff-cases.json");
     let out = run(&path.to_string_lossy());
     assert!(
         out.status.success(),

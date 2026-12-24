@@ -8,7 +8,7 @@ name: release
 #   dist/SHA256SUMS                                    every digest, one file
 #   dist/<tag>/manifest.json                           what `mn update` reads
 #
-# `scripts/dist.sh` owns that layout; this workflow only builds the five
+# `scripts/release/dist.sh` owns that layout; this workflow only builds the five
 # targets, signs what needs signing, and hands the resulting files to it.
 # Nothing here reimplements the installer, because a second copy of "which
 # target is this" is how a release ships a binary nobody can check.
@@ -151,7 +151,7 @@ jobs:
           key_file="$RUNNER_TEMP/memnoth-minisign-preflight.key"
           printf '%s\n' "$MEMNOTH_MINISIGN_KEY_CONTENT" > "$key_file"
           chmod 600 "$key_file"
-          bash scripts/check-signing-key.sh "$key_file" minisign.pub
+          bash scripts/release/check-signing-key.sh "$key_file" minisign.pub
 
       - name: remove preflight signing key
         if: always()
@@ -664,8 +664,8 @@ jobs:
 
       - name: exercise npm assemblers with fixture artifacts
         run: |
-          bash scripts/test-assemble-npm-main.sh
-          bash scripts/test-assemble-npm-mcp.sh
+          bash scripts/release/test-assemble-npm-main.sh
+          bash scripts/release/test-assemble-npm-mcp.sh
 
       - name: verify archives and run linux-x86_64
         shell: bash
@@ -845,7 +845,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/check-signing-key.sh "$MEMNOTH_MINISIGN_SECRET_KEY" minisign.pub
+          bash scripts/release/check-signing-key.sh "$MEMNOTH_MINISIGN_SECRET_KEY" minisign.pub
 
       - name: assemble dist
         id: layout
@@ -1006,7 +1006,7 @@ jobs:
           # --force: dist/ is non-empty now by design (the seeded priors
           # above). dist.sh snapshots them before emptying $OUT, so the
           # snapshot survives the replacement.
-          MEMNOTH_CHANNEL="$channel" sh scripts/dist.sh --from artifacts --version "$tag" --out dist --force
+          MEMNOTH_CHANNEL="$channel" sh scripts/release/dist.sh --from artifacts --version "$tag" --out dist --force
 
           # Prove the seeded allowlist reached the published manifest. On a
           # stable release with priors it must be non-empty.
@@ -1037,7 +1037,7 @@ jobs:
       # the result, which is what `mn update` will check.
       - name: verify assembled dist signature
         shell: bash
-        run: bash scripts/verify-release-signature.sh dist
+        run: bash scripts/release/verify-release-signature.sh dist
 
       # R-02 (local half): the local integrity surface — manifest vs
       # Cargo.toml, the five archives, sidecars, SHA256SUMS, both installers,
@@ -1047,7 +1047,7 @@ jobs:
       # post-publish in the install-surface job below.
       - name: verify local install surface (no registry)
         shell: bash
-        run: python3 scripts/check-install-surface.py --local dist --cargo Cargo.toml --require-signature --npm-package ''
+        run: python3 scripts/release/check-install-surface.py --local dist --cargo Cargo.toml --require-signature --npm-package ''
 
       # The checked-in winget manifest is a template: its digest and version
       # cannot be known until a release is built. Fill it from the Windows zip
@@ -1094,8 +1094,8 @@ jobs:
           mkdir -p "$out"
           # Two products, one release: the whole product and the standalone
           # server. Both tarballs are built from the same verified archives.
-          bash scripts/assemble-npm-main.sh "$version" artifacts "$out"
-          bash scripts/assemble-npm-mcp.sh "$version" artifacts "$out"
+          bash scripts/release/assemble-npm-main.sh "$version" artifacts "$out"
+          bash scripts/release/assemble-npm-mcp.sh "$version" artifacts "$out"
           count=$(find "$out" -maxdepth 1 -name '*.tgz' | wc -l)
           test "$count" -eq 2 || { echo "expected two npm tarballs, found $count" >&2; exit 1; }
           cp "$out"/*.tgz "dist/${{ steps.layout.outputs.tag }}/"
@@ -1264,7 +1264,7 @@ jobs:
               exit 1
             }
           done
-          python3 scripts/check-install-surface.py --local "$verify/assets" --cargo Cargo.toml --require-signature --npm-package ''
+          python3 scripts/release/check-install-surface.py --local "$verify/assets" --cargo Cargo.toml --require-signature --npm-package ''
           echo "published draft assets re-verified against the install surface"
 
       # npm publication (and the slow registry poll) lives in the `npm-publish`
@@ -1449,7 +1449,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_VERSION#v}"
-          tag="$(node scripts/npm-dist-tag.mjs "$RELEASE_CHANNEL" "$version" "$PACKAGE_NAME")"
+          tag="$(node scripts/release/npm-dist-tag.mjs "$RELEASE_CHANNEL" "$version" "$PACKAGE_NAME")"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       # Publish only after the matching source tag and complete GitHub draft
@@ -1581,7 +1581,7 @@ jobs:
           path: dist
 
       - name: verify freshly built install surface
-        run: python3 scripts/check-install-surface.py --local dist --cargo Cargo.toml --require-signature
+        run: python3 scripts/release/check-install-surface.py --local dist --cargo Cargo.toml --require-signature
 
       # Opt-in: the site that serves /dist may be updated after the release job
       # finishes. Enable MEMNOTH_CHECK_LIVE_INSTALL_SURFACE only once the
@@ -1590,7 +1590,7 @@ jobs:
         if: ${{ vars.MEMNOTH_CHECK_LIVE_INSTALL_SURFACE == 'true' }}
         env:
           LIVE_BASE: ${{ vars.MEMNOTH_INSTALL_BASE || 'https://memnoth.astrivya.ai/dist' }}
-        run: python3 scripts/check-install-surface.py --live "$LIVE_BASE" --cargo Cargo.toml
+        run: python3 scripts/release/check-install-surface.py --live "$LIVE_BASE" --cargo Cargo.toml
 
       - name: record signature policy in the job summary
         if: always()

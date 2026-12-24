@@ -63,7 +63,7 @@ jobs:
 
       - name: verify the live install surface
         run: |
-          python3 scripts/check-install-surface.py \
+          python3 scripts/release/check-install-surface.py \
             --live "$MEMNOTH_INSTALL_BASE" \
             --cargo Cargo.toml
 

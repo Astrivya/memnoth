@@ -1,5 +1,15 @@
 # Build output
 /target
+/C:/
+/W:/
+/mem-temp/
+/temp/
+.memnoth/
+.astrivya/
+/.smoke/
+*.log
+__pycache__/
+*.pyc
 
 # Editor and backup artifacts
 **/*.rs.bk

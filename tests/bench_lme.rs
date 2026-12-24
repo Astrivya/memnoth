@@ -6,7 +6,7 @@
 //! uses, re-exported from the real library, so the graded code is the same code
 //! the CLI will dispatch to once wired.
 
-#[path = "../src/bench_lme.rs"]
+#[path = "../src/bench/bench_lme.rs"]
 mod bench_lme;
 
 mod output {
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::bench_lme::{LmeVerifyArgs, verify};
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/lme-cases.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/lme-cases.json")
 }
 
 #[test]

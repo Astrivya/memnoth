@@ -386,7 +386,7 @@ this release and carry the documented Gatekeeper/SmartScreen caveat.
 
 ### Added - Deterministic TRS lane
 
-- `mn bench trs-verify [--json] [--cases <file>]` runs a committed, fixture-based temporal-recall suite against the engine itself ΓÇö no model, network or API key ΓÇö and exits non-zero on a wrong answer. The committed `ci/trs-cases.json` passes; a seeded bad expectation fails the gate.
+- `mn bench trs-verify [--json] [--cases <file>]` runs a committed, fixture-based temporal-recall suite against the engine itself ΓÇö no model, network or API key ΓÇö and exits non-zero on a wrong answer. The committed `ci/data/trs-cases.json` passes; a seeded bad expectation fails the gate.
 
 ### Changed - Vault schema v5
 

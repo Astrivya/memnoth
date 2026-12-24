@@ -3,7 +3,7 @@
 //! real `Outcome`/`ExitCode` shim without wiring the CLI first (same pattern as
 //! `tests/bench_repoqa.rs`). No model, no network, no benchmark is executed.
 
-#[path = "../src/bench_official.rs"]
+#[path = "../src/bench/bench_official.rs"]
 mod bench_official;
 
 pub mod output {

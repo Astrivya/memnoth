@@ -1,71 +1,12 @@
 //! Theme system for accessibility: high contrast, no color, etc.
 
+use crate::mode::{Autonomy, Mode};
+use crate::tui::app::Theme;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Clear};
-
-use crate::mode::{Autonomy, Mode};
-use crate::tui::app::Theme;
-
-/// The theme the environment asks for, if it asks for one.
-///
-/// `NO_COLOR` (set to anything non-empty) is the cross-tool convention, and
-/// `TERM=dumb` says the terminal cannot do it. Both were advertised in the help
-/// screen while nothing read them, which is the worst of both worlds: a person
-/// who needs plain text got escape codes and a key that did nothing.
-///
-pub fn theme_for(no_color: Option<&str>, term: Option<&str>) -> Option<Theme> {
-    if no_color.is_some_and(|value| !value.is_empty()) {
-        return Some(Theme::NoColor);
-    }
-    if term.is_some_and(|value| value.eq_ignore_ascii_case("dumb")) {
-        return Some(Theme::NoColor);
-    }
-    None
-}
-
-/// [`theme_for`] against this process's environment.
-pub fn theme_from_env() -> Option<Theme> {
-    theme_for(
-        std::env::var_os("NO_COLOR")
-            .map(|value| value.to_string_lossy().into_owned())
-            .as_deref(),
-        std::env::var("TERM").ok().as_deref(),
-    )
-}
-
-/// Remove every colour from a finished frame.
-///
-/// Stripping here rather than at each call site is what makes `no-color` true
-/// everywhere: 63 places in `ui.rs` pick a colour, and a theme that is applied
-/// by remembering all of them is a theme that will be wrong somewhere.
-/// Modifiers (bold, reversal) are kept — they are the part a plain terminal and
-/// a screen reader can still use to tell one row from another.
-pub fn strip_colors(buffer: &mut Buffer) {
-    let area = *buffer.area();
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buffer[(x, y)];
-            cell.set_fg(Color::Reset);
-            cell.set_bg(Color::Reset);
-        }
-    }
-}
-
-/// Whether a finished frame must have every colour stripped.
-///
-/// Two signals arm the strip, and either is enough: the app theme says
-/// no-colour (the environment guard at startup, or a palette choice synced
-/// through [`Palette::theme`]), or the active palette itself is the
-/// no-colour one. The second arm is what makes a picker-chosen `NoColor`
-/// arm the strip even while it is only being previewed, before Enter has
-/// synced `app.theme`.
-pub fn strip_armed(app_theme: Theme, active: Palette) -> bool {
-    app_theme == Theme::NoColor || active == Palette::NoColor
-}
-
 // ── Semantic token palette ────────────────────────────────────────────────
 //
 // Implementation of docs/research/cli-theme-and-design-2026-11-23.md. These
@@ -123,123 +64,6 @@ pub enum Palette {
     /// No colour at all; modifiers and glyphs still carry meaning.
     NoColor,
 }
-
-impl Palette {
-    /// Every selectable palette, in registry order.
-    pub fn all() -> &'static [Palette] {
-        &PALETTE_ORDER
-    }
-
-    /// Stable id for config, `MEMNOTH_PALETTE` and the picker.
-    pub fn id(self) -> &'static str {
-        PALETTES[palette_index(self) as usize].id
-    }
-
-    /// Human-readable name for picker rows; the stable key is still [`Self::id`].
-    pub fn label(self) -> &'static str {
-        PALETTE_LABELS[palette_index(self) as usize]
-    }
-
-    /// Inverse of [`Palette::id`], with a few compatibility aliases and the
-    /// picker labels (space/hyphen insensitive) so a label copied from the
-    /// picker also works with `/theme` and config values.
-    pub fn parse_id(s: &str) -> Option<Palette> {
-        let normalized = s.trim().to_ascii_lowercase();
-        let as_words = normalized.replace(['-', '_'], " ");
-        let collapsed = as_words.split_whitespace().collect::<Vec<_>>().join(" ");
-        for (idx, def) in PALETTES.iter().enumerate() {
-            let label = PALETTE_LABELS[idx].to_ascii_lowercase();
-            if def.id == normalized.as_str() || (!collapsed.is_empty() && label == collapsed) {
-                return PALETTE_ORDER.get(idx).copied();
-            }
-        }
-        match normalized.as_str() {
-            "light" => Some(Self::Cream),
-            "default" => Some(Self::GithubDarkDimmed),
-            "contrast" => Some(Self::HighContrast),
-            _ => None,
-        }
-    }
-
-    /// Resolve from the existing theme plus the optional palette override.
-    /// `MEMNOTH_PALETTE` accepts any [`Palette::id`] (plus the `light`,
-    /// `default` and `contrast` aliases). `Theme::NoColor` and
-    /// `Theme::HighContrast` always win (accessibility gate).
-    pub fn from_env(theme: Theme) -> Self {
-        if theme == Theme::NoColor {
-            return Self::NoColor;
-        }
-        if theme == Theme::HighContrast {
-            return Self::HighContrast;
-        }
-        std::env::var("MEMNOTH_PALETTE")
-            .ok()
-            .as_deref()
-            .and_then(Self::parse_id)
-            .unwrap_or(Self::GithubDarkDimmed)
-    }
-
-    /// The app-level [`Theme`] this palette derives.
-    ///
-    /// `app.theme` is the state the frame-wide colour strip gates on, so a
-    /// palette chosen in the picker must derive its theme here rather than
-    /// leaving the strip armed (or disarmed) by whatever theme was active at
-    /// startup. Only the two accessibility palettes map to a non-default
-    /// theme; every other palette is the default theme with different tokens.
-    pub fn theme(self) -> Theme {
-        match self {
-            Self::NoColor => Theme::NoColor,
-            Self::HighContrast => Theme::HighContrast,
-            _ => Theme::Default,
-        }
-    }
-}
-
-/// Resolve the startup palette from a stored `[ui] theme` value.
-///
-/// This is the one precedence order shared by the session TUI and the
-/// standalone `mn connect` screens: a terminal accessibility request
-/// (`NO_COLOR`/`TERM=dumb`) wins; otherwise a stored palette id (or legacy
-/// theme name) wins; otherwise `MEMNOTH_PALETTE`, then the default palette.
-pub fn startup_palette(stored_theme: Option<&str>) -> Palette {
-    if theme_from_env().is_some() {
-        return Palette::NoColor;
-    }
-    stored_theme
-        .and_then(Palette::parse_id)
-        .unwrap_or_else(|| Palette::from_env(Theme::Default))
-}
-
-/// Clear a rectangle and fill it with the palette background it belongs to.
-///
-/// `ratatui::widgets::Clear` resets cells to the terminal default; once the
-/// frame paints `canvas`, every popup or inline clear that does not restore its
-/// own background would punch a terminal-coloured hole through the theme. One
-/// helper keeps the clear-and-fill pair impossible to separate by accident.
-/// `NoColor` keeps the plain clear because its background is `Reset`.
-pub fn clear_with(frame: &mut Frame, rect: Rect, bg: Color) {
-    frame.render_widget(Clear, rect);
-    if bg != Color::Reset {
-        frame.render_widget(Block::default().style(Style::default().bg(bg)), rect);
-    }
-}
-
-/// The colour of the composer's mode border for the two axes.
-///
-/// Interaction accent (prompt glyph, attachment chips) stays `t.accent`; only
-/// this signal encodes mode/autonomy. Build/Ask/Review are calm accent states;
-/// Plan and Debug are cautions; any raised autonomy (`accept-edits`, `auto`)
-/// borrows the warning role because it is the riskier axis.
-pub fn mode_signal(mode: Mode, autonomy: Autonomy, t: Tokens) -> Color {
-    if autonomy != Autonomy::Ask {
-        return t.warning;
-    }
-    match mode {
-        Mode::Plan | Mode::Debug => t.warning,
-        Mode::Ask | Mode::Build | Mode::Review => t.accent,
-    }
-}
-
 /// Audited semantic colours for one palette. Ratios are in the research doc.
 ///
 /// The TUI spends these roles as follows; a renderer that reaches for a raw
@@ -271,14 +95,12 @@ pub struct Tokens {
     pub selected_bg: Color,
     pub selected_fg: Color,
 }
-
 /// One row in the theme registry: a stable id and its audited tokens.
 #[derive(Debug, Clone, Copy)]
 struct PaletteDef {
     id: &'static str,
     tokens: Tokens,
 }
-
 /// The registry. Its index is exactly the `u8` held in `ACTIVE_PALETTE`, so a
 /// live `/set-theme` switch is visible on the next draw with no OnceLock.
 static PALETTES: [PaletteDef; 19] = [
@@ -587,7 +409,6 @@ static PALETTES: [PaletteDef; 19] = [
         },
     },
 ];
-
 /// Variant order paired one-to-one with `PALETTES`. Keeping the mapping here
 /// makes `all()`, `palette_index`, `parse_id` and `palette()` agree by
 /// construction instead of by four hand-maintained match arms.
@@ -612,7 +433,6 @@ static PALETTE_ORDER: [Palette; 19] = [
     Palette::HighContrast,
     Palette::NoColor,
 ];
-
 /// Picker display names, in the same order as `PALETTE_ORDER`.
 static PALETTE_LABELS: [&str; 19] = [
     "Cream",
@@ -635,7 +455,6 @@ static PALETTE_LABELS: [&str; 19] = [
     "High Contrast",
     "No Color",
 ];
-
 // ── Contrast, measured rather than assumed ────────────────────────────────
 //
 // Every theme in the registry is hand-picked from a published scheme, and a
@@ -648,159 +467,16 @@ static PALETTE_LABELS: [&str; 19] = [
 // dark theme".
 
 /// WCAG relative luminance of a true-colour cell.
-fn luminance(color: Color) -> Option<f64> {
-    let Color::Rgb(r, g, b) = color else {
-        return None;
-    };
-    let channel = |value: u8| {
-        let value = value as f64 / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
-}
-
-/// The WCAG contrast ratio of two colours, 1:1 to 21:1.
-///
-/// `None` when either side is not a true colour: an ANSI name or `Reset` has no
-/// luminance, and guessing one would be worse than skipping the check.
-pub fn contrast(a: Color, b: Color) -> Option<f64> {
-    let (a, b) = (luminance(a)?, luminance(b)?);
-    let (high, low) = (a.max(b), a.min(b));
-    Some((high + 0.05) / (low + 0.05))
-}
-
-/// Lift `color` toward `toward` until it clears `ratio` against `against`.
-///
-/// Straight-line mixing in sRGB, in small steps, so the result is the smallest
-/// change that passes rather than a jump to white or black.
-fn lift(color: Color, against: Color, toward: Color, ratio: f64) -> Color {
-    if contrast(color, against).is_none_or(|found| found >= ratio) {
-        return color;
-    }
-    let (Color::Rgb(r, g, b), Color::Rgb(tr, tg, tb)) = (color, toward) else {
-        return color;
-    };
-    let mix = |a: u8, b: u8, step: f64| (a as f64 + (b as f64 - a as f64) * step).round() as u8;
-    for step in 1..=32 {
-        let at = step as f64 / 32.0;
-        let candidate = Color::Rgb(mix(r, tr, at), mix(g, tg, at), mix(b, tb, at));
-        if contrast(candidate, against).is_some_and(|found| found >= ratio) {
-            return candidate;
-        }
-    }
-    toward
-}
-
-/// Make a text/background pair readable, moving whichever side has to move.
-///
-/// Solarized's blue selection is the case that forces this: `#002b36` on
-/// `#268bd2` is 3.68:1, white on it is 3.5:1, and no amount of text nudging
-/// clears 4.5. The chip has to deepen, which keeps the blue the theme is known
-/// for while making the row legible.
-fn readable_pair(fg: Color, bg: Color, ratio: f64) -> (Color, Color) {
-    if contrast(fg, bg).is_none_or(|found| found >= ratio) {
-        return (fg, bg);
-    }
-    let white = Color::Rgb(255, 255, 255);
-    let black = Color::Rgb(0, 0, 0);
-    for toward in [white, black] {
-        let lifted = lift(fg, bg, toward, ratio);
-        if contrast(lifted, bg).is_some_and(|found| found >= ratio) {
-            return (lifted, bg);
-        }
-    }
-    // Neither direction of ink works, so the surface moves away from the ink.
-    let ink = if contrast(white, bg).unwrap_or(0.0) >= contrast(black, bg).unwrap_or(0.0) {
-        lift(fg, bg, white, ratio)
-    } else {
-        lift(fg, bg, black, ratio)
-    };
-    let away = if ink == black { white } else { black };
-    (ink, lift(bg, ink, away, ratio))
-}
-
 /// Harmonised tokens are a pure function of the immutable registry. Cache them
 /// once: a debug frame calls `tokens()` dozens of times, and re-running the
 /// contrast lift (floating-point powf loops) on every call was a measurable
 /// per-frame cost on slow runners.
 static HARMONIZED_PALETTES: std::sync::OnceLock<[Tokens; 19]> = std::sync::OnceLock::new();
-
 /// Dark palettes paint the page pure black, with one raised light-black
 /// surface for user-turn bands, code blocks, cards, and overlays. The composer
 /// stays on `canvas` and is defined by its mode-colored border.
 const DARK_CANVAS: Color = Color::Rgb(0, 0, 0);
 const DARK_SURFACE: Color = Color::Rgb(26, 26, 26);
-
-impl Tokens {
-    pub fn for_palette(palette: Palette) -> Self {
-        let all = HARMONIZED_PALETTES
-            .get_or_init(|| std::array::from_fn(|index| PALETTES[index].tokens.harmonized()));
-        all[palette_index(palette) as usize]
-    }
-
-    /// The same palette, with every role lifted until it is readable on both
-    /// surfaces it can appear on.
-    ///
-    /// A theme keeps its hues; only lightness moves, and only where a measured
-    /// ratio was short. That is what makes "composer colours match the theme"
-    /// true for all nineteen themes rather than for the three that were checked
-    /// by eye.
-    pub fn harmonized(self) -> Self {
-        if !self.colored() {
-            return self;
-        }
-        // Every dark palette paints its page on true black, with one raised
-        // light-black surface so user-turn bands and panels stay visible.
-        // Light palettes keep their own paper tones.
-        let dark_black = matches!(
-            self.canvas,
-            Color::Rgb(..) if luminance(self.canvas).unwrap_or(1.0) < 0.5
-        );
-        let canvas = if dark_black { DARK_CANVAS } else { self.canvas };
-        let surface = if dark_black {
-            DARK_SURFACE
-        } else {
-            self.surface
-        };
-        // A dark canvas needs lighter ink; a light canvas needs darker ink.
-        let toward = if luminance(canvas).unwrap_or(0.0) < 0.5 {
-            Color::Rgb(255, 255, 255)
-        } else {
-            Color::Rgb(0, 0, 0)
-        };
-        let ink = |color: Color, ratio: f64| {
-            let color = lift(color, canvas, toward, ratio);
-            lift(color, surface, toward, ratio)
-        };
-        let selection = readable_pair(self.selected_fg, self.selected_bg, 4.5);
-        Self {
-            canvas,
-            surface,
-            // Body text carries the reading load, so it gets AAA rather than AA.
-            text: ink(self.text, 7.0),
-            muted: ink(self.muted, 3.0),
-            border: lift(self.border, surface, toward, 1.6),
-            accent: ink(self.accent, 3.0),
-            success: ink(self.success, 3.0),
-            warning: ink(self.warning, 3.0),
-            error: ink(self.error, 3.0),
-            // A selection can be a light chip on a dark canvas (Solarized does
-            // exactly that), so the pair is fixed as a pair.
-            selected_fg: selection.0,
-            selected_bg: selection.1,
-        }
-    }
-
-    /// Whether these tokens carry any colour at all.
-    pub fn colored(&self) -> bool {
-        self.text != Color::Reset
-    }
-}
-
 // An atomic rather than a OnceLock: `/set-theme` changes the palette at runtime,
 // so `tokens()` must follow it. The stored u8 is a plain index into PALETTES and
 // every write is a store, so repeated `init_palette` calls overwrite cleanly.
@@ -808,59 +484,16 @@ impl Tokens {
 // the test harness and must not recolor a frame another test is asserting on.
 #[cfg(not(test))]
 static ACTIVE_PALETTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-
 #[cfg(test)]
 thread_local! {
     static ACTIVE_PALETTE: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
 }
-
-fn palette_index(p: Palette) -> u8 {
-    PALETTE_ORDER
-        .iter()
-        .position(|&candidate| candidate == p)
-        .expect("every Palette variant is in PALETTE_ORDER") as u8
-}
-
-/// Set the process-wide palette. Called at startup and on `/set-theme` so every
-/// surface shares one audited set of tokens. Calling it again simply replaces
-/// the previous choice; there is no one-shot initialisation to fight.
-pub fn init_palette(palette: Palette) {
-    let index = palette_index(palette);
-    #[cfg(not(test))]
-    ACTIVE_PALETTE.store(index, std::sync::atomic::Ordering::Release);
-    #[cfg(test)]
-    ACTIVE_PALETTE.with(|slot| slot.set(index));
-}
-
-/// The current palette. Defaults from the environment until first set.
-pub fn palette() -> Palette {
-    #[cfg(not(test))]
-    let idx = ACTIVE_PALETTE.load(std::sync::atomic::Ordering::Acquire) as usize;
-    #[cfg(test)]
-    let idx = ACTIVE_PALETTE.with(|slot| slot.get()) as usize;
-    PALETTE_ORDER
-        .get(idx)
-        .copied()
-        .unwrap_or_else(|| Palette::from_env(Theme::Default))
-}
-
-/// The current semantic tokens, following `/set-theme` changes.
-pub fn tokens() -> Tokens {
-    Tokens::for_palette(palette())
-}
-
 /// Serializes tests that switch the process-global palette against tests
 /// that sample `tokens()`: a switch landing between a sample and a draw
 /// makes the sampled colour stale. Poison is recovered so one panicking
 /// palette test cannot cascade into the rest.
 #[cfg(test)]
 static PALETTE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) fn palette_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    PALETTE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 #[cfg(test)]
 mod token_tests {
     use super::*;
@@ -1452,132 +1085,8 @@ mod token_tests {
         ACTIVE_PALETTE.with(|slot| slot.set(u8::MAX));
     }
 }
-
 /// Screen reader output formatter
 pub struct ScreenReaderOutput;
-
-impl ScreenReaderOutput {
-    /// Format an entry for plain text output (screen reader mode)
-    pub fn format_entry(entry: &crate::tui::app::Entry) -> String {
-        let role_str = match entry.role {
-            crate::tui::app::EntryRole::User => "[USER]",
-            crate::tui::app::EntryRole::Answer => "[ASSISTANT]",
-            crate::tui::app::EntryRole::Info => "[INFO]",
-            crate::tui::app::EntryRole::Error => "[ERROR]",
-            crate::tui::app::EntryRole::Tool => "[TOOL]",
-            crate::tui::app::EntryRole::ToolDone => "[TOOL]",
-            crate::tui::app::EntryRole::ToolFailed => "[TOOL FAILED]",
-            crate::tui::app::EntryRole::ToolInterrupted => "[TOOL INTERRUPTED]",
-            crate::tui::app::EntryRole::Thinking => "[THINKING]",
-            crate::tui::app::EntryRole::Agent => "[AGENT]",
-            crate::tui::app::EntryRole::Compaction => "[COMPACTION]",
-        };
-        format!("{} {}", role_str, entry.text)
-    }
-
-    /// Format a transcript for plain text output
-    pub fn format_transcript(entries: &[crate::tui::app::Entry]) -> String {
-        entries
-            .iter()
-            .map(Self::format_entry)
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    }
-
-    /// Format help text for plain text output
-    pub fn format_help() -> String {
-        r#"memnoth session — commands
-
-/help                      this list
-/quit                      leave (also :q, ctrl-c)
-/clear                     clear the transcript
-/home                      the brief: what is here, what is missing
-/new [name]                start a fresh conversation in this window
-/sessions                  every conversation, with a preview (alias: /resume)
-/models                    browse, search and switch models (alias: /model)
-/search                    open search overlay
-/search <query>            ask the vault and the graph (no model)
-/context                   open context overlay
-/diff                      open diff overlay
-/rewind                    open rewind overlay
-/permissions               open permissions overlay
-/doctor                    paths, vault, graph, model, MCP, profiles
-/vault init                create the vault
-/vault status              what the vault holds
-/vault sync [--project ID | --team ID] sync local beliefs with the console /vault or team projection (plaintext, not the encrypted snapshot)
-/vault asof [--at WHEN] [--name N]   what was believed at an instant
-/vault history <name>      every version, with the reason it changed
-/vault contradictions [name]         beliefs explicitly contradicted
-/vault remember <name> [--kind K] <fact…>   record a fact
-/vault recall <query>      search the vault
-/kg index [--full] [--no-embed]      build or update the code graph
-/kg status                 what was built, when, and from where
-/kg impact <symbol>        definitions, references, tests
-/kg search <query>         find symbols by name
-/mcp doctor                what clients are registered, and where
-/teams join <code>         accept an invite and join an organization
-/init                      generate AGENTS.md
-/memory                    edit project memory
-!<cmd>                     shell passthrough (sandbox policy applies)
-
-Keys: enter send ? shift+enter newline · ↑↓ history · ←→ edit · pgup/pgdn scroll · end newest · ctrl-c copy/cancel/quit"#
-            .to_string()
-    }
-
-    /// Format keybindings for plain text output
-    pub fn format_keybindings() -> String {
-        r#"Global keybindings:
-  Enter                Send message
-  Shift+Enter          New line
-  ?/?                  History navigation
-  ?/?                  Edit cursor movement
-  Home/End             Line start/end (empty prompt: top/bottom)
-  PgUp/PgDn            Scroll transcript
-  Esc                  Clear the input line
-  Ctrl+C               Copy selection, else cancel / clear / quit
-  Ctrl+D               Quit
-  Shift+arrows/Home/End  Select draft text
-  Ctrl+Shift+A         Select all draft text
-  Ctrl+Shift+C / Ctrl+Insert  Copy selected draft text
-  Ctrl+X / Shift+Delete  Cut selection
-  Ctrl+Shift+V / Shift+Insert  Paste clipboard text
-  Ctrl+Z / Ctrl+Y      Undo / redo
-
-Overlay keybindings:
-  Tab / Shift+Tab    Switch tabs
-  ↑/↓                Navigate entries
-  Enter              View detail / Select
-  Esc                Close overlay / Back from detail
-  Ctrl+C             Copy entry
-  P                  Pin entry
-  R                  Refresh
-
-Diff overlay:
-  a / r              Accept / Reject current hunk
-  A / R              Accept / Reject all hunks
-  n / N              Next / Previous conflict
-  s                  Toggle side-by-side view
-  w                  Toggle whitespace
-  l                  Toggle line numbers
-  ?                  Show help
-
-Rewind overlay:
-  Enter              Resume session / View detail
-  B                  Branch from turn
-  D                  Delete session
-
-Context overlay:
-  Ctrl+X             Compact context
-
-Tasks overlay:
-  Ctrl+R             Retry failed task
-  Ctrl+X             Cancel running task
-  Ctrl+C             Clear completed tasks
-  A                  Toggle auto-refresh"#
-            .to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1652,3 +1161,7 @@ mod tests {
         assert!(!strip_armed(Theme::HighContrast, Palette::HighContrast));
     }
 }
+
+include!("theme/actions.rs");
+include!("theme/core.rs");
+include!("theme/view.rs");

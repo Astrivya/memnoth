@@ -1,0 +1,29 @@
+//! Grouped CLI modules: platform.
+
+pub mod auth;
+pub mod cd;
+pub mod commit_msg;
+pub mod completion;
+pub mod components;
+pub mod config_cmd;
+pub mod demo;
+pub mod docs;
+pub mod doctor;
+pub mod env_file;
+pub mod env_file_verb;
+pub mod hook_contract;
+pub mod incognito;
+pub mod keys;
+pub mod local_custody;
+pub mod mode;
+pub mod motion;
+pub mod net_guard;
+pub mod oauth_vault;
+pub mod open;
+pub mod output;
+pub mod sandbox;
+pub mod stats;
+pub mod telemetry;
+pub mod telemetry_privacy;
+pub mod trust;
+pub mod update_cmd;

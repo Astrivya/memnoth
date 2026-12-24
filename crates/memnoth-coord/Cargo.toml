@@ -1,6 +1,7 @@
 [package]
 name = "memnoth-coord"
 version = "0.3.1"
+description = "Coordination board for agent claims, messages, tasks, and session status"
 license.workspace = true
 edition = "2024"
 

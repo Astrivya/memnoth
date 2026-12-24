@@ -43,21 +43,21 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin memnoth
 
-      # --strict-platform + the Linux baseline path: ci/perf-baseline.json was
+      # --strict-platform + the Linux baseline path: ci/data/perf-baseline.json was
       # recorded on win32, and this job runs on ubuntu-latest. Comparing them
       # would report a platform difference as a regression (or silently skip
       # the relative gate forever while appearing to run it). Until a Linux
       # baseline is recorded ON ubuntu-latest and committed, this step fails
       # closed naming exactly that. Generate it (never copy the win32 numbers
       # across, never fabricate them) with:
-      #   MN_BIN=./target/release/memnoth python3 scripts/perf-budget.py --write \
-      #     --baseline ci/perf-baseline-linux.json
-      # then commit ci/perf-baseline-linux.json. Absolute budgets from that
+      #   MN_BIN=./target/release/memnoth python3 scripts/bench/perf-budget.py --write \
+      #     --baseline ci/data/perf-baseline-linux.json
+      # then commit ci/data/perf-baseline-linux.json. Absolute budgets from that
       # file (its `budgets` object is the single source) apply either way.
       - name: Perf budget gate (W12-05)
         env:
           MN_BIN: ./target/release/memnoth
-        run: python3 scripts/perf-budget.py --check --strict-platform --baseline ci/perf-baseline-linux.json
+        run: python3 scripts/bench/perf-budget.py --check --strict-platform --baseline ci/data/perf-baseline-linux.json
 
   recall-perf:
     name: recall benchmark (10k beliefs)
@@ -121,7 +121,7 @@ jobs:
         env:
           MN_BIN: ./target/debug/memnoth
           BENCH_SMOKE_OUT: bench-smoke-results
-        run: bash scripts/bench-smoke.sh
+        run: bash scripts/bench/bench-smoke.sh
 
       # Upload even when a lane fails so the captured JSON is available for
       # debugging; the run step above still fails the job.
@@ -162,18 +162,18 @@ jobs:
         if: steps.providerkeys.outputs.have == 'true'
         env:
           MEMNOTH_BIN: ./target/debug/memnoth
-        run: ./target/debug/memnoth bench run --suite mts --n 3 --fail-below 0.5 --json -o ci/mts-result.json
+        run: ./target/debug/memnoth bench run --suite mts --n 3 --fail-below 0.5 --json -o ci/data/mts-result.json
 
       - name: Run TRS bench
         if: steps.providerkeys.outputs.have == 'true'
         env:
           MEMNOTH_BIN: ./target/debug/memnoth
-        run: ./target/debug/memnoth bench run --suite trs --n 3 --fail-below 0.5 --json -o ci/trs-result.json
+        run: ./target/debug/memnoth bench run --suite trs --n 3 --fail-below 0.5 --json -o ci/data/trs-result.json
 
       - name: Run KG bench
         env:
           MEMNOTH_BIN: ./target/debug/memnoth
-        run: ./target/debug/memnoth bench run --suite kg --n 3 --fail-below 0.0 --json -o ci/kg-result.json
+        run: ./target/debug/memnoth bench run --suite kg --n 3 --fail-below 0.0 --json -o ci/data/kg-result.json
 
   # The evaluation measures a real model behind a real key. Without a key
   # every task scores zero and the job would be red for a reason that has
@@ -231,7 +231,7 @@ jobs:
       # N=3 paired repetitions: every (model, effort) pair runs the same
       # tasks under the same seeds. The percentile bootstrap yields a 95%
       # CI on each configuration's mean score; the cost per 1k turns is
-      # gated against the pinned price table in ci/manifest.json, which also
+      # gated against the pinned price table in ci/data/manifest.json, which also
       # pins commit, dataset and seed.
       - name: Run pinned model evaluation
         if: steps.providerkeys.outputs.have == 'true'
@@ -239,4 +239,4 @@ jobs:
         # so the "build once" step above is wasted and timings measure rebuilds.
         env:
           MEMNOTH_BIN: ./target/debug/memnoth
-        run: python ci/eval_bootstrap.py ci/manifest.json
+        run: python ci/tools/eval_bootstrap.py ci/data/manifest.json

@@ -5,7 +5,7 @@
 //! observation JSON to a temp path, calls `bench_display_verb::run`, and checks
 //! the receipt it returns. No model, no network, no benchmark is executed.
 
-#[path = "../src/bench_display.rs"]
+#[path = "../src/bench/bench_display.rs"]
 pub mod bench_display;
 
 /// Minimal stand-in for `crate::bench` so the verb compiles before it is wired
@@ -32,7 +32,7 @@ pub mod bench {
     }
 }
 
-#[path = "../src/bench_display_verb.rs"]
+#[path = "../src/bench/bench_display_verb.rs"]
 pub mod bench_display_verb;
 
 use serde_json::{Value, json};

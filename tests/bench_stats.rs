@@ -3,7 +3,7 @@
 //! The module is included by source path so these tests grade the same code the
 //! CLI will dispatch to once `src/bench_stats.rs` is declared in `lib.rs`.
 
-#[path = "../src/bench_stats.rs"]
+#[path = "../src/bench/bench_stats.rs"]
 mod bench_stats;
 
 use bench_stats::{

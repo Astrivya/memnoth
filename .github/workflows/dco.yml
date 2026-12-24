@@ -37,9 +37,9 @@ jobs:
         run: |
           set -euo pipefail
           checker="$RUNNER_TEMP/check-dco.py"
-          if git cat-file -e "${BASE_SHA}:scripts/check-dco.py" 2>/dev/null; then
-            git show "${BASE_SHA}:scripts/check-dco.py" > "$checker"
+          if git cat-file -e "${BASE_SHA}:scripts/checks/check-dco.py" 2>/dev/null; then
+            git show "${BASE_SHA}:scripts/checks/check-dco.py" > "$checker"
           else
-            cp scripts/check-dco.py "$checker"
+            cp scripts/checks/check-dco.py "$checker"
           fi
           python3 "$checker" "$BASE_SHA" "$HEAD_SHA"

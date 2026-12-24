@@ -1,7 +1,7 @@
 //! Normalization of `read_only` / `read_write` config entries.
 //!
 //! Port note: semantics follow grok-build's
-//! `xai-grok-sandbox/src/allow_path.rs` (see THIRD-PARTY-NOTICES.md),
+//! `xai-grok-sandbox/src/allow_path.rs` (see the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`),
 //! reimplemented. Allow paths are literal directory grants. The only rewrite
 //! ever performed is stripping one trailing recursive glob down to the
 //! directory the user plainly meant. Everything else passes through
