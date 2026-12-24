@@ -1923,6 +1923,21 @@ pub struct SubagentUsage {
     pub estimated: bool,
 }
 
+/// What one completed delegated run produced, shared by the in-session model
+/// tool and the headless `mn delegate` verb.
+#[derive(Debug, Clone)]
+pub(crate) struct DelegateOutcome {
+    pub run_id: String,
+    pub name: String,
+    pub task: String,
+    pub text: String,
+    pub usage: SubagentUsage,
+    pub tool_calls: u32,
+    pub log_path: PathBuf,
+    pub model: String,
+    pub provider: String,
+}
+
 /// One child event sent to the host so the Deck and the transcript can show
 /// the same run the model is waiting on.
 #[derive(Debug, Clone)]
@@ -2618,24 +2633,56 @@ impl<'a> Toolbox<'a> {
     fn delegate_tool(&mut self, input: &Value) -> Result<String> {
         let name = text_arg("delegate", input, "name")?;
         let task = text_arg("delegate", input, "task")?;
+        let spec = self
+            .resolve_delegate_spec(&name)
+            .map_err(|message| anyhow::anyhow!(message))?;
+        let outcome = self.run_delegate_prepared(&spec, &task, None)?;
+        let estimated = if outcome.usage.estimated { "~" } else { "" };
+        Ok(format!(
+            "child {} ({}) returned:\n\n{}\n\nusage: {}{} tokens · {} tool call(s) · log {}",
+            outcome.run_id,
+            outcome.name,
+            outcome.text.trim(),
+            estimated,
+            outcome.usage.tokens,
+            outcome.tool_calls,
+            outcome.log_path.display()
+        ))
+    }
+
+    /// Resolve an agent spec by name from the same layers the model tool uses.
+    pub(crate) fn resolve_delegate_spec(
+        &self,
+        name: &str,
+    ) -> Result<memnoth_agent::AgentSpec, String> {
         let set = self.delegate_set();
-        // An unknown name used to spawn a *generic* child: a real model call,
-        // under a role nobody described and with tool grants nobody chose, and
-        // the operator saw a provider error instead of "there is no such agent".
-        // Refuse before anything starts.
-        let Some(spec) = set.get(&name).cloned() else {
-            bail!(
+        match set.get(name) {
+            Some(spec) => Ok(spec.clone()),
+            None => Err(format!(
                 "no subagent named `{name}`; this workspace offers {}. A project spec lives in .memnoth/agents.",
                 set.names().join(", ")
-            );
-        };
-        if let Some(refusal) = isolation_refusal(&spec) {
+            )),
+        }
+    }
+
+    /// Run one resolved spec against a task. Shared by the in-session model
+    /// tool and the headless `mn delegate` verb.
+    pub(crate) fn run_delegate_prepared(
+        &mut self,
+        spec: &memnoth_agent::AgentSpec,
+        task: &str,
+        settings_override: Option<Settings>,
+    ) -> Result<DelegateOutcome> {
+        let name = spec.name.clone();
+        let task = task.to_string();
+        if let Some(refusal) = isolation_refusal(spec) {
             bail!("{refusal}");
         }
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
         let run_id = child.agent_id.clone();
+        let log_path = child.log.clone();
         let started = memnoth_engine::now_ms();
         self.observe_subagent(SubagentEvent {
             run_id: run_id.clone(),
@@ -2646,9 +2693,8 @@ impl<'a> Toolbox<'a> {
             usage: None,
             at_ms: started,
         });
-        let mut settings = match self
-            .settings
-            .clone()
+        let mut settings = match settings_override
+            .or_else(|| self.settings.clone())
             .map(Ok)
             .unwrap_or_else(|| Settings::load(&self.ctx.config))
         {
@@ -2657,9 +2703,9 @@ impl<'a> Toolbox<'a> {
                 let detail =
                     format!("the subagent's provider settings could not be resolved: {error:#}");
                 self.observe_subagent(SubagentEvent {
-                    run_id,
-                    name,
-                    task,
+                    run_id: run_id.clone(),
+                    name: name.clone(),
+                    task: task.clone(),
                     kind: SubagentKind::Failed,
                     detail: detail.clone(),
                     usage: None,
@@ -2677,9 +2723,9 @@ impl<'a> Toolbox<'a> {
                 settings.key_hint()
             );
             self.observe_subagent(SubagentEvent {
-                run_id,
-                name,
-                task,
+                run_id: run_id.clone(),
+                name: name.clone(),
+                task: task.clone(),
                 kind: SubagentKind::Failed,
                 detail: error.clone(),
                 usage: None,
@@ -2687,13 +2733,13 @@ impl<'a> Toolbox<'a> {
             });
             bail!("{error}");
         }
-        let limits = TurnLimits::for_spec(&spec);
+        let limits = TurnLimits::for_spec(spec);
         if let Some(reason) = limits.unenforceable(&settings) {
             let error = format!("the `{name}` subagent was not started: {reason}");
             self.observe_subagent(SubagentEvent {
-                run_id,
-                name,
-                task,
+                run_id: run_id.clone(),
+                name: name.clone(),
+                task: task.clone(),
                 kind: SubagentKind::Failed,
                 detail: error.clone(),
                 usage: None,
@@ -2701,10 +2747,10 @@ impl<'a> Toolbox<'a> {
             });
             bail!("{error}");
         }
-        let (allowed, mcp, patterns, disallowed) = Self::delegate_tools(Some(&spec));
+        let (allowed, mcp, patterns, disallowed) = Self::delegate_tools(Some(spec));
         let prompt = child_prompt(
             &name,
-            Some(&spec),
+            Some(spec),
             &task,
             &mcp,
             self.mode,
@@ -2778,7 +2824,7 @@ impl<'a> Toolbox<'a> {
                     .cost_micros(answer.input_tokens, answer.output_tokens)
                     .map(|micros| micros as f64 / 1_000_000.0)
                     .unwrap_or(0.0);
-                let usage = Some(SubagentUsage {
+                let usage = SubagentUsage {
                     tokens,
                     usd,
                     turns: if answer.provider_requests == 0 {
@@ -2788,27 +2834,27 @@ impl<'a> Toolbox<'a> {
                     },
                     tool_calls,
                     estimated: !measured,
-                });
+                };
                 self.observe_subagent(SubagentEvent {
                     run_id: run_id.clone(),
                     name: name.clone(),
                     task: task.clone(),
                     kind: SubagentKind::Returned,
                     detail: answer.text.clone(),
-                    usage,
+                    usage: Some(usage),
                     at_ms: memnoth_engine::now_ms(),
                 });
-                Ok(format!(
-                    "child {run_id} ({name}) returned:\n\n{}\n\nusage: {}{} tokens · {tool_calls} tool call(s) · log {}",
-                    answer.text.trim(),
-                    if usage.is_some_and(|usage| usage.estimated) {
-                        "~"
-                    } else {
-                        ""
-                    },
-                    tokens,
-                    child.log.display()
-                ))
+                Ok(DelegateOutcome {
+                    run_id,
+                    name,
+                    task,
+                    text: answer.text.trim().to_string(),
+                    usage,
+                    tool_calls,
+                    log_path,
+                    model: settings.model,
+                    provider: settings.kind.name().to_string(),
+                })
             }
             Err(error) => {
                 self.observe_subagent(SubagentEvent {
@@ -3699,7 +3745,7 @@ fn scoped_pattern_allows(
 /// creates one for a delegated child, so it would edit the person's own
 /// checkout while its spec said otherwise. Refusing is the honest answer until
 /// a worktree runner exists.
-fn isolation_refusal(spec: &memnoth_agent::AgentSpec) -> Option<String> {
+pub(crate) fn isolation_refusal(spec: &memnoth_agent::AgentSpec) -> Option<String> {
     (spec.isolation == memnoth_agent::Isolation::Worktree).then(|| {
         format!(
             "subagent `{}` asks for `isolation: worktree`, but delegated subagents run in this \
@@ -9346,6 +9392,44 @@ mod tests {
             error.contains("explore"),
             "the answer names what exists: {error}"
         );
+    }
+
+    #[test]
+    fn delegate_runs_a_real_scoped_child_and_returns_its_result() {
+        let mock = RepeatMock::start(vec![scripted_stop_reply("Mock child answer")]);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = Toolbox::new(&ctx);
+        let spec = tools
+            .resolve_delegate_spec("explore")
+            .expect("built-in spec");
+        let outcome = tools
+            .run_delegate_prepared(&spec, "find the entry point", Some(settings))
+            .expect("the child turn completes");
+        assert_eq!(outcome.name, "explore");
+        assert_eq!(outcome.task, "find the entry point");
+        assert!(
+            outcome.text.contains("Mock child answer"),
+            "{}",
+            outcome.text
+        );
+        assert_eq!(outcome.model, "test-model");
+        assert!(outcome.provider == "openai", "{}", outcome.provider);
+        assert!(outcome.usage.tokens > 0);
+        assert!(
+            outcome
+                .log_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".jsonl")),
+            "child log path must be named: {}",
+            outcome.log_path.display()
+        );
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 1, "one provider request for a final answer");
+        assert!(bodies[0].to_string().contains("find the entry point"));
     }
 
     #[test]

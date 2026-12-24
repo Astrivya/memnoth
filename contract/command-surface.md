@@ -38,7 +38,7 @@ memnoth agents list
 
 ### `memnoth agents run`
 
-Run a headless agent task
+Run a headless agent task (not implemented in this build)
 
 **Examples:**
 
@@ -904,7 +904,7 @@ memnoth counterfactual --scenario scenario.json --trunk main@7 --branch port-fix
 
 ### `memnoth delegate`
 
-Delegate a task to a scoped subagent
+Delegate a task to a scoped subagent (requires a configured provider)
 
 **Examples:**
 
@@ -3360,7 +3360,7 @@ memnoth checkpoint --name pre-change
 
 ### `memnoth delegate`
 
-Delegate a task to a scoped subagent
+Delegate a task to a scoped subagent (requires a configured provider)
 
 **Examples:**
 

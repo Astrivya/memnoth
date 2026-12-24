@@ -105,7 +105,7 @@ Local MCP is read-only unless you pass `--allow-writes`. It is free and unlimite
 
 New sessions start in **Ask** mode: writes and commands wait for approval. **Plan** mode is read-only. Path confinement protects `.git/` and `.memnoth/`. Command policy sets `allow`, `ask`, or `deny`. Process isolation uses `bwrap` on Linux and native confinement on macOS; Windows uses policy only. Every turn records a receipt.
 
-- `delegate` runs scoped child agents. Agent specs live in `~/.memnoth/agents/` or `<project>/.memnoth/agents/`.
+- `delegate <name> <task>` runs scoped child agents through a configured provider. Both `memnoth delegate` (headless one-shot) and the in-session `delegate` tool use the same loop. Agent specs live in `~/.memnoth/agents/` or `<project>/.memnoth/agents/`.
 - `worktree`, `batch`, and `parallel` isolate parallel work. `skills` adds workflows. `automation` installs hooks and CI steps.
 
 `memnoth help --all` lists every command. `memnoth <group> --help` shows current options. Main areas: `session`, `vault`, `kg`, `mcp`, `agents`, `teams`, `org`, `projects`, `sync`, and `config`.
@@ -129,7 +129,7 @@ Settings live in `~/.memnoth/config.toml`. Provider keys use the environment or 
 
 - Session, vault, code graph, and `doctor` are complete. Vault and graph answers need no provider.
 - The code graph is a structural v1 index with lexical precision. It does not resolve types or prove call edges.
-- `delegate` and Agent Deck need a provider. The `memnoth delegate` verb is a placeholder. `agents run` records a task but runs nothing yet. Worktree isolation is not wired, and Deck merge prints guidance only.
+- `delegate` and Agent Deck need a provider. `memnoth delegate <name> <task>` runs a one-shot subagent headlessly; writes that need approval are refused because there is no interactive approver. `memnoth agents run` is **not implemented yet** and fails closed without recording a task. Worktree isolation is not wired, and Deck merge prints guidance only.
 - Hosted MCP is separate from the local vault and graph. Synced project graph snapshots are not queryable there. `memnoth doctor` lists what is missing.
 
 ## Contributing and license

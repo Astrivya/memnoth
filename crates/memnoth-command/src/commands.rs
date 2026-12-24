@@ -3332,7 +3332,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "agents run".into(),
                 palette: None,
-                description: "Run a headless agent task".into(),
+                description: "Run a headless agent task (not implemented in this build)".into(),
                 long_description: None,
                 params: vec![ParamSpec::string("task", "Task description").positional(0)],
                 overlay: OverlayType::None,
@@ -5609,7 +5609,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "delegate".into(),
                 palette: None,
-                description: "Delegate a task to a scoped subagent".into(),
+                description:
+                    "Delegate a task to a scoped subagent (requires a configured provider)".into(),
                 long_description: None,
                 params: vec![
                     ParamSpec::string("name", "Agent name").short('n'),
@@ -5626,7 +5627,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 examples: vec!["delegate scout map auth entry points".into()],
             },
             handler: "delegate".into(),
-            json_output: false,
+            json_output: true,
             streaming: false,
             timeout_secs: None,
             min_version: None,
