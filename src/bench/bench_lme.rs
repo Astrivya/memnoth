@@ -359,7 +359,7 @@ pub fn verify(fixture_path: &Path) -> Result<Value> {
 
 /// `mn bench lme-verify` — non-zero when any case regresses.
 pub fn run(verify_args: &LmeVerifyArgs) -> Result<Outcome> {
-    let default = Path::new("ci").join("lme-cases.json");
+    let default = Path::new("ci/data").join("lme-cases.json");
     let path = verify_args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
     let passed = data["passed"].as_u64().unwrap_or(0);
@@ -387,6 +387,12 @@ mod tests {
 
     fn fixture() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/lme-cases.json")
+    }
+
+    #[test]
+    fn default_fixture_path_resolves_from_the_crate_root() {
+        let outcome = run(&LmeVerifyArgs { cases: None }).expect("default fixture");
+        assert_eq!(outcome.exit_code, 0, "default lme fixture failed the gate");
     }
 
     #[test]

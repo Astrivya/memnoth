@@ -450,7 +450,7 @@ pub fn render_kg_bench_summary(precision: &str, queries: usize, misses: usize) -
 
 /// `mn bench kg-verify` — non-zero when any deterministic case fails.
 pub fn run(verify_args: &KgVerifyArgs) -> Result<Outcome> {
-    let default = Path::new("ci").join("kg-verify-cases.json");
+    let default = Path::new("ci/data").join("kg-verify-cases.json");
     let path = verify_args.cases.as_deref().unwrap_or(&default);
     let mut data = verify(path)?;
     data["index_budget"] = match &verify_args.index_budget_root {
@@ -478,6 +478,17 @@ pub fn run(verify_args: &KgVerifyArgs) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_fixture_path_resolves_from_the_crate_root() {
+        let outcome = run(&KgVerifyArgs {
+            cases: None,
+            index_budget_root: None,
+            index_budget_ms: 60_000,
+        })
+        .expect("default fixture");
+        assert_eq!(outcome.exit_code, 0, "default kg fixture failed the gate");
+    }
 
     #[test]
     fn the_committed_fixture_passes_against_the_engine() {

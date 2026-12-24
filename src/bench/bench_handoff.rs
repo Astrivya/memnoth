@@ -757,7 +757,7 @@ pub fn verify(fixture_path: &Path) -> Result<Value> {
 
 /// `mn bench handoff-verify` — non-zero when any deterministic case fails.
 pub fn run(verify_args: &HandoffVerifyArgs) -> Result<Outcome> {
-    let default = Path::new("ci").join("handoff-cases.json");
+    let default = Path::new("ci/data").join("handoff-cases.json");
     let path = verify_args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
     let failed = data["failed"].as_u64().unwrap_or(0);
@@ -796,6 +796,15 @@ pub fn render_bench_handoff_results(results: &[CaseResult]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_fixture_path_resolves_from_the_crate_root() {
+        let outcome = run(&HandoffVerifyArgs { cases: None }).expect("default fixture");
+        assert_eq!(
+            outcome.exit_code, 0,
+            "default handoff fixture failed the gate"
+        );
+    }
 
     #[test]
     fn the_committed_fixture_passes_against_the_product() {
