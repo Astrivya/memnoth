@@ -246,23 +246,27 @@ jobs:
           G14_LOG_DIR: target/g14-logs
         run: bash scripts/checks/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
 
-  archive-macos:
-    name: archive (macos)
-    # Intel runner: standard arm64 macOS hosted runners are capacity-constrained
-    # and GitHub cancels a job that waits 15 minutes without a runner (runs
-    # 51575400493 and 51590779207 lost macOS jobs that way). The Intel compile
-    # is slower but stable as a required gate; arm64 stays in release.yml.
+  macos:
+    name: test (macos)
+    # Build and test in ONE job on the Intel runner. Hosted macOS runners are
+    # capacity-constrained and GitHub cancels a job that waits 15 minutes for a
+    # runner without one (runs 51575400493, 51590779207 and 51593552498 each
+    # lost a macOS job that way). A build/test split needs two runner
+    # acquisitions per run; one job needs one. release.yml also stays on Intel.
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
+      # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # The clap registry tree can exceed libtest's default 2 MiB test-thread
+      # stack; give every test process room without changing any gate.
+      RUST_MIN_STACK: 67108864
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
         with:
           toolchain: 1.98.0
-
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -276,34 +280,11 @@ jobs:
         with:
           tool: nextest@0.9.150
 
-      - name: Build the test archive
-        run: >-
-          cargo nextest archive --locked --workspace --tests
-          --archive-file nextest-archive.tar.zst --zstd-level -1
-
-      # tests/bench_mcp.rs spawns the real server, and the archive carries test
-      # binaries rather than bins; ship the server beside it.
+      # tests/bench_mcp.rs spawns the real server, so build it before the run.
       - name: Build memnoth-mcp for live MCP tests
         run: cargo build --locked -p memnoth-mcp
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: nextest-macos
-          path: nextest-archive.tar.zst
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mcp-macos
-          path: |
-            target/debug/memnoth-mcp
-            target/debug/memnoth-mcp.exe
-          if-no-files-found: error
-          retention-days: 7
-
-      # G14 sandbox corpus runs here where the workspace is already compiled,
-      # instead of rebuilding mn on a separate per-OS workflow.
+      # G14 sandbox corpus runs here where the workspace is already compiled.
       - name: Build mn for sandbox corpus
         run: cargo build --locked --bin mn
       - name: Sandbox escape corpus
@@ -313,6 +294,14 @@ jobs:
           SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
           G14_LOG_DIR: target/g14-logs
         run: bash scripts/checks/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
+
+      - name: Run tests
+        shell: bash
+        env:
+          MEMNOTH_MCP_BIN: ${{ github.workspace }}/target/debug/memnoth-mcp
+        run: >-
+          cargo nextest run --locked --workspace --no-tests=fail
+          --status-level fail --final-status-level fail
 
   archive-windows:
     name: archive (windows)
@@ -432,99 +421,6 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: mcp-linux
-          path: mcp
-
-      - name: Install nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest@0.9.150
-
-      - name: Point live MCP tests at the built server
-        shell: bash
-        run: |
-          set -euo pipefail
-          server="$(find "$PWD/mcp" -type f \( -name memnoth-mcp -o -name memnoth-mcp.exe \) -print -quit)"
-          if [ -z "$server" ]; then
-            echo "memnoth-mcp was not found under $PWD/mcp" >&2
-            find "$PWD/mcp" -maxdepth 3 -type f -print >&2 || true
-            exit 1
-          fi
-          # upload-artifact does not preserve the Unix executable bit.
-          chmod +x "$server" 2>/dev/null || true
-          echo "MEMNOTH_MCP_BIN=$server" >> "$GITHUB_ENV"
-
-      # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
-      # test executes it. Parse it on Windows so syntax stays a required check.
-      - name: Windows installer parses
-        if: matrix.cli
-        shell: pwsh
-        run: |
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PWD 'scripts/install.ps1'), [ref]$null, [ref]$errors)
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            exit 1
-          }
-
-      - name: Run tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
-          # archive over the workspace so those paths (target/debug/...) exist;
-          # a temporary extract directory leaves every subprocess test unable
-          # to find the binary.
-          args=(--archive-file nextest/nextest-archive.tar.zst
-            --extract-to "$GITHUB_WORKSPACE"
-            --extract-overwrite
-            --workspace-remap "$GITHUB_WORKSPACE")
-          if [ -n "${{ matrix.filter }}" ]; then args+=(-E "${{ matrix.filter }}"); fi
-          if [ -n "${{ matrix.run }}" ]; then
-            read -r -a slices <<< "${{ matrix.run }}"
-            args+=("${slices[@]}")
-          fi
-          cargo nextest run "${args[@]}" --no-tests=fail \
-            --status-level fail --final-status-level fail
-
-  test-macos:
-    name: test (macos)
-    needs: archive-macos
-    runs-on: macos-15-intel
-    # Execute-only: download, extract, run. A hang should fail in minutes, not
-    # keep a runner for over an hour. CI stays on the Intel runner because the
-    # arm64 hosted pool queue-cancels jobs at 15 minutes (observed on main);
-    # one job runs the whole workspace so macOS needs a single test runner
-    # request.
-    timeout-minutes: 35
-    env:
-      # Test binaries do not need full DWARF; this cuts link time and disk.
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      # The clap registry tree can exceed libtest's default 2 MiB test-thread
-      # stack; give every test process room without changing any gate.
-      RUST_MIN_STACK: 67108864
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            group: macos
-            scope: macos
-            args: --workspace
-
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # The archive was compiled once on this OS by `prepare-test-archives`.
-      # This job only extracts it: no cargo build, no rust-cache restore, and
-      # no second compile of the dependency graph.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: nextest-macos
-          path: nextest
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: mcp-macos
           path: mcp
 
       - name: Install nextest
@@ -842,10 +738,9 @@ jobs:
       - lint
       - generated
       - archive-linux
-      - archive-macos
       - archive-windows
+      - macos
       - test-linux
-      - test-macos
       - test-windows
       - tree-sitter
       - security

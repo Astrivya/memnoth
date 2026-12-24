@@ -647,9 +647,20 @@ def analyze(
                 c5_rows.append(row("filter wiring", "PASS", "run step consumes matrix.filter (the executed package selection)"))
             else:
                 c5_rows.append(row("filter wiring", "FAIL", "scopes declare filter but no step consumes matrix.filter; coverage would be derived from args, which do not execute"))
-        per_os = ["archive-linux", "archive-macos", "archive-windows"]
-        if all(re.search(r"needs:\s*" + name, ci_text) for name in per_os):
-            c5_rows.append(row("archive dependency", "PASS", "each OS test job needs its own archive"))
+        # macOS builds and runs tests in one job (hosted macOS runners are so
+        # capacity-constrained that a separate build/test pair needs two
+        # runner acquisitions and GitHub cancels the second at the 15-minute
+        # queue limit); Linux/Windows still follow the archive->test edge.
+        per_os = ["archive-linux", "archive-windows"]
+        macos_inline = bool(re.search(r"^\s{2}macos:\s*$", ci_text, re.M)) and "cargo nextest run" in ci_text
+        if all(re.search(r"needs:\s*" + name, ci_text) for name in per_os) and macos_inline:
+            c5_rows.append(
+                row(
+                    "archive dependency",
+                    "PASS",
+                    "Linux/Windows test jobs need their archive; macOS builds and tests in one job",
+                )
+            )
         elif re.search(r"needs:\s*prepare-test-archives", ci_text):
             c5_rows.append(row("archive dependency", "PASS", "test jobs need prepare-test-archives"))
         else:
