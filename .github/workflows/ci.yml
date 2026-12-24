@@ -490,9 +490,12 @@ jobs:
     needs: archive-macos
     runs-on: macos-15
     # Execute-only: download, extract, run. A hang should fail in minutes, not
-    # keep a runner for over an hour. The macOS runners are capacity-constrained
-    # and both test slices need longer than the Linux/Windows execute budget;
-    # only those get the extra room.
+    # keep a runner for over an hour. The arm64 macOS runners are
+    # capacity-constrained and each runner acquisition can queue for minutes
+    # (main run 51575400493: a second slice sat unacquired until GitHub's
+    # 15-minute queue limit cancelled it). One job runs the whole workspace:
+    # both slices together take ~5 minutes on arm64, so this keeps macOS to a
+    # single test runner request instead of two.
     timeout-minutes: 35
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
@@ -501,27 +504,13 @@ jobs:
       # stack; give every test process room without changing any gate.
       RUST_MIN_STACK: 67108864
     strategy:
-      # arm64 macOS runners are capacity-constrained: a second simultaneous
-      # slice can sit unacquired until GitHub's queue limit cancels it (main
-      # run 51575400493: macos-2 ran in 2m30s, macos-1 was cancelled after 15m
-      # without ever getting a runner). One slice at a time still finishes
-      # both in ~5 minutes and never asks for two arm64 runners at once.
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
           - os: macos-15
             group: macos
-            scope: macos-1
-            coverage_of: macos
-            args: --workspace --partition slice:1/2
-            run: "--partition slice:1/2"
-          - os: macos-15
-            group: macos
-            scope: macos-2
-            coverage_of: macos
-            args: --workspace --partition slice:2/2
-            run: "--partition slice:2/2"
+            scope: macos
+            args: --workspace
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
