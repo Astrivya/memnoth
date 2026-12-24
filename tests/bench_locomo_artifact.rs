@@ -4,7 +4,7 @@
 //! These tests compile the module directly from source so it stays standalone
 //! until it is wired into the CLI command tree.
 
-#[path = "../src/bench_locomo_artifact.rs"]
+#[path = "../src/bench/bench_locomo_artifact.rs"]
 mod bench_locomo_artifact;
 
 use serde_json::{Value, json};

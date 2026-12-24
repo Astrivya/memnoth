@@ -2,7 +2,7 @@
 //!
 //! Idea credit: Claude Code's "permissions are a language, not a dialog"
 //! (`Bash(git *)` rule shapes). No Claude code was copied; this grammar,
-//! parser, and decision procedure are original (see THIRD-PARTY-NOTICES.md).
+//! parser, and decision procedure are original (see the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`).
 //!
 //! # Frozen v1 grammar
 //!

@@ -614,8 +614,9 @@ fn npm_onboarding_names_the_vault_and_distinguishes_registration_flows() {
     }
 
     assert!(crate_root.join("npm/README.md").is_file());
-    let assembler = std::fs::read_to_string(crate_root.join("../../scripts/assemble-npm-mcp.sh"))
-        .expect("read npm package assembler");
+    let assembler =
+        std::fs::read_to_string(crate_root.join("../../scripts/release/assemble-npm-mcp.sh"))
+            .expect("read npm package assembler");
     assert!(
         assembler.contains("$REPO/crates/memnoth-mcp/npm/.") && assembler.contains("$STAGE/"),
         "the package assembler must include the shipped npm README"
@@ -624,11 +625,11 @@ fn npm_onboarding_names_the_vault_and_distinguishes_registration_flows() {
         std::fs::read_to_string(crate_root.join("../../.github/workflows/release.yml"))
             .expect("read release workflow");
     assert!(
-        release_workflow.contains("bash scripts/assemble-npm-mcp.sh"),
+        release_workflow.contains("bash scripts/release/assemble-npm-mcp.sh"),
         "the npm assembler uses Bash syntax and must be invoked with Bash"
     );
     assert!(
-        release_workflow.contains("bash scripts/test-assemble-npm-mcp.sh"),
+        release_workflow.contains("bash scripts/release/test-assemble-npm-mcp.sh"),
         "the release smoke job must exercise the npm assembler with fixtures"
     );
 
@@ -686,10 +687,12 @@ fn doc_header_profile_counts_match_the_table() {
         "the lib.rs headline must read `{headline}…` — fix the header, not this test"
     );
     // The tier-size prose on `TOOL_PROFILES` names the live Memory size for
-    // the same reason: a bare number in a doc comment rots silently.
+    // the same reason: a bare number in a doc comment rots silently. The
+    // prose lives in the split part that carries the enum, not in lib.rs.
     let memory = Profile::Memory.tool_names().len();
+    let profiles_src = include_str!("../lib_parts/model_1.rs");
     assert!(
-        src.contains(&format!("held at {memory}")),
+        profiles_src.contains(&format!("held at {memory}")),
         "the `TOOL_PROFILES` tier-size prose must name the live Memory size ({memory}) — \
              fix the prose, not this test"
     );

@@ -2,7 +2,7 @@
 //!
 //! Port note: the table *shape* (state dir, device lists, temp dirs,
 //! essential writable sets per profile) follows grok-build's
-//! `xai-grok-sandbox/src/paths.rs` (see THIRD-PARTY-NOTICES.md).
+//! `xai-grok-sandbox/src/paths.rs` (see the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`).
 //! All names and memnoth-specific choices are original.
 
 use std::path::{Path, PathBuf};

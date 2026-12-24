@@ -1,0 +1,212 @@
+/// Run the MCP server over HTTP on loopback for the active profile.
+///
+/// Auth is composed from the `MEMNOTH_MCP_*` env vars (static bearer,
+/// HS256 user JWT, ZITADEL RS256 session JWTs). Agent profile
+/// requires at least one auth mode; any profile refuses a non-loopback
+/// bind when zero modes are configured (never serves open).
+pub async fn run_http_server(db_path: PathBuf) -> Result<()> {
+    let profile = Profile::from_env()?;
+    crate::kg_tools::configure_trusted_workspace(Some(&db_path))?;
+    let bind = std::env::var("MEMNOTH_MCP_HTTP_BIND")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BIND.to_string());
+
+    // Read every auth mode from the environment once. Zero configured
+    // modes means the server runs open — allowed on loopback only, and
+    // never in agent mode.
+    let config = AuthConfig::from_env();
+    let has_user_principal_auth = config.hs256_secret.is_some()
+        || config.zitadel_jwks_url.is_some()
+        || config.zitadel_audience.is_some()
+        || config.zitadel_issuer.is_some();
+    let enabled = config.enabled_modes();
+    let open = enabled.is_empty();
+    let auth: SharedAuthenticator = config.build(true).context("failed to build auth")?;
+
+    // Agent mode is HTTP-only and auth-gated: other agents drive memnoth
+    // over this endpoint, so serving it open on loopback would let any local
+    // process run prompts. Require at least one auth mode when the bridge
+    // is attached.
+    if profile == Profile::Agent && open {
+        anyhow::bail!(
+            "agent mode requires an auth mode (MEMNOTH_MCP_HTTP_TOKEN, \
+             MEMNOTH_MCP_USER_TOKEN_SECRET, or MEMNOTH_MCP_ZITADEL_*): the agent_* \
+             tools can submit prompts, so they must never be served unauthenticated"
+        );
+    }
+    let agent = match profile {
+        Profile::Agent => {
+            let bridge = std::sync::Arc::new(crate::AgentBridge::from_env());
+            bridge.spawn_reaper();
+            Some(bridge)
+        }
+        _ => None,
+    };
+
+    let engine = memnoth_engine::open_vault(&db_path)?;
+    let coord = Coord::open(&db_path)?;
+
+    let listener = TcpListener::bind(&bind)
+        .await
+        .with_context(|| format!("failed to bind MCP HTTP server on {bind}"))?;
+    let is_loopback = listener.local_addr()?.ip().is_loopback();
+    if !is_loopback {
+        let public_url = std::env::var(crate::oauth::PUBLIC_URL_ENV).unwrap_or_default();
+        if !crate::oauth::valid_remote_public_url(&public_url) {
+            anyhow::bail!(
+                "remote MCP HTTP requires MEMNOTH_MCP_PUBLIC_URL to be an absolute HTTPS origin (for example https://mcp.example.com); OAuth discovery cannot safely use the request Host header"
+            );
+        }
+        if let Some(reason) = remote_mode_error(
+            profile,
+            has_user_principal_auth,
+            TenantVaults::from_env(Some(&db_path)).enabled(),
+        ) {
+            anyhow::bail!("{reason}");
+        }
+    }
+    if open && !is_loopback {
+        anyhow::bail!(
+            "refusing to serve MCP HTTP without any auth mode on non-loopback address {bind}"
+        );
+    }
+    let auth_label = if open {
+        "loopback-only (no auth mode)".to_string()
+    } else {
+        let labels: Vec<&str> = enabled.iter().map(|m| m.as_str()).collect();
+        format!("modes: {}", labels.join("+"))
+    };
+    eprintln!(
+        "memnoth-mcp: HTTP transport listening on {bind} (auth {auth_label}, profile '{}'; set \
+         MEMNOTH_MCP_HTTP_BIND / MEMNOTH_MCP_HTTP_TOKEN / MEMNOTH_MCP_USER_TOKEN_SECRET / \
+         MEMNOTH_MCP_ZITADEL_AUDIENCE / MEMNOTH_MCP_PROFILE to change)",
+        crate::profile_name(profile),
+    );
+
+    serve_http(
+        engine,
+        coord,
+        profile,
+        Some(&db_path),
+        listener,
+        auth,
+        open,
+        agent,
+    )
+    .await
+}
+fn cloud_ingest_headers(
+    authorization: &str,
+) -> Result<reqwest::header::HeaderMap, reqwest::header::InvalidHeaderValue> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(authorization)?,
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("x-memnoth-csrf"),
+        reqwest::header::HeaderValue::from_static("1"),
+    );
+    Ok(headers)
+}
+/// Split the `MEMNOTH_MCP_ALLOWED_ORIGINS` comma list. Entries are full
+/// origins (`https://app.example`) or bare authorities (`app.example:8443`).
+fn parse_allowed_origins(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.trim_end_matches('/').to_string())
+        .collect()
+}
+async fn read_request<R>(reader: &mut R) -> Result<Option<HttpRequest>>
+where
+    R: AsyncReadExt + Unpin,
+{
+    let mut raw: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        if raw.len() > 1024 * 1024 {
+            anyhow::bail!("request headers exceed 1 MiB");
+        }
+    };
+
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_ascii_uppercase();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    let mut host = None;
+    let mut authorization = None;
+    let mut protocol_version = None;
+    let mut mcp_method = None;
+    let mut mcp_name = None;
+    let mut session_id = None;
+    let mut origin = None;
+    let mut csrf = None;
+    let mut content_length = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "host" => host = Some(value.to_string()),
+            "authorization" => authorization = Some(value.to_string()),
+            "mcp-protocol-version" => protocol_version = Some(value.to_string()),
+            "mcp-method" => mcp_method = Some(value.to_string()),
+            "mcp-name" => mcp_name = Some(value.to_string()),
+            "mcp-session-id" => session_id = Some(value.to_string()),
+            "origin" => origin = Some(value.to_string()),
+            "x-memnoth-csrf" => csrf = Some(value.to_string()),
+            "content-length" => {
+                content_length = value.parse().unwrap_or(usize::MAX);
+                if content_length > 8 * 1024 * 1024 {
+                    anyhow::bail!("request body exceeds 8 MiB");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length.min(body.len()));
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        host,
+        authorization,
+        protocol_version,
+        mcp_method,
+        mcp_name,
+        session_id,
+        origin,
+        csrf,
+        body,
+    }))
+}
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}

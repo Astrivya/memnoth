@@ -5,7 +5,7 @@
 //! re-exports the real `Outcome`/`ExitCode` so the module's `crate::output`
 //! references resolve inside this test crate identically to the library build.
 
-#[path = "../src/bench_repoqa.rs"]
+#[path = "../src/bench/bench_repoqa.rs"]
 mod bench_repoqa;
 
 pub mod output {
@@ -13,7 +13,7 @@ pub mod output {
 }
 
 fn fixture_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/repoqa-cases.json")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/repoqa-cases.json")
 }
 
 #[test]

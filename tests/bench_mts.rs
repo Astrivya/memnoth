@@ -6,7 +6,7 @@
 //! the real `Outcome`/`ExitCode` so `crate::output` resolves here exactly as it
 //! does in the library build.
 
-#[path = "../src/bench_mts.rs"]
+#[path = "../src/bench/bench_mts.rs"]
 mod bench_mts;
 
 pub mod output {
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/mts-cases.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/mts-cases.json")
 }
 
 fn load_fixture() -> Value {

@@ -4,7 +4,7 @@
 //! compile the module directly from source so it stays standalone until it is
 //! wired into the CLI command tree.
 
-#[path = "../src/bench_proof.rs"]
+#[path = "../src/bench/bench_proof.rs"]
 mod bench_proof;
 
 use serde_json::{Value, json};

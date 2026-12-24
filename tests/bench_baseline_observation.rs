@@ -1,7 +1,7 @@
 //! Observation gate for the committed deterministic bench baseline.
 //!
-//! `ci/bench-baseline.json` is the dated baseline captured by
-//! `scripts/bench-baseline.sh` from the model-free `mn bench` verifier lanes.
+//! `ci/data/bench-baseline.json` is the dated baseline captured by
+//! `scripts/bench/bench-baseline.sh` from the model-free `mn bench` verifier lanes.
 //! This test validates that artifact: its schema, its provenance fields, and
 //! — critically — that **every recorded lane carries the classification
 //! "derived diagnostic, not official score"**. A lane result that drifts to an
@@ -21,7 +21,7 @@ const MANDATORY_LANES: &[&str] = &["trs", "kg", "handoff", "repoqa", "lme", "pro
 const OPTIONAL_LANES: &[&str] = &["mts"];
 
 fn baseline_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/bench-baseline.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/bench-baseline.json")
 }
 
 fn load_baseline() -> Value {

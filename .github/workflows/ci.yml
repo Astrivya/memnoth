@@ -8,7 +8,7 @@ name: CI
 # Expensive, non-deterministic work (release-size budget, recall benchmark,
 # model-free benchmarks, pinned-model evaluation) lives in evaluation.yml on a
 # nightly schedule. Fuzz builds/runs live in fuzz.yml. Neither belongs on every
-# push. Static coverage is still proved by scripts/check-ci-coverage.py.
+# push. Static coverage is still proved by scripts/checks/check-ci-coverage.py.
 on:
   push:
     branches: ["**"]
@@ -114,18 +114,18 @@ jobs:
       # against crates/memnoth-mcp/server.json. It takes no --binary: the
       # counts belong to the standalone server package, not to the CLI binary.
       - name: Standalone MCP package surface
-        run: python3 scripts/check_surface.py
+        run: python3 scripts/checks/check-surface.py
       # check_tools_json.py guards the generated Docker tools manifest
       # (crates/memnoth-mcp/docker/tools.json) against server.json's memory
       # profile count/includes and the memory profile table, statically.
       - name: Docker tools manifest
-        run: python3 scripts/check_tools_json.py
+        run: python3 scripts/checks/check-tools-json.py
       # check_catalog_submission.py validates the catalog definition beside
       # the stdio image. Non-strict on purpose for now: the 17 expected
       # submission-time confirmations and placeholder tag are warnings
       # today, and --strict would fail CI on them before submission.
       - name: Catalog submission readiness
-        run: python3 scripts/check_catalog_submission.py
+        run: python3 scripts/checks/check-catalog-submission.py
       # The smoke script SKIPS the MCP surfaces when no memnoth-mcp binary
       # exists, which read green in CI for as long as nobody built one here.
       # Build it, point MEMNOTH_MCP_BIN at it, and pass --strict so a missing
@@ -135,24 +135,31 @@ jobs:
           MEMNOTH_MCP_BIN: ${{ github.workspace }}/target/debug/memnoth-mcp
         run: |
           cargo build --locked -p memnoth-mcp
-          bash scripts/smoke-surfaces.sh target/debug/memnoth --strict
+          bash scripts/checks/smoke-surfaces.sh target/debug/memnoth --strict
       - name: npm stable-tag monotonicity
-        run: node scripts/npm-dist-tag.mjs --self-test
+        run: node scripts/release/npm-dist-tag.mjs --self-test
 
       # The test matrix names packages and integration-test groups by hand.
       # This checker proves no workspace member or tests/*.rs file fell out of
       # it, and that the run step consumes the archive/partition fields. It used to
       # exist but was never invoked, so 50+ tests silently stopped running on
       # Windows. Keep it in CI so a new test file fails fast.
+      # Repository layout guardrails: root clutter, orphan modules, folder
+      # budgets, docs policy, kebab-case scripts, and single-owner packaging/ci.
+      - name: Repository structure guardrails
+        run: python3 scripts/checks/check-structure.py
+      - name: Single-source skill copy
+        run: python3 scripts/checks/check-skill-copy.py
+
       - name: CI matrix coverage
-        run: python3 scripts/check-ci-coverage.py --self-test && python3 scripts/check-ci-coverage.py
+        run: python3 scripts/checks/check-ci-coverage.py --self-test && python3 scripts/checks/check-ci-coverage.py
 
       # This job checks out CLI/ alone. The script deliberately WARNS when the
       # sibling web checkout and workspace docs are absent, and every FAIL
       # still exits non-zero; --strict would turn those expected warnings into
       # a gate that can never pass here. The workspace checkout uses --strict.
       - name: Release notes consistency
-        run: python3 scripts/check-release-notes.py --root ..
+        run: python3 scripts/release/check-release-notes.py --root ..
 
       # Also exercise the command crate's direct entry point without paying for
       # another runner and another cache restore.
@@ -237,7 +244,7 @@ jobs:
           MN_BIN: target/debug/mn
           SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
           G14_LOG_DIR: target/g14-logs
-        run: bash scripts/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
+        run: bash scripts/checks/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
 
   archive-macos:
     name: archive (macos)
@@ -303,7 +310,7 @@ jobs:
           MN_BIN: target/debug/mn
           SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
           G14_LOG_DIR: target/g14-logs
-        run: bash scripts/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
+        run: bash scripts/checks/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
 
   archive-windows:
     name: archive (windows)
@@ -370,7 +377,7 @@ jobs:
           MN_BIN: target/debug/mn
           SANDBOX_CLAIMS: escape-corpus,selftest-parity,approval-latency
           G14_LOG_DIR: target/g14-logs
-        run: bash scripts/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
+        run: bash scripts/checks/check-sandbox-corpus.sh --bin "$MN_BIN" --claims "$SANDBOX_CLAIMS"
 
   test-linux:
     name: test (linux/${{ matrix.scope }})
@@ -773,7 +780,7 @@ jobs:
         shell: bash
         env:
           TS_USE_CROSS: "1"
-        run: bash scripts/check-tree-sitter-targets.sh aarch64-unknown-linux-gnu
+        run: bash scripts/checks/check-tree-sitter-targets.sh aarch64-unknown-linux-gnu
 
   security:
     name: security (cargo-deny)

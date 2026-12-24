@@ -23,110 +23,116 @@
 //! the verb says so by name instead of returning an empty list that reads as
 //! "nothing found".
 
-pub mod agent_mcp;
-pub mod agents;
-pub mod ask;
-pub mod audit_cmd;
-pub mod auth;
-pub mod automation;
+pub use agent::agent_mcp;
+pub use agent::agents;
+pub use agent::ask;
+pub use agent::automation;
+pub use evidence::audit_cmd;
+pub use platform::auth;
 pub mod cli;
-pub mod demo;
 pub use context::{AppContext, Config, DEFAULT_MCP_URL, DEFAULT_PROFILE};
-pub mod acp;
+pub use integrations::acp;
+pub use platform::demo;
+pub mod agent;
 pub mod bench;
-pub mod bench_display;
-pub mod bench_handoff;
-pub mod bench_kg;
-pub mod bench_lme;
-pub mod bench_locomo_artifact;
-pub mod bench_mcp;
-pub mod bench_mts;
-pub mod bench_official;
-pub mod bench_proof;
-pub mod bench_repoqa;
-pub mod bench_stats;
-pub mod bench_trs;
-pub mod billing;
-pub mod budget;
-pub mod cd;
-pub mod checkpoint;
-pub mod cloud;
+pub mod code;
+pub mod evidence;
+pub mod features;
+pub mod integrations;
+pub mod platform;
+pub use bench::bench_display;
+pub use bench::bench_handoff;
+pub use bench::bench_kg;
+pub use bench::bench_lme;
+pub use bench::bench_locomo_artifact;
+pub use bench::bench_mcp;
+pub use bench::bench_mts;
+pub use bench::bench_official;
+pub use bench::bench_proof;
+pub use bench::bench_repoqa;
+pub use bench::bench_stats;
+pub use bench::bench_trs;
+pub use integrations::billing;
+pub use integrations::budget;
+pub use integrations::cloud;
+pub use platform::cd;
+pub use session::checkpoint;
 pub mod commands;
-pub mod commit_msg;
-pub mod compaction_loss;
-pub mod completion;
-pub mod components;
-pub mod confidence_calibration;
-pub mod config_cmd;
-pub mod connect;
+pub use context::compaction_loss;
+pub use features::confidence_calibration;
+pub use integrations::connect;
+pub use platform::commit_msg;
+pub use platform::completion;
+pub use platform::components;
+pub use platform::config_cmd;
 pub mod context;
-pub mod context_compile;
-pub mod context_verify;
-pub mod counterfactual;
-pub mod docs;
-pub mod doctor;
-pub mod edit;
-pub mod env_file;
-pub mod evidence_links;
-pub mod expert_routing;
-pub mod extension;
-pub mod extension_commands;
-pub mod external_import;
-pub mod feedback;
-pub mod glossary;
-pub mod goals;
-pub mod grants;
+pub use agent::edit;
+pub use agent::goals;
 #[cfg(feature = "graph-compression")]
-pub mod graph_compression;
-pub mod harness_compat_matrix;
-pub mod incremental_index;
-pub mod keys;
+pub use code::graph_compression;
+pub use code::harness_compat_matrix;
+pub use code::incremental_index;
+pub use context::context_compile;
+pub use context::context_verify;
+pub use evidence::evidence_links;
+pub use features::counterfactual;
+pub use features::expert_routing;
+pub use features::glossary;
+pub use integrations::extension;
+pub use integrations::extension_commands;
+pub use integrations::external_import;
+pub use integrations::feedback;
+pub use platform::docs;
+pub use platform::doctor;
+pub use platform::env_file;
+pub use platform::keys;
+pub use team::grants;
 pub mod kg;
 pub mod mcp;
-pub mod mode;
-pub mod motion;
-pub mod net_guard;
-pub mod open;
-pub mod org;
-pub mod outcome_learning;
-pub mod output;
-pub mod pdf_text;
-pub mod policy_engine;
-pub mod prefetch;
-pub mod projects;
-pub mod provider;
-pub mod provider_stream;
-pub mod receipt;
-pub mod report;
-pub mod retrieval_experiments;
-pub mod sandbox;
-pub mod stats;
+pub use agent::provider;
+pub use agent::provider_stream;
+pub use context::pdf_text;
+pub use evidence::receipt;
+pub use features::outcome_learning;
+pub use features::policy_engine;
+pub use features::retrieval_experiments;
+pub use integrations::prefetch;
+pub use integrations::projects;
+pub use integrations::report;
+pub use platform::mode;
+pub use platform::motion;
+pub use platform::net_guard;
+pub use platform::open;
+pub use platform::output;
+pub use platform::sandbox;
+pub use platform::stats;
+pub use team::org;
 
-pub mod project_graph_sync;
-pub mod serve;
+pub use code::project_graph_sync;
+pub use integrations::serve;
 pub mod session;
-pub mod session_cmd;
+pub use session::session_cmd;
 pub mod setup;
-pub mod symbol_conformance;
+pub use code::symbol_conformance;
 pub mod sync;
-pub mod sync_conflicts;
-pub mod sync_crypto;
-pub mod sync_engine;
+pub use sync::sync_conflicts;
+pub use sync::sync_crypto;
+pub use sync::sync_engine;
 pub mod team;
-pub mod team_pack;
-pub mod teams;
-pub mod telemetry;
-pub mod trust;
+pub use platform::telemetry;
+pub use platform::trust;
+pub use team::team_pack;
+pub use team::teams;
 pub mod tui;
-pub mod update_cmd;
+pub use platform::update_cmd;
 pub mod vault;
-pub mod watch;
-pub mod watchdog;
-pub mod web_research;
-pub mod worktree;
 use anyhow::Context;
 use clap::FromArgMatches;
 use cli::{Cli, Verb};
+pub use code::worktree;
+pub use features::web_research;
+pub use integrations::watch;
+pub use integrations::watchdog;
 use memnoth_command::build_p0_registry;
 use memnoth_harness_api::{ApiEvent, ApiRequest, ClientFrame, ServerFrame};
 use memnoth_transport::Stream;
@@ -454,7 +460,115 @@ fn validate_registry(cmd: &clap::Command, _cli: &Cli) -> ExitCode {
     ExitCode::from(1)
 }
 
-pub mod lsp_diag;
+pub use code::lsp_diag;
+
+// Feature tranche modules (audited, receipt-tested)
+// Feature tranche modules (crate root for public API + test imports)
+pub use bench::bench_display_verb;
+pub use code::exit_ramp_import;
+pub use code::harness_compat_matrix_verb;
+pub use code::incremental_index_wire;
+pub use code::symbol_conformance_verb;
+pub use context::context_access_audit;
+pub use context::context_compile_verb;
+pub use context::context_verify_verb;
+pub use evidence::evidence_links_verb;
+pub use evidence::forget_proof;
+pub use features::counterfactual_verb;
+pub use features::expert_routing_verb;
+pub use features::glossary_verb;
+pub use features::retrieval_experiments_verb;
+pub use integrations::prefetch_verb;
+pub use integrations::watchdog_verb;
+pub use platform::env_file_verb;
+pub use platform::incognito;
+pub use sync::sync_conflicts_verb;
+pub use team::team_context_search;
+pub use team::team_pack_verb;
+
+// Wave-6 feature tranche (receipt-tested modules)
+// Wave-6 tranche real wiring (F05/F07/F47/F48/F49)
+// Wave-6 tranche real wiring (F109/F112/F114/F116)
+pub use features::dreaming;
+
+// Feature tranche modules (second wave)
+pub use agent::mission_board;
+pub use agent::model_profiles;
+pub use code::cross_editor_twin;
+pub use code::monorepo_sharding;
+pub use code::symbol_query_ir;
+pub use context::local_wiki;
+pub use context::memory_admin;
+pub use context::memory_compiler;
+pub use evidence::data_trusts;
+pub use evidence::evidence_packs;
+pub use evidence::ledger;
+pub use evidence::proof_summaries;
+pub use evidence::selective_disclosure;
+pub use features::causal_discovery;
+pub use features::digital_twin;
+pub use features::meeting_memory;
+pub use features::pagination_follower;
+pub use features::red_team;
+pub use features::regulatory_packs;
+pub use features::toll_free_router;
+pub use integrations::cloud_ops;
+pub use platform::hook_contract;
+pub use platform::local_custody;
+pub use platform::oauth_vault;
+pub use platform::telemetry_privacy;
+pub use session::staged_restore;
+pub use session::startup_budget;
+pub use team::customer_bundles;
+pub use team::education_licensing;
+pub use team::key_inheritance;
+pub use team::partner_federation;
+
+// Tranche: hidden receipt verbs (built + standalone-tested modules)
+pub use sync::event_sync;
+
+// Live-host smoke, org-brain answers, orphan reaping and permissions drill.
+
+// Tranche: hidden receipt verbs (built + standalone-tested modules).
+
+// Wave-6 gate cores (built + standalone-tested modules).
+
+// Wave-6 receipt cores (built + standalone-tested modules).
+
+// MC-26 — honest annotations and hints trust core.
+
+// Wave-6 receipt cores (built + standalone-tested modules).
+// F118/F123/F132/F138 — real-wired hidden receipt verbs.
+
+// Wave-6 production-wired cores (built + standalone-tested modules).
+
+// Wave-6 F86/F87/F88/F89 — hidden receipt cores (built + standalone-tested).
+
+// Wave-6 F63/F65/F68/F69 — hidden receipt cores (built + standalone-tested).
+
+// Wave-6 F98/F104/F105/F107/F108 — hidden receipt cores (built + standalone-tested).
+
+// Wave-6 F82/F83/F84/F85 — hidden receipt cores (built + standalone-tested).
+
+// Wave-6 HA-05/HA-12/HA-29 — hidden receipt cores (built + standalone-tested).
+
+// Wave-6 F16/F71/F117/F152/F161 — hidden receipt cores (built + standalone-tested).
+// Bounded, I/O-free kernels: decision seams, not the full production subsystems.
+
+// Wave-6 P0-01..P0-04 — hidden receipt kernels (built + standalone-tested).
+// CLI-side checkers over supplied evidence: not cloud enforcement, and not
+// proof that any gate passed.
+
+// Wave-6 P0-05..P0-08 — hidden receipt kernels (built + standalone-tested).
+// CLI-side checkers over supplied evidence: not cloud enforcement, and not
+// proof that any gate passed.
+
+// Wave-6 P0-10..P0-12 and P0-16 — hidden receipt kernels (built + standalone-tested).
+// CLI-side checkers over supplied evidence: not cloud enforcement, and not
+// proof that any gate passed.
+
+// Wave-6 F171 — bounded host-fixture gate over caller-supplied fixtures:
+// an admissibility checker, NOT the full multi-host pilot proof.
 
 #[cfg(test)]
 mod startup_tests {
@@ -544,111 +658,3 @@ mod startup_tests {
         });
     }
 }
-
-// Feature tranche modules (audited, receipt-tested)
-// Feature tranche modules (crate root for public API + test imports)
-pub mod bench_display_verb;
-pub mod context_access_audit;
-pub mod context_compile_verb;
-pub mod context_verify_verb;
-pub mod counterfactual_verb;
-pub mod env_file_verb;
-pub mod evidence_links_verb;
-pub mod exit_ramp_import;
-pub mod expert_routing_verb;
-pub mod forget_proof;
-pub mod glossary_verb;
-pub mod harness_compat_matrix_verb;
-pub mod incognito;
-pub mod incremental_index_wire;
-pub mod prefetch_verb;
-pub mod retrieval_experiments_verb;
-pub mod symbol_conformance_verb;
-pub mod sync_conflicts_verb;
-pub mod team_context_search;
-pub mod team_pack_verb;
-pub mod watchdog_verb;
-
-// Wave-6 feature tranche (receipt-tested modules)
-// Wave-6 tranche real wiring (F05/F07/F47/F48/F49)
-// Wave-6 tranche real wiring (F109/F112/F114/F116)
-pub mod dreaming;
-
-// Feature tranche modules (second wave)
-pub mod causal_discovery;
-pub mod cloud_ops;
-pub mod cross_editor_twin;
-pub mod customer_bundles;
-pub mod data_trusts;
-pub mod digital_twin;
-pub mod education_licensing;
-pub mod evidence_packs;
-pub mod hook_contract;
-pub mod key_inheritance;
-pub mod ledger;
-pub mod local_custody;
-pub mod local_wiki;
-pub mod meeting_memory;
-pub mod memory_admin;
-pub mod memory_compiler;
-pub mod mission_board;
-pub mod model_profiles;
-pub mod monorepo_sharding;
-pub mod oauth_vault;
-pub mod pagination_follower;
-pub mod partner_federation;
-pub mod proof_summaries;
-pub mod red_team;
-pub mod regulatory_packs;
-pub mod selective_disclosure;
-pub mod staged_restore;
-pub mod startup_budget;
-pub mod symbol_query_ir;
-pub mod telemetry_privacy;
-pub mod toll_free_router;
-
-// Tranche: hidden receipt verbs (built + standalone-tested modules)
-pub mod event_sync;
-
-// Live-host smoke, org-brain answers, orphan reaping and permissions drill.
-
-// Tranche: hidden receipt verbs (built + standalone-tested modules).
-
-// Wave-6 gate cores (built + standalone-tested modules).
-
-// Wave-6 receipt cores (built + standalone-tested modules).
-
-// MC-26 — honest annotations and hints trust core.
-
-// Wave-6 receipt cores (built + standalone-tested modules).
-// F118/F123/F132/F138 — real-wired hidden receipt verbs.
-
-// Wave-6 production-wired cores (built + standalone-tested modules).
-
-// Wave-6 F86/F87/F88/F89 — hidden receipt cores (built + standalone-tested).
-
-// Wave-6 F63/F65/F68/F69 — hidden receipt cores (built + standalone-tested).
-
-// Wave-6 F98/F104/F105/F107/F108 — hidden receipt cores (built + standalone-tested).
-
-// Wave-6 F82/F83/F84/F85 — hidden receipt cores (built + standalone-tested).
-
-// Wave-6 HA-05/HA-12/HA-29 — hidden receipt cores (built + standalone-tested).
-
-// Wave-6 F16/F71/F117/F152/F161 — hidden receipt cores (built + standalone-tested).
-// Bounded, I/O-free kernels: decision seams, not the full production subsystems.
-
-// Wave-6 P0-01..P0-04 — hidden receipt kernels (built + standalone-tested).
-// CLI-side checkers over supplied evidence: not cloud enforcement, and not
-// proof that any gate passed.
-
-// Wave-6 P0-05..P0-08 — hidden receipt kernels (built + standalone-tested).
-// CLI-side checkers over supplied evidence: not cloud enforcement, and not
-// proof that any gate passed.
-
-// Wave-6 P0-10..P0-12 and P0-16 — hidden receipt kernels (built + standalone-tested).
-// CLI-side checkers over supplied evidence: not cloud enforcement, and not
-// proof that any gate passed.
-
-// Wave-6 F171 — bounded host-fixture gate over caller-supplied fixtures:
-// an admissibility checker, NOT the full multi-host pilot proof.

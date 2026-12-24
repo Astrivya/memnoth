@@ -8,8 +8,8 @@
 //! does exist (`memnoth-update::Manifest` / `fetch_manifest_at`), but importing
 //! it would add a new dependency to this fuzz crate, which is outside this
 //! crate's edit scope. The rules below are transcribed from the documented
-//! contract enforced by `scripts/check-install-surface.py` and emitted by
-//! `scripts/dist.sh`:
+//! contract enforced by `scripts/release/check-install-surface.py` and emitted by
+//! `scripts/release/dist.sh`:
 //!
 //!   * exactly five target triples, each with its expected filename;
 //!   * each target's `sha256` is 64 lowercase hex digits;
@@ -35,7 +35,7 @@ use serde_json::Value;
 const LINUX_X86: &str = "x86_64-unknown-linux-gnu";
 
 /// The one target table: triple -> published filename. Keep in step with
-/// `EXPECTED_TARGETS` in scripts/check-install-surface.py and with dist.sh.
+/// `EXPECTED_TARGETS` in scripts/release/check-install-surface.py and with dist.sh.
 const EXPECTED_TARGETS: [(&str, &str); 5] = [
     (
         "x86_64-unknown-linux-gnu",

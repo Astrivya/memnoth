@@ -18,7 +18,7 @@ fn run(cases: &str) -> std::process::Output {
 
 #[test]
 fn the_committed_deterministic_suite_passes_without_a_model() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/trs-cases.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/trs-cases.json");
     let out = run(&path.to_string_lossy());
     assert!(
         out.status.success(),
@@ -59,7 +59,7 @@ fn a_wrong_ground_truth_fails_the_gate() {
 
 #[test]
 fn the_envelope_is_stamped_as_a_derived_non_official_diagnostic() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/trs-cases.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/trs-cases.json");
     let out = run(&path.to_string_lossy());
     assert!(
         out.status.success(),
@@ -85,7 +85,7 @@ fn the_envelope_is_stamped_as_a_derived_non_official_diagnostic() {
 
 #[test]
 fn the_output_never_claims_to_be_an_official_score() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/trs-cases.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/data/trs-cases.json");
     let out = run(&path.to_string_lossy());
     let raw = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
     for phrase in [

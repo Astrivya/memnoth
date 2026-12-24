@@ -2,7 +2,7 @@
 //! expansion to concrete paths.
 //!
 //! Port note: the validation rules and caps follow grok-build's
-//! `xai-grok-sandbox/src/deny/glob.rs` (see THIRD-PARTY-NOTICES.md),
+//! `xai-grok-sandbox/src/deny/glob.rs` (see the workspace `docs/policy/memnoth-sandbox-third-party-notices.md`),
 //! reimplemented. A deny entry is a GLOB iff it contains a glob
 //! metacharacter. Invalid globs, exceeded caps, unreadable walks, and
 //! non-UTF8 paths all fail CLOSED (refuse startup) — never silently cover

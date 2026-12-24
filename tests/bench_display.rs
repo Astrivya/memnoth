@@ -4,7 +4,7 @@
 //! uses) so these tests grade the exact code the CLI will dispatch to once
 //! `src/bench_display.rs` is declared in `lib.rs`.
 
-#[path = "../src/bench_display.rs"]
+#[path = "../src/bench/bench_display.rs"]
 mod bench_display;
 
 use bench_display::{Observation, comparison, is_tiered, reliability_ceiling};

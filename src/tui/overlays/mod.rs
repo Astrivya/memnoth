@@ -4,10 +4,15 @@
 //! and rendering. Overlays are managed as a stack — the top overlay receives
 //! input first, and `Esc` closes the current overlay.
 
-mod activity;
-pub(crate) mod command_rows;
+mod graph;
+mod session;
+mod settings;
+mod team;
+mod tools;
+pub(crate) use graph::activity;
 /// The Live tab's pure journal reader and follow state; `mcps` drives it.
-pub(crate) mod live;
+pub(crate) use graph::live;
+pub(crate) use session::command_rows;
 
 // The Work surface docks in the composer band; ui.rs needs its height budget.
 pub(crate) use activity::{DOCKED_HEIGHT, MIN_DOCKED_HEIGHT};
@@ -442,47 +447,47 @@ pub fn present(app: &mut App, mut overlay: Box<dyn Overlay>) {
 }
 
 // Import all overlay implementations
-mod audit;
-mod checkpoints;
-mod cloud_form;
-mod connect;
-mod context;
-mod context_verify;
-mod diff;
-mod directory;
-pub(crate) mod directory_actions;
-mod directory_chips;
-mod directory_form;
-mod dossier;
-mod dreaming;
-mod evidence;
-mod exit_ramp;
-mod help;
-mod inbox;
-mod mcps;
-mod memory;
-mod mission;
-mod models;
-pub(crate) mod onboarding;
-mod organization;
-mod permissions;
-mod questions;
-mod transcript;
-pub use questions::QuestionOverlay;
-mod vault;
-pub use vault::VaultOverlay;
-pub(crate) mod popover;
+pub(crate) use graph::memory;
+pub(crate) use graph::mission;
+pub(crate) use graph::popover;
 /// Bespoke windows for the verb families whose rows are worth more than their
 /// fields: one file per family, dispatched from `spec_for`.
-pub(crate) mod popover_specs;
-pub(crate) mod project_browser;
-pub(crate) mod provider_key;
-mod rewind;
-mod search;
-mod sessions;
-pub(crate) mod stats;
-mod teams;
-mod theme_picker;
+pub(crate) use graph::popover_specs;
+pub(crate) use graph::stats;
+pub use questions::QuestionOverlay;
+pub(crate) use session::checkpoints;
+pub(crate) use session::dossier;
+pub(crate) use session::help;
+pub(crate) use session::questions;
+pub(crate) use session::rewind;
+pub(crate) use session::sessions;
+pub(crate) use session::transcript;
+pub(crate) use settings::models;
+pub(crate) use settings::onboarding;
+pub(crate) use settings::permissions;
+pub(crate) use settings::provider_key;
+pub(crate) use settings::theme_picker;
+pub(crate) use team::audit;
+pub(crate) use team::cloud_form;
+pub(crate) use team::connect;
+pub(crate) use team::organization;
+pub(crate) use team::teams;
+pub(crate) use tools::context;
+pub(crate) use tools::context_verify;
+pub(crate) use tools::diff;
+pub(crate) use tools::directory;
+pub(crate) use tools::directory_actions;
+pub(crate) use tools::directory_chips;
+pub(crate) use tools::directory_form;
+pub(crate) use tools::dreaming;
+pub(crate) use tools::evidence;
+pub(crate) use tools::exit_ramp;
+pub(crate) use tools::inbox;
+pub(crate) use tools::mcps;
+pub(crate) use tools::project_browser;
+pub(crate) use tools::search;
+pub(crate) use tools::vault;
+pub use vault::VaultOverlay;
 
 pub use audit::AuditOverlay;
 pub use cloud_form::{InviteOverlay, KeyCreateOverlay};

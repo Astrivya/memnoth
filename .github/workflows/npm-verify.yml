@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_VERSION#v}"
-          tag="$(node scripts/npm-dist-tag.mjs "$RELEASE_CHANNEL" "$version" "$PACKAGE_NAME")"
+          tag="$(node scripts/release/npm-dist-tag.mjs "$RELEASE_CHANNEL" "$version" "$PACKAGE_NAME")"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: verify npm install resolves to this release

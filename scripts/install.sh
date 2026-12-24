@@ -45,7 +45,7 @@ set -eu
 #   * a GitHub release — `<base>/<tag>/<artifact>`, where the newest release is
 #     spelled `releases/latest/download` because GitHub has no `latest` tag to
 #     name;
-#   * the `dist/` tree `scripts/dist.sh` assembles — `<base>/<version>/…`, where
+#   * the `dist/` tree `scripts/release/dist.sh` assembles — `<base>/<version>/…`, where
 #     `latest` is a real directory kept in step with the newest tag.
 #
 # The default is the GitHub release, because that is the host a tag actually

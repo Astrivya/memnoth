@@ -172,7 +172,7 @@ those files as credentials, never print or commit the token.
 Do not run benchmark suites unprompted. When explicitly asked:
 
 ```bash
-bash scripts/bench-smoke.sh                 # CI's model-free smoke gate
+bash scripts/bench/bench-smoke.sh                 # CI's model-free smoke gate
 ```
 
 Those four lanes (`trs`, `kg`, `lme`, `repo-qa`) are **derived diagnostics**:

@@ -1,0 +1,1708 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn cloud_metric_posts_include_bearer_and_csrf_headers() {
+    let headers = cloud_ingest_headers("Bearer test-token").unwrap();
+    assert_eq!(headers[reqwest::header::AUTHORIZATION], "Bearer test-token");
+    assert_eq!(headers["x-memnoth-csrf"], "1");
+}
+
+#[test]
+fn remote_mcp_requires_isolated_state_for_every_user_jwt_mode() {
+    assert!(remote_mode_error(Profile::Memory, true, false).is_some());
+    assert!(remote_mode_error(Profile::Coord, true, true).is_none());
+    assert!(remote_mode_error(Profile::Memory, false, false).is_some());
+}
+
+#[test]
+fn remote_mcp_refuses_profiles_with_unscoped_workspace_or_agent_tools() {
+    for profile in [
+        Profile::Code,
+        Profile::Memory,
+        Profile::Full,
+        Profile::Agent,
+    ] {
+        assert!(
+            remote_mode_error(profile, false, false).is_some(),
+            "{} must not be exposed on a shared remote filesystem",
+            profile.name()
+        );
+    }
+    for profile in [Profile::Micro, Profile::Coord] {
+        assert!(remote_mode_error(profile, false, false).is_none());
+    }
+}
+
+#[test]
+fn csrf_is_opt_in_and_exact_when_required() {
+    assert!(csrf_ok(false, None));
+    assert!(!csrf_ok(true, None));
+    assert!(!csrf_ok(true, Some("0")));
+    assert!(csrf_ok(true, Some("1")));
+}
+
+#[test]
+fn loopback_host_accepts_only_names_for_this_machine() {
+    for host in [
+        "localhost",
+        "LocalHost:7842",
+        "127.0.0.1",
+        "127.0.0.1:7842",
+        "127.1.2.3:80",
+        "[::1]",
+        "[::1]:7842",
+        " localhost ",
+    ] {
+        assert!(loopback_host(Some(host)), "{host} should be loopback");
+    }
+    for host in [
+        "evil.example",
+        "evil.example:7842",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "127.0.0.1:7842.evil.example",
+        "127.1",
+        "128.0.0.1",
+        "0.0.0.0",
+        "[::1].evil.example",
+        "[::2]:7842",
+        "",
+        "   ",
+    ] {
+        assert!(!loopback_host(Some(host)), "{host:?} must be refused");
+    }
+    assert!(!loopback_host(None), "a missing Host must be refused");
+}
+
+#[test]
+fn origin_absent_same_host_or_allowlisted_is_allowed_other_origins_are_not() {
+    let none: &[String] = &[];
+    // Non-browser clients send no Origin: allowed untouched.
+    assert!(origin_allowed(None, Some("localhost:7842"), none));
+    assert!(origin_allowed(Some("  "), Some("localhost:7842"), none));
+    // Same-origin: the Origin authority is the Host authority.
+    assert!(origin_allowed(
+        Some("http://localhost:7842"),
+        Some("localhost:7842"),
+        none
+    ));
+    assert!(origin_allowed(
+        Some("https://mcp.example.com"),
+        Some("mcp.example.com"),
+        none
+    ));
+    // A default port spelled out is still the same origin.
+    assert!(origin_allowed(
+        Some("https://mcp.example.com:443"),
+        Some("mcp.example.com"),
+        none
+    ));
+    // Cross-origin browser pages, opaque origins, and unparseable
+    // values never reach dispatch.
+    assert!(!origin_allowed(
+        Some("https://evil.example"),
+        Some("localhost:7842"),
+        none
+    ));
+    assert!(!origin_allowed(
+        Some("http://localhost:3000"),
+        Some("localhost:7842"),
+        none
+    ));
+    assert!(!origin_allowed(Some("null"), Some("localhost:7842"), none));
+    assert!(!origin_allowed(Some("http://localhost:7842"), None, none));
+    // The allowlist admits a named origin or a bare authority, still
+    // scheme-checked when the entry carries a scheme.
+    let allowed = parse_allowed_origins(" https://app.example:8443 , dev.internal:9000,");
+    assert_eq!(allowed.len(), 2);
+    assert!(origin_allowed(
+        Some("https://app.example:8443"),
+        Some("localhost:7842"),
+        &allowed
+    ));
+    assert!(!origin_allowed(
+        Some("http://app.example:8443"),
+        Some("localhost:7842"),
+        &allowed
+    ));
+    assert!(origin_allowed(
+        Some("http://dev.internal:9000"),
+        Some("localhost:7842"),
+        &allowed
+    ));
+}
+
+#[test]
+fn routing_header_values_decode_base64_sentinels_and_reject_malformed_ones() {
+    // Plain values pass through; sentinel values decode before compare.
+    assert_eq!(decode_header_value("tools/list").unwrap(), "tools/list");
+    assert_eq!(
+        decode_header_value("=?base64?dG9vbHMvbGlzdA==?=").unwrap(),
+        "tools/list"
+    );
+    assert_eq!(
+        decode_header_value("=?BASE64?bWVtb3J5Oi8vY2Fmw6k=?=").unwrap(),
+        "memory://café"
+    );
+    // Unpadded payloads decode too.
+    assert_eq!(decode_header_value("=?base64?Y2Fmw6k?=").unwrap(), "café");
+    // Malformed sentinels are errors, never raw compares.
+    assert!(decode_header_value("=?base64?bWVtX3NlYXJjaA===").is_err());
+    assert!(decode_header_value("=?base64?!!!not-base64!!!?=").is_err());
+    assert!(decode_header_value("=?base64??=").is_err());
+    assert!(decode_header_value("=?base64?===?=").is_err());
+    // A sentinel decoding to invalid UTF-8 is an error.
+    assert!(decode_header_value("=?base64?/w==?=").is_err());
+}
+
+#[test]
+fn an_authenticated_transport_requires_the_scope_the_tool_needs() {
+    let none: &[String] = &[];
+    let read = vec!["mcp:read".to_string()];
+    let write = vec!["mcp:write".to_string()];
+    // A read still needs a read grant on an authenticated transport: a
+    // verified token carrying neither `mcp:read` nor `mcp:write` reads
+    // nothing, and the refusal names the smallest grant that fixes it.
+    assert_eq!(
+        denied_scope("mem_search", Some(none), Some("user-1")),
+        Some("mcp:read")
+    );
+    assert_eq!(
+        denied_scope("mem_search", Some(&read), Some("user-1")),
+        None
+    );
+    assert_eq!(
+        denied_scope("mem_search", Some(&write), Some("user-1")),
+        None,
+        "the write tier satisfies a read"
+    );
+    assert_eq!(
+        denied_scope("kg_more", Some(none), Some("user-1")),
+        Some("mcp:read"),
+        "the hatch that reaches read tools by name needs the read grant too"
+    );
+    assert_eq!(
+        denied_scope("mem_add_fact", None, None),
+        None,
+        "stdio has no OAuth boundary to enforce"
+    );
+    assert_eq!(
+        denied_scope("mem_add_fact", Some(none), Some("user-1")),
+        Some("mcp:write"),
+        "a write without scope fails closed and names the scope"
+    );
+    assert_eq!(
+        denied_scope("mem_add_fact", Some(&write), Some("user-1")),
+        None
+    );
+    assert_eq!(
+        denied_scope("mem_add_fact", Some(&read), Some("user-1")),
+        Some("mcp:write"),
+        "the read tier never satisfies a write"
+    );
+    assert_eq!(
+        denied_scope("not_a_tool", Some(none), Some("user-1")),
+        None,
+        "unknown tools are the dispatcher's error, not a scope refusal"
+    );
+}
+
+#[test]
+fn agent_tools_need_the_write_scope_on_an_authenticated_transport() {
+    // These tools dispatch through the bridge after this check, so the
+    // registry row is the only thing standing between a read-only
+    // bearer and a harness session. Every member of the family needs
+    // the write tier.
+    let none: &[String] = &[];
+    let read = vec!["mcp:read".to_string()];
+    let write = vec!["mcp:write".to_string()];
+    for tool in crate::agent::AGENT_TOOLS {
+        assert_eq!(
+            denied_scope(tool, Some(none), Some("user-1")),
+            Some("mcp:write"),
+            "{tool} without any scope"
+        );
+        assert_eq!(
+            denied_scope(tool, Some(&read), Some("user-1")),
+            Some("mcp:write"),
+            "{tool} with only the read tier"
+        );
+        assert_eq!(denied_scope(tool, Some(&write), Some("user-1")), None);
+        assert_eq!(
+            denied_scope(tool, None, None),
+            None,
+            "{tool} on a transport with no OAuth boundary"
+        );
+    }
+}
+
+#[test]
+fn team_vault_tools_need_a_per_user_token_with_the_team_scope() {
+    let none: &[String] = &[];
+    let team = vec![TEAM_VAULT_SCOPE.to_string()];
+    assert_eq!(
+        denied_scope("mem_search_team", Some(&team), None),
+        Some(TEAM_VAULT_SCOPE),
+        "a static bearer has no attributable teammate"
+    );
+    assert_eq!(
+        denied_scope("mem_search_team", Some(none), Some("user-1")),
+        Some(TEAM_VAULT_SCOPE),
+        "a user token without the team scope is refused even if it lists team memberships"
+    );
+    assert_eq!(
+        denied_scope("vault_asof_team", Some(&team), Some("user-1")),
+        None,
+        "legacy and explicit selected-team tokens carry the same team scope gate"
+    );
+}
+
+fn setup() -> (MemoryEngine, Coord, PathBuf) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let db = std::env::temp_dir().join(format!(
+        "memnoth-mcp-http-test-{}-{}-{seq}.db",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    (
+        memnoth_engine::open_in_memory().unwrap(),
+        Coord::open(&db).unwrap(),
+        db,
+    )
+}
+
+/// Multi-tenancy is a security property, so the test asserts the property
+/// itself — two principals writing to their own vaults cannot see each
+/// other's rows — rather than that a config flag was read.
+#[test]
+fn tenant_vaults_isolate_two_principals_and_never_let_a_path_escape() {
+    // Include the timestamp: stale temp directories can outlive a test
+    // process and Windows may later reuse its PID, making the test read a
+    // previous run's SQLite rows.
+    let root = std::env::temp_dir().join(format!(
+        "memnoth-mcp-tenants-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    let base = root.join("vault.db");
+    let tenants = TenantVaults::new(Some(&base), true);
+    assert!(tenants.enabled(), "a file-backed vault can host tenants");
+
+    // Same principal → same path (stable across restarts, because a fresh
+    // name per process would read as data loss); different → different.
+    let alice = tenants.path_for("user-alice");
+    assert_eq!(alice, tenants.path_for("user-alice"));
+    assert_eq!(
+        alice.file_name().unwrap(),
+        "user-alice-0e7b8c3e3b7f94ed81538a568a6408c6.db",
+        "the tenant path is a stable on-disk mapping"
+    );
+    assert_ne!(alice, tenants.path_for("user-bob"));
+
+    // A hostile `sub` is sanitized: it cannot traverse out of the tenants
+    // directory, and two principals that sanitize to the same stem still
+    // land in different files (the hash carries the identity).
+    let hostile = tenants.path_for("../../../../etc/passwd");
+    assert_eq!(hostile.parent(), alice.parent(), "{hostile:?}");
+    assert!(
+        !hostile.to_string_lossy().contains(".."),
+        "a principal must never become a path traversal: {hostile:?}"
+    );
+    assert_ne!(tenants.path_for("a/b"), tenants.path_for("ab"));
+
+    // Isolation, proved at the data level: write in alice's vault, read
+    // bob's — the fact must not be there.
+    // Simulate a vault created by the old DefaultHasher mapping, then open
+    // it through the new stable path. Existing data must migrate in place.
+    let legacy_path = tenants.legacy_path_for("user-alice");
+    std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    let legacy_engine = memnoth_engine::open_vault(&legacy_path).unwrap();
+    let legacy_coord = Coord::open(&legacy_path).unwrap();
+    let now = memnoth_engine::now_ms();
+    let legacy_entity = legacy_engine
+        .add_entity(memnoth_engine::EntityKind::Other, "legacy-secret", 0.9, now)
+        .unwrap();
+    legacy_engine
+        .add_observation(
+            legacy_entity,
+            "preserved across migration",
+            "fact",
+            0.9,
+            now,
+        )
+        .unwrap();
+    drop(legacy_engine);
+    drop(legacy_coord);
+
+    let (alice_engine, _alice_coord, alice_path) = tenants.open("user-alice").unwrap();
+    assert!(
+        !legacy_path.exists(),
+        "legacy path is moved after migration"
+    );
+    assert!(
+        alice_path.exists(),
+        "stable path contains the existing vault"
+    );
+    assert_eq!(
+        alice_engine
+            .find_entities_by_name("legacy-secret", now)
+            .unwrap()
+            .len(),
+        1,
+        "migration preserves the principal's existing data"
+    );
+    let bob = tenants.open("user-bob").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            std::fs::metadata(alice.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "tenant directory must be private"
+        );
+        assert_eq!(
+            std::fs::metadata(&alice).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "tenant vault must be private"
+        );
+    }
+    let now = memnoth_engine::now_ms();
+    let entity = alice_engine
+        .add_entity(memnoth_engine::EntityKind::Other, "alice-secret", 0.9, now)
+        .unwrap();
+    alice_engine
+        .add_observation(entity, "alice's private fact", "fact", 0.9, now)
+        .unwrap();
+    assert!(
+        bob.0
+            .find_entities_by_name("alice-secret", now)
+            .unwrap()
+            .is_empty(),
+        "a second principal must not see the first principal's memory"
+    );
+    assert_eq!(
+        alice_engine
+            .find_entities_by_name("alice-secret", now)
+            .unwrap()
+            .len(),
+        1,
+        "and the owner still sees their own"
+    );
+
+    // Off by default, and no identity means no isolation (open mode /
+    // shared-secret bearer have no `sub` to key on).
+    let disabled = TenantVaults::new(Some(&base), false);
+    assert!(!disabled.enabled());
+    assert_eq!(disabled.key_for(Some("user-alice")), None);
+    assert_eq!(tenants.key_for(None), None, "no principal, no tenant");
+    assert_eq!(
+        tenants.key_for(Some("  ")),
+        None,
+        "blank is not an identity"
+    );
+    assert_eq!(
+        TenantVaults::new(None, true).key_for(Some("user-alice")),
+        None,
+        "an in-memory server has nowhere to isolate to"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_team_vault_token_routes_to_the_org_team_key_not_the_sub() {
+    let root = std::env::temp_dir().join(format!(
+        "memnoth-mcp-teamkey-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0)
+    ));
+    let base = root.join("vault.db");
+    let tenants = TenantVaults::new(Some(&base), true);
+    let team_scopes = vec![
+        "org:acme".to_string(),
+        "mcp:read".to_string(),
+        TEAM_VAULT_SCOPE.to_string(),
+    ];
+    // Same org, two different subs: one shared team vault key for legacy
+    // tokens with no selected team.
+    assert_eq!(
+        tenants
+            .team_key_for(Some("user-alice"), &team_scopes, None)
+            .as_deref(),
+        Some("org:acme+team")
+    );
+    assert_eq!(
+        tenants
+            .team_key_for(Some("user-bob"), &team_scopes, None)
+            .as_deref(),
+        Some("org:acme+team"),
+        "legacy teammates share the org team vault, not a per-sub file"
+    );
+    // An explicit selected team routes each team to its own tenant key,
+    // still shared by teammates on the same team and distinct from the
+    // personal tenant vault.
+    assert_eq!(
+        tenants
+            .team_key_for(Some("user-alice"), &team_scopes, Some("team-a"))
+            .as_deref(),
+        Some("org:acme+team:team-a")
+    );
+    assert_eq!(
+        tenants
+            .team_key_for(Some("user-bob"), &team_scopes, Some("team-a"))
+            .as_deref(),
+        Some("org:acme+team:team-a"),
+        "members of team-a share team-a's vault"
+    );
+    assert_ne!(
+        tenants.team_key_for(Some("user-alice"), &team_scopes, Some("team-a")),
+        tenants.team_key_for(Some("user-alice"), &team_scopes, Some("team-b")),
+        "two selected teams in one org never share a tenant file"
+    );
+    assert_ne!(
+        tenants.path_for("org:acme+team:team-a"),
+        tenants.path_for("user-alice"),
+        "the team vault is a different file from the personal tenant vault"
+    );
+    assert_ne!(
+        tenants.path_for("org:acme+team:team-a"),
+        tenants.path_for("org:acme+team:team-b"),
+        "per-team tenant vaults are distinct paths"
+    );
+    // Without the team scope there is no team routing even when a team id
+    // is present or the membership list is non-empty; tenancy off routes
+    // nowhere.
+    assert_eq!(
+        tenants.team_key_for(Some("user-alice"), &["org:acme".to_string()], None),
+        None
+    );
+    assert_eq!(
+        tenants.team_key_for(
+            Some("user-alice"),
+            &["org:acme".to_string()],
+            Some("team-a")
+        ),
+        None,
+        "a selected team alone must not grant team-vault routing without the scope"
+    );
+    assert_eq!(
+        TenantVaults::new(Some(&base), false).team_key_for(
+            Some("user-alice"),
+            &team_scopes,
+            Some("team-a")
+        ),
+        None
+    );
+    assert_eq!(
+        tenants.team_key_for(None, &team_scopes, Some("team-a")),
+        None
+    );
+}
+
+#[test]
+fn tool_call_report_event_carries_optional_context_without_tool_data() {
+    let event = mcp_tool_call_event("evt-1", 42, Some("proj-1"), Some("team-1"));
+    assert_eq!(event["event_id"], "evt-1");
+    assert_eq!(event["kind"], "mcp_tool_call");
+    assert_eq!(event["surface"], "mcp");
+    assert_eq!(event["at_ms"], 42);
+    assert_eq!(event["project_id"], "proj-1");
+    assert_eq!(event["team_id"], "team-1");
+    assert!(event.get("arguments").is_none());
+    assert!(event.get("content").is_none());
+    assert!(event.get("token").is_none());
+
+    let legacy = mcp_tool_call_event("evt-2", 43, None, None);
+    assert!(legacy.get("project_id").is_none());
+    assert!(legacy.get("team_id").is_none());
+    let only_project = mcp_tool_call_event("evt-3", 44, Some("proj-1"), None);
+    assert_eq!(only_project["project_id"], "proj-1");
+    assert!(only_project.get("team_id").is_none());
+}
+
+/// `Some(token)` builds a static-bearer authenticator (closed mode);
+/// `None` builds an empty authenticator (open mode).
+fn test_auth(token: Option<String>) -> (SharedAuthenticator, bool) {
+    let open = token.is_none();
+    let auth = match token {
+        Some(t) => {
+            let v = memnoth_mcp_auth::StaticBearerVerifier::new(t).expect("non-empty token");
+            std::sync::Arc::new(memnoth_mcp_auth::MultiAuthenticator::new(vec![
+                std::sync::Arc::new(v),
+            ]))
+        }
+        None => std::sync::Arc::new(memnoth_mcp_auth::MultiAuthenticator::new(vec![])),
+    };
+    (auth, open)
+}
+
+/// Runs `serve_http` on a dedicated current-thread runtime in an OS
+/// thread: the vault Connection is not Sync, so the server future cannot
+/// cross into the test's own multi-thread runtime. The bound address is
+/// reported back over a channel once the listener is up.
+fn start_server(token: Option<String>) -> std::net::SocketAddr {
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (engine, coord, _db) = setup();
+            let (auth, open) = test_auth(token);
+            addr_tx.send(addr).unwrap();
+            serve_http(
+                engine,
+                coord,
+                Profile::Full,
+                Some(&_db),
+                listener,
+                auth,
+                open,
+                None,
+            )
+            .await
+            .unwrap();
+        });
+    });
+    addr_rx.recv().unwrap()
+}
+
+/// The accept loop must not wait for one connection to finish. A client
+/// that sends headers and then stalls is the shape of a hung host, and it
+/// used to hold every other client off until the 600 s budget expired —
+/// the 5 s timeout here is what turns that regression into a failure
+/// instead of a hang.
+#[tokio::test]
+async fn a_stalled_client_does_not_block_the_next_connection() {
+    let addr = start_server(Some("tok123".into()));
+
+    // A: headers only, no body — the server parks in `read_request`.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n")
+        .await
+        .unwrap();
+    stalled.flush().await.unwrap();
+
+    // B: a complete request on its own connection, answered while A is
+    // still open and unfinished.
+    let body = post_body(1, "server/discover");
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        ),
+    )
+    .await
+    .expect("a stalled client must not delay the next connection");
+    assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
+
+    drop(stalled);
+}
+
+/// One raw HTTP exchange against the spike server; returns the full
+/// response text so assertions can cover status line, headers, and body.
+async fn exchange(addr: std::net::SocketAddr, raw: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8_lossy(&response).to_string()
+}
+
+fn post_body(id: u64, method: &str) -> String {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method}).to_string()
+}
+
+/// `/metrics` is served WITHOUT a bearer token (Prometheus scrapes
+/// it from inside the compose network) and carries the auth
+/// counter, while `/mcp` stays gated. The earlier 401 in this test
+/// is what populates the counter the scrape then exposes.
+#[tokio::test]
+async fn metrics_endpoint_is_public_and_exposes_auth_counter() {
+    let addr = start_server(Some("tok123".into()));
+
+    // One denied attempt so the counter has a series to render.
+    let denied = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+            post_body(1, "server/discover").len(),
+            post_body(1, "server/discover")
+        ),
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+
+    // No Authorization header at all: still 200 + counter text.
+    let out = exchange(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    assert!(
+        out.to_ascii_lowercase()
+            .contains("content-type: text/plain"),
+        "metrics must be text/plain: {out}"
+    );
+    assert!(out.contains("memnoth_mcp_auth_total"), "{out}");
+    assert!(out.contains("mode=\"static\""), "{out}");
+    assert!(out.contains("reason=\"bad_static_token\""), "{out}");
+
+    // A good token still counts as an allow on the counter.
+    let ok_raw = post_body(2, "server/discover");
+    let ok = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 Content-Length: {}\r\n\r\n{ok_raw}",
+            ok_raw.len()
+        ),
+    )
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    let after = exchange(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(after.contains("reason=\"allow\""), "{after}");
+
+    // And /mcp without a token is still refused (the public escape
+    // hatch is exactly the /metrics path, nothing else).
+    let gated = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
+            post_body(3, "server/discover").len(),
+            post_body(3, "server/discover")
+        ),
+    )
+    .await;
+    assert!(gated.starts_with("HTTP/1.1 401"), "{gated}");
+}
+
+#[tokio::test]
+async fn stateless_discover_needs_no_version_and_everything_else_declares_it() {
+    let addr = start_server(Some("tok123".into()));
+
+    // Wrong token is rejected before anything else matters.
+    let bad_auth = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\nContent-Length: {}\r\n\r\n{}",
+                post_body(1, "server/discover").len(),
+                post_body(1, "server/discover")
+            ),
+        )
+        .await;
+    assert!(bad_auth.starts_with("HTTP/1.1 401"), "{bad_auth}");
+
+    // server/discover is the probe: no version declaration needed, and no
+    // session id is issued -- there is no session in this revision.
+    let discover_raw = post_body(2, "server/discover");
+    let discover = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nContent-Length: {}\r\n\r\n{discover_raw}",
+                discover_raw.len()
+            ),
+        )
+        .await;
+    assert!(discover.starts_with("HTTP/1.1 200"), "{discover}");
+    assert!(
+        !discover.to_ascii_lowercase().contains("mcp-session-id:"),
+        "stateless: no session id may be issued: {discover}"
+    );
+    let body = discover.split("\r\n\r\n").nth(1).unwrap();
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["result"]["protocolVersions"], json!(["2026-07-28"]));
+    // Pinning the exact shape stops a later change from quietly claiming
+    // listChanged: true without a change detector behind it.
+    assert_eq!(
+        parsed["result"]["capabilities"]["resources"],
+        json!({"listChanged": false, "subscribe": false})
+    );
+
+    // Any other request without the named version is refused.
+    let no_version = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nContent-Length: {}\r\n\r\n{}",
+                post_body(3, "tools/list").len(),
+                post_body(3, "tools/list")
+            ),
+        )
+        .await;
+    assert!(no_version.starts_with("HTTP/1.1 400"), "{no_version}");
+
+    // Declaring 2026-07-28 in the header serves the full tool surface.
+    let list_raw = post_body(4, "tools/list");
+    let listed = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{list_raw}",
+                list_raw.len()
+            ),
+        )
+        .await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    let listed_body: Value =
+        serde_json::from_str(listed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 51);
+
+    // The legacy handshake is not served even with a valid version.
+    let legacy_raw = post_body(5, "initialize");
+    let legacy = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{legacy_raw}",
+                legacy_raw.len()
+            ),
+        )
+        .await;
+    assert!(legacy.starts_with("HTTP/1.1 404"), "{legacy}");
+    let legacy_body: Value =
+        serde_json::from_str(legacy.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(legacy_body["error"]["code"], -32601);
+
+    // GET is refused per spec when no SSE stream is offered.
+    let get = exchange(
+        addr,
+        "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\r\n",
+    )
+    .await;
+    assert!(get.starts_with("HTTP/1.1 405"), "{get}");
+
+    // DELETE: there is no session to terminate in a stateless transport.
+    let del = exchange(
+            addr,
+            "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+    assert!(del.starts_with("HTTP/1.1 405"), "{del}");
+}
+
+/// Legacy-era HTTP: a plain `initialize` (no modern version declaration
+/// and no routing headers) is answered the way stdio answers it, mints
+/// a session id, and later requests naming that id are served in the
+/// legacy envelope until DELETE terminates the session.
+#[tokio::test]
+async fn legacy_initialize_over_http_mints_a_session_and_serves_legacy_responses() {
+    let addr = start_server(Some("tok123".into()));
+    let auth = "Host: localhost\r\nAuthorization: Bearer tok123\r\n";
+
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "legacy-fixture", "version": "1.0"},
+        },
+    })
+    .to_string();
+    let init = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+    let session_id = init
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("mcp-session-id")
+                .then(|| value.trim().to_string())
+        })
+        .expect("legacy initialize must mint a session id");
+    assert_eq!(session_id.len(), 32, "128-bit hex id: {session_id}");
+    let parsed: Value = serde_json::from_str(init.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(parsed["result"]["serverInfo"]["name"], "memnoth");
+    assert!(parsed["result"]["capabilities"]["tools"].is_object());
+    assert!(
+        parsed["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(parsed["result"].get("resultType").is_none());
+    assert!(parsed["result"].get("_meta").is_none());
+
+    // The initialized notification naming the session is acknowledged.
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\n\
+                 Content-Length: {}\r\n\r\n{notification}",
+            notification.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+
+    // tools/list under the session needs no modern declaration and comes
+    // back in the legacy envelope: no modern-only result fields.
+    let list_raw = post_body(2, "tools/list");
+    let listed = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\n\
+                 Content-Length: {}\r\n\r\n{list_raw}",
+            list_raw.len()
+        ),
+    )
+    .await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    let listed_body: Value =
+        serde_json::from_str(listed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 51);
+    for field in ["resultType", "_meta", "ttlMs", "cacheScope"] {
+        assert!(
+            listed_body["result"].get(field).is_none(),
+            "legacy result must not carry {field}: {listed_body}"
+        );
+    }
+
+    // Declaring the legacy era in the header instead of only in the
+    // params is the same branch, and mints a different session.
+    let init2 = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2025-11-25\r\n\
+                 Content-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert!(init2.starts_with("HTTP/1.1 200"), "{init2}");
+    let second_id = init2
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("mcp-session-id")
+                .then(|| value.trim().to_string())
+        })
+        .expect("second legacy initialize must mint a session id");
+    assert_ne!(second_id, session_id);
+
+    // DELETE terminates the session; reuse after that is an unknown
+    // session (404), not a silent fall-through to the modern path.
+    let del = exchange(
+            addr,
+            &format!(
+                "DELETE /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+    assert!(del.starts_with("HTTP/1.1 204"), "{del}");
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\n\
+                 Content-Length: {}\r\n\r\n{list_raw}",
+            list_raw.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+}
+
+/// A malformed legacy `initialize` gets the same JSON-RPC refusal stdio
+/// returns, carried as HTTP 400, and mints no session.
+#[tokio::test]
+async fn legacy_initialize_missing_client_info_is_400_without_a_session() {
+    let addr = start_server(Some("tok123".into()));
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+        },
+    })
+    .to_string();
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    assert!(
+        !resp.to_ascii_lowercase().contains("mcp-session-id:"),
+        "a refused initialize must not mint a session: {resp}"
+    );
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32602, "{parsed}");
+}
+
+#[tokio::test]
+async fn open_loopback_mode_serves_without_token_and_notifications_get_202() {
+    let addr = start_server(None);
+
+    // A notification carries no id and declares no version: refused.
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{notification}",
+            notification.len()
+        ),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "notification without a declared version must be rejected: {resp}"
+    );
+
+    let init = r#"{"jsonrpc":"2.0","id":9,"method":"server/discover","params":{}}"#;
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+                 Content-Length: {}\r\n\r\n{notification}",
+            notification.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+
+    let garbage = "not json";
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+                 Content-Length: {}\r\n\r\n{garbage}",
+            garbage.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+}
+
+/// Starts the HTTP server in agent mode (Profile::Agent + bridge) on its
+/// own current-thread runtime thread — the vault Connection is not Sync,
+/// so the serve future cannot cross into the test's runtime.
+fn start_agent_server(
+    token: Option<String>,
+    api_socket: std::path::PathBuf,
+) -> std::net::SocketAddr {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let db = std::env::temp_dir().join(format!(
+                "memnoth-mcp-agent-http-{}-{}-{seq}.db",
+                std::process::id(),
+                memnoth_engine::now_ms()
+            ));
+            let engine = memnoth_engine::open_vault(&db).unwrap();
+            let coord = crate::Coord::open(&db).unwrap();
+            let (auth, open) = test_auth(token);
+            let agent = Some(std::sync::Arc::new(crate::AgentBridge::new(api_socket)));
+            addr_tx.send(addr).unwrap();
+            serve_http(
+                engine,
+                coord,
+                Profile::Agent,
+                Some(&db),
+                listener,
+                auth,
+                open,
+                agent,
+            )
+            .await
+            .unwrap();
+        });
+    });
+    addr_rx.recv().unwrap()
+}
+
+#[tokio::test]
+async fn agent_mode_over_http_is_bearer_gated_and_drives_sessions() {
+    let api = crate::agent::tests::spawn_fake_api().await;
+    let addr = start_agent_server(Some("agent-tok".into()), api);
+
+    // Discover with the bearer token; the Agent profile lists exactly
+    // the agent tools. Later requests declare the named version.
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#;
+    let init = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-tok\r\n\
+                 Content-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+    let list_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let listed = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-tok\r\n\
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{list_body}",
+                list_body.len()
+            ),
+        )
+        .await;
+    let listed_json: Value =
+        serde_json::from_str(listed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let names: Vec<&str> = listed_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 6, "{names:?}");
+
+    // Unauthorized: a missing or wrong bearer never reaches the bridge.
+    let create_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_session_new","arguments":{"cwd":"/tmp/p"}}}"#;
+    for auth in ["", "Authorization: Bearer wrong\r\n"] {
+        let resp = exchange(
+                addr,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\n\
+                     Mcp-Method: tools/call\r\nMcp-Name: agent_session_new\r\n\
+                     Content-Length: {}\r\n\r\n{create_body}",
+                    create_body.len()
+                ),
+            )
+            .await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+    }
+
+    // Authorized: the tool call flows HTTP → dispatcher → harness bridge.
+    let created = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-tok\r\n\
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: agent_session_new\r\n\
+                 Content-Length: {}\r\n\r\n{create_body}",
+                create_body.len()
+            ),
+        )
+        .await;
+    assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+    let body: Value = serde_json::from_str(created.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("s-1"), "{text}");
+}
+
+/// A modern request carries its own protocol version and needs neither a
+/// handshake nor a session — which is the entire point of the 2026-07-28
+/// revision. Before this, a migrated host could not talk to us at all.
+#[tokio::test]
+async fn modern_request_is_served_statelessly_without_a_session() {
+    let addr = start_server(Some("tok123".into()));
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}},
+    })
+    .to_string();
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["result"]["resultType"], "complete");
+    assert_eq!(parsed["result"]["cacheScope"], "private");
+    assert!(
+        !resp.to_ascii_lowercase().contains("mcp-session-id:"),
+        "a stateless request must not be handed a session: {resp}"
+    );
+}
+
+/// The routing headers exist so an intermediary can route without parsing
+/// the body. That is only safe if a disagreement is refused rather than
+/// served against whichever handler the body happens to name.
+#[tokio::test]
+async fn header_mismatch_is_refused_with_the_reserved_code() {
+    let addr = start_server(Some("tok123".into()));
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/list",
+        "params": {}
+    })
+    .to_string();
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32020);
+    assert_eq!(parsed["error"]["message"], "Header mismatch");
+    assert!(
+        parsed.get("result").is_none(),
+        "a refused request must not also carry a result: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn version_and_routing_header_failures_carry_http_status_and_json_rpc_code() {
+    let addr = start_server(Some("tok123".into()));
+    let auth = "Host: localhost\r\nAuthorization: Bearer tok123\r\n";
+
+    // Unsupported declared version: 400 (not 200) with -32022 and the
+    // supported list, so a probing client can correct and retry.
+    let body = post_body(1, "tools/list");
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2025-06-18\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32022, "{parsed}");
+    assert_eq!(parsed["error"]["data"]["supported"], json!(["2026-07-28"]));
+    assert_eq!(parsed["error"]["data"]["requested"], "2025-06-18");
+
+    // Header and `_meta` versions that disagree: 400 with -32020.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2025-06-18"}},
+    })
+    .to_string();
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+
+    // A request that declares the version but carries no Mcp-Method
+    // cannot be routed by an intermediary: 400 with -32020 as JSON-RPC,
+    // not plain text.
+    let body = post_body(3, "tools/list");
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+    assert!(
+        parsed["error"]["data"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("missing Mcp-Method"),
+        "{parsed}"
+    );
+
+    // tools/call additionally requires Mcp-Name.
+    let call = |id: u64| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": "mem_search", "arguments": {"query": "x"}},
+        })
+        .to_string()
+    };
+    let body = call(4);
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+    assert!(
+        parsed["error"]["data"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("missing Mcp-Name"),
+        "{parsed}"
+    );
+
+    // A present-but-wrong Mcp-Name is a mismatch (400/-32020), and a
+    // malformed sentinel is invalid rather than a raw comparison.
+    for (id, route_name) in [
+        (5, "mem_add_fact".to_string()),
+        (6, "=?base64?!!!not-base64!!!?=".to_string()),
+    ] {
+        let body = call(id);
+        let resp = exchange(
+                addr,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: {route_name}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+    }
+
+    // A sentinel-encoded Mcp-Name decodes before comparing, so a
+    // conforming non-ASCII target (`mem_search` here is ASCII, the
+    // encoding is the same) is served.
+    let body = call(7);
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: =?base64?bWVtX3NlYXJjaA==?=\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(parsed.get("result").is_some(), "{parsed}");
+
+    // The same decode applies to a non-ASCII resources/read URI, which
+    // travels in the body as `uri`, not `name`.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "resources/read",
+        "params": {"uri": "memory://café"},
+    })
+    .to_string();
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: resources/read\r\nMcp-Name: =?base64?bWVtb3J5Oi8vY2Fmw6k=?=\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_ne!(parsed["error"]["code"], -32020, "{parsed}");
+
+    // Unknown method: 404 (not 200, not plain text) with -32601.
+    let body = post_body(9, "bogus/method");
+    let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: bogus/method\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(parsed["error"]["code"], -32601, "{parsed}");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bogus/method"),
+        "{parsed}"
+    );
+}
+
+#[tokio::test]
+async fn cross_origin_browser_origin_is_forbidden_but_same_origin_is_served() {
+    let addr = start_server(None);
+    let body = post_body(1, "server/discover");
+    let send = |addr: std::net::SocketAddr, host: &str, origin: Option<&str>, body: String| {
+        let origin = match origin {
+            Some(origin) => format!("Origin: {origin}\r\n"),
+            None => String::new(),
+        };
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        async move { exchange(addr, &raw).await }
+    };
+
+    // No Origin (a non-browser client): served.
+    let resp = send(addr, "localhost", None, body.clone()).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    // Same-origin: served.
+    let resp = send(addr, "localhost", Some("http://localhost"), body.clone()).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let resp = send(
+        addr,
+        "127.0.0.1:7842",
+        Some("http://127.0.0.1:7842"),
+        body.clone(),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    // Cross-origin browser page: refused before dispatch.
+    let resp = send(
+        addr,
+        "localhost",
+        Some("https://evil.example"),
+        body.clone(),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("Forbidden Origin"), "{resp}");
+    // A different loopback port is still a different origin unless the
+    // operator allowlists it.
+    let resp = send(addr, "localhost:7842", Some("http://localhost:3000"), body).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+}
+
+/// DNS rebinding: an attacker's name resolves to 127.0.0.1, so the page's
+/// `Host` and `Origin` both carry that name and agree with each other. On
+/// the open (no-auth) server that must be refused before any tool runs;
+/// before the fix this request listed and called every tool.
+#[tokio::test]
+async fn open_server_refuses_a_rebound_host_even_when_origin_matches_it() {
+    let addr = start_server(None);
+    let send = |host: &str, origin: Option<&str>, raw_path: &str, body: String| {
+        let origin = origin
+            .map(|origin| format!("Origin: {origin}\r\n"))
+            .unwrap_or_default();
+        let raw = if body.is_empty() {
+            format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\n{origin}\r\n")
+        } else {
+            format!(
+                "POST {raw_path} HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        async move { exchange(addr, &raw).await }
+    };
+    let body = post_body(1, "server/discover");
+
+    // The rebinding shape: Host and Origin agree, both attacker-owned.
+    let resp = send(
+        "evil.example:7842",
+        Some("http://evil.example:7842"),
+        "/mcp",
+        body.clone(),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("host not allowed"), "{resp}");
+    // No Origin at all does not help a foreign Host either.
+    let resp = send("evil.example", None, "/mcp", body.clone()).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    // A name that merely starts like a loopback address is still foreign.
+    let resp = send("127.0.0.1.evil.example", None, "/mcp", body.clone()).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    // The pre-auth endpoints are covered too: nothing is served to a
+    // rebound name.
+    let resp = send("evil.example", None, "/metrics", String::new()).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    let resp = send(
+        "evil.example",
+        None,
+        crate::oauth::METADATA_PATH,
+        String::new(),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+    // Sanity: every loopback spelling is still served, so the refusals
+    // above are caused by the Host and not by a dead server.
+    for host in [
+        "localhost",
+        "LOCALHOST:7842",
+        "127.0.0.1:7842",
+        "[::1]:7842",
+    ] {
+        let resp = send(host, None, "/mcp", body.clone()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{host}: {resp}");
+    }
+}
+
+/// An authenticated server keeps answering to any Host: a remote
+/// deployment behind a proxy has its own name, and the bearer is what
+/// keeps a rebound page out there.
+#[tokio::test]
+async fn authenticated_server_still_answers_to_its_own_name() {
+    let addr = start_server(Some("tok123".into()));
+    let body = post_body(1, "server/discover");
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: mcp.example.com\r\nAuthorization: Bearer tok123\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+}
+
+/// Legacy clients keep the handshake *and* the session requirement. Adding
+/// the modern flow must not quietly make the server stateless for everyone.
+#[tokio::test]
+async fn request_without_the_named_version_is_refused() {
+    let addr = start_server(Some("tok123".into()));
+    let body = post_body(1, "tools/list");
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    assert!(resp.contains("MCP-Protocol-Version"), "{resp}");
+}
+
+/// `GET /mcp` was removed by the revision, and `subscriptions/listen` is not
+/// implemented, so the honest answer is 405 plus the methods that do work.
+#[tokio::test]
+async fn get_mcp_reports_the_removed_endpoint() {
+    let addr = start_server(Some("tok123".into()));
+    let resp = exchange(
+        addr,
+        "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 405"), "{resp}");
+    assert!(resp.contains("subscriptions/listen"), "{resp}");
+}
+
+/// POST a JSON-RPC body as a modern client and parse the JSON-RPC reply.
+/// Mirrors the routing headers the server now requires, derived from the
+/// body itself so callers do not repeat them.
+async fn post_modern(addr: std::net::SocketAddr, body: &str) -> Value {
+    let parsed_body: Value = serde_json::from_str(body).unwrap();
+    let method = parsed_body["method"].as_str().unwrap_or_default();
+    let routed_name = match method {
+        "tools/call" | "prompts/get" => parsed_body["params"]["name"].as_str(),
+        "resources/read" => parsed_body["params"]["uri"].as_str(),
+        _ => None,
+    };
+    let name_header = match routed_name {
+        Some(name) => format!("Mcp-Name: {name}\r\n"),
+        None => String::new(),
+    };
+    let resp = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name_header}\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+/// The authorization spec makes RFC 9728 metadata a MUST for an MCP server,
+/// and it must be readable without a token: it is the document that tells a
+/// client where to get one.
+#[tokio::test]
+async fn protected_resource_metadata_is_served_without_a_token() {
+    let addr = start_server(Some("tok123".into()));
+    // Both spellings: the bare RFC 9728 path and the path-suffixed form for
+    // a resource that lives at /mcp. Hosts probe either.
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let resp = exchange(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+        let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body["resource"], "http://localhost/mcp",
+            "the document must name this server's canonical URI: {body}"
+        );
+        assert_eq!(body["bearer_methods_supported"][0], "header");
+        if let Some(servers) = body.get("authorization_servers") {
+            assert!(servers.is_array(), "{body}");
+        }
+        if let Some(scopes) = body.get("scopes_supported") {
+            assert!(scopes.is_array(), "{body}");
+        }
+    }
+}
+
+/// A 401 with a bare `Bearer` is a dead end: the host has no token and no
+/// idea where to get one. The challenge has to carry the discovery pointer.
+#[tokio::test]
+async fn unauthorized_requests_are_told_where_to_get_a_token() {
+    let addr = start_server(Some("tok123".into()));
+    let body = post_body(1, "server/discover");
+
+    let rejected = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer nope\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(rejected.starts_with("HTTP/1.1 401"), "{rejected}");
+    assert!(
+        rejected.contains("resource_metadata=\"http://localhost"),
+        "{rejected}"
+    );
+    assert!(
+        rejected.contains("error=\"invalid_token\""),
+        "a token that was presented and rejected says so: {rejected}"
+    );
+
+    // No token at all is a different message — claiming `invalid_token` for
+    // an absent token sends the client down the wrong path.
+    let missing = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(missing.starts_with("HTTP/1.1 401"), "{missing}");
+    assert!(missing.contains("resource_metadata="), "{missing}");
+    assert!(!missing.contains("invalid_token"), "{missing}");
+}
+
+/// The whole MRTR write path over the real transport: ask, then retry the
+/// same call with the answers and the echoed state.
+#[tokio::test]
+async fn a_bulk_write_asks_for_approval_and_runs_once_approved() {
+    let addr = start_server(Some("tok123".into()));
+    let target = std::env::temp_dir().join(format!(
+        "memnoth-mcp-mrtr-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    std::fs::create_dir_all(&target).unwrap();
+    let path = target.to_string_lossy().to_string();
+
+    let call = |id: i64, extra: Value| {
+        let mut params = serde_json::json!({
+            "name": "mem_ingest",
+            "arguments": {"path": path},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}
+            }
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            params[key] = value;
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+            .to_string()
+    };
+
+    let first = post_modern(addr, &call(11, json!({}))).await;
+    assert_eq!(first["result"]["resultType"], "input_required", "{first}");
+    assert!(
+        first["result"]["content"].is_null(),
+        "an interim result must not be dressed up as a tool result: {first}"
+    );
+    let request = &first["result"]["inputRequests"]["confirm_bulk_write"];
+    assert_eq!(request["method"], "elicitation/create", "{first}");
+    assert_eq!(request["params"]["mode"], "form", "{first}");
+    assert!(
+        request["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&path),
+        "the prompt must name the target it is about to write: {first}"
+    );
+    let state = first["result"]["requestState"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Independently re-issued: new id, same arguments, the answers, the
+    // state echoed byte-for-byte.
+    let retry = call(
+        12,
+        json!({
+            "requestState": state,
+            "inputResponses": {
+                "confirm_bulk_write": {"action": "accept", "content": {"confirm": true}}
+            }
+        }),
+    );
+    let done = post_modern(addr, &retry).await;
+    assert_eq!(done["result"]["resultType"], "complete", "{done}");
+    assert!(
+        done["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("files_seen"),
+        "an approved write actually runs: {done}"
+    );
+}

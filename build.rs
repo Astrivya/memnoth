@@ -8,7 +8,7 @@
 //! registration, or a test-spawned server that outlived its test.
 //!
 //! Before the package links, stop only processes whose image lives under this
-//! build's own profile directory (the same rule as `scripts/stop-dev.ps1`).
+//! build's own profile directory (the same rule as `scripts/dev/stop-dev.ps1`).
 //! Packaged installs, sandbox bins and other target dirs are never touched.
 //! Set `MEMNOTH_KEEP_DEV_PROCS=1` to opt out.
 
