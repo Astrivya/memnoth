@@ -89,59 +89,17 @@ fn list(ctx: &AppContext, _args: &AgentListArgs) -> Result<Outcome, ErrorOutcome
     Ok(Outcome::new("agents.list", lines.join("\n"), data))
 }
 
-/// `mn agents run <task>` — run a headless agent task.
-fn run_agent(ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutcome> {
-    let coord = Coord::open(&ctx.coord_path()).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-
-    // Create a session for this agent run.
-    let session_id = coord
-        .join(
-            "agent",
-            std::process::id() as i32,
-            &ctx.root.display().to_string(),
-        )
-        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-
-    // Create a task on the shared board.
-    let task_id = coord
-        .task_create(&args.task, &args.task, None)
-        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-
-    // Create a worker bound to the session and task.
-    let worker = coord
-        .worker_create("agent", &session_id, &args.task)
-        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-
-    // The session was joined under this short-lived process's pid. Leaving it
-    // now keeps `agents list` from showing an "in progress" session whose
-    // process is already gone. The worker row keeps its `session_id`.
-    coord
-        .leave(&session_id)
-        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-
-    let data = json!({
-        "session_id": session_id,
-        "task_id": task_id,
-        "worker_id": worker.id,
-        "status": worker.status.as_str(),
-        "started_at": worker.started_at,
-    });
-
-    // Nothing executes a headless worker yet: it is created `pending` and stays
-    // there. Say exactly that, in the same word the JSON status carries, rather
-    // than "running".
-    Ok(Outcome::new(
-        "agents.run",
-        format!(
-            "agent {id} {status}: {task}\n\
-             no runner executes headless agents yet, so it stays {status}; \
-             check it with `mn agents result {id}`",
-            id = worker.id,
-            status = worker.status.as_str(),
-            task = args.task,
-        ),
-        data,
+/// `mn agents run <task>` — fail closed until a headless worker runner exists.
+fn run_agent(_ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutcome> {
+    Err(ErrorOutcome::unsupported(format!(
+        "`mn agents run` is not implemented in this build: no headless worker runner exists, \
+             so nothing was recorded or started for {:?}",
+        args.task
     ))
+    .with_fix(format!(
+        "use `mn delegate general-purpose {:?}` for a one-shot subagent with a configured provider",
+        args.task
+    )))
 }
 
 /// The refusal for an id no agent in the coordination room carries.
@@ -306,33 +264,44 @@ mod tests {
     }
 
     #[test]
-    fn run_reports_the_status_it_stored_and_leaves_no_ghost_session() {
+    fn run_fails_closed_and_records_nothing_until_a_runner_exists() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = scratch_context(dir.path());
 
-        let outcome = run_agent(&ctx, &run_args("write hello.txt")).unwrap();
-
-        let status = outcome.data["status"].as_str().unwrap();
-        assert_eq!(status, "pending");
+        let error = run_agent(&ctx, &run_args("write hello.txt")).unwrap_err();
+        assert_eq!(error.code, crate::output::ExitCode::Unsupported as u8);
         assert!(
-            !outcome.text.contains("running"),
-            "nothing runs the worker, so the text must not say it is running: {}",
-            outcome.text
+            error.message.contains("not implemented"),
+            "the refusal must say the runner is missing: {}",
+            error.message
         );
         assert!(
-            outcome.text.contains(status),
-            "the text names the same status the JSON stores: {}",
-            outcome.text
+            error.message.contains("nothing was recorded"),
+            "the refusal must say no task was queued: {}",
+            error.message
+        );
+        assert!(
+            error
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("mn delegate")),
+            "the fix points at the working verb: {:?}",
+            error.fix
         );
 
         let coord = Coord::open(&ctx.coord_path()).unwrap();
         assert!(
             coord.status().unwrap().is_empty(),
-            "the short-lived session must be left, not shown as in progress"
+            "a refused run must not leave a ghost session"
         );
-        let workers = coord.worker_list(None).unwrap();
-        assert_eq!(workers.len(), 1, "the queued worker is still recorded");
-        assert_eq!(workers[0].id, outcome.data["worker_id"].as_str().unwrap());
+        assert!(
+            coord.worker_list(None).unwrap().is_empty(),
+            "a refused run must not record a phantom pending worker"
+        );
+        assert!(
+            coord.task_list().unwrap().is_empty(),
+            "a refused run must not create a pending task"
+        );
     }
 
     #[test]

@@ -261,6 +261,11 @@ fn no_prompt() -> ErrorOutcome {
 /// prose, not a typed error, so the status it already parsed is recovered here;
 /// everything else stays a typed code rather than collapsing into 1.
 fn failure(error: &anyhow::Error) -> ErrorOutcome {
+    provider_failure(error, "mn ask")
+}
+
+/// [`failure`] with the caller's retry command named in the fix.
+pub(crate) fn provider_failure(error: &anyhow::Error, retry_command: &str) -> ErrorOutcome {
     let message = format!("{error:#}");
     let status = provider_status(&message);
     let lower = message.to_ascii_lowercase();
@@ -271,8 +276,9 @@ fn failure(error: &anyhow::Error) -> ErrorOutcome {
     }
     match status {
         Some(401 | 403) => {
-            return ErrorOutcome::auth(message)
-                .with_fix("check the provider key, then run `mn ask` again");
+            return ErrorOutcome::auth(message).with_fix(format!(
+                "check the provider key, then run `{retry_command}` again"
+            ));
         }
         Some(402) => {
             return ErrorOutcome::auth(message)

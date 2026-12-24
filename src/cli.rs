@@ -287,7 +287,7 @@ pub enum Verb {
     /// Run reproducible proof benchmarks (MTS-60, TRS, KG).
     #[command(hide = true)]
     Bench(crate::bench::BenchArgs),
-    /// Headless agents: list, run, result, unpack.
+    /// Headless agents: list, result, unpack (run is not implemented yet).
     #[command(hide = true)]
     Agents(AgentsArgs),
     /// Offline "why is this code like this?" demo.
@@ -302,7 +302,7 @@ pub enum Verb {
     /// Redo the last undone turn.
     #[command(hide = true)]
     Redo,
-    /// Delegate a task to a scoped subagent.
+    /// Delegate a task to a scoped subagent (headless; requires a configured provider).
     #[command(hide = true)]
     Delegate(DelegateArgs),
     /// Merge a child branch, surfacing belief conflicts.
@@ -2870,7 +2870,7 @@ pub struct CheckpointArgs {
 /// Arguments for `mn delegate`.
 #[derive(Debug, Args)]
 pub struct DelegateArgs {
-    /// Who to delegate to.
+    /// Who to delegate to (a built-in or .memnoth/agents spec name).
     #[arg(value_name = "NAME")]
     pub name: String,
     /// The task to hand over.
@@ -4172,7 +4172,7 @@ pub enum AgentsCommand {
     /// List headless agents in the coordination room.
     #[command(name = "list")]
     List(AgentListArgs),
-    /// Run a headless agent task.
+    /// Run a headless agent task (not implemented in this build).
     #[command(name = "run")]
     Run(AgentRunArgs),
     /// Show an agent's result.
