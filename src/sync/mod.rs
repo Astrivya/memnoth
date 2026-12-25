@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cli::{PrivacyArgs, PrivacyCommand, SyncArgs, SyncTopArgs, SyncTopCommand};
 use crate::context::AppContext;
 use crate::output::Outcome;
-use memnoth_cloud_client::{CloudClient, HeartbeatRequest, SessionReport, SyncScope};
+use memnoth_cloud_client::{
+    CloudClient, CloudResult, HeartbeatRequest, OkResponse, SessionReport, SyncScope,
+};
 use memnoth_session::{Header, Message, Role, TurnReceipt, WriteReceipt};
 
 /// Sync queue file name
@@ -173,7 +175,7 @@ impl SyncQueue {
 
     /// Re-queue an item with incremented attempt count
     pub fn requeue(&mut self, mut item: QueuedSyncItem, error: String) -> Result<()> {
-        item.attempts += 1;
+        item.attempts = item.attempts.saturating_add(1);
         item.last_attempt = Some(now_secs());
         item.last_error = Some(error);
         self.push(item)
@@ -383,9 +385,12 @@ fn collect_session_data(ctx: &AppContext, mode: SyncPrivacyMode) -> Result<Vec<S
 }
 
 /// Process the sync queue
-fn process_queue(ctx: &AppContext, client: &CloudClient, dry_run: bool) -> Result<SyncResult> {
-    let queue_path = sync_queue_path(ctx);
-    let mut queue = SyncQueue::load(&queue_path)?;
+fn process_queue(
+    queue_path: &Path,
+    dry_run: bool,
+    mut record_session: impl FnMut(&SessionReport) -> CloudResult<OkResponse>,
+) -> Result<SyncResult> {
+    let mut queue = SyncQueue::load(queue_path)?;
 
     let mut result = SyncResult {
         processed: 0,
@@ -394,16 +399,25 @@ fn process_queue(ctx: &AppContext, client: &CloudClient, dry_run: bool) -> Resul
         errors: Vec::new(),
     };
 
-    while let Some(item) = queue.pop() {
+    // Requeued items belong to a later pass, even if the service stays down.
+    let pass_started = now_secs();
+    for _ in 0..queue.items.len() {
+        let Some(item) = queue.pop() else { break };
         if dry_run {
             result.processed += 1;
             result.succeeded += 1;
             continue;
         }
 
-        let request = item.item.clone();
+        if let Some(last) = item.last_attempt {
+            let delay = backoff_delay(item.attempts.saturating_sub(1)).as_secs();
+            if pass_started < last.saturating_add(delay) {
+                queue.push(item)?;
+                continue;
+            }
+        }
 
-        match client.record_session(&request) {
+        match record_session(&item.item) {
             Ok(response) => {
                 result.processed += 1;
                 if response.ok {
@@ -428,7 +442,7 @@ fn process_queue(ctx: &AppContext, client: &CloudClient, dry_run: bool) -> Resul
         }
 
         // Save queue after each item (could batch this for performance)
-        queue.save(&queue_path)?;
+        queue.save(queue_path)?;
 
         // Small delay between items to avoid overwhelming the server
         sleep(Duration::from_millis(100));
@@ -890,7 +904,7 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
     queue.save(&queue_path)?;
 
     // Process queue
-    let result = process_queue(ctx, &client, false)?;
+    let result = process_queue(&queue_path, false, |session| client.record_session(session))?;
     let local_mcp_days = crate::report::sync_local_mcp(ctx);
     // Reloaded rather than reported from the snapshot taken before processing:
     // that snapshot says one item is pending after the run that queued and sent
@@ -899,11 +913,12 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
         .map(|queue| queue.stats())
         .unwrap_or_else(|_| json!({}));
 
-    let text = if result.failed == 0 {
+    let pending = queue_stats["pending_items"].as_u64().unwrap_or(0);
+    let text = if pending == 0 && result.failed == 0 {
         format!("Synced {} items successfully", result.succeeded)
     } else {
         format!(
-            "Synced {} items, {} failed",
+            "Synced {} items, {} failed. {pending} pending for a later retry.",
             result.succeeded, result.failed
         )
     };
@@ -956,7 +971,9 @@ fn run_watch_mode(
         // Process queue
         let queue = SyncQueue::load(queue_path)?;
         if !queue.items.is_empty() {
-            let result = process_queue(ctx, &client, dry_run)?;
+            let result = process_queue(queue_path, dry_run, |session| {
+                client.record_session(session)
+            })?;
             if result.processed > 0 {
                 println!(
                     "Processed: {} succeeded, {} failed",
@@ -1540,6 +1557,58 @@ mod tests {
         assert_eq!(queue.items[0].id, queued_id);
         assert_eq!(queue.items[0].item.model, "new-model");
         assert_eq!(queue.items[0].attempts, 2);
+    }
+
+    #[test]
+    fn failed_session_waits_for_a_later_pass_without_blocking_other_sessions() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(SYNC_QUEUE_FILE);
+        let mut queue = SyncQueue::new();
+        for id in ["pending", "healthy"] {
+            queue
+                .enqueue_session(SessionReport {
+                    id: id.into(),
+                    ..SessionReport::default()
+                })
+                .unwrap();
+        }
+        queue.save(&path).unwrap();
+
+        let mut sent = Vec::new();
+        let result = process_queue(&path, false, |session| {
+            sent.push(session.id.clone());
+            assert!(sent.len() <= 2, "retried within the same pass");
+            Ok(OkResponse {
+                ok: session.id == "healthy",
+            })
+        })
+        .unwrap();
+        assert_eq!(sent, ["pending", "healthy"]);
+        assert_eq!((result.failed, result.succeeded), (1, 1));
+
+        let mut queue = SyncQueue::load(&path).unwrap();
+        assert_eq!(queue.items.len(), 1);
+        let pending = &mut queue.items[0];
+        assert_eq!(pending.attempts, 1);
+        assert!(pending.last_attempt.is_some());
+        // Keep the retry window open regardless of the test runner's speed.
+        pending.last_attempt = Some(u64::MAX);
+        queue.save(&path).unwrap();
+        let waiting =
+            process_queue(&path, false, |_| panic!("retried before backoff expired")).unwrap();
+        assert_eq!(waiting.processed, 0);
+
+        let mut queue = SyncQueue::load(&path).unwrap();
+        assert_eq!(queue.items[0].attempts, 1);
+        queue.items[0].last_attempt = Some(0);
+        queue.save(&path).unwrap();
+        let recovered = process_queue(&path, false, |session| {
+            assert_eq!(session.id, "pending");
+            Ok(OkResponse { ok: true })
+        })
+        .unwrap();
+        assert_eq!(recovered.succeeded, 1);
+        assert!(SyncQueue::load(&path).unwrap().items.is_empty());
     }
 
     #[test]
