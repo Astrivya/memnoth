@@ -660,13 +660,56 @@ fn npm_onboarding_names_the_vault_and_distinguishes_registration_flows() {
     );
 }
 
-/// The `//!` profile table at the top of this file is the first surface a
-/// host author reads, and it already drifted once (Full 42 vs 44, Memory 19
-/// vs 22) while every mechanical guard stayed green — because no guard read
-/// the header. This one does: each documented count must match
-/// `Profile::tool_names`, so the header, the manifest and the CLI docs move
-/// together with the table or the build fails here instead of in a host
-/// session. Fix the docs, not this test.
+/// Doc prose with the comment markers and line wrapping removed.
+///
+/// A sentence in a doc comment is one sentence even when rustfmt wraps it, so
+/// the prose assertions check text, not physical lines. The table rows and the
+/// headline still use `src.lines()` because their position is the point.
+fn doc_prose(src: &str) -> String {
+    src.lines()
+        .map(str::trim)
+        .map(|line| {
+            line.strip_prefix("//!")
+                .or_else(|| line.strip_prefix("///"))
+                .unwrap_or(line)
+                .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The exposure projection with the egress opt-in made explicit.
+///
+/// `visible_tools` is the *definition* projection: it always contains the two
+/// web tools. The shipping gate (`web::advertised_tools`) reads the live
+/// environment, so it cannot describe the "by default" half of a documented
+/// pair. This mirror takes the opt-in as an argument; `schema_lint` keeps the
+/// mirror and the real gate in step.
+fn advertised_tool_count(profile: Profile, web_enabled: bool) -> usize {
+    visible_tools(profile)
+        .iter()
+        .filter(|tool| {
+            tool["name"]
+                .as_str()
+                .map(|name| web_enabled || !crate::web::is_web_tool(name))
+                .unwrap_or(true)
+        })
+        .count()
+}
+
+/// The `//!` profile table at the top of lib.rs is the first surface a host
+/// author reads, and it already drifted once (Full 42 vs 44, Memory 19 vs 22)
+/// while every mechanical guard stayed green — because no guard read the header.
+/// This one does: each documented count must match `Profile::tool_names`, so the
+/// header, the manifest and the CLI docs move together with the table or the
+/// build fails here instead of in a host session. Fix the docs, not this test.
+///
+/// The table is not the whole story. The same files state *advertised* counts,
+/// which differ from table membership because the KG collapse swaps the
+/// secondary `kg_*` rows for one `kg_more`, and `MEMNOTH_WEB_RESEARCH` gates two
+/// egress tools. Those sentences are checked against the live projection too, so
+/// no hand-typed number can drift from the code that ships.
 #[test]
 fn doc_header_profile_counts_match_the_table() {
     let src = include_str!("../lib.rs");
@@ -679,23 +722,58 @@ fn doc_header_profile_counts_match_the_table() {
                  '{name}': expected a row starting `{row}` — fix the header, not this test"
         );
     }
+    // `Profile::tool_names` is the *visible* projection the table rows document
+    // (6/24/24/14/53), while the headline names the registry total, so both
+    // numbers are derived, each from its own source.
     let full = Profile::Full.tool_names().len();
-    let headline = format!("//! memnoth exposes {full} tools on the full profile");
+    let table_total = memnoth_capability::TOOL_PROFILES.len();
+    let headline = format!("//! memnoth defines {table_total} tools in `TOOL_PROFILES`");
     assert!(
         src.lines()
             .any(|line| line.trim_end().starts_with(&headline)),
         "the lib.rs headline must read `{headline}…` — fix the header, not this test"
     );
-    // The tier-size prose on `TOOL_PROFILES` names the live Memory size for
-    // the same reason: a bare number in a doc comment rots silently. The
-    // prose lives in the split part that carries the enum, not in lib.rs.
-    let memory = Profile::Memory.tool_names().len();
+
+    // Advertised counts are derived, not repeated: the header and the `Full`
+    // doc must name the same live numbers the projection produces.
+    let advertised_off = advertised_tool_count(Profile::Full, false);
+    let advertised_on = advertised_tool_count(Profile::Full, true);
+    let hidden_kg = crate::visible::hidden_kg_tools(Profile::Full).len();
+    let prose = doc_prose(src);
+    for documented in [
+        format!(
+            "advertises {advertised_off} by default or {advertised_on} with \
+             `MEMNOTH_WEB_RESEARCH=1`"
+        ),
+        format!("{hidden_kg} secondary KG tools are reached through `kg_more`"),
+    ] {
+        assert!(
+            prose.contains(&documented),
+            "lib.rs no longer states `{documented}` — fix the prose, not this test"
+        );
+    }
+
+    // The enum docs and the tier-size prose live in the split part that carries
+    // the enum, so that file is read on its own.
     let profiles_src = include_str!("../lib_parts/model_1.rs");
-    assert!(
-        profiles_src.contains(&format!("held at {memory}")),
-        "the `TOOL_PROFILES` tier-size prose must name the live Memory size ({memory}) — \
-             fix the prose, not this test"
-    );
+    let profiles_prose = doc_prose(profiles_src);
+    let micro = Profile::Micro.tool_names().len();
+    let memory = Profile::Memory.tool_names().len();
+    for documented in [
+        format!("Minimal profile with {micro} tools"),
+        format!("Memory profile with {memory} tools"),
+        format!("Full profile: every tool in `TOOL_PROFILES` ({table_total} of them)"),
+        format!("advertises {advertised_off} by default and {advertised_on} with"),
+        format!("{hidden_kg} secondary `kg_*` tools"),
+        format!("operator meant `memory` ({memory} tools) used to expose `full` ({full} tools)"),
+        format!("held at {memory}"),
+    ] {
+        assert!(
+            profiles_prose.contains(&documented),
+            "lib_parts/model_1.rs no longer states `{documented}` — \
+                 fix the prose, not this test"
+        );
+    }
     // The CLI's install path (`src/cli/mcp_add.rs`) and its clap help in
     // `src/cli/args.rs` used to be checked here for the same reason. Both were
     // removed in the slim cut: the binary no longer ships an MCP installer, so
