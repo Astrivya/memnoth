@@ -9,18 +9,21 @@
 //!   page in a browser from reaching the server through DNS rebinding;
 //! - a bind on anything but a loopback address requires an explicit token, so
 //!   `--host 0.0.0.0` cannot quietly publish the vault to the network.
+//! - `GET /` serves the static read-only phone page without a token. The page
+//!   holds no vault data; every data route still needs the bearer token, and
+//!   `--phone` puts a fresh token for this run in the URL fragment.
 
 use axum::{
     Router,
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Json, Response},
+    response::{Html, IntoResponse, Json, Response},
     routing::get,
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -55,6 +58,8 @@ enum TokenSource {
     Env,
     /// `~/.memnoth/serve.token`, read or written on first use.
     File(PathBuf),
+    /// A fresh random token generated for a `--phone` run and never saved.
+    Phone,
 }
 
 struct ServeToken {
@@ -64,6 +69,11 @@ struct ServeToken {
 
 /// Run `mn serve`.
 pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outcome, ErrorOutcome> {
+    // Check flag combinations before looking for a network address: an
+    // impossible `--phone` command must fail as a usage error, not because
+    // this machine is offline.
+    validate_serve_flags(args)?;
+
     let graph_path = args
         .graph_path
         .clone()
@@ -78,16 +88,26 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         ctx: Arc::new(served),
     };
 
-    let token = resolve_token(ctx, args.token.as_deref())?;
+    let lan_ip = if args.phone {
+        Some(lan_address().ok_or_else(no_lan_address)?)
+    } else {
+        None
+    };
+
+    let token = choose_token(&ctx.home, args)?;
+
+    let bind_host = lan_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| args.host.clone().unwrap_or_else(|| "127.0.0.1".to_string()));
 
     // A token file is a per-machine secret for a loopback server. Binding it to
     // an address other machines can reach is a decision to publish the vault,
     // and that decision has to be made out loud with `--token` or the
     // environment, not inherited from a file created for local use.
-    if !binds_privately(&args.host) && matches!(token.source, TokenSource::File(_)) {
+    if !binds_privately(&bind_host) && matches!(token.source, TokenSource::File(_)) {
         return Err(ErrorOutcome::usage(format!(
             "refusing to bind {} without an explicit token",
-            args.host
+            bind_host
         ))
         .with_cause(
             "the token file is a per-machine secret for a loopback server; publishing the vault \
@@ -99,7 +119,7 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
 
     let guard = Guard {
         token: Arc::from(token.value.as_str()),
-        bound: args.host.clone(),
+        bound: bind_host.clone(),
     };
 
     let mut protected = Router::new()
@@ -129,15 +149,17 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         );
     }
 
-    // `/health` stays open: a supervisor needs to know the process is up, and
-    // it says nothing about the vault.
+    // `/` and `/health` stay open: a phone needs the static page, a supervisor
+    // needs to know the process is up, and neither says anything about the
+    // vault. Every data route remains behind the bearer token.
     let app = Router::new()
+        .route("/", get(phone_page))
         .route("/health", get(health))
         .merge(protected)
         .with_state(state);
 
     let addr: SocketAddr =
-        format!("{}:{}", args.host, args.port)
+        format!("{}:{}", bind_host, args.port)
             .parse()
             .map_err(|e: std::net::AddrParseError| {
                 ErrorOutcome::new(ExitCode::Usage, "invalid host or port")
@@ -164,11 +186,30 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
             TokenSource::File(path) => {
                 eprintln!("Auth:      Authorization: Bearer $(cat {})", path.display())
             }
+            TokenSource::Phone => {
+                eprintln!("Auth:      fresh token for this run (not saved)")
+            }
         }
         if args.cors {
             eprintln!("CORS:      any origin (the bearer token is still required)");
         }
+        if args.phone {
+            let phone_url = format!("http://{}/#token={}", addr, token.value);
+            for line in phone_info_lines(&addr, &token.value) {
+                eprintln!("{line}");
+            }
+            match qr::render_terminal(&phone_url) {
+                Ok(lines) => {
+                    eprintln!("Scan this QR code with your phone:");
+                    for line in lines {
+                        eprintln!("{line}");
+                    }
+                }
+                Err(error) => eprintln!("QR:        {error}"),
+            }
+        }
         eprintln!("Endpoints:");
+        eprintln!("  GET  /                       - Read-only phone page (static, no data)");
         eprintln!("  GET  /health                 - Health check");
         eprintln!("  GET  /kg/status              - Code graph status");
         eprintln!("  GET  /kg/search?q=...        - Search symbols");
@@ -207,6 +248,492 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
 /// answer about this machine that an unauthenticated request has not earned.
 async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
+}
+
+/// The read-only phone page.
+///
+/// The page is static and carries no user data or token. A strict CSP with
+/// hashes for its one inline script and style block permits only same-origin
+/// data fetches, so an injected string cannot call another origin.
+async fn phone_page() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&page_csp()) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    (headers, Html(page_html()))
+}
+
+/// Find the IPv4 LAN address a phone on the same Wi-Fi can reach.
+///
+/// A UDP `connect` sends no packet; it only asks the OS which local address it
+/// would use to reach the target. The route probe picks the default outbound
+/// interface (normally Wi-Fi), with a few private gateways as fallback for a
+/// LAN that has no internet default route.
+fn lan_address() -> Option<IpAddr> {
+    let probes = [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "192.168.0.1:80",
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+    ];
+    for probe in probes {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(probe).is_err() {
+            continue;
+        }
+        if let Ok(local) = socket.local_addr() {
+            let ip = local.ip();
+            if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// The conflict between `--phone` and an explicit `--host` or `--token`, if
+/// there is one. Both surfaces (clap CLI and the TUI slash parser) use this so
+/// an impossible combination is a usage error instead of being ignored.
+pub(crate) fn phone_conflict(
+    phone: bool,
+    host: Option<&str>,
+    token: Option<&str>,
+) -> Option<String> {
+    if !phone {
+        return None;
+    }
+    if token.is_some() {
+        return Some(
+            "--phone cannot be combined with --token; --phone creates a fresh token for this run"
+                .to_string(),
+        );
+    }
+    if host.is_some() {
+        return Some(
+            "--phone cannot be combined with --host; --phone binds this machine's LAN address"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Refuse flag combinations that would otherwise be silently ignored.
+fn validate_serve_flags(args: &crate::cli::ServeArgs) -> Result<(), ErrorOutcome> {
+    let Some(message) = phone_conflict(args.phone, args.host.as_deref(), args.token.as_deref())
+    else {
+        return Ok(());
+    };
+    Err(ErrorOutcome::usage(message)
+        .with_fix("use --phone alone, or use --host <ADDR> with --token <SECRET>"))
+}
+
+/// The token in force: `--phone` always gets a fresh one for this run, and
+/// never reads or writes the saved token file; otherwise flag, environment, or
+/// the machine's token file.
+fn choose_token(
+    home: &std::path::Path,
+    args: &crate::cli::ServeArgs,
+) -> Result<ServeToken, ErrorOutcome> {
+    if args.phone {
+        return Ok(ServeToken {
+            value: random_token(),
+            source: TokenSource::Phone,
+        });
+    }
+    resolve_token(home, args.token.as_deref())
+}
+
+/// Banner lines for a `--phone` run: the URL with the token in the fragment,
+/// the plain-HTTP warning, and the VPN warning.
+fn phone_info_lines(addr: &SocketAddr, token: &str) -> Vec<String> {
+    vec![
+        format!("Phone URL: http://{addr}/#token={token}"),
+        "Security:  plain HTTP — no encryption; use only on a trusted Wi-Fi network.".to_string(),
+        "Network:   a VPN can make the printed address wrong; turn off the VPN if the phone cannot connect.".to_string(),
+    ]
+}
+
+/// Clear refusal when `--phone` cannot find a Wi-Fi/LAN address to bind.
+fn no_lan_address() -> ErrorOutcome {
+    ErrorOutcome::new(ExitCode::Unexpected, "no LAN address found for --phone")
+        .with_cause(
+            "this machine is not on a Wi-Fi or LAN network, so a phone cannot reach it".to_string(),
+        )
+        .with_fix("connect to Wi-Fi, or pass --host <LAN-IP> with --token <secret>")
+}
+
+/// Create a fresh high-entropy token for one serve run.
+fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// The page's inline CSS. Kept separate so the CSP hash covers exactly this
+/// text and nothing else.
+const PHONE_CSS: &str = r#"
+:root{color-scheme:light dark;--bg:#f7f5f0;--card:#fff;--ink:#1d1b16;--soft:#5f5a50;--line:#ddd6c8;--accent:#1d6b4f;--error:#a4312a}
+@media (prefers-color-scheme:dark){:root{--bg:#151713;--card:#20231d;--ink:#eceee7;--soft:#a8ad9f;--line:#3a3f35;--accent:#6bc49a;--error:#ef8b82}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:720px;margin:0 auto;padding:20px 16px 48px}
+header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px}
+h1{margin:0;font-size:24px;letter-spacing:-.02em}
+.lede{margin:4px 0 0;color:var(--soft);font-size:14px}
+.status{min-height:1.5em;margin:10px 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--soft);font-size:14px}
+.status.error{border-color:var(--error);color:var(--error)}
+section{margin:22px 0}
+.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.07em;color:var(--soft)}
+form{display:flex;gap:8px;margin-bottom:12px}
+input[type=search]{flex:1;min-width:0;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);font:inherit}
+button{font:inherit;padding:10px 14px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);cursor:pointer}
+button:hover,button:focus-visible{border-color:var(--accent);outline:none}
+button[type=submit]{background:var(--accent);border-color:var(--accent);color:#fff}
+.card{padding:12px 14px;margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.item-title{margin:0 0 4px;font-size:16px;overflow-wrap:anywhere}
+.meta{margin:2px 0;color:var(--soft);font-size:13px;overflow-wrap:anywhere}
+.summary{margin:6px 0 0;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.reason{margin:6px 0 0;font-size:13px;color:var(--soft)}
+.link-button{margin-top:8px;padding:7px 11px;font-size:14px}
+.chain{margin:8px 0 0;padding-left:18px}
+.chain li{margin:6px 0}
+.fact{display:block;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.empty{margin:6px 0;color:var(--soft);font-size:14px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+"#;
+
+/// The page's inline script. It reads the token from the URL fragment (which
+/// always wins over the saved copy in sessionStorage), removes the fragment
+/// from the address bar, sends the token as a bearer header, and renders every
+/// value with `textContent` — never HTML markup.
+const PHONE_JS: &str = r##"
+(function () {
+  "use strict";
+  var TOKEN_KEY = "memnoth.serve.token";
+  var token = readToken();
+  var statusEl = document.getElementById("status");
+  var sessionsEl = document.getElementById("sessions");
+  var resultsEl = document.getElementById("results");
+  var historyTitle = document.getElementById("history-title");
+  var historyEl = document.getElementById("history");
+  var queryInput = document.getElementById("query");
+  var searchButton = document.getElementById("search-submit");
+  var refreshButton = document.getElementById("refresh-sessions");
+
+  function readStoredToken() {
+    try { return window.sessionStorage.getItem(TOKEN_KEY); } catch (error) { return null; }
+  }
+
+  function storeToken(value) {
+    try { window.sessionStorage.setItem(TOKEN_KEY, value); } catch (error) {}
+  }
+
+  function clearStoredToken() {
+    try { window.sessionStorage.removeItem(TOKEN_KEY); } catch (error) {}
+  }
+
+  function readToken() {
+    var hash = window.location.hash || "";
+    var value = null;
+    if (hash.charAt(0) === "#") {
+      value = new URLSearchParams(hash.slice(1)).get("token");
+    }
+    if (value && value.trim()) {
+      value = value.trim();
+      storeToken(value);
+    } else {
+      value = readStoredToken();
+    }
+    if (hash || window.location.search) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    return value && value.trim() ? value.trim() : null;
+  }
+
+  function forgetToken() {
+    token = null;
+    clearStoredToken();
+    queryInput.disabled = true;
+    searchButton.disabled = true;
+    refreshButton.disabled = true;
+    showStatus("The server rejected the token. Clear the old URL and scan the QR code again from mn serve --phone.", true);
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function showStatus(message, isError) {
+    statusEl.textContent = message;
+    statusEl.className = isError ? "status error" : "status";
+  }
+
+  function fmtTime(ms) {
+    if (!ms) { return ""; }
+    var date = new Date(Number(ms));
+    return isNaN(date.getTime()) ? String(ms) : date.toLocaleString();
+  }
+
+  function api(path) {
+    return fetch(path, {
+      cache: "no-store",
+      headers: { "Authorization": "Bearer " + token }
+    }).then(function (response) {
+      if (response.status === 401) {
+        forgetToken();
+        var expired = new Error("unauthorized");
+        expired.tokenRejected = true;
+        throw expired;
+      }
+      return response.json().catch(function () { return {}; }).then(function (body) {
+        if (!response.ok || !body || body.ok !== true) {
+          throw new Error((body && body.error) || ("HTTP " + response.status));
+        }
+        return body.data;
+      });
+    });
+  }
+
+  function reportFailure(prefix, error) {
+    if (error && error.tokenRejected) { return; }
+    showStatus(prefix + error.message, true);
+  }
+
+  function loadSessions() {
+    api("/session/list").then(function (data) {
+      clear(sessionsEl);
+      var sessions = (data && data.sessions) || [];
+      if (!sessions.length) {
+        sessionsEl.appendChild(el("p", "empty", "No sessions yet."));
+        return;
+      }
+      sessions.forEach(function (session) {
+        var card = el("article", "card");
+        card.appendChild(el("h3", "item-title", session.name || "(unnamed)"));
+        var meta = [];
+        if (session.model) { meta.push(session.model); }
+        if (session.messages !== undefined && session.messages !== null) { meta.push(session.messages + " messages"); }
+        if (session.created_ms) { meta.push(fmtTime(session.created_ms)); }
+        if (meta.length) { card.appendChild(el("p", "meta", meta.join(" · "))); }
+        if (session.title) { card.appendChild(el("p", "summary", session.title)); }
+        sessionsEl.appendChild(card);
+      });
+    }).catch(function (error) {
+      reportFailure("Sessions failed: ", error);
+    });
+  }
+
+  function renderHits(hits) {
+    clear(resultsEl);
+    if (!hits.length) {
+      resultsEl.appendChild(el("p", "empty", "No matching memories."));
+      return;
+    }
+    hits.forEach(function (hit) {
+      var card = el("article", "card");
+      card.appendChild(el("h3", "item-title", hit.name || "(unnamed)"));
+      var meta = [];
+      if (hit.kind) { meta.push(hit.kind); }
+      if (typeof hit.score === "number") { meta.push("score " + hit.score.toFixed(3)); }
+      if (meta.length) { card.appendChild(el("p", "meta", meta.join(" · "))); }
+      if (hit.summary) { card.appendChild(el("p", "summary", hit.summary)); }
+      var button = el("button", "link-button", "Show history");
+      button.type = "button";
+      button.addEventListener("click", function () { loadHistory(hit.name || ""); });
+      card.appendChild(button);
+      resultsEl.appendChild(card);
+    });
+  }
+
+  function runSearch(event) {
+    if (event) { event.preventDefault(); }
+    var query = queryInput.value.trim();
+    clear(resultsEl);
+    if (!query) {
+      showStatus("Type a word to search memory.", false);
+      return;
+    }
+    showStatus("Searching…", false);
+    api("/vault/recall?q=" + encodeURIComponent(query) + "&limit=20").then(function (data) {
+      var hits = (data && data.hits) || [];
+      showStatus(hits.length + " result(s) for \"" + query + "\"", false);
+      renderHits(hits);
+    }).catch(function (error) {
+      reportFailure("Search failed: ", error);
+    });
+  }
+
+  function renderHistory(data) {
+    clear(historyEl);
+    var versions = (data && data.versions) || [];
+    if (!versions.length) {
+      historyEl.appendChild(el("p", "empty", "No history for that name."));
+      return;
+    }
+    versions.forEach(function (version, index) {
+      var card = el("article", "card");
+      var label = "Version " + (index + 1);
+      if (version.entity_id !== undefined && version.entity_id !== null) { label += " (#" + version.entity_id + ")"; }
+      card.appendChild(el("h3", "item-title", label));
+      var meta = [fmtTime(version.valid_from) + " → " + (version.valid_to ? fmtTime(version.valid_to) : "now")];
+      if (version.via) { meta.push("via " + version.via); }
+      card.appendChild(el("p", "meta", meta.join(" · ")));
+      if (version.change_reason) { card.appendChild(el("p", "reason", "Reason: " + version.change_reason)); }
+      var summary = version.summary || (version.snapshot && version.snapshot.summary);
+      if (summary) { card.appendChild(el("p", "summary", summary)); }
+      var chain = Array.isArray(version.chain) ? version.chain : [];
+      if (chain.length) {
+        var list = el("ul", "chain");
+        chain.forEach(function (fact) {
+          var item = el("li");
+          item.appendChild(el("span", "fact", fact.fact || ""));
+          var bits = [];
+          if (fact.author) { bits.push("by " + fact.author); }
+          if (fact.date) { bits.push(fmtTime(fact.date)); }
+          if (fact.source) { bits.push("source " + fact.source); }
+          if (bits.length) { item.appendChild(el("span", "meta", bits.join(" · "))); }
+          list.appendChild(item);
+        });
+        card.appendChild(list);
+      }
+      historyEl.appendChild(card);
+    });
+  }
+
+  function loadHistory(name) {
+    if (!name) { return; }
+    historyTitle.textContent = "History of " + name;
+    clear(historyEl);
+    showStatus("Loading history…", false);
+    api("/vault/history/" + encodeURIComponent(name)).then(function (data) {
+      showStatus("Loaded history.", false);
+      renderHistory(data);
+    }).catch(function (error) {
+      reportFailure("History failed: ", error);
+    });
+  }
+
+  if (!token) {
+    queryInput.disabled = true;
+    searchButton.disabled = true;
+    refreshButton.disabled = true;
+    showStatus("No token in the address or this session. Scan the QR code from mn serve --phone.", false);
+    return;
+  }
+
+  document.getElementById("search-form").addEventListener("submit", runSearch);
+  refreshButton.addEventListener("click", loadSessions);
+  loadSessions();
+})();
+"##;
+
+/// The complete static page. No token, vault, session or graph value is ever
+/// interpolated here.
+fn page_html() -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memnoth · phone</title>
+<style>{css}</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>memnoth</h1>
+    <p class="lede">Read-only view from your laptop. Plain HTTP — trusted Wi-Fi only.</p>
+  </header>
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+  <section aria-labelledby="sessions-heading">
+    <div class="section-head"><h2 id="sessions-heading">Sessions</h2><button id="refresh-sessions" type="button">Refresh</button></div>
+    <div id="sessions"></div>
+  </section>
+  <section aria-labelledby="search-heading">
+    <h2 id="search-heading">Memory search</h2>
+    <form id="search-form" autocomplete="off">
+      <label class="sr-only" for="query">Search memory</label>
+      <input id="query" name="q" type="search" placeholder="Search beliefs…" required>
+      <button id="search-submit" type="submit">Search</button>
+    </form>
+    <div id="results"></div>
+  </section>
+  <section aria-labelledby="history-title">
+    <h2 id="history-title">Belief history</h2>
+    <div id="history"></div>
+  </section>
+</main>
+<script>{js}</script>
+</body>
+</html>"#,
+        css = PHONE_CSS,
+        js = PHONE_JS
+    )
+}
+
+/// Strict CSP for the page: no external origins, no framing, and only the two
+/// exact inline blocks (by SHA-256 hash) plus same-origin data fetches.
+fn page_csp() -> String {
+    format!(
+        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; \
+         connect-src 'self'; img-src 'none'; font-src 'none'; object-src 'none'; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        csp_hash(PHONE_JS),
+        csp_hash(PHONE_CSS)
+    )
+}
+
+fn csp_hash(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    base64_encode(&Sha256::digest(source.as_bytes()))
+}
+
+/// Small standard base64 encoder for CSP hashes (no extra dependency).
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(first >> 2) as usize] as char);
+        out.push(TABLE[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(third & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// The one place a request is allowed to read the vault.
@@ -319,7 +846,10 @@ pub fn render_serve_status(bound: bool, port: u16) -> String {
 }
 
 /// The token in force: flag, then environment, then the machine's token file.
-fn resolve_token(ctx: &AppContext, requested: Option<&str>) -> Result<ServeToken, ErrorOutcome> {
+fn resolve_token(
+    home: &std::path::Path,
+    requested: Option<&str>,
+) -> Result<ServeToken, ErrorOutcome> {
     if let Some(token) = requested {
         let token = token.trim();
         if token.is_empty() {
@@ -341,7 +871,7 @@ fn resolve_token(ctx: &AppContext, requested: Option<&str>) -> Result<ServeToken
         });
     }
 
-    let path = ctx.home.join("serve.token");
+    let path = home.join("serve.token");
     match std::fs::read_to_string(&path) {
         Ok(existing) if !existing.trim().is_empty() => Ok(ServeToken {
             value: existing.trim().to_string(),
@@ -351,13 +881,9 @@ fn resolve_token(ctx: &AppContext, requested: Option<&str>) -> Result<ServeToken
         // no token to use, so one is created rather than the server running
         // without the check.
         Ok(_) | Err(_) => {
-            // 32 hex digits from two v4 UUIDs: 244 bits of randomness, and one
+            // 64 hex digits from two v4 UUIDs: 244 bits of randomness, and one
             // fewer dependency than pulling in an RNG for a local secret.
-            let token = format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            );
+            let token = random_token();
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
                     ErrorOutcome::new(ExitCode::Unexpected, "cannot create the state directory")
@@ -689,6 +1215,53 @@ struct RecallParams {
     at: Option<String>,
 }
 
+/// Draw a QR code for a phone URL with ANSI half blocks.
+///
+/// The `qrcode` crate does the encoding (byte mode, chosen version and mask);
+/// this only turns its matrix into black-on-white terminal cells so the code
+/// scans regardless of the terminal's colour scheme.
+mod qr {
+    use qrcode::{Color, QrCode};
+
+    pub(super) fn render_terminal(text: &str) -> Result<Vec<String>, String> {
+        let code = QrCode::new(text.as_bytes()).map_err(|error| error.to_string())?;
+        let size = code.width();
+        let colors = code.to_colors();
+        let quiet = 4usize;
+        let total = size + quiet * 2;
+        let is_dark = |x: usize, y: usize| -> bool {
+            if x < quiet || y < quiet {
+                return false;
+            }
+            let (inner_x, inner_y) = (x - quiet, y - quiet);
+            if inner_x >= size || inner_y >= size {
+                return false;
+            }
+            colors[inner_y * size + inner_x] == Color::Dark
+        };
+        let mut lines = Vec::with_capacity(total.div_ceil(2));
+        let mut top = 0usize;
+        while top < total {
+            let bottom = top + 1;
+            let mut line = String::with_capacity(total * 12 + 8);
+            for x in 0..total {
+                let top_dark = is_dark(x, top);
+                let bottom_dark = bottom < total && is_dark(x, bottom);
+                line.push_str(match (top_dark, bottom_dark) {
+                    (true, true) => "\x1b[30;40m\u{2580}",
+                    (true, false) => "\x1b[30;107m\u{2580}",
+                    (false, true) => "\x1b[97;40m\u{2580}",
+                    (false, false) => "\x1b[97;107m\u{2580}",
+                });
+            }
+            line.push_str("\x1b[0m");
+            lines.push(line);
+            top += 2;
+        }
+        Ok(lines)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +1355,166 @@ mod tests {
             render_serve_status(true, 65535),
             "serve bound=true port=65535"
         );
+    }
+
+    #[test]
+    fn base64_helper_matches_known_values() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn phone_page_is_static_and_csp_hashes_the_inline_blocks() {
+        let page = page_html();
+        assert!(page.contains("<!doctype html>"), "page markup missing");
+        assert!(
+            page.contains("textContent"),
+            "rendering must use textContent"
+        );
+        assert!(
+            !page.contains("innerHTML"),
+            "rendering must never use innerHTML"
+        );
+        assert!(page.contains("encodeURIComponent"));
+        assert!(
+            page.contains("history.replaceState"),
+            "page must strip the token from the address bar"
+        );
+        assert!(page.contains("sessionStorage"));
+        assert!(
+            !page.contains("localStorage"),
+            "the token must stay in sessionStorage, never localStorage"
+        );
+        assert!(
+            page.contains("response.status === 401") && page.contains("forgetToken"),
+            "a 401 must clear the token and ask for a new scan"
+        );
+        assert!(
+            page.contains("version.summary") && page.contains("version.snapshot"),
+            "history must show the live version's summary"
+        );
+        assert!(
+            page.contains("aria-labelledby=\"history-title\"")
+                && page.contains("id=\"history-title\""),
+            "the history section label must point at an element that exists"
+        );
+        assert!(
+            !page.contains("aria-labelledby=\"history-heading\""),
+            "the history section must not point at a missing id"
+        );
+        assert!(page.contains(PHONE_JS));
+        assert!(page.contains(PHONE_CSS));
+        let csp = page_csp();
+        assert!(csp.starts_with("default-src 'none';"));
+        assert!(csp.contains(&format!("script-src 'sha256-{}'", csp_hash(PHONE_JS))));
+        assert!(csp.contains(&format!("style-src 'sha256-{}'", csp_hash(PHONE_CSS))));
+        assert!(!csp.contains("unsafe-inline"));
+        assert!(csp.contains("connect-src 'self'"));
+    }
+
+    fn serve_args(host: Option<&str>, token: Option<&str>, phone: bool) -> crate::cli::ServeArgs {
+        crate::cli::ServeArgs {
+            port: 3030,
+            host: host.map(str::to_string),
+            phone,
+            cors: false,
+            token: token.map(str::to_string),
+            graph_path: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn phone_conflicts_are_usage_errors_but_plain_phone_is_allowed() {
+        assert!(validate_serve_flags(&serve_args(None, None, true)).is_ok());
+        assert!(validate_serve_flags(&serve_args(Some("127.0.0.1"), Some("tok"), false)).is_ok());
+
+        let with_token = validate_serve_flags(&serve_args(None, Some("tok"), true))
+            .expect_err("--phone --token must be refused");
+        assert_eq!(with_token.code, ExitCode::Usage as u8);
+        assert!(with_token.message.contains("--phone"));
+        assert!(with_token.message.contains("--token"));
+
+        let with_host = validate_serve_flags(&serve_args(Some("192.168.1.5"), None, true))
+            .expect_err("--phone --host must be refused");
+        assert_eq!(with_host.code, ExitCode::Usage as u8);
+        assert!(with_host.message.contains("--phone"));
+        assert!(with_host.message.contains("--host"));
+
+        assert!(phone_conflict(false, Some("127.0.0.1"), Some("tok")).is_none());
+    }
+
+    #[test]
+    fn tui_serve_parser_refuses_phone_with_host_or_token() {
+        for line in [
+            "/serve --phone --token tok",
+            "/serve --phone --host 192.168.1.5",
+        ] {
+            match crate::tui::app::parse_line(line) {
+                crate::tui::app::Parsed::Usage(message) => {
+                    assert!(message.contains("--phone"), "{line}: {message}");
+                }
+                _ => panic!("{line} must be a usage error"),
+            }
+        }
+        match crate::tui::app::parse_line("/serve --phone") {
+            crate::tui::app::Parsed::Info(message) => {
+                assert!(message.contains("memnoth serve --phone"), "{message}");
+            }
+            _ => panic!("plain /serve --phone must still work"),
+        }
+    }
+
+    #[test]
+    fn phone_token_is_fresh_and_never_touches_the_saved_file() {
+        let dir = tempfile::tempdir().expect("a temp home");
+        let saved = "saved-token-must-not-be-reused-7f3a";
+        let path = dir.path().join("serve.token");
+        std::fs::write(&path, format!("{saved}\n")).expect("write saved token file");
+
+        let first = choose_token(dir.path(), &serve_args(None, None, true))
+            .expect("choose the phone token");
+        let second = choose_token(dir.path(), &serve_args(None, None, true))
+            .expect("choose a second phone token");
+        assert!(matches!(first.source, TokenSource::Phone));
+        assert_ne!(first.value, saved);
+        assert_ne!(first.value, second.value);
+        assert_ne!(first.value.len(), 0);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read saved token file"),
+            format!("{saved}\n"),
+            "--phone must not rewrite the saved token file"
+        );
+    }
+
+    #[test]
+    fn phone_banner_puts_the_token_in_the_fragment_and_warns_about_vpn() {
+        let addr: SocketAddr = "192.168.1.5:3030".parse().expect("a socket address");
+        let token = "a".repeat(64);
+        let lines = phone_info_lines(&addr, &token);
+        assert_eq!(
+            lines[0],
+            format!("Phone URL: http://192.168.1.5:3030/#token={token}")
+        );
+        assert!(
+            !lines[0].contains("?token="),
+            "token must not be in a query"
+        );
+        let all = lines.join("\n");
+        assert!(all.contains("plain HTTP"));
+        assert!(all.contains("trusted Wi-Fi"));
+        assert!(all.contains("VPN") && all.contains("wrong"));
+    }
+
+    #[test]
+    fn a_phone_url_renders_as_half_blocks() {
+        let url = format!("http://192.168.100.100:65535/#token={}", "a".repeat(64));
+        let lines = qr::render_terminal(&url).expect("phone URL encodes");
+        assert!(!lines.is_empty());
+        assert!(lines.iter().any(|line| line.contains('▀')));
     }
 
     fn guarded_router(token: &str) -> Router {

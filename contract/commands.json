@@ -6041,6 +6041,22 @@
           {
             "default": false,
             "deprecated": null,
+            "description": "Bind to the LAN address with a fresh token and show a phone URL and QR code",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "phone",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
             "description": "Enable CORS for all origins",
             "env": null,
             "hidden": false,

@@ -537,7 +537,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     ctx,
                     &crate::cli::ServeArgs {
                         port: *port,
-                        host: "127.0.0.1".to_string(),
+                        host: None,
+                        phone: false,
                         cors: false,
                         token: None,
                         graph_path: None,
