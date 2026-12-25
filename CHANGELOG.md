@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-26
+
 ### Added
 
 - **A phone on the same Wi-Fi can use memnoth on the laptop.** `memnoth serve --phone` binds the LAN address with a fresh token for that run and prints a QR code. The page it opens lists chats, shows what was said in them, searches the vault and shows a belief's history. Traffic is plain HTTP, so use it only on a trusted network. See `docs/phone/README.md`.

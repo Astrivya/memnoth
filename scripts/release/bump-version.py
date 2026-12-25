@@ -453,21 +453,27 @@ def update_generated_text(path: Path, old: str, new: str, files: dict[Path, byte
     semver = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
     if path.name == "command-surface.md":
         # `[ \t]*`, not `\s*`: in MULTILINE mode `\s` also eats the blank line
-        # that separates the version from the generated body.
+        # that separates the version from the generated body. Keep any CR so a
+        # Windows checkout does not lose its line endings.
         updated = re.sub(
-            rf"(?m)^Version:[ \t]*{semver}[ \t]*$",
-            f"Version: {new}",
+            rf"(?m)^Version:[ \t]*{semver}[ \t]*(\r?)$",
+            lambda match: f"Version: {new}{match.group(1)}",
             updated,
             count=1,
         )
     elif path.suffix == ".1":
         updated = re.sub(
-            rf'\.TH memnoth 1  "memnoth {semver}"',
-            f'.TH memnoth 1  "memnoth {new}"',
+            rf'(?m)^\.TH memnoth 1  "memnoth {semver}"(\r?)$',
+            lambda match: f'.TH memnoth 1  "memnoth {new}"{match.group(1)}',
             updated,
             count=1,
         )
-        updated = re.sub(rf"(?m)^v{semver}[ \t]*$", f"v{new}", updated, count=1)
+        updated = re.sub(
+            rf"(?m)^v{semver}[ \t]*(\r?)$",
+            lambda match: f"v{new}{match.group(1)}",
+            updated,
+            count=1,
+        )
         # The generator ends the man page with a newline. A replacement that
         # preserves a missing final newline would leave `--check` stale by one
         # byte even though every line matches.
