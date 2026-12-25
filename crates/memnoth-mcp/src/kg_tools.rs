@@ -528,7 +528,7 @@ fn with_support(mut answer: Value) -> Value {
 
 fn dispatch(name: &str, args: &Value) -> Result<Value> {
     match name {
-        "kg_index" => crate::kg_index::run_kg_index(args),
+        "kg_index" => crate::kg_index::run_kg_index(args, None),
         "kg_impact" => {
             let workspace = workspace_arg(args)?;
             let symbol = arg_str(args, "symbol")?;

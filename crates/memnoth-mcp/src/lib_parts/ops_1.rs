@@ -128,15 +128,31 @@ fn tasks_update(params: &Value) -> std::result::Result<Value, Value> {
 ///
 /// It does need the vault, unlike `run_kg_index` — which is why the worker hands
 /// it a freshly opened engine of its own rather than a borrow of the server's.
-fn run_mem_ingest(args: &Value, engine: &MemoryEngine) -> Result<Value> {
+/// `cancel` is `Some` on the task worker and `None` on the synchronous path.
+/// The walk checks it before each file, and the text stage checks it again
+/// before it starts, so a cancelled ingest does not re-read the tree to store
+/// prose. Files ingested before the stop stay ingested.
+fn run_mem_ingest(
+    args: &Value,
+    engine: &MemoryEngine,
+    cancel: Option<&tasks::CancelToken>,
+) -> Result<Value> {
     let path = arg_str(args, "path")?;
     let root = Path::new(&path);
     // Counted progress: the sink, when armed, reports files *seen* as the walk
     // finds them. With no `progressToken` the sink is absent and the ingest runs
     // exactly as it did before.
-    let report = memnoth_ingest::ingest_dir_with_progress(root, engine, |seen, rel| {
-        report_mem_ingest_progress(seen, rel)
-    })?;
+    let report = memnoth_ingest::ingest_dir_with_stop(
+        root,
+        engine,
+        report_mem_ingest_progress,
+        || cancel.is_some_and(tasks::CancelToken::is_cancelled),
+    )?;
+    // Between the two stages: nothing has been written by the text stage yet,
+    // so this is a safe place to stop.
+    if let Some(cancel) = cancel {
+        cancel.checkpoint()?;
+    }
     MEM_INGEST_SINK.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut()
             && let Some(sink) = slot.as_mut()

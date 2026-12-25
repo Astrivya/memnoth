@@ -500,7 +500,7 @@ fn a_cancelled_task_never_runs_its_worker() {
 
     let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = ran.clone();
-    run_task_worker(&id, &cancel, false, move || {
+    run_task_worker(&id, &cancel, false, move |_token| {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(json!({"files": 1}))
     });
@@ -523,7 +523,7 @@ fn a_worker_that_finishes_after_cancellation_keeps_the_task_cancelled() {
     let cancel = task.cancel.clone();
     let cancel_id = id.clone();
 
-    run_task_worker(&id, &cancel, true, move || {
+    run_task_worker(&id, &cancel, true, move |_token| {
         // The client gives up while the work is in flight. The work still
         // returns successfully, which is exactly the case that used to publish
         // `completed` over an acknowledged cancellation.
@@ -547,7 +547,7 @@ fn a_worker_success_is_recorded_when_nothing_cancelled() {
     let id = task.task_id.clone();
     let cancel = task.cancel.clone();
 
-    run_task_worker(&id, &cancel, false, || Ok(json!({"files": 3})));
+    run_task_worker(&id, &cancel, false, |_token| Ok(json!({"files": 3})));
 
     let out = tasks::get(&id).unwrap();
     assert_eq!(out["status"], "completed");
@@ -563,7 +563,9 @@ fn a_worker_failure_is_recorded_when_nothing_cancelled() {
     let id = task.task_id.clone();
     let cancel = task.cancel.clone();
 
-    run_task_worker(&id, &cancel, false, || Err(anyhow::anyhow!("disk is full")));
+    run_task_worker(&id, &cancel, false, |_token| {
+        Err(anyhow::anyhow!("disk is full"))
+    });
 
     let out = tasks::get(&id).unwrap();
     assert_eq!(out["status"], "failed");
@@ -576,6 +578,153 @@ fn a_worker_failure_is_recorded_when_nothing_cancelled() {
         "{out}"
     );
     assert!(out.get("result").is_none(), "{out}");
+}
+
+/// The plumbing that makes every checkpoint real: the work body must receive
+/// the *task's* token, not a copy nothing flips. Channels and no sleeps: the
+/// main thread cancels only after the worker says it is running, and the worker
+/// reaches its checkpoint only after that cancellation has been requested.
+#[test]
+fn spawn_worker_hands_the_running_work_the_task_token() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (cancelled_tx, cancelled_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let checkpoint_err = std::sync::Arc::new(AtomicBool::new(false));
+    let checkpoint_flag = checkpoint_err.clone();
+
+    let handle = spawn_worker(
+        "kg_index",
+        &json!({"workspace": "unused"}),
+        move |_owned: &Value, cancel: &tasks::CancelToken| {
+            started_tx.send(()).unwrap();
+            cancelled_rx.recv().unwrap();
+            if cancel.checkpoint().is_err() {
+                checkpoint_flag.store(true, Ordering::SeqCst);
+            }
+            done_tx.send(()).unwrap();
+            Ok(json!({"files": 1}))
+        },
+    );
+    let id = handle["taskId"].as_str().unwrap().to_string();
+    started_rx.recv().unwrap();
+    assert!(
+        tasks::cancel(&id),
+        "the task must still be open while the work runs"
+    );
+    cancelled_tx.send(()).unwrap();
+    done_rx.recv().unwrap();
+
+    assert!(
+        checkpoint_err.load(Ordering::SeqCst),
+        "the work must see the cancellation the client requested"
+    );
+    let out = tasks::get(&id).unwrap();
+    assert_eq!(out["status"], "cancelled", "{out}");
+    assert!(
+        out.get("result").is_none(),
+        "a result after cancellation must not be published: {out}"
+    );
+}
+
+/// A checkpoint inside the work stops it: no later stage runs, and the stop is
+/// not recorded as a failure.
+#[test]
+fn a_worker_checkpoint_stops_the_work_and_skips_later_stages() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let task = tasks::create("mem_ingest", Some(tasks::DEFAULT_TASK_TTL_MS));
+    let id = task.task_id.clone();
+    let cancel = task.cancel.clone();
+    let cancel_id = id.clone();
+    let later_ran = Arc::new(AtomicBool::new(false));
+    let later_flag = later_ran.clone();
+
+    run_task_worker(&id, &cancel, false, move |token| {
+        // Stage one is "the walk is running"; the client cancels during it.
+        assert!(
+            tasks::cancel(&cancel_id),
+            "the task is open during the work"
+        );
+        token.checkpoint()?;
+        // Stage two must never run after the checkpoint stopped stage one.
+        later_flag.store(true, Ordering::SeqCst);
+        Ok(json!({"files_seen": 1}))
+    });
+
+    assert!(
+        !later_ran.load(Ordering::SeqCst),
+        "no stage after the checkpoint may run"
+    );
+    let out = tasks::get(&id).unwrap();
+    assert_eq!(out["status"], "cancelled", "{out}");
+    assert!(out.get("result").is_none(), "{out}");
+    assert!(
+        out.get("error").is_none(),
+        "a checkpoint stop is not a failure: {out}"
+    );
+}
+
+/// `mem_ingest` stops before it stores anything when the task was cancelled
+/// first: the walk's per-file check sees the token and the text stage never
+/// starts.
+#[test]
+fn mem_ingest_with_a_cancelled_token_writes_nothing() {
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let root = task_workspace();
+    std::fs::write(root.join("notes.md"), "# never read\n").unwrap();
+    let engine = MemoryEngine::open_in_memory().unwrap();
+    let cancel = tasks::CancelToken::new();
+    cancel.request();
+
+    let err = crate::run_mem_ingest(
+        &json!({"path": root.to_string_lossy()}),
+        &engine,
+        Some(&cancel),
+    )
+    .expect_err("a cancelled ingest must stop, not report a result");
+    assert!(err.is::<tasks::Cancelled>(), "{err}");
+    assert_eq!(
+        engine.stats().unwrap().observations_total,
+        0,
+        "a cancelled ingest must not have stored a file"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `kg_index` refuses a cancelled task before it creates or clears a graph, so
+/// the last good index survives a cancellation that arrives in time. Once the
+/// indexer starts it runs to completion; that limitation is documented on
+/// `run_task_worker` and not pretended away here.
+#[test]
+fn kg_index_with_a_cancelled_token_writes_no_store() {
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let root = task_workspace();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+    let cancel = tasks::CancelToken::new();
+    cancel.request();
+
+    let err = crate::kg_index::run_kg_index(
+        &json!({"workspace": root.to_string_lossy(), "embed": false}),
+        Some(&cancel),
+    )
+    .expect_err("a cancelled index must stop before it writes");
+    assert!(err.is::<tasks::Cancelled>(), "{err}");
+    assert!(
+        !root.join(".memnoth/kg.db").exists(),
+        "no store may be created for a cancelled run"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

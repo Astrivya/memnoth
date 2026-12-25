@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::kg_tools::workspace_arg;
 use crate::report_kg_index_progress;
+use crate::tasks;
 
 /// `kg_index` body, shared by the synchronous path and the task worker.
 ///
@@ -22,10 +23,17 @@ use crate::report_kg_index_progress;
 /// `MemoryEngine` (which is `Send` but not `Sync`) and not of `Coord`.
 /// `mem_ingest` *does* need the vault, which is why its worker opens a second
 /// connection to the same file instead of borrowing the server's.
-pub(crate) fn run_kg_index(args: &Value) -> Result<Value> {
+///
+/// `cancel` is `Some` on the task worker and `None` on the synchronous path. It
+/// is checked at the last point where this run has written nothing yet: before
+/// the CLI indexer is launched, and before `.memnoth/kg.db` is created and
+/// cleared. There is no checkpoint inside the index run itself — the bundled
+/// indexer clears the graph, writes file by file and rebuilds relations at the
+/// end, so stopping halfway would publish a half-built graph.
+pub(crate) fn run_kg_index(args: &Value, cancel: Option<&tasks::CancelToken>) -> Result<Value> {
     // The registry dispatches this tool directly rather than through
     // `kg_tools::call`, so the shared `supported` envelope is stamped here too.
-    run_kg_index_inner(args).map(|mut answer| {
+    run_kg_index_inner(args, cancel).map(|mut answer| {
         if let Some(object) = answer.as_object_mut() {
             object.entry("supported").or_insert(serde_json::json!(true));
         }
@@ -33,7 +41,7 @@ pub(crate) fn run_kg_index(args: &Value) -> Result<Value> {
     })
 }
 
-fn run_kg_index_inner(args: &Value) -> Result<Value> {
+fn run_kg_index_inner(args: &Value, cancel: Option<&tasks::CancelToken>) -> Result<Value> {
     let workspace = workspace_arg(args)?;
     // `kg_index` used to build a second graph (`kg.db`) beside the one
     // `memnoth kg index` writes (`graph.db`), so indexing from an agent left the
@@ -48,6 +56,10 @@ fn run_kg_index_inner(args: &Value) -> Result<Value> {
     let plain_run = args.get("codebases").is_none()
         && args.get("incremental").is_none()
         && !crate::kg_index_progress_armed();
+    // A cancelled task must not start a second process that would index anyway.
+    if let Some(cancel) = cancel {
+        cancel.checkpoint()?;
+    }
     if plain_run
         && let Some(binary) = cli_binary()
         && let Some(value) = run_cli_index(&binary, std::path::Path::new(&workspace))?
@@ -65,6 +77,11 @@ fn run_kg_index_inner(args: &Value) -> Result<Value> {
     let embed = args.get("embed").and_then(|v| v.as_bool()).unwrap_or(true);
     let root = std::path::Path::new(&workspace);
     let db_path = root.join(".memnoth/kg.db");
+    // Last checkpoint before the first write. Past this line the graph is
+    // created, cleared and rebuilt, so a stop here would leave it half-built.
+    if let Some(cancel) = cancel {
+        cancel.checkpoint()?;
+    }
     // A workspace that has never been indexed has no `.memnoth` directory yet;
     // creating it here is what makes the first `kg_index` call succeed instead of
     // failing with SQLite's "unable to open database file".
@@ -157,7 +174,7 @@ pub(crate) fn spawn_autoindex(root: &Path, enabled: bool) -> bool {
     drop(attempted);
     let workspace = crate::kg_tools::display_path(root);
     std::thread::spawn(move || {
-        let _ = run_kg_index(&serde_json::json!({ "workspace": workspace }));
+        let _ = run_kg_index(&serde_json::json!({ "workspace": workspace }), None);
     });
     true
 }
