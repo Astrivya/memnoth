@@ -230,14 +230,50 @@ pub fn add_member(ctx: &AppContext, args: &crate::cli::TeamsAddMemberArgs) -> Re
 }
 
 /// `mn teams remove-member <id> <user-id>` — leave, or be removed by a manager.
+///
+/// Destructive, so it asks first, the way `mn teams delete` does: the question
+/// names the team and the person, `--dry-run` reports without writing, and a
+/// stdin that cannot answer is a refusal rather than a silent removal.
 pub fn remove_member(
     ctx: &AppContext,
     args: &crate::cli::TeamsRemoveMemberArgs,
+) -> Result<Outcome> {
+    remove_member_with(ctx, args, crate::output::confirm)
+}
+
+/// The question is a parameter so a refusal and a cancelled answer are testable
+/// without a terminal and without a plane.
+fn remove_member_with(
+    ctx: &AppContext,
+    args: &crate::cli::TeamsRemoveMemberArgs,
+    confirm: impl FnOnce(&str, bool) -> std::result::Result<bool, crate::output::ErrorOutcome>,
 ) -> Result<Outcome> {
     let id = args.id.trim();
     anyhow::ensure!(!id.is_empty(), "a team id is required");
     let user_id = args.user_id.trim();
     anyhow::ensure!(!user_id.is_empty(), "a user id is required");
+
+    // A dry run and a refusal both answer before a client exists, so neither can
+    // reach the plane. "Nothing was removed" is then a fact, not a promise.
+    if args.dry_run {
+        return Ok(Outcome::new(
+            "teams.remove_member",
+            render_removal_dry_run(id, user_id),
+            json!({
+                "dry_run": true,
+                "would_remove": true,
+                "id": id,
+                "user_id": user_id,
+            }),
+        ));
+    }
+    if !confirm(&removal_prompt(id, user_id), args.yes)? {
+        return Ok(Outcome::new(
+            "teams.remove_member",
+            "Cancelled: nobody was removed.\n",
+            json!({ "cancelled": true, "id": id, "user_id": user_id }),
+        ));
+    }
 
     let client = crate::cloud::signed_in_client(ctx)?;
     let detail = client.remove_team_member(id, user_id)?;
@@ -251,6 +287,24 @@ pub fn remove_member(
             "can_manage": detail.can_manage,
         }),
     ))
+}
+
+/// The question a removal asks.
+///
+/// The consequence is stated because it is what a person needs before answering:
+/// the team, its projects and the person's org role all survive this.
+fn removal_prompt(id: &str, user_id: &str) -> String {
+    format!(
+        "Remove {user_id} from team {id}? The team, its projects and their org role are untouched."
+    )
+}
+
+fn render_removal_dry_run(id: &str, user_id: &str) -> String {
+    format!(
+        "Would remove {user_id} from team {id}.\n\
+         The team, its projects and their org role are untouched.\n\
+         Nothing was removed.\n"
+    )
 }
 
 /* ----------------------------- project spaces ----------------------------- */
@@ -2908,6 +2962,128 @@ mod tests {
         assert_eq!(
             names,
             vec!["alpha".to_string(), "mid".to_string(), "zeta".to_string()]
+        );
+    }
+
+    // ── removing a member asks first ────────────────────────────────────────
+
+    /// A context with no plane behind it. The cancellation and dry-run paths
+    /// must answer without reading config, a credential or the network.
+    fn scratch_context(dir: &std::path::Path) -> AppContext {
+        let home = dir.join(".memnoth");
+        std::fs::create_dir_all(&home).unwrap();
+        AppContext {
+            root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: true,
+            home: home.clone(),
+            vault_path: home.join("vault.db"),
+            namespace: "default".into(),
+            graph_path: home.join("graph.db"),
+            sessions_dir: dir.join("sessions"),
+            config_path: dir.join("config.toml"),
+            config: crate::context::Config::default(),
+            json: true,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        }
+    }
+
+    fn removal_args(yes: bool, dry_run: bool) -> crate::cli::TeamsRemoveMemberArgs {
+        crate::cli::TeamsRemoveMemberArgs {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            user_id: "22222222-2222-4222-8222-222222222222".into(),
+            yes,
+            dry_run,
+            json: true,
+        }
+    }
+
+    #[test]
+    fn removing_a_team_member_asks_and_a_no_answer_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+
+        let outcome = remove_member_with(&ctx, &removal_args(false, false), |prompt, yes| {
+            assert!(!yes, "the question must not assume the answer");
+            assert!(
+                prompt.contains("11111111-1111-4111-8111-111111111111"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("22222222-2222-4222-8222-222222222222"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("untouched"),
+                "the consequence is missing: {prompt}"
+            );
+            Ok(false)
+        })
+        .expect("cancelling is not an error");
+
+        assert_eq!(outcome.command, "teams.remove_member");
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.data["cancelled"], true);
+        assert!(outcome.text.contains("Cancelled"), "{}", outcome.text);
+    }
+
+    #[test]
+    fn a_team_removal_refusal_is_usage_and_names_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+
+        let error = remove_member_with(&ctx, &removal_args(false, false), |_, _| {
+            Err(crate::output::ErrorOutcome::usage(
+                "cannot ask for confirmation: stdin is not a terminal",
+            )
+            .with_fix("re-run with --yes if this is deliberate"))
+        })
+        .expect_err("a refusal is an error so the exit code is 2");
+
+        let error = crate::output::ErrorOutcome::from_anyhow(&error);
+        assert_eq!(error.code, 2);
+        assert!(
+            error
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("--yes")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_team_removal_dry_run_names_both_ids_and_says_nothing_happened() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+
+        let outcome = remove_member_with(&ctx, &removal_args(false, true), |_, _| {
+            panic!("a dry run must not ask for confirmation")
+        })
+        .expect("a dry run succeeds");
+
+        assert_eq!(outcome.data["dry_run"], true);
+        assert_eq!(outcome.data["would_remove"], true);
+        assert_eq!(
+            outcome.data["user_id"],
+            "22222222-2222-4222-8222-222222222222"
+        );
+        assert!(
+            outcome.text.contains("Nothing was removed"),
+            "{}",
+            outcome.text
+        );
+        assert!(
+            outcome
+                .text
+                .contains("11111111-1111-4111-8111-111111111111")
+                && outcome
+                    .text
+                    .contains("22222222-2222-4222-8222-222222222222"),
+            "the target is not named: {}",
+            outcome.text
         );
     }
 }

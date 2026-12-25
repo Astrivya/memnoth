@@ -631,6 +631,10 @@ name = "team_local_surface"
 path = "tests/team/team_local_surface.rs"
 
 [[test]]
+name = "team_member_removal"
+path = "tests/team/team_member_removal.rs"
+
+[[test]]
 name = "team_pack_verb"
 path = "tests/team/team_pack_verb.rs"
 

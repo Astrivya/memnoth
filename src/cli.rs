@@ -3816,6 +3816,14 @@ pub struct TeamsRemoveMemberArgs {
     #[arg(value_name = "USER_ID")]
     pub user_id: String,
 
+    /// Remove without asking for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Report who would be removed; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
     /// Output as JSON.
     #[arg(long, global = true)]
     pub json: bool,
@@ -4792,6 +4800,14 @@ pub struct OrgRemoveMemberArgs {
     /// The member's user id.
     #[arg(value_name = "USER_ID")]
     pub user_id: String,
+
+    /// Remove without asking for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Report who would be removed; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Output as JSON.
     #[arg(long, global = true)]
