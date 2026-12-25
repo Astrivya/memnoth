@@ -113,7 +113,7 @@ fn entity_chain(engine: &MemoryEngine, name: &str) -> Result<Vec<Value>> {
         };
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, canonical_name, valid_from, valid_to \
+                "SELECT id, name, canonical_name, summary, valid_from, valid_to \
                  FROM entities WHERE id = ?1",
             )
             .context("prepare live row query")?;
@@ -122,8 +122,9 @@ fn entity_chain(engine: &MemoryEngine, name: &str) -> Result<Vec<Value>> {
                 "entity_id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
                 "canonical_name": r.get::<_, Option<String>>(2)?,
-                "valid_from": r.get::<_, i64>(3)?,
-                "valid_to": r.get::<_, Option<i64>>(4)?,
+                "summary": r.get::<_, Option<String>>(3)?,
+                "valid_from": r.get::<_, i64>(4)?,
+                "valid_to": r.get::<_, Option<i64>>(5)?,
                 "via": via,
             }))
         }) {

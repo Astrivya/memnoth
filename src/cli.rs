@@ -6253,9 +6253,15 @@ pub struct ServeArgs {
     #[arg(long, short = 'p', default_value_t = 3030)]
     pub port: u16,
 
-    /// Host to bind to (default: 127.0.0.1).
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    /// Host to bind to (default: 127.0.0.1). Cannot be used with --phone.
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// Bind to this machine's LAN address, use a fresh token for this run, and
+    /// print a phone URL and terminal QR code. Cannot be used with --host or
+    /// --token.
+    #[arg(long)]
+    pub phone: bool,
 
     /// Enable CORS for all origins.
     #[arg(long)]

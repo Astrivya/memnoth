@@ -98,6 +98,9 @@ memnoth-provider-registry = { version = "0.3.1", path = "crates/memnoth-provider
 memnoth-skills = { version = "0.3.1", path = "crates/memnoth-skills" }
 memnoth-worktree = { version = "0.3.1", path = "crates/memnoth-worktree" }
 axum = "0.8"
+# Terminal QR for `serve --phone`. No default features: no image/svg renderers,
+# just the encoder and matrix. MIT OR Apache-2.0, allowed by deny.toml.
+qrcode = { version = "0.15", default-features = false }
 notify = "8"
 tower-http = { version = "0.6", features = ["cors"] }
 

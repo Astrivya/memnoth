@@ -11,17 +11,27 @@ fn parse_docs(args: &[String]) -> Parsed {
 }
 fn parse_serve(args: &[String]) -> Parsed {
     let (flags, _) = split_flags(args);
+    let phone = flags.contains_key("phone");
+    let host = flags.get("host").cloned();
+    let token = flags.get("token").cloned();
+    if let Some(conflict) = crate::integrations::serve::phone_conflict(
+        phone,
+        host.as_deref(),
+        token.as_deref(),
+    ) {
+        return Parsed::Usage(format!(
+            "usage: /serve [--port N] [--host HOST] [--token SECRET] | /serve [--port N] --phone — {conflict}"
+        ));
+    }
     Parsed::Run(Verb::Serve(ServeArgs {
         port: flags
             .get("port")
             .and_then(|value| value.parse().ok())
             .unwrap_or(3030),
-        host: flags
-            .get("host")
-            .cloned()
-            .unwrap_or_else(|| "127.0.0.1".to_string()),
+        host,
+        phone,
         cors: flags.contains_key("cors"),
-        token: flags.get("token").cloned(),
+        token,
         graph_path: flags.get("graph-path").cloned(),
         json: flags.contains_key("json"),
     }))
