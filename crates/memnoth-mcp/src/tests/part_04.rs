@@ -481,6 +481,103 @@ fn tasks_cancel_acknowledges_with_an_empty_result() {
     assert_eq!(state["result"]["status"], "cancelled");
 }
 
+// ------------------------------------------------------------------
+// Worker-side cancellation.
+//
+// These drive the real worker body (`run_task_worker`), not a stand-in, but
+// without a thread: the work closure is a value we control, so every
+// interleaving is forced rather than hoped for. No sleeps anywhere.
+// ------------------------------------------------------------------
+
+#[test]
+fn a_cancelled_task_never_runs_its_worker() {
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let task = tasks::create("kg_index", Some(tasks::DEFAULT_TASK_TTL_MS));
+    let id = task.task_id.clone();
+    let cancel = task.cancel.clone();
+    assert!(tasks::cancel(&id));
+
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    run_task_worker(&id, &cancel, false, move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(json!({"files": 1}))
+    });
+
+    assert!(
+        !ran.load(std::sync::atomic::Ordering::SeqCst),
+        "the worker must not start an index the client already cancelled"
+    );
+    let out = tasks::get(&id).unwrap();
+    assert_eq!(out["status"], "cancelled");
+    assert!(out.get("result").is_none(), "{out}");
+}
+
+#[test]
+fn a_worker_that_finishes_after_cancellation_keeps_the_task_cancelled() {
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let task = tasks::create("kg_index", Some(tasks::DEFAULT_TASK_TTL_MS));
+    let id = task.task_id.clone();
+    let cancel = task.cancel.clone();
+    let cancel_id = id.clone();
+
+    run_task_worker(&id, &cancel, true, move || {
+        // The client gives up while the work is in flight. The work still
+        // returns successfully, which is exactly the case that used to publish
+        // `completed` over an acknowledged cancellation.
+        assert!(tasks::cancel(&cancel_id));
+        Ok(json!({"files": 42}))
+    });
+
+    let out = tasks::get(&id).unwrap();
+    assert_eq!(out["status"], "cancelled", "{out}");
+    assert!(
+        out.get("result").is_none(),
+        "a cancelled task must not publish a result: {out}"
+    );
+}
+
+#[test]
+fn a_worker_success_is_recorded_when_nothing_cancelled() {
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let task = tasks::create("kg_index", Some(tasks::DEFAULT_TASK_TTL_MS));
+    let id = task.task_id.clone();
+    let cancel = task.cancel.clone();
+
+    run_task_worker(&id, &cancel, false, || Ok(json!({"files": 3})));
+
+    let out = tasks::get(&id).unwrap();
+    assert_eq!(out["status"], "completed");
+    let text = out["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap()["files"], 3);
+}
+
+#[test]
+fn a_worker_failure_is_recorded_when_nothing_cancelled() {
+    let _registry = crate::tasks::registry_test_lock();
+    crate::tasks::clear();
+    let task = tasks::create("kg_index", Some(tasks::DEFAULT_TASK_TTL_MS));
+    let id = task.task_id.clone();
+    let cancel = task.cancel.clone();
+
+    run_task_worker(&id, &cancel, false, || Err(anyhow::anyhow!("disk is full")));
+
+    let out = tasks::get(&id).unwrap();
+    assert_eq!(out["status"], "failed");
+    assert_eq!(out["error"]["code"], -32603);
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disk is full"),
+        "{out}"
+    );
+    assert!(out.get("result").is_none(), "{out}");
+}
+
 #[test]
 fn tasks_update_is_acknowledged_rather_than_unknown() {
     let _registry = crate::tasks::registry_test_lock();

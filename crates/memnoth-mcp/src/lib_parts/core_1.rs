@@ -701,25 +701,68 @@ fn spawn_task(
 /// The common tail of every task-backed tool: register, spawn, hand back the
 /// handle. The worker owns its inputs, so nothing borrowed from the request
 /// outlives it.
+///
+/// The worker also takes a clone of the task's [`tasks::CancelToken`], which is
+/// what makes `tasks/cancel` reach the work instead of only touching the
+/// registry.
 fn spawn_worker<F>(name: &str, args: &Value, work: F) -> Value
 where
     F: FnOnce(&Value) -> Result<Value> + Send + 'static,
 {
     let task = tasks::create(name, Some(tasks::DEFAULT_TASK_TTL_MS));
     let worker_id = task.task_id.clone();
+    let cancel = task.cancel.clone();
     let owned = args.clone();
     // Resolved before the thread starts: the task result must be enveloped the
     // same way the synchronous path envelopes it, or `tasks/get` would hand back
     // a payload shaped differently from the identical inline call.
     let structured = declares_output_schema(name);
-    std::thread::spawn(move || match work(&owned) {
-        Ok(result) => tasks::complete(&worker_id, call_tool_result(result, structured)),
-        Err(e) => tasks::fail(
-            &worker_id,
-            json!({"code": -32603, "message": e.to_string()}),
-        ),
-    });
+    std::thread::spawn(move || run_task_worker(&worker_id, &cancel, structured, || work(&owned)));
     task.to_create_result()
+}
+
+/// One task's worker body: observe cancellation, run the work, record exactly one
+/// terminal outcome.
+///
+/// Cancellation is cooperative and is checked at the worker's boundaries, not
+/// inside the work:
+///
+/// 1. Before the work starts — a client can cancel the moment it receives the
+///    handle, and the index must not then run anyway.
+/// 2. When the outcome is recorded — [`tasks::complete`] and [`tasks::fail`]
+///    refuse a task that has already gone terminal, so a cancellation that won
+///    the transition is never undone by a late result or a late error.
+///
+/// Between those two boundaries the work runs unmodified. `kg_index` walks the
+/// workspace through `memnoth-codegraph`, which has no cancellation point and
+/// holds an open store, so an index already under way finishes writing before
+/// it stops. Interrupting it mid-write is the one thing worse than the wait.
+/// A late outcome is reported on stderr rather than dropped silently, and the
+/// task keeps the `cancelled` state the client was promised.
+fn run_task_worker<F>(worker_id: &str, cancel: &tasks::CancelToken, structured: bool, work: F)
+where
+    F: FnOnce() -> Result<Value>,
+{
+    if cancel.is_cancelled() {
+        return;
+    }
+    match work() {
+        Ok(result) => {
+            if !tasks::complete(worker_id, call_tool_result(result, structured)) {
+                eprintln!(
+                    "memnoth-mcp: task {worker_id} finished after cancellation; result discarded"
+                );
+            }
+        }
+        Err(e) => {
+            let error = json!({"code": -32603, "message": e.to_string()});
+            if !tasks::fail(worker_id, error) {
+                eprintln!(
+                    "memnoth-mcp: task {worker_id} failed after cancellation: {e}; error discarded"
+                );
+            }
+        }
+    }
 }
 /// Record that a search returned these entities, saying so when the write fails.
 ///

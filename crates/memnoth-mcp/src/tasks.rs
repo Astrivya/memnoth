@@ -33,8 +33,8 @@
 //!   the engine moved behind an `Arc` first. See LANE-BUS `L-MCP-16`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
@@ -102,6 +102,40 @@ impl TaskStatus {
     }
 }
 
+/// Cooperative cancellation handle for exactly one task.
+///
+/// The flag is shared with the worker: `create` mints it, the registry keeps a
+/// clone, and the worker holds the other. [`cancel`] sets it inside the same
+/// critical section that flips the registry state, so a worker can never see a
+/// cancellation that the client was not told about, nor miss one that was
+/// acknowledged.
+///
+/// The flag is advisory by design: it is checked at the worker's boundaries, and
+/// an operation with no cancellation point inside it (the code-graph indexer
+/// opens its own store and walks files) runs on to its next boundary. There is
+/// deliberately no way to interrupt such an operation, because the only ways to
+/// do it — killing the thread or abandoning the store mid-write — are worse than
+/// the wait.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// Mint a handle whose flag is clear.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the worker to stop. Idempotent: repeating it changes nothing.
+    pub fn request(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Has a cancellation been requested for this task?
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Task {
     pub task_id: String,
@@ -123,6 +157,9 @@ pub struct Task {
     pub result: Option<Value>,
     /// JSON-RPC error object, present once `failed`.
     pub error: Option<Value>,
+    /// The worker's half of the cancellation signal. Cloned out before the
+    /// worker thread starts; never serialised.
+    pub cancel: CancelToken,
 }
 
 impl Task {
@@ -223,38 +260,71 @@ pub fn create(tool: &str, ttl_ms: Option<i64>) -> Task {
         poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
         result: None,
         error: None,
+        cancel: CancelToken::new(),
     };
     lock().insert(task_id.clone(), task.clone());
     task
 }
 
-pub fn complete(task_id: &str, result: Value) {
-    mutate(task_id, |task| {
+/// Record a normal completion.
+///
+/// Returns `false` when the task was already terminal — most often because the
+/// client cancelled while the work was in flight. The first terminal transition
+/// wins and no later one may undo it, so a cancelled task never reports
+/// `completed` and never gains a result after the client stopped polling.
+///
+/// The transition table enforced here and in [`fail`] and [`cancel`]:
+///
+/// | from                          | to          | allowed |
+/// |-------------------------------|-------------|---------|
+/// | `working` / `input_required`  | `completed` | yes     |
+/// | `working` / `input_required`  | `failed`    | yes     |
+/// | `working` / `input_required`  | `cancelled` | yes     |
+/// | any terminal                  | anything    | no      |
+///
+/// Unlisted rows are impossible: `working` and `input_required` are the only
+/// non-terminal states, and no transition leads back into them.
+pub fn complete(task_id: &str, result: Value) -> bool {
+    mutate_open(task_id, |task| {
         task.status = TaskStatus::Completed;
         task.status_message = None;
         task.result = Some(result);
-    });
+    })
 }
 
-pub fn fail(task_id: &str, error: Value) {
-    mutate(task_id, |task| {
+/// Record a failure. Returns `false` when a terminal state already won, so a
+/// failure that arrives after a cancellation does not replace the acknowledged
+/// cancellation (the worker reports it to stderr instead of dropping it).
+pub fn fail(task_id: &str, error: Value) -> bool {
+    mutate_open(task_id, |task| {
         task.status = TaskStatus::Failed;
         task.status_message = error
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_string);
         task.error = Some(error);
-    });
+    })
 }
 
-fn mutate(task_id: &str, apply: impl FnOnce(&mut Task)) {
+/// Apply `apply` only when `task_id` is still open, i.e. not terminal.
+///
+/// The lock covers the read of the state and the write, so a worker finishing at
+/// the same moment as a `tasks/cancel` has exactly one winner rather than a
+/// torn mix (`cancelled` with a result, say). The lock is held for the map
+/// lookup and the field writes only — never across the work itself.
+fn mutate_open(task_id: &str, apply: impl FnOnce(&mut Task)) -> bool {
     let now = memnoth_engine::now_ms();
     let mut tasks = lock();
     prune(&mut tasks, now);
-    if let Some(task) = tasks.get_mut(task_id) {
-        apply(task);
-        task.updated_at_ms = now;
+    let Some(task) = tasks.get_mut(task_id) else {
+        return false;
+    };
+    if task.status.is_terminal() {
+        return false;
     }
+    apply(task);
+    task.updated_at_ms = now;
+    true
 }
 
 /// Drop tasks whose TTL has elapsed. The server "may discard the task after the
@@ -275,24 +345,36 @@ pub fn get(task_id: &str) -> Option<Value> {
     tasks.get(task_id).map(Task::to_get_result)
 }
 
-/// Cooperative cancellation: mark `cancelled` and return the handle. The work
-/// thread may still finish; the spec is explicit that cancellation is a request,
-/// not a guarantee, so the task never flips back once cancelled.
+/// Cooperative cancellation: signal the worker, mark `cancelled`, and report
+/// whether the task is known.
+///
+/// The signal and the state change happen under one lock, so a worker that is
+/// about to record a result cannot beat a cancellation the client was told had
+/// been accepted. The work thread may still finish; the spec is explicit that
+/// cancellation is a request, not a guarantee — but the task never flips back
+/// once cancelled, and no later result or error replaces it.
+///
+/// Returns `true` for any known task, including one that already reached a
+/// terminal state: `tasks/cancel` acknowledges the intent, and a client racing
+/// a completion is not an error. Returns `false` only for an unknown or expired
+/// id, which the caller maps to invalid-params.
 pub fn cancel(task_id: &str) -> bool {
-    let mut found = false;
-    mutate(task_id, |task| {
-        if !task.status.is_terminal() {
-            task.status = TaskStatus::Cancelled;
-            task.status_message = Some("cancelled by client".to_string());
-            found = true;
-        }
-    });
-    if found {
-        return true;
+    let now = memnoth_engine::now_ms();
+    let mut tasks = lock();
+    prune(&mut tasks, now);
+    let Some(task) = tasks.get_mut(task_id) else {
+        return false;
+    };
+    // Set the flag even when the state has gone terminal: a worker that has not
+    // reached its handler yet still stops at its next boundary, and a worker
+    // that never reads the flag loses nothing.
+    task.cancel.request();
+    if !task.status.is_terminal() {
+        task.status = TaskStatus::Cancelled;
+        task.status_message = Some("cancelled by client".to_string());
+        task.updated_at_ms = now;
     }
-    // Still report success for an already-terminal task: `tasks/cancel`
-    // acknowledges the intent, and a client racing a completion is not an error.
-    lock().contains_key(task_id)
+    true
 }
 
 /// Forget a task (test seam).
@@ -415,6 +497,36 @@ mod tests {
     }
 
     #[test]
+    fn late_completion_does_not_overwrite_a_cancellation() {
+        let _registry = registry_test_lock();
+        clear();
+        let id = create("kg_index", None).task_id;
+        assert!(cancel(&id));
+        // The worker reaches its normal completion handler after the client
+        // gave up. Cancellation already won the terminal transition, so the
+        // state must stay cancelled and carry no result.
+        complete(&id, json!({"files": 3}));
+        let out = get(&id).unwrap();
+        assert_eq!(out["status"], "cancelled");
+        assert!(
+            out.get("result").is_none(),
+            "a cancelled task must not gain a result: {out}"
+        );
+    }
+
+    #[test]
+    fn late_failure_does_not_overwrite_a_cancellation() {
+        let _registry = registry_test_lock();
+        clear();
+        let id = create("kg_index", None).task_id;
+        assert!(cancel(&id));
+        fail(&id, json!({"code": -32603, "message": "disk is full"}));
+        let out = get(&id).unwrap();
+        assert_eq!(out["status"], "cancelled");
+        assert!(out.get("error").is_none(), "{out}");
+    }
+
+    #[test]
     fn cancel_is_cooperative_and_terminal() {
         let _registry = registry_test_lock();
         clear();
@@ -422,17 +534,138 @@ mod tests {
         assert!(cancel(&id));
         let out = get(&id).unwrap();
         assert_eq!(out["status"], "cancelled");
-        // The work thread finishing afterwards must not resurrect it.
-        complete(&id, json!({"files": 3}));
+        // The work thread finishing afterwards must not resurrect it: the
+        // terminal transition is decided once, by whoever got the lock first.
+        assert!(
+            !complete(&id, json!({"files": 3})),
+            "completion after cancellation must be refused"
+        );
         let out = get(&id).unwrap();
         assert_eq!(
-            out["status"], "completed",
-            "a finished task records its result; the client already stopped polling"
+            out["status"], "cancelled",
+            "a cancelled task never flips back to completed"
         );
         assert!(
             cancel(&id),
-            "cancelling an unknown-but-known id still acknowledges"
+            "cancelling an already-cancelled task still acknowledges"
         );
+    }
+
+    #[test]
+    fn cancelling_an_unknown_task_is_rejected() {
+        let _registry = registry_test_lock();
+        clear();
+        assert!(
+            !cancel("task-does-not-exist"),
+            "an unknown id must not be reported as cancelled"
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_rewrite_a_completed_result() {
+        let _registry = registry_test_lock();
+        clear();
+        let id = create("kg_index", None).task_id;
+        assert!(complete(&id, json!({"files": 7})));
+        assert!(
+            cancel(&id),
+            "the intent is acknowledged even when it arrives too late"
+        );
+        let out = get(&id).unwrap();
+        assert_eq!(out["status"], "completed");
+        assert_eq!(out["result"]["files"], 7, "{out}");
+        assert!(
+            out.get("statusMessage").is_none(),
+            "a completed task carries no cancellation message: {out}"
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_hide_a_recorded_failure() {
+        let _registry = registry_test_lock();
+        clear();
+        let id = create("kg_index", None).task_id;
+        assert!(fail(
+            &id,
+            json!({"code": -32603, "message": "disk is full"})
+        ));
+        assert!(cancel(&id));
+        let out = get(&id).unwrap();
+        assert_eq!(out["status"], "failed");
+        assert_eq!(out["error"]["message"], "disk is full", "{out}");
+    }
+
+    #[test]
+    fn repeated_cancellation_is_idempotent() {
+        let _registry = registry_test_lock();
+        clear();
+        let id = create("kg_index", None).task_id;
+        for _ in 0..5 {
+            assert!(cancel(&id));
+        }
+        let out = get(&id).unwrap();
+        assert_eq!(out["status"], "cancelled");
+        assert_eq!(out["statusMessage"], "cancelled by client");
+    }
+
+    #[test]
+    fn cancel_sets_the_workers_token() {
+        let _registry = registry_test_lock();
+        clear();
+        let task = create("kg_index", None);
+        let token = task.cancel.clone();
+        assert!(!token.is_cancelled(), "a fresh task is not cancelled");
+        assert!(cancel(&task.task_id));
+        assert!(
+            token.is_cancelled(),
+            "the worker's clone must observe the request"
+        );
+    }
+
+    /// Completion and cancellation racing on one task must leave exactly one
+    /// coherent terminal state. A `Barrier` makes both threads arrive together,
+    /// so this is a real race without a sleep anywhere.
+    #[test]
+    fn completion_and_cancellation_race_leaves_one_coherent_state() {
+        let _registry = registry_test_lock();
+        clear();
+        for _ in 0..64 {
+            let id = create("kg_index", None).task_id;
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let (done_id, done_barrier) = (id.clone(), barrier.clone());
+            let completer = std::thread::spawn(move || {
+                done_barrier.wait();
+                complete(&done_id, json!({"files": 1}))
+            });
+            let (cancel_id, cancel_barrier) = (id.clone(), barrier.clone());
+            let canceller = std::thread::spawn(move || {
+                cancel_barrier.wait();
+                cancel(&cancel_id)
+            });
+            barrier.wait();
+            let completed = completer.join().unwrap();
+            let acknowledged = canceller.join().unwrap();
+            assert!(acknowledged, "the task was known when cancel ran");
+
+            let out = get(&id).unwrap();
+            match out["status"].as_str().unwrap() {
+                "cancelled" => {
+                    assert!(
+                        out.get("result").is_none(),
+                        "the loser's result must be dropped: {out}"
+                    );
+                    assert!(!completed, "completion must report that it lost the race");
+                }
+                "completed" => {
+                    assert_eq!(out["result"]["files"], 1, "{out}");
+                    assert!(
+                        out.get("statusMessage").is_none(),
+                        "a completed task must not carry a cancellation note: {out}"
+                    );
+                }
+                other => panic!("unexpected terminal state {other}: {out}"),
+            }
+        }
     }
 
     #[test]
