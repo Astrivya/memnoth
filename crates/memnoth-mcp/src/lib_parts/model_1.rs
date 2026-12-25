@@ -264,9 +264,9 @@ capability.
 /// **data**, declared once per tool in `TOOL_PROFILES` — see that table's
 /// doc comment for why the shape matters.
 pub enum Profile {
-    /// Minimal profile with 4 tools (for coding agents)
+    /// Minimal profile with 6 tools (for coding agents)
     Micro,
-    /// Memory profile with 22 tools: the vault surface, the **temporal
+    /// Memory profile with 24 tools: the vault surface, the **temporal
     /// quartet**, vault hygiene (`mem_duplicates` / `mem_merge`), the
     /// index-health verbs that let a host check its own index, and the clock.
     Memory,
@@ -276,12 +276,12 @@ pub enum Profile {
     /// health set, the filesystem/git toolbox, and (with
     /// `MEMNOTH_WEB_RESEARCH=1`) the two web-research egress tools.
     Code,
-    /// Full profile: 49 advertised non-agent tools by default, 51 when
-    /// `MEMNOTH_WEB_RESEARCH=1` opts in the two egress tools. Eight more `kg_*` tools
-    /// are defined behind `kg_more` (`visible.rs`), so "defined" and
-    /// "advertised" are different counts. There is deliberately NO allowlist
-    /// for Full — `allows` is unconditional, so a new tool is reachable the
-    /// moment it is defined; never a second list.
+    /// Full profile: every tool in `TOOL_PROFILES` (61 of them). `tools/list`
+    /// advertises 51 by default and 53 with `MEMNOTH_WEB_RESEARCH=1`; 9
+    /// secondary `kg_*` tools are reached through `kg_more` (`visible.rs`), so
+    /// "defined" and "advertised" are different counts. There is deliberately
+    /// NO allowlist for Full — `allows` is unconditional, so a new tool is
+    /// reachable the moment it is defined; never a second list.
     Full,
     /// Agent profile with 6 tools for session management. The agent family is
     /// gated on the HTTP transport and is not part of Full.
@@ -304,7 +304,7 @@ impl Profile {
     ///
     /// **Refuses an unrecognised value.** This process decides which tools a host
     /// is even told about, so a typo must not widen the surface: a machine whose
-    /// operator meant `memory` (22 tools) used to expose `full` (49 tools), and
+    /// operator meant `memory` (24 tools) used to expose `full` (53 tools), and
     /// the only signal was one stderr line nobody reads.
     pub fn from_env() -> anyhow::Result<Self> {
         let raw = std::env::var("MEMNOTH_MCP_PROFILE").ok();

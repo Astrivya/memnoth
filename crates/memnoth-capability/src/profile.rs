@@ -1,10 +1,10 @@
 //! Profiles: which tools a surface exposes, in one table.
 //!
 //! A profile is a token lever and a permission lever (see `docs/DECISIONS.md`
-//! D7). Forty-eight tool schemas cost roughly six times the bytes of four on
-//! every turn, whether the model calls them or not, so narrow profiles are the
-//! cheapest saving available — and a narrower profile is also a smaller blast
-//! radius for a turn that goes wrong.
+//! D7). A full tool surface costs several times the bytes of the micro one on
+//! every turn, whether the model calls those tools or not, so narrow profiles
+//! are the cheapest saving available — and a narrower profile is also a smaller
+//! blast radius for a turn that goes wrong.
 //!
 //! Membership lives in [`TOOL_PROFILES`], one row per tool. A tool missing from
 //! the table is reachable only from [`Profile::Full`]; the crate's tests fail on
@@ -185,7 +185,7 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
         &[Profile::Memory, Profile::Code, Profile::Full],
     ),
     // Code-only on purpose: a memory host has `kg_status`/`kg_coverage` for
-    // staleness, and the `memory` profile has a hard 22-tool ceiling
+    // staleness, and the `memory` profile has a hard 24-tool ceiling
     // (`memory_profile_stays_within_a_defensible_size`). `kg_doctor` is a
     // *code-graph* verdict — parse failures, unresolved call sites, semantic
     // state — so it belongs to the profile that owns the code graph.
@@ -224,7 +224,7 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("web_search", &[Profile::Code, Profile::Full]),
     ("web_fetch", &[Profile::Code, Profile::Full]),
     // Evidence: local receipt verification. Code+full only, so the default
-    // `memory` profile keeps its 22-tool ceiling — provenance and both-sided
+    // `memory` profile keeps its 24-tool ceiling — provenance and both-sided
     // contradiction are already answered there by vault_history /
     // vault_contradictions. Read-only, so it stays callable under
     // MEMNOTH_MCP_READ_ONLY=1.
@@ -246,7 +246,7 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("coord_inbox", &[Profile::Coord, Profile::Full]),
     // The team's unattended queue: beliefs agents and teammates proposed that no
     // person has accepted yet. Coordination owns it because acceptance is a team
-    // decision; `memory` sits exactly at its 22-tool ceiling, and widening that
+    // decision; `memory` sits exactly at its 24-tool ceiling, and widening that
     // ceiling to carry a review queue would trade the memory surface's context
     // budget for a workflow it does not own.
     ("vault_proposals", &[Profile::Coord, Profile::Full]),
@@ -414,6 +414,9 @@ mod tests {
     /// the whole point, not an inconvenience.
     #[test]
     fn the_published_counts_are_the_tables_counts() {
+        // Note: the prose guard at the end of this test lives here on purpose —
+        // a membership edit fails the pinned counts first, and the same failure
+        // sends the author to the doc comments that repeat the number.
         let counts: Vec<(&str, usize)> = surface()
             .into_iter()
             .map(|row| (row.profile, row.tool_count))
@@ -429,6 +432,28 @@ mod tests {
             ],
             "a profile changed size: update the published tables with it"
         );
+
+        // The tier-size comments above name the Memory ceiling by hand. Derive
+        // it here so a membership edit cannot leave the old ceiling standing:
+        // every line that names a tool ceiling must name the live Memory size.
+        let src = include_str!("profile.rs");
+        let memory = Profile::Memory.tool_names().len();
+        // Comment lines only: this test's own source names the marker too.
+        let ceiling_lines: Vec<&str> = src
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("//") && line.contains("-tool ceiling"))
+            .collect();
+        assert!(
+            !ceiling_lines.is_empty(),
+            "the Memory ceiling comments disappeared: restore them, or delete this check deliberately"
+        );
+        for line in ceiling_lines {
+            assert!(
+                line.contains(&format!("{memory}-tool ceiling")),
+                "this file documents a stale Memory ceiling: `{line}` — fix the prose, not this test"
+            );
+        }
     }
     #[test]
     fn surface_report_is_the_published_count_source_of_truth() {
