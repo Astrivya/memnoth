@@ -6057,6 +6057,22 @@
           {
             "default": false,
             "deprecated": null,
+            "description": "Let token holders send prompts to the model, with read-only vault and graph tools",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "allow-prompts",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
             "description": "Enable CORS for all origins",
             "env": null,
             "hidden": false,

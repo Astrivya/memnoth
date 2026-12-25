@@ -3162,6 +3162,10 @@ pub fn build_p0_registry() -> RegistryBuilder {
                         "phone",
                         "Bind to the LAN address with a fresh token and show a phone URL and QR code",
                     ),
+                    ParamSpec::bool(
+                        "allow-prompts",
+                        "Let token holders send prompts to the model, with read-only vault and graph tools",
+                    ),
                     ParamSpec::bool("cors", "Enable CORS for all origins"),
                     ParamSpec::string_opt("token", "Bearer token every request must present", ""),
                     ParamSpec::string_opt("graph-path", "Path to serve the kg index from", ""),

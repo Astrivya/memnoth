@@ -507,13 +507,15 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "docs" => parse_docs(&args),
         "serve" => match parse_serve(&args) {
             Parsed::Run(Verb::Serve(serve)) if serve.phone => Parsed::Info(format!(
-                "the phone server belongs in its own terminal — run: memnoth serve --phone --port {}",
-                serve.port
+                "the phone server belongs in its own terminal — run: memnoth serve --phone --port {}{}",
+                serve.port,
+                if serve.allow_prompts { " --allow-prompts" } else { "" }
             )),
             Parsed::Run(Verb::Serve(serve)) => Parsed::Info(format!(
-                "the editor server belongs in its own terminal — run: memnoth serve --host {} --port {}",
+                "the editor server belongs in its own terminal — run: memnoth serve --host {} --port {}{}",
                 serve.host.as_deref().unwrap_or("127.0.0.1"),
-                serve.port
+                serve.port,
+                if serve.allow_prompts { " --allow-prompts" } else { "" }
             )),
             other => other,
         },

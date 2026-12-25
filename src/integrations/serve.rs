@@ -9,29 +9,34 @@
 //!   page in a browser from reaching the server through DNS rebinding;
 //! - a bind on anything but a loopback address requires an explicit token, so
 //!   `--host 0.0.0.0` cannot quietly publish the vault to the network.
-//! - `GET /` serves the static read-only phone page without a token. The page
+//! - `GET /` serves the static phone page without a token. The page
 //!   holds no vault data; every data route still needs the bearer token, and
 //!   `--phone` puts a fresh token for this run in the URL fragment.
+//! - Every route is read-only unless `--allow-prompts` mounts the ones that
+//!   send a prompt to the model, which gets read-only tools.
 
 use axum::{
     Router,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Json, Response},
-    routing::get,
+    routing::{get, post},
 };
+use memnoth_session::{Message, Role, Session};
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::context::AppContext;
 use crate::kg;
 use crate::output::{ErrorOutcome, ExitCode, Outcome};
+use crate::provider::Exchange;
+use crate::session::SessionStore;
 
 /// Shared state for the HTTP server.
 #[derive(Clone)]
@@ -40,6 +45,10 @@ struct ServerState {
     /// the flag selects the graph the endpoints serve instead of being a
     /// plausible-looking argument nothing consulted.
     ctx: Arc<AppContext>,
+    /// `--allow-prompts`: whether the prompt routes are mounted.
+    prompts: bool,
+    /// The one prompt this server is running, or the last one it finished.
+    turn: Arc<Mutex<PhoneTurn>>,
 }
 
 /// What a request must present before a handler reads the vault.
@@ -73,6 +82,9 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
     // impossible `--phone` command must fail as a usage error, not because
     // this machine is offline.
     validate_serve_flags(args)?;
+    if args.allow_prompts {
+        refuse_incognito_prompts()?;
+    }
 
     let graph_path = args
         .graph_path
@@ -86,6 +98,8 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
     served.graph_path = graph_path;
     let state = ServerState {
         ctx: Arc::new(served),
+        prompts: args.allow_prompts,
+        turn: Arc::default(),
     };
 
     let lan_ip = if args.phone {
@@ -136,6 +150,17 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         .route("/vault/history/{name}", get(vault_history))
         .route("/session/current", get(session_current))
         .route("/session/list", get(session_list))
+        .route("/session/messages/{name}", get(session_messages))
+        .route("/phone/status", get(phone_status));
+    // Not mounted without the flag, so the default server has no route that
+    // spends model credits or writes a session.
+    if args.allow_prompts {
+        protected = protected
+            .route("/phone/messages", post(phone_message))
+            .route("/phone/turn/{id}", get(phone_turn));
+    }
+    protected = protected
+        .layer(DefaultBodyLimit::max(MAX_PROMPT_BODY))
         .route_layer(middleware::from_fn_with_state(guard, authorize));
 
     // CORS is not the boundary — the bearer token is — so an open origin list
@@ -193,6 +218,11 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         if args.cors {
             eprintln!("CORS:      any origin (the bearer token is still required)");
         }
+        if args.allow_prompts {
+            eprintln!(
+                "Prompts:   allowed — anyone with the token can use your model and read the vault and code graph"
+            );
+        }
         if args.phone {
             let phone_url = format!("http://{}/#token={}", addr, token.value);
             for line in phone_info_lines(&addr, &token.value) {
@@ -209,7 +239,7 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
             }
         }
         eprintln!("Endpoints:");
-        eprintln!("  GET  /                       - Read-only phone page (static, no data)");
+        eprintln!("  GET  /                       - Phone page (static, no data)");
         eprintln!("  GET  /health                 - Health check");
         eprintln!("  GET  /kg/status              - Code graph status");
         eprintln!("  GET  /kg/search?q=...        - Search symbols");
@@ -224,6 +254,12 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         eprintln!("  GET  /vault/history/{{name}}  - Vault history");
         eprintln!("  GET  /session/current        - Most recent session (serve attaches none)");
         eprintln!("  GET  /session/list           - List sessions");
+        eprintln!("  GET  /session/messages/{{name}} - Read one conversation");
+        eprintln!("  GET  /phone/status           - Whether prompts are allowed");
+        if args.allow_prompts {
+            eprintln!("  POST /phone/messages         - Send a prompt to the model");
+            eprintln!("  GET  /phone/turn/{{id}}        - Whether that prompt has finished");
+        }
     }
 
     axum::serve(listener, app).await.map_err(|e| {
@@ -250,7 +286,7 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
 }
 
-/// The read-only phone page.
+/// The phone page.
 ///
 /// The page is static and carries no user data or token. A strict CSP with
 /// hashes for its one inline script and style block permits only same-origin
@@ -395,7 +431,7 @@ main{max-width:720px;margin:0 auto;padding:20px 16px 48px}
 header{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px}
 h1{margin:0;font-size:24px;letter-spacing:-.02em}
 .lede{margin:4px 0 0;color:var(--soft);font-size:14px}
-.status{min-height:1.5em;margin:10px 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--soft);font-size:14px}
+.status{min-height:1.5em;margin:10px 0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--soft);font-size:14px;overflow-wrap:anywhere}
 .status.error{border-color:var(--error);color:var(--error)}
 section{margin:22px 0}
 .section-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -403,6 +439,7 @@ h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.07em;
 form{display:flex;gap:8px;margin-bottom:12px}
 input[type=search]{flex:1;min-width:0;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);font:inherit}
 button{font:inherit;padding:10px 14px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);cursor:pointer}
+button:disabled,textarea:disabled{opacity:.55;cursor:default}
 button:hover,button:focus-visible{border-color:var(--accent);outline:none}
 button[type=submit]{background:var(--accent);border-color:var(--accent);color:#fff}
 .card{padding:12px 14px;margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--card)}
@@ -414,6 +451,11 @@ button[type=submit]{background:var(--accent);border-color:var(--accent);color:#f
 .chain{margin:8px 0 0;padding-left:18px}
 .chain li{margin:6px 0}
 .fact{display:block;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+#chat-form{align-items:flex-end}
+textarea{flex:1;min-width:0;min-height:48px;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);font:inherit;resize:vertical}
+.message{padding:8px 12px;margin:8px 0;border-left:3px solid var(--line)}
+.message.assistant{border-left-color:var(--accent)}
 .empty{margin:6px 0;color:var(--soft);font-size:14px}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 "#;
@@ -435,6 +477,19 @@ const PHONE_JS: &str = r##"
   var queryInput = document.getElementById("query");
   var searchButton = document.getElementById("search-submit");
   var refreshButton = document.getElementById("refresh-sessions");
+  var newChatButton = document.getElementById("new-chat");
+  var chatSection = document.getElementById("chat-section");
+  var chatTitle = document.getElementById("chat-title");
+  var chatNote = document.getElementById("chat-note");
+  var chatEl = document.getElementById("chat");
+  var chatForm = document.getElementById("chat-form");
+  var chatInput = document.getElementById("chat-input");
+  var chatSend = document.getElementById("chat-send");
+  var promptsAllowed = false;
+  var chatName = null;
+  // Bumped whenever the chat panel changes, so a slow reply cannot replace
+  // the chat that was opened after it.
+  var chatView = 0;
 
   function readStoredToken() {
     try { return window.sessionStorage.getItem(TOKEN_KEY); } catch (error) { return null; }
@@ -472,6 +527,8 @@ const PHONE_JS: &str = r##"
     queryInput.disabled = true;
     searchButton.disabled = true;
     refreshButton.disabled = true;
+    newChatButton.disabled = true;
+    setSending(true);
     showStatus("The server rejected the token. Clear the old URL and scan the QR code again from mn serve --phone.", true);
   }
 
@@ -497,11 +554,17 @@ const PHONE_JS: &str = r##"
     return isNaN(date.getTime()) ? String(ms) : date.toLocaleString();
   }
 
-  function api(path) {
-    return fetch(path, {
+  function api(path, body) {
+    var options = {
       cache: "no-store",
       headers: { "Authorization": "Bearer " + token }
-    }).then(function (response) {
+    };
+    if (body) {
+      options.method = "POST";
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+    return fetch(path, options).then(function (response) {
       if (response.status === 401) {
         forgetToken();
         var expired = new Error("unauthorized");
@@ -539,10 +602,99 @@ const PHONE_JS: &str = r##"
         if (session.created_ms) { meta.push(fmtTime(session.created_ms)); }
         if (meta.length) { card.appendChild(el("p", "meta", meta.join(" · "))); }
         if (session.title) { card.appendChild(el("p", "summary", session.title)); }
+        var open = el("button", "link-button", "Open chat");
+        open.type = "button";
+        open.setAttribute("aria-label", "Open chat " + (session.name || ""));
+        open.addEventListener("click", function () { openChat(session.name || ""); });
+        card.appendChild(open);
         sessionsEl.appendChild(card);
       });
     }).catch(function (error) {
       reportFailure("Sessions failed: ", error);
+    });
+  }
+
+  function setSending(sending) {
+    chatInput.disabled = sending;
+    chatSend.disabled = sending;
+  }
+
+  function showChat(name, title) {
+    chatView += 1;
+    chatName = name;
+    chatTitle.textContent = title;
+    chatNote.textContent = "";
+    clear(chatEl);
+    chatForm.hidden = !promptsAllowed;
+    chatSection.hidden = false;
+    chatSection.scrollIntoView();
+    return chatView;
+  }
+
+  function openChat(name) {
+    var view = showChat(name, name);
+    chatEl.appendChild(el("p", "empty", "Loading…"));
+    return api("/session/messages/" + encodeURIComponent(name)).then(function (data) {
+      if (view !== chatView) { return; }
+      clear(chatEl);
+      var notes = [];
+      if (data.damaged) { notes.push("Part of this chat's file is damaged; this is what could be recovered."); }
+      if (data.hidden) { notes.push(data.hidden + " tool or system message(s) not shown."); }
+      if (promptsAllowed && (!data.phone_chat || data.damaged)) { notes.push("Sending continues in a new copy, so the laptop's chat is not changed."); }
+      chatNote.textContent = notes.join(" ");
+      if (!data.messages.length) { chatEl.appendChild(el("p", "empty", "No messages.")); }
+      data.messages.forEach(function (message) {
+        var row = el("div", "message " + (message.role === "assistant" ? "assistant" : "user"));
+        row.appendChild(el("p", "meta", (message.role === "assistant" ? "memnoth" : "You") + " · " + fmtTime(message.at_ms)));
+        row.appendChild(el("p", "summary", message.content));
+        chatEl.appendChild(row);
+      });
+      if (chatEl.lastChild) { chatEl.lastChild.scrollIntoView({ block: "nearest" }); }
+    }).catch(function (error) {
+      if (view !== chatView) { return; }
+      clear(chatEl);
+      chatEl.appendChild(el("p", "empty", "Could not open this chat: " + error.message));
+    });
+  }
+
+  function wait(ms) {
+    return new Promise(function (resolve) { window.setTimeout(resolve, ms); });
+  }
+
+  // A phone that sleeps or changes network drops a request or two; the laptop
+  // is still answering, so only give up after several failures in a row.
+  function waitForTurn(id, failures) {
+    return wait(1000).then(function () {
+      return api("/phone/turn/" + id);
+    }).then(function (turn) {
+      if (turn.running) { return waitForTurn(id, 0); }
+      if (turn.error) { throw new Error(turn.error); }
+      return turn.chat;
+    }, function (error) {
+      if (error.tokenRejected || failures >= 10) { throw error; }
+      return waitForTurn(id, failures + 1);
+    });
+  }
+
+  function sendMessage(event) {
+    event.preventDefault();
+    var text = chatInput.value.trim();
+    if (!text) { return; }
+    var view = chatView;
+    setSending(true);
+    showStatus("Waiting for the answer…", false);
+    api("/phone/messages", { chat: chatName, content: text }).then(function (data) {
+      return waitForTurn(data.turn, 0);
+    }).then(function (name) {
+      setSending(false);
+      chatInput.value = "";
+      showStatus("Answer saved in " + name + ".", false);
+      loadSessions();
+      if (view === chatView) { return openChat(name); }
+    }).catch(function (error) {
+      if (error.tokenRejected) { return; }
+      setSending(false);
+      reportFailure("Message failed: ", error);
     });
   }
 
@@ -640,12 +792,27 @@ const PHONE_JS: &str = r##"
     queryInput.disabled = true;
     searchButton.disabled = true;
     refreshButton.disabled = true;
+    newChatButton.disabled = true;
     showStatus("No token in the address or this session. Scan the QR code from mn serve --phone.", false);
     return;
   }
 
   document.getElementById("search-form").addEventListener("submit", runSearch);
   refreshButton.addEventListener("click", loadSessions);
+  newChatButton.addEventListener("click", function () { showChat(null, "New chat"); chatInput.focus(); });
+  document.getElementById("chat-close").addEventListener("click", function () {
+    chatView += 1;
+    chatSection.hidden = true;
+  });
+  chatForm.addEventListener("submit", sendMessage);
+  api("/phone/status").then(function (data) {
+    promptsAllowed = data.prompts === true;
+    newChatButton.hidden = !promptsAllowed;
+    chatForm.hidden = !promptsAllowed;
+    document.getElementById("mode").textContent = promptsAllowed
+      ? "You can send messages. The model can read memory and the code graph, not change files."
+      : "Read-only. Start mn serve with --allow-prompts to send messages.";
+  }).catch(function (error) { reportFailure("Status failed: ", error); });
   loadSessions();
 })();
 "##;
@@ -666,11 +833,22 @@ fn page_html() -> String {
 <main>
   <header>
     <h1>memnoth</h1>
-    <p class="lede">Read-only view from your laptop. Plain HTTP — trusted Wi-Fi only.</p>
+    <p class="lede">Your laptop's memnoth. Plain HTTP — trusted Wi-Fi only.</p>
+    <p id="mode" class="lede"></p>
   </header>
   <p id="status" class="status" role="status" aria-live="polite"></p>
+  <section id="chat-section" aria-labelledby="chat-title" hidden>
+    <div class="section-head"><h2 id="chat-title">Chat</h2><button id="chat-close" type="button">Close</button></div>
+    <p id="chat-note" class="meta"></p>
+    <div id="chat"></div>
+    <form id="chat-form" autocomplete="off" hidden>
+      <label class="sr-only" for="chat-input">Message</label>
+      <textarea id="chat-input" rows="2" maxlength="8000" placeholder="Ask memnoth…" required></textarea>
+      <button id="chat-send" type="submit">Send</button>
+    </form>
+  </section>
   <section aria-labelledby="sessions-heading">
-    <div class="section-head"><h2 id="sessions-heading">Sessions</h2><button id="refresh-sessions" type="button">Refresh</button></div>
+    <div class="section-head"><h2 id="sessions-heading">Sessions</h2><button id="new-chat" type="button" hidden>New chat</button><button id="refresh-sessions" type="button">Refresh</button></div>
     <div id="sessions"></div>
   </section>
   <section aria-labelledby="search-heading">
@@ -1178,6 +1356,273 @@ async fn session_list(State(state): State<ServerState>) -> impl IntoResponse {
     }
 }
 
+/// The largest request body any route accepts.
+const MAX_PROMPT_BODY: usize = 64 * 1024;
+
+/// The longest prompt, in characters.
+const MAX_PROMPT_CHARS: usize = 8_000;
+
+/// Messages of context a prompt carries, matching the TUI's window.
+const HISTORY_WINDOW: usize = 8;
+
+/// The state of the most recent prompt.
+///
+/// A turn can outlast the time a phone browser keeps a request open, so the
+/// POST only starts it and the page polls for the end.
+#[derive(Default)]
+struct PhoneTurn {
+    id: u64,
+    running: bool,
+    /// The chat the answer was saved to, once it has been.
+    chat: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PhoneMessage {
+    /// The chat to continue; absent for a new one.
+    chat: Option<String>,
+    content: String,
+}
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "ok": false, "error": message.into() })),
+    )
+        .into_response()
+}
+
+/// Prompts are saved as sessions, so they cannot honour incognito.
+fn refuse_incognito_prompts() -> Result<(), ErrorOutcome> {
+    let mode = crate::context::resolve_incognito_mode_from_env(None, None)
+        .map_err(|error| ErrorOutcome::usage(format!("{error:#}")))?;
+    if mode.is_incognito() {
+        return Err(
+            ErrorOutcome::usage("--allow-prompts saves chats, and incognito forbids that")
+                .with_fix("unset MEMNOTH_INCOGNITO, or drop --allow-prompts"),
+        );
+    }
+    Ok(())
+}
+
+/// Chats this server created: `phone-1`, `phone-2`, …
+///
+/// Only these are appended to. A laptop session may be open in a TUI that
+/// holds it in memory and saves the whole file, so a prompt sent to one is
+/// answered in a copy instead.
+fn is_phone_chat(name: &str) -> bool {
+    name.strip_prefix("phone-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The rows a model may be given: the conversation, plus the summary a
+/// compaction left in place of older turns.
+fn is_context(message: &Message) -> bool {
+    match message.role {
+        Role::User | Role::Assistant => true,
+        Role::System => message.content.starts_with("Compacted summary of "),
+        Role::Tool => false,
+    }
+}
+
+fn history_of(session: &Session) -> Vec<Exchange> {
+    let summary = session
+        .messages
+        .iter()
+        .find(|message| message.role == Role::System && is_context(message));
+    let turns: Vec<&Message> = session
+        .messages
+        .iter()
+        .filter(|message| matches!(message.role, Role::User | Role::Assistant))
+        .collect();
+    let recent = turns.len().saturating_sub(HISTORY_WINDOW);
+    summary
+        .into_iter()
+        .chain(turns[recent..].iter().copied())
+        .map(|message| Exchange {
+            role: match message.role {
+                Role::Assistant => Role::Assistant,
+                _ => Role::User,
+            },
+            text: message.content.clone(),
+        })
+        .collect()
+}
+
+/// A new, unsaved chat under the first free `phone-N`.
+fn new_phone_chat(store: &SessionStore) -> anyhow::Result<Session> {
+    for index in 1..=9999 {
+        let name = format!("phone-{index}");
+        if !store.path(&name)?.exists() {
+            return store.create(&name);
+        }
+    }
+    anyhow::bail!("too many phone chats; delete some on the laptop")
+}
+
+/// Open the chat a prompt continues, copying it when it is not the phone's.
+fn open_phone_chat(store: &SessionStore, chat: Option<&str>) -> anyhow::Result<Session> {
+    let Some(name) = chat else {
+        return new_phone_chat(store);
+    };
+    let path = store.path(name)?;
+    if !path.exists() {
+        anyhow::bail!("that chat no longer exists");
+    }
+    let (source, report) =
+        Session::load_tolerant(&path).map_err(|_| anyhow::anyhow!("that chat cannot be read"))?;
+    if is_phone_chat(name) && report.is_clean() {
+        return store.load(name);
+    }
+    let mut copy = new_phone_chat(store)?;
+    copy.messages = source.messages.into_iter().filter(is_context).collect();
+    Ok(copy)
+}
+
+/// Run one prompt and save the question with its answer. A failed turn saves
+/// nothing, so a chat never holds a question nobody answered.
+fn run_phone_message(ctx: &AppContext, message: &PhoneMessage) -> Result<String, String> {
+    let store = SessionStore::new(&ctx.sessions_dir);
+    let mut session =
+        open_phone_chat(&store, message.chat.as_deref()).map_err(|error| error.to_string())?;
+    let prompt = message.content.trim();
+    let (answer, model) = crate::ask::answer_served(ctx, &history_of(&session), prompt)
+        .map_err(|error| error.message)?;
+    if answer.text.trim().is_empty() {
+        return Err("the model returned an empty answer".to_string());
+    }
+    session.model = model;
+    session.user(prompt);
+    session.assistant(answer.text);
+    session.account(answer.input_tokens, answer.output_tokens);
+    store
+        .save(&session)
+        .map_err(|_| "the answer arrived but could not be saved on the laptop".to_string())?;
+    Ok(session.id)
+}
+
+/// Whether this server takes prompts, for the page to show or hide its form.
+async fn phone_status(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(json!({ "ok": true, "data": { "prompts": state.prompts } }))
+}
+
+/// Start a prompt. One runs at a time: each spends the owner's credits, and
+/// two saves of one chat would lose a message.
+async fn phone_message(
+    State(state): State<ServerState>,
+    body: Result<Json<PhoneMessage>, JsonRejection>,
+) -> Response {
+    let Json(message) = match body {
+        Ok(body) => body,
+        Err(rejection) => return api_error(rejection.status(), rejection.body_text()),
+    };
+    if message.content.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "the message is empty");
+    }
+    if message.content.chars().count() > MAX_PROMPT_CHARS {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the message is longer than {MAX_PROMPT_CHARS} characters"),
+        );
+    }
+
+    let id = {
+        let mut turn = state.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if turn.running {
+            return api_error(
+                StatusCode::CONFLICT,
+                "the laptop is still answering another message",
+            );
+        }
+        *turn = PhoneTurn {
+            id: turn.id + 1,
+            running: true,
+            ..PhoneTurn::default()
+        };
+        turn.id
+    };
+
+    let shared = Arc::clone(&state.turn);
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || run_phone_message(&state.ctx, &message))
+            .await
+            .unwrap_or_else(|_| Err("the laptop hit an internal error".to_string()));
+        let mut turn = shared.lock().unwrap_or_else(|e| e.into_inner());
+        turn.running = false;
+        match result {
+            Ok(chat) => turn.chat = Some(chat),
+            Err(error) => turn.error = Some(error),
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "data": { "turn": id } })),
+    )
+        .into_response()
+}
+
+/// Where a started prompt has got to.
+async fn phone_turn(State(state): State<ServerState>, Path(id): Path<u64>) -> Response {
+    let turn = state.turn.lock().unwrap_or_else(|e| e.into_inner());
+    if id == 0 || turn.id != id {
+        return api_error(StatusCode::NOT_FOUND, "no such prompt");
+    }
+    Json(json!({ "ok": true, "data": {
+        "running": turn.running,
+        "chat": turn.chat,
+        "error": turn.error,
+    } }))
+    .into_response()
+}
+
+/// One conversation: what the person and the model said.
+///
+/// System and tool rows are counted, not sent: tool output can hold file
+/// contents the reader never asked to publish. A damaged file gives the part
+/// that survived, as the session list does.
+async fn session_messages(State(state): State<ServerState>, Path(name): Path<String>) -> Response {
+    let store = SessionStore::new(&state.ctx.sessions_dir);
+    let path = match store.path(&name) {
+        Ok(path) => path,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+    };
+    if !path.exists() {
+        return api_error(StatusCode::NOT_FOUND, "that chat does not exist");
+    }
+    let Ok((session, report)) = Session::load_tolerant(&path) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "that chat cannot be read; its file is damaged",
+        );
+    };
+    let messages: Vec<_> = session
+        .messages
+        .iter()
+        .filter(|message| matches!(message.role, Role::User | Role::Assistant))
+        .map(|message| {
+            json!({
+                "role": message.role,
+                "content": message.content,
+                "at_ms": message.at_ms,
+            })
+        })
+        .collect();
+    let hidden = session.messages.len() - messages.len();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "ok": true, "data": {
+            "name": name,
+            "messages": messages,
+            "hidden": hidden,
+            "damaged": !report.is_clean(),
+            "phone_chat": is_phone_chat(&name),
+        } })),
+    )
+        .into_response()
+}
+
 /// Query parameters for search.
 #[derive(Deserialize)]
 struct SearchParams {
@@ -1420,6 +1865,7 @@ mod tests {
             port: 3030,
             host: host.map(str::to_string),
             phone,
+            allow_prompts: false,
             cors: false,
             token: token.map(str::to_string),
             graph_path: None,
