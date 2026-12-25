@@ -154,6 +154,9 @@ jobs:
       - name: CI matrix coverage
         run: python3 scripts/checks/check-ci-coverage.py --self-test && python3 scripts/checks/check-ci-coverage.py
 
+      - name: Contributor strip renderer self-test
+        run: python3 scripts/contributors/update-contributors.py --self-test
+
       # This job checks out CLI/ alone. The script deliberately WARNS when the
       # sibling web checkout and workspace docs are absent, and every FAIL
       # still exits non-zero; --strict would turn those expected warnings into
