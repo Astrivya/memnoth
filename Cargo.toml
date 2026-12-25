@@ -576,6 +576,10 @@ name = "symbol_query_ir"
 path = "tests/symbol/symbol_query_ir.rs"
 
 [[test]]
+name = "cloud_sync_retry"
+path = "tests/sync/cloud_sync_retry.rs"
+
+[[test]]
 name = "event_sync"
 path = "tests/sync/event_sync.rs"
 

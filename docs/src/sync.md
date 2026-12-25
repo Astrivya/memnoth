@@ -116,7 +116,11 @@ State files: `state.json`, `pending.object`, `pending.manifest` (for resume).
 | `MAX_QUEUE_SIZE_MB` | 100 |
 | `MAX_QUEUE_ENTRIES` | 10,000 |
 
-Exponential backoff: `backoff_delay(attempt)`.
+Exponential backoff: `backoff_delay(attempt)` (2s, 4s, 8s for the three inline
+retries; retryable upload errors are 5xx, 429 and network failures). After the
+retry budget or a non-retryable error, the session stays queued with its
+`attempts`/`last_error` history and `mn cloud sync` reports the pending upload
+and returns.
 
 ## PlaintextCache
 
