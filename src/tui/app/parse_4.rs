@@ -401,15 +401,31 @@ fn parse_org(args: &[String]) -> Parsed {
                 _ => Parsed::Usage(ORG_USAGE.to_string()),
             }
         }
-        "remove-member" => match rest.first() {
-            Some(user_id) => Parsed::Run(Verb::Org(OrgArgs {
+        "remove-member" => {
+            let (flags, positional) = split_flags(rest);
+            let Some(user_id) = positional.first() else {
+                return Parsed::Usage(ORG_USAGE.to_string());
+            };
+            let dry_run = flags.contains_key("dry_run") || flags.contains_key("dry-run");
+            if !flags.contains_key("yes") && !dry_run {
+                // Same reason as `/projects delete`: the confirmation reads stdin,
+                // which the session owns, so the answer has to be a typed flag.
+                return Parsed::Usage(
+                    "removing an org member asks for confirmation, and this session owns the \
+                     terminal — answer it by typing the flag:\n  /org remove-member <user-id> \
+                     --yes (or add --dry-run to see who would go)"
+                        .to_string(),
+                );
+            }
+            Parsed::Run(Verb::Org(OrgArgs {
                 action: OrgCommand::RemoveMember(OrgRemoveMemberArgs {
                     user_id: user_id.clone(),
+                    yes: flags.contains_key("yes"),
+                    dry_run,
                     json: false,
                 }),
-            })),
-            None => Parsed::Usage(ORG_USAGE.to_string()),
-        },
+            }))
+        }
         "invites" => Parsed::Run(Verb::Org(OrgArgs {
             action: OrgCommand::Invites(OrgInvitesArgs { json: false }),
         })),
@@ -608,17 +624,30 @@ fn parse_teams(args: &[String]) -> Parsed {
             }
         }
         "remove-member" => {
-            let (_, positional) = split_flags(rest);
-            match (positional.first(), positional.get(1)) {
-                (Some(id), Some(user_id)) => Parsed::Run(Verb::Teams(TeamsArgs {
-                    action: TeamsCommand::RemoveMember(TeamsRemoveMemberArgs {
-                        id: id.clone(),
-                        user_id: user_id.clone(),
-                        json: false,
-                    }),
-                })),
-                _ => Parsed::Usage("usage: /teams remove-member <id> <user-id>".to_string()),
+            let (flags, positional) = split_flags(rest);
+            let (Some(id), Some(user_id)) = (positional.first(), positional.get(1)) else {
+                return Parsed::Usage("usage: /teams remove-member <id> <user-id>".to_string());
+            };
+            let dry_run = flags.contains_key("dry_run") || flags.contains_key("dry-run");
+            if !flags.contains_key("yes") && !dry_run {
+                // Same reason as `/projects delete`: the confirmation reads stdin,
+                // which the session owns, so the answer has to be a typed flag.
+                return Parsed::Usage(
+                    "removing a team member asks for confirmation, and this session owns the \
+                     terminal — answer it by typing the flag:\n  /teams remove-member <id> \
+                     <user-id> --yes (or add --dry-run to see who would go)"
+                        .to_string(),
+                );
             }
+            Parsed::Run(Verb::Teams(TeamsArgs {
+                action: TeamsCommand::RemoveMember(TeamsRemoveMemberArgs {
+                    id: id.clone(),
+                    user_id: user_id.clone(),
+                    yes: flags.contains_key("yes"),
+                    dry_run,
+                    json: false,
+                }),
+            }))
         }
         "join" => match rest.first() {
             Some(code) => Parsed::Run(Verb::Teams(TeamsArgs {

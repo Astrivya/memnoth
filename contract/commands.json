@@ -11099,7 +11099,7 @@
         "deprecated": null,
         "description": "Remove a member, their project grants and their keys",
         "examples": [
-          "org remove-member usr_1"
+          "org remove-member usr_1 --yes"
         ],
         "hidden": true,
         "long_description": null,
@@ -11123,6 +11123,38 @@
             "position": 0,
             "positional": true,
             "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Remove without asking for confirmation",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "yes",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Report who would be removed; write nothing",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "dry_run",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
             "short": null
           }
         ],
@@ -11978,16 +12010,16 @@
         "categories": [
           "teams"
         ],
-        "danger": "cloud_write",
+        "danger": "destructive",
         "deprecated": null,
         "description": "Remove a member from a team by user id",
         "examples": [
-          "teams remove-member team_1 user_1"
+          "teams remove-member team_1 user_1 --yes"
         ],
         "hidden": true,
         "long_description": null,
         "name": "remove-member",
-        "overlay": "none",
+        "overlay": "confirm",
         "palette": null,
         "params": [
           {
@@ -12024,6 +12056,38 @@
             "position": 1,
             "positional": true,
             "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Remove without asking for confirmation",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "yes",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Report who would be removed; write nothing",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "dry_run",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
             "short": null
           }
         ],

@@ -5218,10 +5218,14 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "org.remove-member",
             &["org", "remove-member"],
             "Remove a member, their project grants and their keys",
-            vec![ParamSpec::string("user-id", "The member's user id").positional(0)],
+            vec![
+                ParamSpec::string("user-id", "The member's user id").positional(0),
+                ParamSpec::bool("yes", "Remove without asking for confirmation"),
+                ParamSpec::bool("dry_run", "Report who would be removed; write nothing"),
+            ],
             DangerLevel::Destructive,
             AuthLevel::Cloud,
-            "org remove-member usr_1",
+            "org remove-member usr_1 --yes",
             &["org.members"],
         ),
         cloud_spec(
@@ -5419,10 +5423,12 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "User id of the member to remove, as `mn teams members` reports it",
                 )
                 .positional(1),
+                ParamSpec::bool("yes", "Remove without asking for confirmation"),
+                ParamSpec::bool("dry_run", "Report who would be removed; write nothing"),
             ],
-            DangerLevel::CloudWrite,
+            DangerLevel::Destructive,
             AuthLevel::Cloud,
-            "teams remove-member team_1 user_1",
+            "teams remove-member team_1 user_1 --yes",
             &["teams.members"],
         ),
         cloud_spec(

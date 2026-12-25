@@ -5367,7 +5367,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__org__subcmd__remove__subcmd__member)
-            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --yes --dry-run --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8109,7 +8109,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__teams__subcmd__remove__subcmd__member)
-            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --yes --dry-run --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
