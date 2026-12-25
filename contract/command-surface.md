@@ -2226,12 +2226,17 @@ Remove a member, their project grants and their keys
 **Examples:**
 
 ```bash
-memnoth org remove-member usr_1
+memnoth org remove-member usr_1 --yes
 ```
 
 **Required arguments:**
 
 - `--user-id` (string) — The member's user id
+
+**Optional arguments:**
+
+- `--yes` (bool) — Remove without asking for confirmation (default: false)
+- `--dry_run` (bool) — Report who would be removed; write nothing (default: false)
 
 **Overlay:** `Confirm` | **Danger:** `Destructive` | **Auth:** `Cloud`
 
@@ -3910,7 +3915,7 @@ Remove a member from a team by user id
 **Examples:**
 
 ```bash
-memnoth teams remove-member team_1 user_1
+memnoth teams remove-member team_1 user_1 --yes
 ```
 
 **Required arguments:**
@@ -3918,7 +3923,12 @@ memnoth teams remove-member team_1 user_1
 - `--id` (string) — Team id, as `mn teams list` reports it
 - `--user-id` (string) — User id of the member to remove, as `mn teams members` reports it
 
-**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+**Optional arguments:**
+
+- `--yes` (bool) — Remove without asking for confirmation (default: false)
+- `--dry_run` (bool) — Report who would be removed; write nothing (default: false)
+
+**Overlay:** `Confirm` | **Danger:** `Destructive` | **Auth:** `Cloud`
 
 ---
 

@@ -2357,6 +2357,33 @@ fn destructive_cloud_commands_need_the_flag_the_session_can_read() {
             action: KeysCommand::RevokeAll(_)
         }))
     ));
+    // Removing a person is destructive too, in both org and team scope.
+    assert!(matches!(
+        parse_line("/org remove-member usr_1"),
+        Parsed::Usage(ref message) if message.contains("--yes")
+    ));
+    assert!(matches!(
+        parse_line("/org remove-member usr_1 --yes"),
+        Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::RemoveMember(OrgRemoveMemberArgs { ref user_id, yes: true, dry_run: false, .. })
+        })) if user_id == "usr_1"
+    ));
+    assert!(matches!(
+        parse_line("/teams remove-member team_1 usr_1"),
+        Parsed::Usage(ref message) if message.contains("--yes")
+    ));
+    assert!(matches!(
+        parse_line("/teams remove-member team_1 usr_1 --dry-run"),
+        Parsed::Run(Verb::Teams(TeamsArgs {
+            action: TeamsCommand::RemoveMember(TeamsRemoveMemberArgs { ref id, ref user_id, yes: false, dry_run: true, .. })
+        })) if id == "team_1" && user_id == "usr_1"
+    ));
+    assert!(matches!(
+        parse_line("/teams remove-member team_1 usr_1 --yes"),
+        Parsed::Run(Verb::Teams(TeamsArgs {
+            action: TeamsCommand::RemoveMember(TeamsRemoveMemberArgs { ref id, ref user_id, yes: true, dry_run: false, .. })
+        })) if id == "team_1" && user_id == "usr_1"
+    ));
 }
 
 #[test]

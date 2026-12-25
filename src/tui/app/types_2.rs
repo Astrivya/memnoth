@@ -773,7 +773,7 @@ const KEYS_USAGE: &str = "usage: /keys <list | create [--name N] [--scope read|w
 /// The org verbs, as `/org --help` would write them.
 const ORG_USAGE: &str = "usage: /org <show | rename <name> | members | add-member <email> \
                        [--role owner|admin|member] | set-role <user-id> <role> | \
-                       remove-member <user-id> | invites | invite [<email>] [--role ROLE] | \
+                       remove-member <user-id> [--yes|--dry-run] | invites | invite [<email>] [--role ROLE] | \
                        withdraw <id> | sso | seats | ip-clause | dpa-clause | \
                        extension-install <spec> | extension-uninstall <name> | \
                        audit [--limit N] [--action ACTION] | orgs | switch-org <slug> | \

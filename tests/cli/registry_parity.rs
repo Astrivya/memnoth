@@ -80,7 +80,8 @@ fn every_registry_row_names_a_verb_the_binary_parses() {
 
 /// Every destructive verb carries `--dry-run` and `--yes` and refuses to
 /// prompt when stdin is not a terminal. Audited verbs: `keys revoke`,
-/// `skill remove`, `worktree clean`, `uninstall`.
+/// `skill remove`, `worktree clean`, `teams remove-member`,
+/// `org remove-member`, `uninstall`.
 #[test]
 fn destructive_verbs_have_dry_run_and_yes() {
     let registry = memnoth_command::build_p0_registry().build();
@@ -90,6 +91,8 @@ fn destructive_verbs_have_dry_run_and_yes() {
         ("keys", "revoke"),
         ("skills", "remove"),
         ("worktree", "clean"),
+        ("teams", "remove-member"),
+        ("org", "remove-member"),
     ];
 
     for (verb, sub) in destructive {
