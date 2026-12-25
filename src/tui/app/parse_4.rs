@@ -20,7 +20,7 @@ fn parse_serve(args: &[String]) -> Parsed {
         token.as_deref(),
     ) {
         return Parsed::Usage(format!(
-            "usage: /serve [--port N] [--host HOST] [--token SECRET] | /serve [--port N] --phone — {conflict}"
+            "usage: /serve [--port N] [--allow-prompts] [--host HOST] [--token SECRET] | /serve [--port N] [--allow-prompts] --phone — {conflict}"
         ));
     }
     Parsed::Run(Verb::Serve(ServeArgs {
@@ -30,6 +30,7 @@ fn parse_serve(args: &[String]) -> Parsed {
             .unwrap_or(3030),
         host,
         phone,
+        allow_prompts: flags.contains_key("allow-prompts"),
         cors: flags.contains_key("cors"),
         token,
         graph_path: flags.get("graph-path").cloned(),

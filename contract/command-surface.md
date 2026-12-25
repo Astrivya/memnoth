@@ -2633,6 +2633,7 @@ memnoth serve --port 3030
 - `--port` (integer) — Port to listen on (default: 3030)
 - `--host` (string) — Host to bind to (default: "127.0.0.1")
 - `--phone` (bool) — Bind to the LAN address with a fresh token and show a phone URL and QR code (default: false)
+- `--allow-prompts` (bool) — Let token holders send prompts to the model, with read-only vault and graph tools (default: false)
 - `--cors` (bool) — Enable CORS for all origins (default: false)
 - `--token` (string) — Bearer token every request must present (default: "")
 - `--graph-path` (string) — Path to serve the kg index from (default: "")

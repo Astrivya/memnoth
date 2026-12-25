@@ -539,6 +539,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                         port: *port,
                         host: None,
                         phone: false,
+                        allow_prompts: false,
                         cors: false,
                         token: None,
                         graph_path: None,

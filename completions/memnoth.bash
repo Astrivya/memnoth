@@ -6657,7 +6657,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__serve)
-            opts="-p -h --port --host --phone --cors --token --graph-path --root --vault --namespace --json --quiet --resume --help"
+            opts="-p -h --port --host --phone --allow-prompts --cors --token --graph-path --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -6263,6 +6263,12 @@ pub struct ServeArgs {
     #[arg(long)]
     pub phone: bool,
 
+    /// Let a page or client holding the token send prompts to the model. The
+    /// model can read the vault and code graph, and cannot change files or run
+    /// commands. Uses your model provider; off by default.
+    #[arg(long)]
+    pub allow_prompts: bool,
+
     /// Enable CORS for all origins.
     #[arg(long)]
     pub cors: bool,

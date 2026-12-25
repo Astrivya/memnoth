@@ -78,6 +78,48 @@ fn turn_prompt(prompt: &str) -> String {
     )
 }
 
+/// The tools a prompt sent over `mn serve` may use: [`READ_ONLY_TOOLS`]
+/// without the ones that return raw workspace files. The answer can cross a
+/// Wi-Fi network as plain HTTP, and `read_file` would hand over a project's
+/// `.env` as readily as its README.
+fn served_tools() -> Vec<String> {
+    READ_ONLY_TOOLS
+        .iter()
+        .filter(|name| !matches!(**name, "read_file" | "search_text"))
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// One prompt sent over `mn serve`, answered with [`served_tools`]. Returns
+/// the answer and the model that gave it.
+pub(crate) fn answer_served(
+    ctx: &AppContext,
+    history: &[provider::Exchange],
+    prompt: &str,
+) -> Result<(provider::Answer, String), ErrorOutcome> {
+    let settings = provider::Settings::load(&ctx.config)
+        .map_err(|error| ErrorOutcome::usage(format!("model config: {error:#}")))?;
+    if !settings.ready() {
+        return Err(ErrorOutcome::auth(
+            "no model configured on the laptop; run `mn connect add` there",
+        ));
+    }
+    let mut tools = provider::Toolbox::new(ctx);
+    let answer = provider::run_turn_scoped(
+        &settings,
+        &ctx.root,
+        history,
+        &turn_prompt(prompt),
+        &mut tools,
+        &mut |_| {},
+        "",
+        &mut |_| {},
+        &served_tools(),
+    )
+    .map_err(|error| provider_failure(&error, "mn serve"))?;
+    Ok((answer, settings.model))
+}
+
 /// Fold a gate reason into one printable line: trim the edges, map every
 /// embedded `\n` or `\r` to a single space, and return the literal `none` when
 /// nothing is left. Unicode and ordinary spaces are carried through untouched;
@@ -418,6 +460,17 @@ mod tests {
                 .all(|name| !name.starts_with("mcp_") && !name.starts_with("web_")),
             "no mcp_* or web_* tool may be offered: {allowed:?}"
         );
+    }
+
+    #[test]
+    fn served_prompts_cannot_write_or_read_raw_files() {
+        let served = served_tools();
+        let ask = read_only_tools();
+        assert!(served.iter().all(|name| ask.contains(name)), "{served:?}");
+        assert!(served.iter().any(|name| name == "vault_recall"));
+        for forbidden in ["read_file", "search_text", "edit_file", "run_command"] {
+            assert!(!served.iter().any(|name| name == forbidden), "{forbidden}");
+        }
     }
 
     #[test]

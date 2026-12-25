@@ -81,6 +81,16 @@ impl ServeGuard {
         token_arg: &[&str],
         env_token: Option<&str>,
     ) -> Self {
+        Self::start_with_env(dir, extra_args, token_arg, env_token, &[])
+    }
+
+    fn start_with_env(
+        dir: tempfile::TempDir,
+        extra_args: &[&str],
+        token_arg: &[&str],
+        env_token: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> Self {
         let mut command = Command::new(BINARY);
         command
             .arg("--trust-folder")
@@ -95,6 +105,8 @@ impl ServeGuard {
             // Never inherit a token from the test runner: each case controls
             // its own source explicitly, including the "no token" cases.
             .env_remove("MEMNOTH_SERVE_TOKEN")
+            .env_remove("MEMNOTH_INCOGNITO")
+            .envs(envs.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(value) = env_token {
@@ -316,6 +328,8 @@ fn health_is_open_and_every_protected_route_rejects_a_missing_token() {
         "/vault/history/x",
         "/session/current",
         "/session/list",
+        "/session/messages/x",
+        "/phone/status",
     ] {
         let response = http_get(server.port(), path, Some(LOOPBACK_HOST), None)
             .unwrap_or_else(|| panic!("GET {path} got no response; stderr:\n{}", server.stderr()));
@@ -883,4 +897,314 @@ fn phone_mode_binds_lan_and_never_reuses_the_saved_token_file() {
         banner.matches('▀').count() > 50,
         "terminal QR code missing from the banner"
     );
+}
+
+/// One raw `POST` of a JSON body to loopback.
+fn http_post(port: u16, path: &str, token: Option<&str>, body: &str) -> Response {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect(address).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {LOOPBACK_HOST}\r\n{auth}Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).expect("send request");
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status in {raw:?}"));
+    Response { status, raw }
+}
+
+fn data(response: &Response) -> serde_json::Value {
+    let body: serde_json::Value = serde_json::from_str(response.body())
+        .unwrap_or_else(|error| panic!("{error}: {}", response.raw));
+    body["data"].clone()
+}
+
+/// Write a session file, with a torn last line when `damaged`.
+fn write_session(home: &Path, name: &str, rows: &[(&str, &str)], damaged: bool) {
+    let dir = home.join("sessions");
+    std::fs::create_dir_all(&dir).expect("sessions dir");
+    let mut text = format!(
+        "{}\n",
+        serde_json::json!({ "version": 7, "id": name, "model": "m", "created_ms": 1 })
+    );
+    for (role, content) in rows {
+        let row = serde_json::json!({ "role": role, "content": content, "at_ms": 1 });
+        text.push_str(&format!("{row}\n"));
+    }
+    if damaged {
+        text.push_str("{\"role\":\"assis");
+    }
+    std::fs::write(dir.join(format!("{name}.jsonl")), text).expect("write session");
+}
+
+/// A loopback model endpoint. It records each request body and answers after
+/// `delay`, with `status` and a fixed reply.
+fn fake_model(status: u16, delay: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            std::thread::sleep(delay);
+            let reply = serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "four" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 3, "completion_tokens": 5 }
+            })
+            .to_string();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (url, bodies)
+}
+
+fn start_with_prompts(dir: tempfile::TempDir, model_url: &str) -> ServeGuard {
+    ServeGuard::start_with_env(
+        dir,
+        &["--allow-prompts"],
+        &["--token", TOKEN],
+        None,
+        &[
+            ("MEMNOTH_PROVIDER", "openai"),
+            ("MEMNOTH_API_KEY", "test-key"),
+            ("MEMNOTH_MODEL", "fake-model"),
+            ("MEMNOTH_PROVIDER_BASE_URL", model_url),
+        ],
+    )
+}
+
+fn send(server: &ServeGuard, chat: Option<&str>, content: &str) -> Response {
+    let body = serde_json::json!({ "chat": chat, "content": content }).to_string();
+    http_post(server.port(), "/phone/messages", Some(TOKEN), &body)
+}
+
+/// Poll a started prompt to its end.
+fn finish(server: &ServeGuard, started: &Response) -> serde_json::Value {
+    assert_eq!(started.status, 202, "{}", started.raw);
+    let path = format!("/phone/turn/{}", data(started)["turn"]);
+    let deadline = Instant::now() + START_BUDGET;
+    loop {
+        let turn = http_get(server.port(), &path, Some(LOOPBACK_HOST), Some(TOKEN))
+            .map(|response| data(&response));
+        if let Some(turn) = turn
+            && turn["running"] == false
+        {
+            return turn;
+        }
+        assert!(Instant::now() < deadline, "the prompt never finished");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// The `(role, content)` rows the server returns for a chat.
+fn chat_rows(server: &ServeGuard, name: &str) -> Vec<(String, String)> {
+    let path = format!("/session/messages/{name}");
+    let response = http_get(server.port(), &path, Some(LOOPBACK_HOST), Some(TOKEN)).expect("chat");
+    assert_eq!(response.status, 200, "{}", response.raw);
+    data(&response)["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap_or_default().to_string();
+            (text("role"), text("content"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_conversation_shows_only_what_was_said_and_survives_damage() {
+    let dir = tempfile::tempdir().expect("a temp home");
+    let rows = [
+        ("system", "private system text"),
+        ("user", "hello"),
+        ("tool", "API_KEY=private"),
+        ("assistant", "hi"),
+    ];
+    // `list` and `current` are also route names; they must still open.
+    for name in ["list", "current"] {
+        write_session(dir.path(), name, &rows, false);
+    }
+    write_session(dir.path(), "torn", &rows, true);
+    let server = ServeGuard::start_in(dir, &[], &["--token", TOKEN], None);
+
+    for (name, damaged) in [("list", false), ("current", false), ("torn", true)] {
+        let path = format!("/session/messages/{name}");
+        let response =
+            http_get(server.port(), &path, Some(LOOPBACK_HOST), Some(TOKEN)).expect("chat");
+        assert_eq!(response.status, 200, "{name}: {}", response.raw);
+        assert!(!response.raw.contains("private"), "{}", response.raw);
+        assert_eq!(
+            response.header("cache-control").as_deref(),
+            Some("no-store")
+        );
+        let chat = data(&response);
+        assert_eq!(chat["messages"].as_array().map(Vec::len), Some(2), "{chat}");
+        assert_eq!(chat["hidden"], 2);
+        assert_eq!(chat["damaged"], damaged);
+    }
+
+    let missing = http_get(
+        server.port(),
+        "/session/messages/nope",
+        Some(LOOPBACK_HOST),
+        Some(TOKEN),
+    )
+    .expect("missing chat");
+    assert_eq!(missing.status, 404);
+    let home = server.home().display().to_string();
+    assert!(!missing.raw.contains(&home), "{}", missing.raw);
+}
+
+#[test]
+fn prompts_are_refused_unless_the_flag_allows_them() {
+    let server = ServeGuard::start(&["--token", TOKEN], None);
+    assert_eq!(send(&server, None, "hello").status, 404);
+    let status = http_get(
+        server.port(),
+        "/phone/status",
+        Some(LOOPBACK_HOST),
+        Some(TOKEN),
+    )
+    .expect("status");
+    assert_eq!(data(&status)["prompts"], false);
+
+    let output = Command::new(BINARY)
+        .args(["--trust-folder", "serve", "--port", "0", "--allow-prompts"])
+        .env("MEMNOTH_HOME", server.home())
+        .env("MEMNOTH_INCOGNITO", "1")
+        .output()
+        .expect("run serve");
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_prompt_is_answered_and_the_chat_can_be_continued() {
+    let (url, bodies) = fake_model(200, Duration::ZERO);
+    let server = start_with_prompts(tempfile::tempdir().expect("a temp home"), &url);
+
+    let body = r#"{"content":"hello"}"#;
+    assert_eq!(
+        http_post(server.port(), "/phone/messages", None, body).status,
+        401
+    );
+    assert_eq!(send(&server, None, "  ").status, 400);
+    assert_eq!(send(&server, None, &"x".repeat(8_001)).status, 413);
+    assert_eq!(send(&server, None, &"x".repeat(70_000)).status, 413);
+    assert!(
+        bodies.lock().unwrap().is_empty(),
+        "no refused prompt is sent"
+    );
+
+    let first = finish(&server, &send(&server, None, "what is 2+2?"));
+    assert_eq!(first["chat"], "phone-1", "{first}");
+    let second = finish(&server, &send(&server, Some("phone-1"), "are you sure?"));
+    assert_eq!(second["chat"], "phone-1", "{second}");
+
+    let expected = [
+        ("user", "what is 2+2?"),
+        ("assistant", "four"),
+        ("user", "are you sure?"),
+        ("assistant", "four"),
+    ]
+    .map(|(role, text)| (role.to_string(), text.to_string()));
+    assert_eq!(chat_rows(&server, "phone-1"), expected);
+
+    let bodies = bodies.lock().unwrap();
+    let last = bodies.last().expect("a model request");
+    assert!(last.contains("what is 2+2?"), "history is sent: {last}");
+    assert!(last.contains("vault_recall"), "{last}");
+    let request: serde_json::Value = serde_json::from_str(last).expect("json request");
+    let tools = request["tools"].to_string();
+    for tool in ["read_file", "search_text", "edit_file", "run_command"] {
+        assert!(!tools.contains(&format!("\"{tool}\"")), "{tool} offered");
+    }
+}
+
+#[test]
+fn a_prompt_to_a_laptop_chat_continues_in_a_copy() {
+    let (url, _) = fake_model(200, Duration::ZERO);
+    let dir = tempfile::tempdir().expect("a temp home");
+    write_session(
+        dir.path(),
+        "work",
+        &[("user", "hello"), ("tool", "output"), ("assistant", "hi")],
+        false,
+    );
+    let file = dir.path().join("sessions/work.jsonl");
+    let before = std::fs::read(&file).expect("work chat");
+    let server = start_with_prompts(dir, &url);
+
+    let turn = finish(&server, &send(&server, Some("work"), "go on"));
+    assert_eq!(turn["chat"], "phone-1", "{turn}");
+    assert_eq!(chat_rows(&server, "phone-1").len(), 4);
+    assert_eq!(std::fs::read(&file).expect("work chat"), before);
+
+    let turn = finish(&server, &send(&server, Some("nope"), "go on"));
+    assert_eq!(turn["error"], "that chat no longer exists");
+}
+
+#[test]
+fn one_prompt_runs_at_a_time() {
+    let (url, _) = fake_model(200, Duration::from_millis(1500));
+    let server = start_with_prompts(tempfile::tempdir().expect("a temp home"), &url);
+    let first = send(&server, None, "one");
+    assert_eq!(send(&server, None, "two").status, 409);
+    assert_eq!(finish(&server, &first)["chat"], "phone-1");
+    assert_eq!(chat_rows(&server, "phone-1").len(), 2);
+    assert_eq!(
+        finish(&server, &send(&server, None, "three"))["chat"],
+        "phone-2"
+    );
+}
+
+#[test]
+fn a_failed_prompt_reports_the_error_and_saves_nothing() {
+    let (url, _) = fake_model(401, Duration::ZERO);
+    let server = start_with_prompts(tempfile::tempdir().expect("a temp home"), &url);
+    let turn = finish(&server, &send(&server, None, "hello"));
+    let error = turn["error"].as_str().expect("an error");
+    assert!(error.contains("401"), "{error}");
+    assert!(!error.contains("test-key"), "{error}");
+    assert!(!server.home().join("sessions/phone-1.jsonl").exists());
 }
