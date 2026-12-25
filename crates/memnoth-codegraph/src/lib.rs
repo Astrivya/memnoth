@@ -1327,14 +1327,14 @@ pub fn snippet(store: &Store, root: &Path, qname: &str) -> Result<Option<SymbolI
     Ok(None)
 }
 
-/// Blast radius analysis.
-pub fn blast_radius(
-    store: &Store,
-    qname: &str,
-    depth: usize,
-    limit: usize,
-    _include_external: bool,
-) -> Result<BlastRadius> {
+/// All incoming edges, including calls. A missing symbol returns `None`,
+/// distinct from a symbol with no references.
+pub fn references(store: &Store, qname: &str) -> Result<Option<Vec<Caller>>> {
+    // SQLite treats a negative LIMIT as unbounded.
+    Ok(direct_references(store, qname, -1)?.map(|(_, refs)| refs))
+}
+
+fn direct_references(store: &Store, qname: &str, limit: i64) -> Result<Option<(i64, Vec<Caller>)>> {
     let mut stmt = store
         .conn
         .prepare("SELECT id FROM symbols WHERE qname = ? LIMIT 1")?;
@@ -1342,20 +1342,13 @@ pub fn blast_radius(
     let target_id: Option<i64> = cursor.next()?.map(|row| row.get(0)).transpose()?;
 
     let Some(target_id) = target_id else {
-        return Ok(BlastRadius {
-            direct: Vec::new(),
-            transitive_symbols: Vec::new(),
-            files_touched: Vec::new(),
-            hubs: Vec::new(),
-            generation: 0,
-            precision: "lexical".to_string(),
-        });
+        return Ok(None);
     };
 
     let mut stmt = store.conn.prepare(
         "SELECT s.qname, s.file_path, s.span_start FROM relations r JOIN symbols s ON r.source_id = s.id WHERE r.target_id = ? LIMIT ?"
     )?;
-    let mut cursor = stmt.query(params![target_id, limit as i64])?;
+    let mut cursor = stmt.query(params![target_id, limit])?;
 
     let mut direct = Vec::new();
     while let Some(row) = cursor.next()? {
@@ -1367,6 +1360,28 @@ pub fn blast_radius(
             kind: "symbol".to_string(),
         });
     }
+
+    Ok(Some((target_id, direct)))
+}
+
+/// Blast radius analysis.
+pub fn blast_radius(
+    store: &Store,
+    qname: &str,
+    depth: usize,
+    limit: usize,
+    _include_external: bool,
+) -> Result<BlastRadius> {
+    let Some((target_id, direct)) = direct_references(store, qname, limit as i64)? else {
+        return Ok(BlastRadius {
+            direct: Vec::new(),
+            transitive_symbols: Vec::new(),
+            files_touched: Vec::new(),
+            hubs: Vec::new(),
+            generation: 0,
+            precision: "lexical".to_string(),
+        });
+    };
 
     let _transitive_count = count_transitive(&store.conn, target_id, depth)?;
 
@@ -1422,10 +1437,14 @@ pub fn explore(store: &Store, _root: &Path, qname: &str) -> Result<ExploreResult
             source: String::new(),
         };
 
+        // The indexer writes `calls`. Older graphs can use `call`.
+        let call_params = params![id, "calls", "call"];
         let mut stmt = store.conn.prepare(
-            "SELECT s.qname, s.file_path, s.span_start FROM relations r JOIN symbols s ON r.source_id = s.id WHERE r.target_id = ?"
+            "SELECT s.qname, s.file_path, s.span_start
+             FROM relations r JOIN symbols s ON r.source_id = s.id
+             WHERE r.target_id = ?1 AND r.kind IN (?2, ?3)",
         )?;
-        let mut cursor = stmt.query(params![id])?;
+        let mut cursor = stmt.query(call_params)?;
         let mut callers = Vec::new();
         while let Some(row) = cursor.next()? {
             callers.push(Caller {
@@ -1438,9 +1457,11 @@ pub fn explore(store: &Store, _root: &Path, qname: &str) -> Result<ExploreResult
         }
 
         let mut stmt = store.conn.prepare(
-            "SELECT s.qname, s.file_path, s.span_start FROM relations r JOIN symbols s ON r.target_id = s.id WHERE r.source_id = ?"
+            "SELECT s.qname, s.file_path, s.span_start
+             FROM relations r JOIN symbols s ON r.target_id = s.id
+             WHERE r.source_id = ?1 AND r.kind IN (?2, ?3)",
         )?;
-        let mut cursor = stmt.query(params![id])?;
+        let mut cursor = stmt.query(call_params)?;
         let mut callees = Vec::new();
         while let Some(row) = cursor.next()? {
             callees.push(Callee {
@@ -1893,6 +1914,45 @@ impl Freshness {
             "{} indexed file(s) changed and {} source file(s) were added since the last index — run kg_index",
             self.report.stale_files, self.report.added_files
         ))
+    }
+}
+
+#[cfg(test)]
+mod relationship_tests {
+    use super::*;
+
+    #[test]
+    fn references_and_blast_radius_keep_non_call_edges() {
+        let store = open_store(Path::new(":memory:")).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO symbols (id, qname, kind, file_path, span_start, span_end) VALUES
+                    (1, 'charge',   'function', 'shop.rs', 10, 11),
+                    (2, 'checkout', 'function', 'shop.rs', 20, 21),
+                    (3, 'preview',  'function', 'shop.rs', 30, 31);
+                 INSERT INTO relations (source_id, target_id, kind) VALUES
+                    (2, 1, 'call'), (3, 1, 'references');",
+            )
+            .unwrap();
+
+        assert!(references(&store, "missing").unwrap().is_none());
+        assert!(references(&store, "preview").unwrap().unwrap().is_empty());
+        let refs = references(&store, "charge").unwrap().unwrap();
+        let mut names: Vec<_> = refs.iter().map(|r| r.qname.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["checkout", "preview"]);
+        let radius = blast_radius(&store, "charge", 1, 10, false).unwrap();
+        assert_eq!(radius.direct.len(), 2);
+        let limited = blast_radius(&store, "charge", 1, 1, false).unwrap();
+        assert_eq!(limited.direct.len(), 1);
+
+        let answer = explore(&store, Path::new(""), "charge").unwrap();
+        assert_eq!(answer.callers.len(), 1);
+        assert_eq!(answer.callers[0].qname, "checkout");
+        assert!(serde_json::to_value(answer).unwrap().get("refs").is_none());
+        let preview = explore(&store, Path::new(""), "preview").unwrap();
+        assert!(preview.callees.is_empty());
     }
 }
 

@@ -22,8 +22,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use memnoth_codegraph::impact;
 use memnoth_codegraph::{
-    Precision, Store, best_available, capabilities, explore, lsp_available, search_symbols,
-    tree_sitter_available,
+    Precision, Store, best_available, capabilities, explore, lsp_available, references,
+    search_symbols, tree_sitter_available,
 };
 use rusqlite::params;
 use serde::Deserialize;
@@ -220,7 +220,17 @@ fn observe(case: &Case, store: &Store) -> Result<Value> {
                 "line": answer.symbol.line,
             }))
         }
-        "refs" | "callers" | "callees" => {
+        "refs" => {
+            let refs = references(store, &case.symbol)?;
+            let resolved = refs.is_some();
+            let hits = refs
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| format!("{}@{}:{}", r.qname, r.rel_path, r.line))
+                .collect();
+            Ok(json!({ "resolved": resolved, "hits": sorted(hits) }))
+        }
+        "callers" | "callees" => {
             let answer = explore(store, root, &case.symbol)?;
             let resolved = !answer.symbol.file.is_empty();
             let hits: Vec<String> = if case.kind == "callees" {
