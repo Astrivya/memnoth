@@ -84,9 +84,12 @@ fn read_only_exempt_kg_index_builds_a_graph_with_symbols() {
     )
     .unwrap();
     let workspace = root.display().to_string();
-    let answer = crate::kg_index::run_kg_index(&json!({
-        "workspace": workspace, "embed": false,
-    }))
+    let answer = crate::kg_index::run_kg_index(
+        &json!({
+            "workspace": workspace, "embed": false,
+        }),
+        None,
+    )
     .expect("kg_index must build on a fresh workspace");
     assert_eq!(answer["supported"], json!(true), "{answer}");
 

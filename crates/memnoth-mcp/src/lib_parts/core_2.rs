@@ -435,7 +435,7 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_MEM_INGEST,
-        call: |args, surface| run_mem_ingest(args, surface.engine()),
+        call: |args, surface| run_mem_ingest(args, surface.engine(), None),
     });
 
     registry.add(McpTool {
@@ -758,7 +758,7 @@ fn mcp_registry() -> Registry {
     // ── code-graph surface ───────────────────────────────────────────────
     registry.add(McpTool {
         def: &TOOL_KG_INDEX,
-        call: |args, _surface| crate::kg_index::run_kg_index(args),
+        call: |args, _surface| crate::kg_index::run_kg_index(args, None),
     });
 
     registry.add(McpTool {

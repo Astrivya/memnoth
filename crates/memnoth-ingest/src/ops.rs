@@ -6,16 +6,38 @@
 pub fn ingest_dir_with_progress<F>(
     root: &Path,
     engine: &MemoryEngine,
-    mut progress: F,
+    progress: F,
 ) -> Result<IngestReport>
 where
     F: FnMut(u64, &str),
+{
+    ingest_dir_with_stop(root, engine, progress, || false)
+}
+
+/// Ingest a directory tree, stopping between files when the caller asks.
+///
+/// `should_stop` is checked before each file is read, so a stop never lands in
+/// the middle of one file's writes: everything counted in the returned
+/// `IngestReport` is already committed to the vault. Files ingested before the
+/// stop stay ingested — this is a stop, not a rollback.
+pub fn ingest_dir_with_stop<F, S>(
+    root: &Path,
+    engine: &MemoryEngine,
+    mut progress: F,
+    mut should_stop: S,
+) -> Result<IngestReport>
+where
+    F: FnMut(u64, &str),
+    S: FnMut() -> bool,
 {
     let mut report = IngestReport::default();
 
     let files = collect_source_files(root)?;
 
     for file_path in &files {
+        if should_stop() {
+            break;
+        }
         let rel = file_path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().to_string())

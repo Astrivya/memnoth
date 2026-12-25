@@ -134,7 +134,35 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// Return an error once cancellation has been requested.
+    ///
+    /// This is the checkpoint a work body calls at a stage boundary. The error
+    /// type is [`Cancelled`], so the worker can tell "the work stopped because
+    /// the client cancelled" from "the work failed".
+    pub fn checkpoint(&self) -> anyhow::Result<()> {
+        if self.is_cancelled() {
+            return Err(anyhow::Error::new(Cancelled));
+        }
+        Ok(())
+    }
 }
+
+/// Marker error for "a cancellation checkpoint stopped the work".
+///
+/// The task is already `cancelled` in the registry when this is returned; the
+/// type exists only so the worker reports the stop honestly on stderr instead of
+/// recording a failure.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancellation requested")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 #[derive(Debug, Clone)]
 pub struct Task {

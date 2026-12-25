@@ -675,10 +675,14 @@ fn spawn_task(
             // worker runs after this call has already returned the task handle,
             // so it arms its own sink rather than inheriting one.
             let token = progress_token.cloned();
-            Some(spawn_worker(name, args, move |owned: &Value| {
-                let _guard = arm_kg_index_progress("kg_index", token.as_ref());
-                crate::kg_index::run_kg_index(owned)
-            }))
+            Some(spawn_worker(
+                name,
+                args,
+                move |owned: &Value, cancel: &tasks::CancelToken| {
+                    let _guard = arm_kg_index_progress("kg_index", token.as_ref());
+                    crate::kg_index::run_kg_index(owned, Some(cancel))
+                },
+            ))
         }
         // The worker opens its own connection to the same vault file. WAL means
         // readers never block and writers serialize per transaction, so the
@@ -689,11 +693,15 @@ fn spawn_task(
             // indexer's: the worker runs after the handle has been returned.
             let token = progress_token.cloned();
             let vault = vault?.to_path_buf();
-            Some(spawn_worker(name, args, move |owned: &Value| {
-                let _guard = arm_mem_ingest_progress("mem_ingest", token.as_ref());
-                let engine = memnoth_engine::open_vault(&vault)?;
-                run_mem_ingest(owned, &engine)
-            }))
+            Some(spawn_worker(
+                name,
+                args,
+                move |owned: &Value, cancel: &tasks::CancelToken| {
+                    let _guard = arm_mem_ingest_progress("mem_ingest", token.as_ref());
+                    let engine = memnoth_engine::open_vault(&vault)?;
+                    run_mem_ingest(owned, &engine, Some(cancel))
+                },
+            ))
         }
         _ => None,
     }
@@ -704,10 +712,11 @@ fn spawn_task(
 ///
 /// The worker also takes a clone of the task's [`tasks::CancelToken`], which is
 /// what makes `tasks/cancel` reach the work instead of only touching the
-/// registry.
+/// registry. The work body receives that same token, so a long operation can
+/// stop at its own safe boundaries.
 fn spawn_worker<F>(name: &str, args: &Value, work: F) -> Value
 where
-    F: FnOnce(&Value) -> Result<Value> + Send + 'static,
+    F: FnOnce(&Value, &tasks::CancelToken) -> Result<Value> + Send + 'static,
 {
     let task = tasks::create(name, Some(tasks::DEFAULT_TASK_TTL_MS));
     let worker_id = task.task_id.clone();
@@ -717,42 +726,62 @@ where
     // same way the synchronous path envelopes it, or `tasks/get` would hand back
     // a payload shaped differently from the identical inline call.
     let structured = declares_output_schema(name);
-    std::thread::spawn(move || run_task_worker(&worker_id, &cancel, structured, || work(&owned)));
+    std::thread::spawn(move || {
+        run_task_worker(&worker_id, &cancel, structured, |cancel| {
+            work(&owned, cancel)
+        })
+    });
     task.to_create_result()
 }
 
 /// One task's worker body: observe cancellation, run the work, record exactly one
 /// terminal outcome.
 ///
-/// Cancellation is cooperative and is checked at the worker's boundaries, not
-/// inside the work:
+/// Cancellation is cooperative and is checked at three kinds of boundary:
 ///
 /// 1. Before the work starts — a client can cancel the moment it receives the
 ///    handle, and the index must not then run anyway.
-/// 2. When the outcome is recorded — [`tasks::complete`] and [`tasks::fail`]
+/// 2. Inside the work, at the checkpoints the operation itself declares (see
+///    [`tasks::CancelToken::checkpoint`]) — the work body gets the same token
+///    and stops at a stage boundary it knows is safe.
+/// 3. When the outcome is recorded — [`tasks::complete`] and [`tasks::fail`]
 ///    refuse a task that has already gone terminal, so a cancellation that won
 ///    the transition is never undone by a late result or a late error.
 ///
-/// Between those two boundaries the work runs unmodified. `kg_index` walks the
-/// workspace through `memnoth-codegraph`, which has no cancellation point and
-/// holds an open store, so an index already under way finishes writing before
-/// it stops. Interrupting it mid-write is the one thing worse than the wait.
+/// The checkpoints are not uniform, and the difference is deliberate:
+///
+/// * `mem_ingest` walks files one at a time and each file is its own set of
+///   writes, so the walk stops between files and the later text stage never
+///   starts. Files already ingested stay ingested; nothing is rolled back.
+/// * `kg_index` checks before it writes anything. Once `memnoth-codegraph`
+///   starts a run it clears the index, writes file by file and rebuilds
+///   relations at the end, so a stop in the middle would leave a graph with
+///   stale relations. It therefore runs to completion, and only its result is
+///   discarded.
+///
 /// A late outcome is reported on stderr rather than dropped silently, and the
 /// task keeps the `cancelled` state the client was promised.
 fn run_task_worker<F>(worker_id: &str, cancel: &tasks::CancelToken, structured: bool, work: F)
 where
-    F: FnOnce() -> Result<Value>,
+    F: FnOnce(&tasks::CancelToken) -> Result<Value>,
 {
     if cancel.is_cancelled() {
         return;
     }
-    match work() {
+    match work(cancel) {
         Ok(result) => {
             if !tasks::complete(worker_id, call_tool_result(result, structured)) {
                 eprintln!(
                     "memnoth-mcp: task {worker_id} finished after cancellation; result discarded"
                 );
             }
+        }
+        // A checkpoint stopped the work. The task is already `cancelled`; there
+        // is no failure to record and no result to publish.
+        Err(e) if e.is::<tasks::Cancelled>() => {
+            eprintln!(
+                "memnoth-mcp: task {worker_id} stopped at a cancellation checkpoint; outcome discarded"
+            );
         }
         Err(e) => {
             let error = json!({"code": -32603, "message": e.to_string()});
