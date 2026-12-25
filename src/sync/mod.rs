@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cli::{PrivacyArgs, PrivacyCommand, SyncArgs, SyncTopArgs, SyncTopCommand};
 use crate::context::AppContext;
 use crate::output::Outcome;
-use memnoth_cloud_client::{CloudClient, HeartbeatRequest, SessionReport, SyncScope};
+use memnoth_cloud_client::{
+    CloudClient, CloudError, CloudResult, HeartbeatRequest, OkResponse, SessionReport, SyncScope,
+};
 use memnoth_session::{Header, Message, Role, TurnReceipt, WriteReceipt};
 
 /// Sync queue file name
@@ -23,6 +25,12 @@ const MAX_QUEUE_ENTRIES: usize = 10000;
 const BASE_RETRY_DELAY_SECS: u64 = 2;
 /// Maximum retry delay in seconds
 const MAX_RETRY_DELAY_SECS: u64 = 300;
+/// Retries after the initial upload attempt before a failed session is left
+/// queued for the next `mn cloud sync` (2s, 4s, 8s: ~14s worst case).
+const MAX_SYNC_RETRIES: u32 = 3;
+/// A single inline wait never exceeds this; a `Retry-After` above it leaves
+/// the session queued instead of keeping the terminal blocked.
+const MAX_INLINE_RETRY_DELAY_SECS: u64 = 30;
 /// Heartbeat interval in seconds
 const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 
@@ -382,56 +390,141 @@ fn collect_session_data(ctx: &AppContext, mode: SyncPrivacyMode) -> Result<Vec<S
     Ok(items)
 }
 
-/// Process the sync queue
+/// Whether an upload error is worth retrying inline. Network failures are
+/// treated like 5xx: a fresh connection on the next attempt may succeed.
+fn is_retryable_sync_error(error: &CloudError) -> bool {
+    error.is_retryable() || matches!(error, CloudError::NetworkError(_))
+}
+
+/// Delay before the next inline retry. Uses the queue's exponential schedule
+/// (2s, 4s, 8s) and honors `Retry-After` when present. `None` means the server
+/// asked for a wait too long to hold the terminal; the item stays queued.
+fn retry_delay(local_retry: u32, error: &CloudError) -> Option<Duration> {
+    if let Some(secs) = error.retry_after_secs()
+        && secs > MAX_INLINE_RETRY_DELAY_SECS
+    {
+        return None;
+    }
+    let backoff = backoff_delay(local_retry);
+    let delay = match error.retry_after_secs() {
+        Some(secs) => backoff.max(Duration::from_secs(secs)),
+        None => backoff,
+    };
+    Some(delay.min(Duration::from_secs(MAX_INLINE_RETRY_DELAY_SECS)))
+}
+
+/// Process the sync queue once, with bounded exponential-backoff retries for
+/// retryable upload errors.
+///
+/// A failed item is never popped-and-requeued in a tight loop: each retryable
+/// failure waits via [`retry_delay`], and after [`MAX_SYNC_RETRIES`] (or a
+/// non-retryable error) the item is left queued with its updated attempt
+/// history and the invocation stops so the command returns.
 fn process_queue(ctx: &AppContext, client: &CloudClient, dry_run: bool) -> Result<SyncResult> {
     let queue_path = sync_queue_path(ctx);
     let mut queue = SyncQueue::load(&queue_path)?;
+    let mut record = |request: &SessionReport| client.record_session(request);
+    let mut sleep_fn = |delay: Duration| sleep(delay);
+    let mut log = |line: &str| eprintln!("{line}");
+    process_queue_with(
+        &mut queue,
+        &queue_path,
+        dry_run,
+        MAX_SYNC_RETRIES,
+        &mut record,
+        &mut sleep_fn,
+        &mut log,
+    )
+}
 
-    let mut result = SyncResult {
-        processed: 0,
-        succeeded: 0,
-        failed: 0,
-        errors: Vec::new(),
-    };
+fn process_queue_with(
+    queue: &mut SyncQueue,
+    queue_path: &Path,
+    dry_run: bool,
+    max_retries: u32,
+    record: &mut dyn FnMut(&SessionReport) -> CloudResult<OkResponse>,
+    sleep_fn: &mut dyn FnMut(Duration),
+    log: &mut dyn FnMut(&str),
+) -> Result<SyncResult> {
+    let mut result = SyncResult::default();
+    let mut stop = false;
 
-    while let Some(item) = queue.pop() {
+    while !stop {
+        let Some(mut item) = queue.pop() else {
+            break;
+        };
+
         if dry_run {
             result.processed += 1;
             result.succeeded += 1;
             continue;
         }
 
-        let request = item.item.clone();
-
-        match client.record_session(&request) {
-            Ok(response) => {
-                result.processed += 1;
-                if response.ok {
+        let mut local_retry = 0u32;
+        loop {
+            match record(&item.item) {
+                Ok(response) if response.ok => {
+                    result.processed += 1;
                     result.succeeded += 1;
-                } else {
+                    queue.save(queue_path)?;
+                    break;
+                }
+                Ok(_) => {
+                    let message = "the plane did not confirm the session".to_string();
+                    item.attempts = item.attempts.saturating_add(1);
+                    item.last_attempt = Some(now_secs());
+                    item.last_error = Some(message.clone());
+                    result.processed += 1;
                     result.failed += 1;
                     result
                         .errors
-                        .push("the plane did not confirm the session".to_string());
-                    // Re-queue for retry
-                    queue.requeue(item, "session not confirmed".to_string())?;
+                        .push(format!("session {}: {message}", item.item.id));
+                    queue.push(item)?;
+                    queue.save(queue_path)?;
+                    // Stop this invocation: re-popping the same queued item
+                    // would recreate the old tight retry loop.
+                    stop = true;
+                    break;
+                }
+                Err(error) => {
+                    let retryable = is_retryable_sync_error(&error);
+                    item.attempts = item.attempts.saturating_add(1);
+                    item.last_attempt = Some(now_secs());
+                    item.last_error = Some(error.to_string());
+
+                    if retryable
+                        && local_retry < max_retries
+                        && let Some(delay) = retry_delay(local_retry, &error)
+                    {
+                        log(&format!(
+                            "mn cloud sync: session {} upload failed ({}); retrying in {}s (attempt {}/{})",
+                            item.item.id,
+                            error,
+                            delay.as_secs(),
+                            local_retry + 1,
+                            max_retries
+                        ));
+                        result.retries += 1;
+                        sleep_fn(delay);
+                        local_retry += 1;
+                        continue;
+                    }
+
+                    result.processed += 1;
+                    result.failed += 1;
+                    result
+                        .errors
+                        .push(format!("session {}: sync failed: {error}", item.item.id));
+                    queue.push(item)?;
+                    queue.save(queue_path)?;
+                    // Leave the remaining items queued for a later invocation
+                    // rather than re-popping this item or repeating the waits
+                    // per item.
+                    stop = true;
+                    break;
                 }
             }
-            Err(e) => {
-                result.processed += 1;
-                result.failed += 1;
-                let error_msg = e.to_string();
-                result.errors.push(format!("Sync failed: {}", error_msg));
-                // Re-queue with backoff
-                queue.requeue(item, error_msg)?;
-            }
         }
-
-        // Save queue after each item (could batch this for performance)
-        queue.save(&queue_path)?;
-
-        // Small delay between items to avoid overwhelming the server
-        sleep(Duration::from_millis(100));
     }
 
     Ok(result)
@@ -443,6 +536,7 @@ struct SyncResult {
     processed: usize,
     succeeded: usize,
     failed: usize,
+    retries: u32,
     errors: Vec<String>,
 }
 
@@ -899,12 +993,22 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
         .map(|queue| queue.stats())
         .unwrap_or_else(|_| json!({}));
 
-    let text = if result.failed == 0 {
+    let pending_items = queue_stats
+        .get("pending_items")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let pending = result.failed > 0 || pending_items > 0;
+    let text = if !pending {
         format!("Synced {} items successfully", result.succeeded)
     } else {
+        let last_error = result
+            .errors
+            .last()
+            .map(String::as_str)
+            .unwrap_or("upload failed");
         format!(
-            "Synced {} items, {} failed",
-            result.succeeded, result.failed
+            "Synced {} items, {} pending ({} queued for retry). Last error: {}. Run `mn cloud sync` again to retry.",
+            result.succeeded, result.failed, pending_items, last_error
         )
     };
 
@@ -915,6 +1019,9 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
             "processed": result.processed,
             "succeeded": result.succeeded,
             "failed": result.failed,
+            "retries": result.retries,
+            "pending": pending,
+            "pending_items": pending_items,
             "errors": result.errors,
             "local_mcp_days": local_mcp_days,
             "queue_stats": queue_stats,
@@ -1548,6 +1655,297 @@ mod tests {
         assert_eq!(backoff_delay(1), Duration::from_secs(4));
         assert_eq!(backoff_delay(2), Duration::from_secs(8));
         assert_eq!(backoff_delay(10), Duration::from_secs(300)); // capped
+    }
+
+    fn transient_503() -> CloudError {
+        CloudError::Transient {
+            status: 503,
+            message: "Service unavailable".to_string(),
+        }
+    }
+
+    fn queued_report(id: &str) -> QueuedSyncItem {
+        QueuedSyncItem {
+            id: format!("queue-{id}"),
+            item: SessionReport {
+                id: id.to_string(),
+                workspace: "/test".to_string(),
+                model: "test-model".to_string(),
+                status: "finished".to_string(),
+                started_at: Some(chrono::Utc::now().to_rfc3339()),
+                ..SessionReport::default()
+            },
+            attempts: 0,
+            created_at: now_secs(),
+            last_attempt: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn retryable_upload_errors_include_network_and_rate_limit() {
+        assert!(is_retryable_sync_error(&transient_503()));
+        assert!(is_retryable_sync_error(&CloudError::RateLimited {
+            retry_after_secs: 1,
+            message: "slow down".into(),
+        }));
+        assert!(is_retryable_sync_error(&CloudError::NetworkError(
+            "connection refused".into()
+        )));
+        assert!(!is_retryable_sync_error(&CloudError::AuthError(
+            "401".into()
+        )));
+    }
+
+    #[test]
+    fn retry_delay_uses_backoff_and_honors_short_retry_after() {
+        assert_eq!(
+            retry_delay(0, &transient_503()),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry_delay(2, &transient_503()),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(
+            retry_delay(
+                0,
+                &CloudError::RateLimited {
+                    retry_after_secs: 5,
+                    message: "slow".into(),
+                }
+            ),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            retry_delay(
+                0,
+                &CloudError::RateLimited {
+                    retry_after_secs: MAX_INLINE_RETRY_DELAY_SECS + 1,
+                    message: "later".into(),
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn transient_503_retries_with_backoff_then_leaves_item_queued() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(SYNC_QUEUE_FILE);
+        let mut queue = SyncQueue::new();
+        queue.push(queued_report("proof-session")).unwrap();
+
+        let mut calls = 0u32;
+        let mut record = |_: &SessionReport| -> CloudResult<OkResponse> {
+            calls += 1;
+            Err(transient_503())
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |delay: Duration| sleeps.push(delay);
+        let mut logs = Vec::new();
+        let mut log = |line: &str| logs.push(line.to_string());
+
+        let result = process_queue_with(
+            &mut queue,
+            &path,
+            false,
+            MAX_SYNC_RETRIES,
+            &mut record,
+            &mut sleep_fn,
+            &mut log,
+        )
+        .unwrap();
+
+        assert_eq!(calls, 1 + MAX_SYNC_RETRIES);
+        assert_eq!(result.processed, 1);
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.retries, MAX_SYNC_RETRIES);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8)
+            ]
+        );
+        assert_eq!(logs.len(), 3);
+        assert!(logs[0].contains("proof-session"));
+        assert!(logs[0].contains("retrying in 2s (attempt 1/3)"));
+        assert!(logs[2].contains("retrying in 8s (attempt 3/3)"));
+
+        let saved = SyncQueue::load(&path).unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert_eq!(saved.items[0].item.id, "proof-session");
+        assert_eq!(saved.items[0].attempts, 1 + MAX_SYNC_RETRIES);
+        assert!(
+            saved.items[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("503"))
+        );
+    }
+
+    #[test]
+    fn transient_503_then_success_removes_item_from_queue() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(SYNC_QUEUE_FILE);
+        let mut queue = SyncQueue::new();
+        queue.push(queued_report("proof-session")).unwrap();
+
+        let mut calls = 0u32;
+        let mut record = |_: &SessionReport| -> CloudResult<OkResponse> {
+            calls += 1;
+            if calls == 1 {
+                Err(transient_503())
+            } else {
+                Ok(OkResponse { ok: true })
+            }
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |delay: Duration| sleeps.push(delay);
+        let mut log = |_: &str| {};
+
+        let result = process_queue_with(
+            &mut queue,
+            &path,
+            false,
+            MAX_SYNC_RETRIES,
+            &mut record,
+            &mut sleep_fn,
+            &mut log,
+        )
+        .unwrap();
+
+        assert_eq!(calls, 2);
+        assert_eq!(result.succeeded, 1);
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.retries, 1);
+        assert_eq!(sleeps, vec![Duration::from_secs(2)]);
+        assert!(SyncQueue::load(&path).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn non_retryable_upload_error_is_not_retried() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(SYNC_QUEUE_FILE);
+        let mut queue = SyncQueue::new();
+        queue.push(queued_report("proof-session")).unwrap();
+
+        let mut calls = 0u32;
+        let mut record = |_: &SessionReport| -> CloudResult<OkResponse> {
+            calls += 1;
+            Err(CloudError::AuthError("401 Unauthorized".into()))
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |delay: Duration| sleeps.push(delay);
+        let mut log = |_: &str| {};
+
+        let result = process_queue_with(
+            &mut queue,
+            &path,
+            false,
+            MAX_SYNC_RETRIES,
+            &mut record,
+            &mut sleep_fn,
+            &mut log,
+        )
+        .unwrap();
+
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.retries, 0);
+        let saved = SyncQueue::load(&path).unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert_eq!(saved.items[0].attempts, 1);
+    }
+
+    #[test]
+    fn unavailable_server_stops_after_retry_budget_and_keeps_other_items() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(SYNC_QUEUE_FILE);
+        let mut queue = SyncQueue::new();
+        queue.push(queued_report("first")).unwrap();
+        queue.push(queued_report("second")).unwrap();
+
+        let mut calls = 0u32;
+        let mut record = |_: &SessionReport| -> CloudResult<OkResponse> {
+            calls += 1;
+            Err(transient_503())
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |delay: Duration| sleeps.push(delay);
+        let mut log = |_: &str| {};
+
+        let result = process_queue_with(
+            &mut queue,
+            &path,
+            false,
+            MAX_SYNC_RETRIES,
+            &mut record,
+            &mut sleep_fn,
+            &mut log,
+        )
+        .unwrap();
+
+        // Only the first item exhausted its budget; the second was never hit.
+        assert_eq!(calls, 1 + MAX_SYNC_RETRIES);
+        assert_eq!(result.processed, 1);
+        assert_eq!(result.failed, 1);
+        let saved = SyncQueue::load(&path).unwrap();
+        assert_eq!(saved.items.len(), 2);
+        let first = saved
+            .items
+            .iter()
+            .find(|item| item.item.id == "first")
+            .expect("first stays queued");
+        let second = saved
+            .items
+            .iter()
+            .find(|item| item.item.id == "second")
+            .expect("second stays queued");
+        assert_eq!(first.attempts, 1 + MAX_SYNC_RETRIES);
+        assert_eq!(second.attempts, 0);
+    }
+
+    #[test]
+    fn long_retry_after_leaves_item_queued_without_sleeping() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(SYNC_QUEUE_FILE);
+        let mut queue = SyncQueue::new();
+        queue.push(queued_report("proof-session")).unwrap();
+
+        let mut calls = 0u32;
+        let mut record = |_: &SessionReport| -> CloudResult<OkResponse> {
+            calls += 1;
+            Err(CloudError::RateLimited {
+                retry_after_secs: MAX_INLINE_RETRY_DELAY_SECS + 30,
+                message: "slow down".into(),
+            })
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |delay: Duration| sleeps.push(delay);
+        let mut log = |_: &str| {};
+
+        let result = process_queue_with(
+            &mut queue,
+            &path,
+            false,
+            MAX_SYNC_RETRIES,
+            &mut record,
+            &mut sleep_fn,
+            &mut log,
+        )
+        .unwrap();
+
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+        assert_eq!(result.failed, 1);
+        let saved = SyncQueue::load(&path).unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert_eq!(saved.items[0].attempts, 1);
     }
 
     #[test]

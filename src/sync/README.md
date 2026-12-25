@@ -82,7 +82,7 @@ Epoch-keyed `PlaintextCache`: revocation advances an epoch, dropping/zeroizing p
 
 ## Sync Queue
 
-Bounded: `MAX_QUEUE_SIZE_MB = 100`, `MAX_QUEUE_ENTRIES = 10000`. Exponential backoff via `backoff_delay(attempt)`.
+Bounded: `MAX_QUEUE_SIZE_MB = 100`, `MAX_QUEUE_ENTRIES = 10000`. `mn cloud sync` retries retryable upload errors (5xx, 429, network) at most `MAX_SYNC_RETRIES = 3` times with `backoff_delay(attempt)` (2s, 4s, 8s), printing each retry to stderr; after the budget the session stays queued with its attempt history and the command reports the pending upload instead of looping.
 
 ## Privacy Modes
 
