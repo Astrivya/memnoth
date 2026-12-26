@@ -1968,7 +1968,8 @@ mod tests {
         if made {
             let logical = link.join("vault.db");
             let real = physical_path(&logical).expect("resolved through link");
-            let expected = simplify_canonical_path(target.canonicalize().unwrap()).join("vault.db");
+            let canonical_target = simplify_canonical_path(target.canonicalize().unwrap());
+            let expected = canonical_target.join("vault.db");
             assert!(
                 same_path_location(&real, &expected),
                 "{} vs {}",
@@ -1976,7 +1977,11 @@ mod tests {
                 expected.display()
             );
             assert!(aliased_path(&logical).is_some());
-            let plain = target.join("vault.db");
+            // Compare against the canonical target spelling: the temp root
+            // itself can be an alias on macOS (`/var` -> `/private/var`) or a
+            // Windows 8.3 short path, so only the resolved target proves the
+            // plain spelling is not itself reaching through a link.
+            let plain = canonical_target.join("vault.db");
             assert!(aliased_path(&plain).is_none(), "{}", plain.display());
         }
         let _ = std::fs::remove_dir_all(&dir);
