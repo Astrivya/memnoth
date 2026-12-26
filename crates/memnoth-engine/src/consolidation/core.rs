@@ -306,14 +306,21 @@ pub fn merge_entities(
         "UPDATE relations SET target_id = ?2 WHERE target_id = ?1",
         params![from, into],
     )?;
-    let self_loops = conn.execute("DELETE FROM relations WHERE source_id = target_id", [])?;
-    // Identical edges that became identical through the merge collapse to one.
-    let dupes = conn.execute(
-        "DELETE FROM relations WHERE id NOT IN (
-             SELECT MIN(id) FROM relations GROUP BY source_id, target_id, kind
-         )",
-        [],
+    let self_loops = conn.execute(
+        "UPDATE relations SET valid_to = ?1 WHERE source_id = target_id AND valid_to IS NULL",
+        params![at],
     )?;
+    // Identical open edges that became duplicates through the merge collapse to
+    // one: close the extras instead of deleting history that `as-of` needs.
+    let dupes = conn.execute(
+        "UPDATE relations SET valid_to = ?1
+         WHERE valid_to IS NULL AND id NOT IN (
+             SELECT MIN(id) FROM relations WHERE valid_to IS NULL
+             GROUP BY source_id, target_id, kind
+         )",
+        params![at],
+    )?;
+    let _ = (self_loops, dupes);
 
     // 3. Observations and access history follow the entity.
     let moved = conn.execute(

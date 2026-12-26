@@ -198,13 +198,24 @@ fn merge_collapses_self_loops_and_duplicate_edges() {
     assert_eq!(out.relations_collapsed, 2, "{out:?}");
     let edges: Vec<(i64, i64, String)> = e
         .connection()
-        .prepare("SELECT source_id, target_id, kind FROM relations ORDER BY id")
+        .prepare(
+            "SELECT source_id, target_id, kind FROM relations
+             WHERE valid_to IS NULL ORDER BY id",
+        )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
         .filter_map(|x| x.ok())
         .collect();
     assert_eq!(edges, [(a, c, "uses".to_string())], "{edges:?}");
+    let total: i64 = e
+        .connection()
+        .query_row("SELECT COUNT(*) FROM relations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        total, 3,
+        "collapsed edges are closed, not deleted from history"
+    );
 }
 
 // ------------------------------------------------ W1 triage + as-of suite

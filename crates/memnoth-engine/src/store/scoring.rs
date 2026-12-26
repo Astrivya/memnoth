@@ -4,16 +4,6 @@
 use super::*;
 
 impl MemoryEngine {
-    /// Boost factor with a kill switch: `micro_boost` when enabled, neutral
-    /// 1.0 when the ablation mask turns boosts off.
-    pub(crate) fn boost_factor(&self, entity: &Entity, as_of: i64, enabled: bool) -> Result<f64> {
-        if enabled {
-            self.micro_boost(entity, as_of)
-        } else {
-            Ok(1.0)
-        }
-    }
-
     /// Rerank hook for the cross-encoder second stage. The engine deliberately
     /// does NOT depend on `memnoth-embedding` (no new dep, no `Cargo.toml`
     /// change per the lane seam): the caller runs
@@ -397,6 +387,7 @@ impl MemoryEngine {
             "SELECT id, confidence, valid_from FROM entities
              WHERE valid_from >= ?1 AND valid_from < ?2
                AND valid_from <= ?3 AND (valid_to IS NULL OR valid_to > ?3)
+               AND (invalid_at IS NULL OR invalid_at > ?3)
              ORDER BY confidence DESC LIMIT ?4",
         )?;
         let rows = stmt

@@ -622,6 +622,11 @@ pub fn update_file(store: &mut Store, root: &Path, file: &str) -> Result<IndexRe
     )?;
     tx.commit()?;
 
+    // Editing one file replaced its symbol ids; rebuild call relations so
+    // incoming edges from unchanged files do not disappear after incremental
+    // updates.
+    report.relations_created = build_relations(store, root)?;
+
     Ok(report)
 }
 

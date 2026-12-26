@@ -3,6 +3,9 @@
 
 use super::*;
 
+type AccessBoostMap = std::collections::HashMap<i64, (i64, Option<i64>)>;
+type RevokedBoostMap = std::collections::HashMap<i64, i64>;
+
 impl MemoryEngine {
     /// Attach an atomic fact to an entity. W1: stores content-hash.
     pub fn add_observation(
@@ -337,6 +340,51 @@ impl MemoryEngine {
         Ok(row)
     }
 
+    /// Batch the access and revocation inputs for all fused candidates so a
+    /// search does not issue up to three queries per candidate.
+    pub(crate) fn candidate_boost_inputs(
+        &self,
+        ids: &[i64],
+    ) -> Result<(AccessBoostMap, RevokedBoostMap)> {
+        let mut access = std::collections::HashMap::new();
+        let mut revoked = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok((access, revoked));
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let access_sql = format!(
+            "SELECT entity_id, access_count, last_access FROM access_stats WHERE entity_id IN ({placeholders})"
+        );
+        let mut stmt = self.conn.prepare(&access_sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(ids.iter().copied()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?),
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        access.extend(rows);
+        let revoked_sql = format!(
+            "SELECT entity_id, COUNT(*) FROM (
+                 SELECT id, source_id AS entity_id FROM relations WHERE revoked_at IS NOT NULL
+                 UNION
+                 SELECT id, target_id AS entity_id FROM relations WHERE revoked_at IS NOT NULL
+             ) WHERE entity_id IN ({placeholders}) GROUP BY entity_id"
+        );
+        let mut stmt = self.conn.prepare(&revoked_sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(ids.iter().copied()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        revoked.extend(rows);
+        Ok((access, revoked))
+    }
+
     /// Multiplicative micro-boosts (Hindsight constants):
     /// `recency(1±0.1, α=0.2) × temporal(1±0.1) × proof(1±0.05)`.
     ///
@@ -347,11 +395,25 @@ impl MemoryEngine {
     /// - proof: `0.5 + ln(n)/10` mapped to `1±0.05` from the access count `n`
     ///   (frequently-read entities carry more evidence). Bounded [0.95,1.05].
     pub fn micro_boost(&self, entity: &Entity, as_of: i64) -> Result<f64> {
+        let access = self.access_stats_for(entity.id)?;
+        let revocations = self.revoked_relation_count(entity.id).unwrap_or(0);
+        Ok(Self::micro_boost_values(entity, as_of, access, revocations))
+    }
+
+    /// Pure boost computation from pre-fetched access/revocation inputs, so a
+    /// fused candidate list can batch both queries instead of issuing three
+    /// database round-trips per candidate.
+    pub(crate) fn micro_boost_values(
+        entity: &Entity,
+        as_of: i64,
+        access: Option<(i64, Option<i64>)>,
+        revocations: i64,
+    ) -> f64 {
         const DAY_MS: f64 = 86_400_000.0;
         let mut boost = 1.0;
 
         // recency from access_stats (α=0.2 → ~5-day effective window)
-        let (count, last) = self.access_stats_for(entity.id)?.unwrap_or((0, None));
+        let (count, last) = access.unwrap_or((0, None));
         let recency = match last {
             Some(t) => {
                 let age_days = ((as_of - t).max(0) as f64) / DAY_MS;
@@ -380,7 +442,6 @@ impl MemoryEngine {
         // never writes. R3: kind weight × reference importance. One bounded
         // composite so ranking can move without exiling a hit; the clamp is
         // the contract `micro_boosts_stay_bounded` pins.
-        let revocations = self.revoked_relation_count(entity.id).unwrap_or(0);
         let retention = crate::decay::score(
             entity.confidence,
             (as_of - entity.valid_from).max(0),
@@ -397,7 +458,7 @@ impl MemoryEngine {
             * Self::importance_weight(count, &entity.name);
         boost *= composite.clamp(0.90, 1.05);
 
-        Ok(boost)
+        boost
     }
 
     /// Number of revoked relations touching one entity: decay's contradiction
@@ -565,10 +626,30 @@ impl MemoryEngine {
             }
         }
         let mut out: Vec<(Entity, f64)> = Vec::with_capacity(scores.len().min(limit.max(1)));
+        let candidate_ids: Vec<i64> = scores.keys().copied().collect();
+        let (access, revoked) = if boosts {
+            self.candidate_boost_inputs(&candidate_ids)?
+        } else {
+            (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            )
+        };
+        let entities = self.entities_at_ids(&candidate_ids, as_of)?;
         for (id, score) in &scores {
-            if let Some(e) = self.entity_at(*id, as_of)? {
-                let boosted = score * self.boost_factor(&e, as_of, boosts)?;
-                out.push((e, boosted));
+            if let Some(e) = entities.get(id) {
+                let factor = if boosts {
+                    Self::micro_boost_values(
+                        e,
+                        as_of,
+                        access.get(id).copied(),
+                        revoked.get(id).copied().unwrap_or(0),
+                    )
+                } else {
+                    1.0
+                };
+                let boosted = score * factor;
+                out.push((e.clone(), boosted));
             }
         }
         out.sort_by(|a, b| {
@@ -598,11 +679,30 @@ impl MemoryEngine {
         let ordered = Self::interleave_fuse_arms(arms);
         let n = ordered.len();
         let mut out: Vec<(Entity, f64)> = Vec::with_capacity(n.min(limit.max(1)));
+        let (access, revoked) = if boosts {
+            self.candidate_boost_inputs(&ordered)?
+        } else {
+            (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            )
+        };
+        let entities = self.entities_at_ids(&ordered, as_of)?;
         for (pos, id) in ordered.iter().enumerate() {
-            if let Some(e) = self.entity_at(*id, as_of)? {
+            if let Some(e) = entities.get(id) {
                 let base = (n - pos) as f64;
-                let boosted = base * self.boost_factor(&e, as_of, boosts)?;
-                out.push((e, boosted));
+                let factor = if boosts {
+                    Self::micro_boost_values(
+                        e,
+                        as_of,
+                        access.get(id).copied(),
+                        revoked.get(id).copied().unwrap_or(0),
+                    )
+                } else {
+                    1.0
+                };
+                let boosted = base * factor;
+                out.push((e.clone(), boosted));
             }
         }
         out.sort_by(|a, b| {
