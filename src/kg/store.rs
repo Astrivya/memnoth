@@ -826,13 +826,18 @@ impl Graph {
         Ok(out)
     }
 
-    /// Name matches for `search`, already narrowed by SQL.
+    /// Rank before limiting so an exact name cannot be crowded out by
+    /// alphabetically earlier substring matches.
     pub fn like_name(&self, query: &str, scan_limit: usize) -> Result<Vec<SearchRow>> {
         let mut statement = self.conn.prepare(
             "SELECT name, kind, path, line, COALESCE(container, '')
              FROM symbols
              WHERE instr(lower(name), lower(?1)) > 0
-             ORDER BY name, path, line
+             ORDER BY CASE
+                 WHEN name = ?1 COLLATE NOCASE THEN 0
+                 WHEN instr(lower(name), lower(?1)) = 1 THEN 1
+                 ELSE 2
+             END, name COLLATE NOCASE, path, line
              LIMIT ?2",
         )?;
         let rows = statement.query_map(params![query, scan_limit as i64], |row| {

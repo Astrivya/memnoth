@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Incremental `kg index` preserves references in unchanged files when another file introduces a new symbol. (#111)
+- `kg search` ranks exact names and prefixes before applying its 5,000-row cutoff, so common fragments can no longer hide an exact match. (#114)
 - Cloud sync preserves the project recorded in each saved session when the active project changes. Sessions saved without a project remain unassigned in the upload.
 - `kg tree`, `kg search` and `kg query` treat underscores and percent signs in paths and name fragments literally. (#113)
 
