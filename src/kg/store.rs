@@ -618,10 +618,7 @@ impl Graph {
         if prefix.is_empty() {
             return self.all_symbols();
         }
-        self.symbols_where(
-            "(path = ?1 OR path LIKE ?2)",
-            params![prefix, format!("{prefix}/%")],
-        )
+        self.symbols_where("(path = ?1 OR instr(path, ?1 || '/') = 1)", [prefix])
     }
 
     /// Shared SELECT behind the path-shaped lookups above.
@@ -842,7 +839,7 @@ impl Graph {
         let mut statement = self.conn.prepare(
             "SELECT name, kind, path, line, COALESCE(container, '')
              FROM symbols
-             WHERE name LIKE '%' || ?1 || '%'
+             WHERE instr(lower(name), lower(?1)) > 0
              ORDER BY name, path, line
              LIMIT ?2",
         )?;
