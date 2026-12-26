@@ -1,5 +1,5 @@
 {
-  "command_count": 220,
+  "command_count": 221,
   "commands": [
     {
       "cli_path": [
@@ -797,6 +797,99 @@
             "position": 0,
             "positional": true,
             "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "vault"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "vault",
+        "affected"
+      ],
+      "handler": "vault_affected",
+      "id": "vault.affected",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "vault.history"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "session",
+        "categories": [
+          "vault"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Commits and chats that mention a belief while an old version stood",
+        "examples": [
+          "vault affected auth --term session_ttl"
+        ],
+        "hidden": false,
+        "long_description": null,
+        "name": "affected",
+        "overlay": "none",
+        "palette": "vault affected <name>",
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Entity name",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "name",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Another word to search for",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "term",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 20,
+            "deprecated": null,
+            "description": "Maximum rows to print per version",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "limit",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
             "short": null
           }
         ],

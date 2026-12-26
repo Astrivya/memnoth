@@ -30,6 +30,7 @@ use crate::output::{
     ErrorOutcome, ExitCode, Outcome, ellipsize, human_bytes, human_count, parse_when, rfc3339,
 };
 
+pub mod affected;
 /// Local derived-cache purge, called by `forget --purge-cache` after a
 /// revocation. Declared here (rather than in `lib.rs`) so this slice stays
 /// self-contained; the module source lives in `src/cache_purge.rs`.

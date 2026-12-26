@@ -54,6 +54,24 @@ fn parse_vault(args: &[String]) -> Parsed {
             })),
             None => Parsed::Usage("usage: /vault history <name>".to_string()),
         },
+        "affected" => {
+            let (flags, positional) = split_flags(rest);
+            match positional.first() {
+                Some(name) => Parsed::Run(Verb::Vault(VaultArgs {
+                    action: VaultCommand::Affected {
+                        name: name.clone(),
+                        terms: flags.get("term").cloned().into_iter().collect(),
+                        limit: flags
+                            .get("limit")
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(20),
+                    },
+                })),
+                None => Parsed::Usage(
+                    "usage: /vault affected <name> [--term WORD] [--limit N]".to_string(),
+                ),
+            }
+        }
         "contradictions" => {
             let (flags, positional) = split_flags(rest);
             Parsed::Run(Verb::Vault(VaultArgs {

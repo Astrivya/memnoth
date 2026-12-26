@@ -7,6 +7,7 @@ The temporal vault through the engine's own semantics. Nothing re-derives SQL �
 ```
 vault/
 ├── mod.rs          All mn vault verbs (~5,850 lines)
+├── affected.rs     Commits and chats that mention a belief while an old version stood
 └── cache_purge.rs  Local derived-cache purge after revocation (370 lines)
 ```
 
@@ -15,7 +16,7 @@ vault/
 | Category | Commands |
 |----------|----------|
 | **Lifecycle** | `init`, `status`, `invariants`, `stats` |
-| **Temporal queries** | `asof`, `history`, `contradictions`, `timeline`, `explain`, `graph` |
+| **Temporal queries** | `asof`, `history`, `contradictions`, `affected`, `timeline`, `explain`, `graph` |
 | **Beliefs** | `remember`, `propose`, `proposals`, `approve`, `reject`, `recall`, `forget`, `correct` |
 | **Links** | `link`, `unlink` |
 | **Search** | `search` |
