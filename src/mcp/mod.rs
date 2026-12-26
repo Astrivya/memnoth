@@ -948,6 +948,25 @@ fn run_host_launch(
     // workspace when the entry names none — exactly what `launch_cwd_for`
     // decides, so a probe never silently substitutes its own directory.
     let cwd = clients::launch_cwd_for(&launch, &ctx.root);
+    if let Some(missing) = clients::missing_registered_vault(&launch, &ctx.root) {
+        return HostLaunch {
+            client: client.to_string(),
+            path,
+            command,
+            started: false,
+            initialized: false,
+            tool_count: 0,
+            tools_list_ok: false,
+            probed_at_ms: Some(crate::session::now_ms()),
+            protocol: None,
+            server_version: None,
+            read_only: read_only_flag(&launch),
+            detail: format!(
+                "stale registration: vault `{}` not found; refused to launch so no empty vault is created - re-run `mn mcp add --local` or restore the vault",
+                missing.display()
+            ),
+        };
+    }
     let mut process = Command::new(&launch.argv[0]);
     process
         .args(&launch.argv[1..])
@@ -1274,6 +1293,12 @@ pub fn verify_host(
     };
     if launch.argv.is_empty() {
         return fail("the registered entry names no command".to_string());
+    }
+    if let Some(missing) = clients::missing_registered_vault(&launch, &ctx.root) {
+        return fail(format!(
+            "stale registration: vault `{}` not found; refused to launch so no empty vault is created - re-run `mn mcp add --local` or restore the vault",
+            missing.display()
+        ));
     }
     let cwd = clients::launch_cwd_for(&launch, &ctx.root);
     let mut process = Command::new(&launch.argv[0]);

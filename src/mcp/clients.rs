@@ -92,6 +92,14 @@ pub struct Registration {
     /// surface with a re-register hint instead of a green "linked".
     #[serde(default)]
     pub command_exists: bool,
+    /// The vault path a local entry passes as `--db`, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    /// Whether that named vault exists. `Some(false)` means its parent
+    /// directory exists but the vault file is gone - a stale registration,
+    /// because launching it would quietly open a new empty vault instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_exists: Option<bool>,
     /// Whether the host's own config has the server switched on.
     ///
     /// `None` means this host has no config-level switch — the server is
@@ -841,6 +849,17 @@ pub fn status_named_with_registration(
             let authorized = authorization.is_some() || bearer_token.is_some();
             let command = stdio_command(&entry);
             let command_exists = command.as_deref().is_some_and(command_program_exists);
+            let args = stdio_args(&entry);
+            let vault_path = if local {
+                registered_vault_path(&args, workspace, home)
+            } else {
+                None
+            };
+            let vault_exists = match &vault_path {
+                Some(path) if path.is_file() => Some(true),
+                Some(path) if path.parent().is_some_and(Path::is_dir) => Some(false),
+                _ => None,
+            };
             let mut detail = if local {
                 format!("registered (local stdio){note}")
             } else {
@@ -860,6 +879,16 @@ pub fn status_named_with_registration(
             {
                 detail.push_str(&format!(
                     " (command `{program}` not found on this machine; stale registration — re-run `mn mcp add --local --clients {}`)",
+                    kind.name()
+                ));
+            }
+            if local
+                && vault_exists == Some(false)
+                && let Some(vault) = vault_path.as_deref()
+            {
+                detail.push_str(&format!(
+                    " (vault `{}` not found; stale registration — re-run `mn mcp add --local --clients {}` or restore the vault)",
+                    vault.display(),
                     kind.name()
                 ));
             }
@@ -888,6 +917,8 @@ pub fn status_named_with_registration(
                 authorized,
                 command,
                 command_exists,
+                vault: vault_path.map(|path| path.display().to_string()),
+                vault_exists,
                 enabled: if name.eq_ignore_ascii_case(SERVER_NAME) {
                     enabled_state(kind, home, workspace)
                 } else {
@@ -907,6 +938,44 @@ pub fn status_named_with_registration(
                 Some(registration),
             )
         }
+    }
+}
+
+/// Every argument a stdio entry passes after the program: the tail of an
+/// OpenCode command vector plus any separate `args` array.
+fn stdio_args(entry: &Value) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(Value::Array(argv)) = entry.get("command") {
+        args.extend(
+            argv.iter()
+                .skip(1)
+                .filter_map(Value::as_str)
+                .map(str::to_string),
+        );
+    }
+    if let Some(Value::Array(extra)) = entry.get("args") {
+        args.extend(extra.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    args
+}
+
+/// The absolute vault path a stdio entry passes with `--db`, when present.
+/// A relative path is resolved from the host's workspace, matching launch cwd.
+fn registered_vault_path(
+    args: &[String],
+    workspace: Option<&Path>,
+    home: &Path,
+) -> Option<PathBuf> {
+    let raw = args
+        .windows(2)
+        .find(|pair| pair[0] == "--db")
+        .map(|pair| pair[1].as_str())
+        .or_else(|| args.iter().find_map(|arg| arg.strip_prefix("--db=")))?;
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(workspace.unwrap_or(home).join(path))
     }
 }
 
@@ -2253,6 +2322,18 @@ pub fn registered_launch(
         .filter(|cwd| !cwd.is_empty())
         .map(str::to_string);
     Some(RegisteredLaunch { argv, env, cwd })
+}
+
+/// The `--db` vault path of a registered launch, when the file is missing.
+///
+/// Probing such a registration would launch the server, which creates a fresh
+/// empty vault at the missing path and makes the next health check pass. The
+/// probe must refuse before spawning so the stale state stays visible.
+pub fn missing_registered_vault(launch: &RegisteredLaunch, fallback: &Path) -> Option<PathBuf> {
+    let cwd = launch_cwd_for(launch, fallback);
+    let args = launch.argv.get(1..)?;
+    let vault = registered_vault_path(args, Some(&cwd), &cwd)?;
+    (!vault.is_file()).then_some(vault)
 }
 
 /// The working directory a probe of `launch` should use: the directory the
@@ -5617,5 +5698,53 @@ mod tests {
             registered_launch(ClientKind::Gemini, &home, Some(&workspace)).expect("a launch");
         assert_eq!(launch.cwd.as_deref(), Some(workspace.to_str().unwrap()));
         assert_eq!(launch_cwd_for(&launch, Path::new("/fallback")), workspace);
+    }
+
+    #[test]
+    fn a_local_registration_whose_vault_file_disappeared_is_reported_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        let state = home.join(".memnoth");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(workspace.join(".cursor")).unwrap();
+        let command = home.join(if cfg!(windows) {
+            "memnoth.exe"
+        } else {
+            "memnoth"
+        });
+        std::fs::write(&command, b"stub").unwrap();
+        let missing_vault = state.join("vault.db");
+        let path = workspace.join(".cursor").join("mcp.json");
+        std::fs::write(
+            &path,
+            json!({
+                "mcpServers": {
+                    "memnoth": {
+                        "command": command.display().to_string(),
+                        "args": ["mcp", "serve", "--db", missing_vault.display().to_string()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (status, registration) =
+            status_with_registration(ClientKind::Cursor, &workspace, Some(&workspace), "");
+        let registration = registration.expect("registration");
+        assert_eq!(registration.vault_exists, Some(false));
+        assert!(status.detail.contains("vault"), "{}", status.detail);
+        assert!(
+            status.detail.contains("stale registration"),
+            "{}",
+            status.detail
+        );
+
+        // Creating the vault clears the stale warning without re-registering.
+        std::fs::write(&missing_vault, b"vault").unwrap();
+        let (status, registration) =
+            status_with_registration(ClientKind::Cursor, &workspace, Some(&workspace), "");
+        assert_eq!(registration.expect("registration").vault_exists, Some(true));
+        assert!(!status.detail.contains("vault"), "{}", status.detail);
     }
 }

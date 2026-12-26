@@ -690,7 +690,8 @@ impl McpsOverlay {
             Some(row) if row.detail.starts_with("disabled") && !row.registered => "disabled",
             Some(row) if row.registered => {
                 let broken = self.registrations.get(client).is_some_and(|reg| {
-                    reg.transport == ClientTransport::Stdio && !reg.command_exists
+                    reg.transport == ClientTransport::Stdio
+                        && (!reg.command_exists || reg.vault_exists == Some(false))
                 });
                 if broken { "broken" } else { "connected" }
             }
