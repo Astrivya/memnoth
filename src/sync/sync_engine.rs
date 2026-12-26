@@ -447,6 +447,13 @@ pub fn push(
                 .map_err(|error| anyhow::anyhow!("encrypted object upload failed: {error}"))?;
             if ack.offset <= 0 || ack.offset as u64 <= offset {
                 attempt += 1;
+                if attempt > 8 {
+                    bail!(
+                        "encrypted object upload stalled: server kept acknowledging offset {} while {} bytes were pending",
+                        ack.offset,
+                        object_bytes.len() as u64 - offset
+                    );
+                }
                 let delay = crate::sync::backoff_delay(attempt);
                 std::thread::sleep(delay);
                 continue;
@@ -858,6 +865,15 @@ fn append_part(buffer: &mut Vec<u8>, bytes: &[u8]) {
 /// The downloaded bytes are verified before anything local changes, and a
 /// `.pre-sync` copy is kept. The merge is insert-only: a local belief is never
 /// deleted or overwritten because a remote machine happened to sync later.
+/// Fold committed WAL pages into the main database before copying it as a
+/// safety snapshot. Without this, a WAL-mode write still in `-wal` is absent
+/// from the copied main file and is then discarded with the sidecars.
+fn checkpoint_wal_before_copy(path: &Path) {
+    if let Ok(conn) = rusqlite::Connection::open(path) {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
 fn merge_vault_bytes(paths: &SyncPaths, bytes: &[u8]) -> Result<MergeOutcome> {
     let parent = paths
         .vault
@@ -881,6 +897,7 @@ fn merge_vault_bytes(paths: &SyncPaths, bytes: &[u8]) -> Result<MergeOutcome> {
     let _ = fs::remove_file(format!("{}-shm", temp.display()));
 
     let safety = PathBuf::from(format!("{}.pre-sync", paths.vault.display()));
+    checkpoint_wal_before_copy(&paths.vault);
     fs::copy(&paths.vault, &safety).with_context(|| format!("cannot save {}", safety.display()))?;
 
     let outcome = merge_vaults(&paths.vault, &temp);
@@ -920,6 +937,12 @@ struct RemoteObservation {
     invalid_at: Option<i64>,
     recorded_at: Option<i64>,
     provenance: String,
+    predicate: Option<String>,
+    object: Option<String>,
+    forgotten_at: Option<i64>,
+    trust: i64,
+    episode_id: Option<i64>,
+    idem_key: Option<String>,
 }
 
 struct RemoteRelation {
@@ -932,6 +955,8 @@ struct RemoteRelation {
     revoked_at: Option<i64>,
     metadata: String,
     invalid_at: Option<i64>,
+    recorded_at: Option<i64>,
+    provenance: String,
 }
 
 struct RemoteVersion {
@@ -995,7 +1020,8 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
     let observations = {
         let mut stmt = conn.prepare(
             "SELECT entity_id, content, kind, confidence, valid_from, valid_to,
-                    content_hash, invalid_at, recorded_at, provenance
+                    content_hash, invalid_at, recorded_at, provenance,
+                    predicate, object, forgotten_at, trust, episode_id, idem_key
                FROM remote.observations ORDER BY id",
         )?;
         stmt.query_map([], |r| {
@@ -1010,6 +1036,12 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 invalid_at: r.get(7)?,
                 recorded_at: r.get(8)?,
                 provenance: r.get(9)?,
+                predicate: r.get(10)?,
+                object: r.get(11)?,
+                forgotten_at: r.get(12)?,
+                trust: r.get(13)?,
+                episode_id: r.get(14)?,
+                idem_key: r.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1018,7 +1050,7 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
     let relations = {
         let mut stmt = conn.prepare(
             "SELECT source_id, target_id, kind, confidence, valid_from, valid_to,
-                    revoked_at, metadata, invalid_at
+                    revoked_at, metadata, invalid_at, recorded_at, provenance
                FROM remote.relations ORDER BY id",
         )?;
         stmt.query_map([], |r| {
@@ -1032,6 +1064,8 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 revoked_at: r.get(6)?,
                 metadata: r.get(7)?,
                 invalid_at: r.get(8)?,
+                recorded_at: r.get(9)?,
+                provenance: r.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1067,8 +1101,10 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
         let local_id: Option<i64> = tx
             .query_row(
                 "SELECT id FROM entities
-                  WHERE kind = ?1 AND name = ?2 AND valid_from = ?3
-                    AND COALESCE(content_hash, '') = COALESCE(?4, '')
+                  WHERE ((kind = ?1 AND name = ?2 AND valid_from = ?3
+                    AND COALESCE(content_hash, '') = COALESCE(?4, ''))
+                    OR (valid_to IS NULL AND kind = ?1 AND name = ?2))
+                  ORDER BY valid_to IS NOT NULL, id
                   LIMIT 1",
                 rusqlite::params![
                     entity.kind,
@@ -1162,8 +1198,9 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
         tx.execute(
             "INSERT INTO observations
              (entity_id, content, kind, confidence, valid_from, valid_to,
-              content_hash, invalid_at, recorded_at, provenance)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              content_hash, invalid_at, recorded_at, provenance,
+              predicate, object, forgotten_at, trust, episode_id, idem_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 local_entity,
                 observation.content,
@@ -1175,6 +1212,12 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 observation.invalid_at,
                 observation.recorded_at,
                 observation.provenance,
+                observation.predicate,
+                observation.object,
+                observation.forgotten_at,
+                observation.trust,
+                observation.episode_id,
+                observation.idem_key,
             ],
         )?;
         outcome.events += 1;
@@ -1198,8 +1241,8 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
         tx.execute(
             "INSERT INTO relations
              (source_id, target_id, kind, confidence, valid_from, valid_to,
-              revoked_at, metadata, invalid_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+              revoked_at, metadata, invalid_at, recorded_at, provenance)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
               WHERE NOT EXISTS (
                   SELECT 1 FROM relations
                    WHERE source_id = ?1 AND target_id = ?2 AND kind = ?3 AND valid_from = ?5
@@ -1214,6 +1257,8 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 relation.revoked_at,
                 relation.metadata,
                 relation.invalid_at,
+                relation.recorded_at,
+                relation.provenance,
             ],
         )?;
     }
@@ -1340,6 +1385,7 @@ fn apply_vault(paths: &SyncPaths, bytes: &[u8]) -> Result<()> {
 
     let safety = PathBuf::from(format!("{}.pre-sync", paths.vault.display()));
     if paths.vault.exists() {
+        checkpoint_wal_before_copy(&paths.vault);
         fs::copy(&paths.vault, &safety)
             .with_context(|| format!("cannot save {}", safety.display()))?;
     }
