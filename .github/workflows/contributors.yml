@@ -1,0 +1,44 @@
+name: contributors
+
+# Refresh the generated contributor strip shown by README "Built together".
+# The SVG is published to the unprotected `contributors` branch only; main
+# stays protected (required checks, review, linear history) and the README
+# references the raw branch file, which GitHub caches for 5 minutes.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contributors-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    name: refresh contributor strip
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only this job may publish; the token is scoped to contents write for the
+    # unprotected generated branch. No PRs, main pushes, or release writes.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Render and publish contributor strip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/contributors/update-contributors.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --output "$RUNNER_TEMP/contributors.svg" \
+            --publish-branch contributors

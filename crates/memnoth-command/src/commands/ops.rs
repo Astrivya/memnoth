@@ -431,6 +431,40 @@ pub fn build_p0_registry() -> RegistryBuilder {
 
     builder = builder
         .command(CommandSpec {
+            id: "vault.affected".into(),
+            cli_path: vec!["vault".into(), "affected".into()],
+            slash: SlashSpec {
+                name: "affected".into(),
+                palette: Some("vault affected <name>".into()),
+                description: "Commits and chats that mention a belief while an old version stood".into(),
+                long_description: None,
+                params: vec![
+                    ParamSpec::string("name", "Entity name").positional(0),
+                    ParamSpec::string_opt("term", "Another word to search for", ""),
+                    ParamSpec::integer_opt("limit", "Maximum rows to print per version", 20),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::Session,
+                profile: None,
+                categories: vec!["vault".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec!["vault affected auth --term session_ttl".into()],
+            },
+            handler: "vault_affected".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["vault".into()],
+            related: vec!["vault.history".into()],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
             id: "vault.contradictions".into(),
             cli_path: vec!["vault".into(), "contradictions".into()],
             slash: SlashSpec {

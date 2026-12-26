@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-sandbox"
-version = "0.3.1"
+version = "0.3.2"
 description = "OS-aware sandbox profiles, deny-globs, command rules, and egress policy"
 edition = "2024"
 license = "Apache-2.0"

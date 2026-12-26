@@ -150,6 +150,6 @@ Every contribution makes Memnoth better.
 
 <p align="center">
   <a href="https://github.com/astrivya/memnoth/graphs/contributors">
-    <img src="https://contrib.rocks/image?repo=astrivya/memnoth" alt="Memnoth contributors" />
+    <img src="https://raw.githubusercontent.com/astrivya/memnoth/contributors/contributors.svg" alt="Memnoth contributors" />
   </a>
 </p>

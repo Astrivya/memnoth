@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`memnoth vault affected <name>` finds work done under an old belief.** For each superseded version it lists the commits on the current branch and the chats that mention the belief while that version was current. `--term` adds other words to search for. A mention is a lead to review, not proof that the work relied on the belief. Read-only.
+
+### Fixed
+
+- Cloud sync preserves the project recorded in each saved session when the active project changes. Sessions saved without a project remain unassigned in the upload.
+
+## [0.3.2] - 2026-12-26
+
+### Added
+
 - **A phone on the same Wi-Fi can use memnoth on the laptop.** `memnoth serve --phone` binds the LAN address with a fresh token for that run and prints a QR code. The page it opens lists chats, shows what was said in them, searches the vault and shows a belief's history. Traffic is plain HTTP, so use it only on a trusted network. See `docs/phone/README.md`.
 - **`memnoth serve --allow-prompts` lets the phone page send messages to the model.** It is off by default. The model gets read-only vault and code graph tools, one message runs at a time, and a reply to a laptop chat continues in a `phone-N` copy.
 - **The web MCP page now mirrors `/mcps` and can queue safe local changes.** In `/mcps`, `u` uploads the selected host's check with its state, scope, profile and device; `U` uploads the non-sensitive context snapshot (every host row and local server name/state); `A` applies changes queued from the web page for this device with the same local writers `/mcps` uses and reports applied/failed results back. `memnoth mcp apply` runs one pass, and `memnoth mcp watch` keeps applying queued changes as they arrive. Snapshots and checks carry only names, states, versions and timestamps — never paths, launch commands, environment values, arguments, results or credentials.

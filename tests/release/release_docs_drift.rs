@@ -120,6 +120,29 @@ fn contains_negation(sentence: &str) -> bool {
     .any(|needle| sentence.contains(needle))
 }
 
+/// Word-boundary phrase search, matching the Python gate's `\b...\b` patterns:
+/// `redesigned` must not count as the forbidden claim `signed`.
+fn contains_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut offset = 0;
+    while let Some(found) = haystack[offset..].find(phrase) {
+        let start = offset + found;
+        let end = start + phrase.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// Forbidden claim phrases present as affirmative claims in a release block.
 fn forbidden_claims(block: &str) -> Vec<String> {
     let mut hits = Vec::new();
@@ -145,7 +168,7 @@ fn forbidden_claims(block: &str) -> Vec<String> {
             "nobody does this",
             "verified by cloud",
         ] {
-            if scrubbed.contains(phrase) {
+            if contains_phrase(&scrubbed, phrase) {
                 hits.push(phrase.to_string());
             }
         }
@@ -241,6 +264,17 @@ fn closure_claims(block: &str, open_entries: &[String]) -> Vec<String> {
     hits.sort();
     hits.dedup();
     hits
+}
+
+#[test]
+fn designed_is_not_a_signed_claim() {
+    assert!(
+        !forbidden_claims("The screens were redesigned for power users.")
+            .contains(&"signed".to_string())
+    );
+    assert!(
+        forbidden_claims("The release is signed and attested.").contains(&"signed".to_string())
+    );
 }
 
 #[test]

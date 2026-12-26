@@ -379,7 +379,9 @@ fn collect_session_data(ctx: &AppContext, mode: SyncPrivacyMode) -> Result<Vec<S
             files: files.len() as i64,
             cost_micros,
             workspace: crate::report::workspace_label(&ctx.root),
-            project_id: crate::report::project_id(ctx),
+            // Keep the project that was bound when the session started. The
+            // active project may have changed since this file was written.
+            project_id: header.project_id,
             control_url: None,
             events,
             started_at: Some(crate::report::rfc3339(header.created_ms)),
@@ -1981,12 +1983,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sync_status_reports_the_selected_scope_without_cloud() {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_context(dir: &TempDir) -> AppContext {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let ctx = AppContext {
+        AppContext {
             root: dir.path().to_path_buf(),
             previous_root: None,
             added_roots: Vec::new(),
@@ -2002,7 +2002,34 @@ mod tests {
             quiet: true,
             progress_tx: None,
             exe_path: std::path::PathBuf::from("memnoth"),
-        };
+        }
+    }
+
+    #[test]
+    fn sync_preserves_saved_session_project() {
+        let dir = TempDir::new().unwrap();
+        let mut ctx = test_context(&dir);
+        ctx.config.project = Some("project-current".into());
+        fs::create_dir_all(&ctx.sessions_dir).unwrap();
+        let path = ctx.sessions_dir.join("session.jsonl");
+        let mut header = json!({
+            "version": 1, "id": "session", "model": "test", "created_ms": 0
+        });
+        for saved_project in [None, Some("project-original")] {
+            if let Some(project) = saved_project {
+                header["project_id"] = json!(project);
+            }
+            fs::write(&path, header.to_string()).unwrap();
+            let reports = collect_session_data(&ctx, SyncPrivacyMode::MetadataOnly).unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].project_id.as_deref(), saved_project);
+        }
+    }
+
+    #[test]
+    fn sync_status_reports_the_selected_scope_without_cloud() {
+        let dir = TempDir::new().unwrap();
+        let ctx = test_context(&dir);
         let scope = SyncScope::Project("11111111-1111-4111-8111-111111111111".into());
         let outcome = sync_status(&ctx, &scope).unwrap();
         assert_eq!(outcome.data["scope"], "project");
