@@ -790,6 +790,7 @@ include!("lib_parts/core_4.rs");
 include!("lib_parts/core_5.rs");
 include!("lib_parts/core_6.rs");
 include!("lib_parts/model_1.rs");
+include!("lib_parts/request_cancel.rs");
 include!("lib_parts/model_2.rs");
 include!("lib_parts/ops_1.rs");
 include!("lib_parts/ops_2.rs");
