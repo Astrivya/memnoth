@@ -614,25 +614,47 @@ impl AppContext {
     /// Call only after every check in [`crate::cd`] has passed: this is the
     /// commit point, and it mutates cwd-derived state and nothing else. The
     /// graph follows the new root unless an explicit `MEMNOTH_GRAPH` overrides
-    /// it; the vault and sessions live under `~/.memnoth` and are deliberately
-    /// machine-scoped, so they do not move with the workspace.
+    /// it. The vault is per-user (`~/.memnoth`) by default; when a root carries
+    /// the project-local marker (`mn vault init --local`), the vault follows
+    /// that root's `.memnoth` directory instead. An explicit vault outside both
+    /// managed locations never moves with the workspace.
     pub fn retarget(&mut self, root: PathBuf) {
-        // Every derived path is computed before any field moves, so the three
+        // Every derived path is computed before any field moves, so the
         // assignments below are the whole commit: a failure while deriving
         // (the `MEMNOTH_GRAPH` lookup) cannot leave the new root beside the
         // old root's graph, with `previous_root` already overwritten.
         let graph_path = std::env::var_os("MEMNOTH_GRAPH")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(".memnoth").join("graph.db"));
+        let home_vault = memnoth_engine::vault_path(&self.home, &self.namespace).ok();
+        let old_local_vault = project_local_vault_path(&self.root, &self.namespace).ok();
+        let managed_vault = home_vault
+            .as_ref()
+            .is_some_and(|path| *path == self.vault_path)
+            || old_local_vault
+                .as_ref()
+                .is_some_and(|path| *path == self.vault_path);
+        let next_vault = managed_vault
+            .then(|| default_vault_path(&root, &self.home, &self.namespace).ok())
+            .flatten();
         let previous_root = std::mem::replace(&mut self.root, root);
         self.previous_root = Some(previous_root);
         self.graph_path = graph_path;
+        if let Some(vault_path) = next_vault {
+            self.vault_path = vault_path;
+        }
     }
 
     /// The current root in canonical form (the root itself when it cannot be
     /// canonicalized, e.g. it was deleted under a running session).
     pub fn canonical_root(&self) -> PathBuf {
         std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone())
+    }
+
+    /// Whether this invocation is using the root's opt-in project-local vault.
+    pub fn project_local_vault(&self) -> bool {
+        project_local_vault_path(&self.root, &self.namespace)
+            .is_ok_and(|path| path == self.vault_path)
     }
 
     /// The boundary a `/cd` is checked against, canonicalized once: the
@@ -692,8 +714,7 @@ impl AppContext {
                 }
                 path
             }
-            None => memnoth_engine::vault_path(&home, namespace)
-                .context("cannot resolve the vault path")?,
+            None => default_vault_path(&root, &home, namespace)?,
         };
 
         let graph_path = std::env::var_os("MEMNOTH_GRAPH")
@@ -1092,6 +1113,137 @@ fn resolve_mcp_binary(
         }
     }
     None
+}
+
+/// Marker file inside `<root>/.memnoth` that opts a workspace into its own
+/// vault instead of the per-user `~/.memnoth/vault.db`.
+pub const PROJECT_LOCAL_VAULT_MARKER: &str = "local-vault";
+
+/// The project-scoped state directory, `<root>/.memnoth`.
+pub fn project_state_dir(root: &Path) -> PathBuf {
+    root.join(".memnoth")
+}
+
+/// Whether this workspace has opted into a project-local vault.
+pub fn project_local_vault_enabled(root: &Path) -> bool {
+    project_state_dir(root)
+        .join(PROJECT_LOCAL_VAULT_MARKER)
+        .is_file()
+}
+
+/// The project-local vault file for `namespace`, `<root>/.memnoth/vault*.db`.
+pub fn project_local_vault_path(root: &Path, namespace: &str) -> Result<PathBuf> {
+    memnoth_engine::vault_path(&project_state_dir(root), namespace)
+        .context("cannot resolve the project-local vault path")
+}
+
+/// Create the project-local vault marker and a self-ignoring `.gitignore`.
+///
+/// The marker is the opt-in; deleting it returns later commands in this
+/// workspace to the per-user vault without touching either database. The
+/// nested `.gitignore` keeps private vault state out of version control even
+/// when the repository's own ignore rules know nothing about `.memnoth`.
+pub fn enable_project_local_vault(root: &Path) -> Result<PathBuf> {
+    let dir = project_state_dir(root);
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let marker = dir.join(PROJECT_LOCAL_VAULT_MARKER);
+    if !marker.is_file() {
+        std::fs::write(
+            &marker,
+            "# Memnoth project-local vault marker.\n\
+             # While this file exists, commands run in this folder use this project's\n\
+             # .memnoth vault instead of ~/.memnoth/vault.db. Delete it to return to the\n\
+             # per-user vault; neither database is moved or deleted.\n",
+        )
+        .with_context(|| format!("cannot write {}", marker.display()))?;
+    }
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(
+            &ignore,
+            "# Local Memnoth vault and graph state - never commit.\n*\n",
+        )
+        .with_context(|| format!("cannot write {}", ignore.display()))?;
+    }
+    Ok(marker)
+}
+
+/// Default vault resolution: an opted-in workspace keeps its vault in
+/// `<root>/.memnoth`; every other workspace uses the per-user `~/.memnoth`.
+fn default_vault_path(root: &Path, home: &Path, namespace: &str) -> Result<PathBuf> {
+    if project_local_vault_enabled(root) {
+        project_local_vault_path(root, namespace)
+    } else {
+        memnoth_engine::vault_path(home, namespace).context("cannot resolve the vault path")
+    }
+}
+
+/// Resolve `path` through symlinks and junctions, even when the final file
+/// does not exist yet: the nearest existing ancestor is canonicalized and
+/// the remaining components are appended.
+pub fn physical_path(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).ok()?
+    };
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = absolute;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&probe) {
+            let mut resolved = simplify_canonical_path(canonical);
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        suffix.push(probe.file_name()?.to_os_string());
+        if !probe.pop() {
+            return None;
+        }
+    }
+}
+
+/// The physical target when `path` goes through a symlink or junction, or
+/// `None` when the displayed path already names the physical location.
+pub fn aliased_path(path: &Path) -> Option<PathBuf> {
+    let lexical = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).ok()?
+    };
+    let real = physical_path(&lexical)?;
+    (!same_path_location(&lexical, &real)).then_some(real)
+}
+
+/// Compare two paths for the same location without requiring them to exist.
+/// Windows paths are case-insensitive and both separators are accepted.
+pub fn same_path_location(a: &Path, b: &Path) -> bool {
+    normalized_for_compare(a) == normalized_for_compare(b)
+}
+
+fn normalized_for_compare(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let text = text.to_ascii_lowercase();
+    text.trim_end_matches('/').to_string()
+}
+
+#[cfg(windows)]
+fn simplify_canonical_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn simplify_canonical_path(path: PathBuf) -> PathBuf {
+    path
 }
 
 /// `MEMNOTH_HOME` (the state directory itself), else `$HOME/.memnoth`.
@@ -1745,6 +1897,89 @@ mod tests {
                 "pieces={pieces} tokens={tokens} budget={budget}"
             );
         }
+    }
+
+    #[test]
+    fn a_project_local_marker_switches_the_vault_and_follows_cd() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-local-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root_a = tmp.join("trail-mem").join("ashoes-eweb");
+        let root_b = tmp.join("other-app");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        unsafe {
+            std::env::set_var("MEMNOTH_HOME", tmp.join("home"));
+            std::env::remove_var("MEMNOTH_VAULT");
+            std::env::remove_var("MEMNOTH_GRAPH");
+        }
+        let mut ctx = AppContext::resolve(&cli(Some(root_a.clone()), None, "default")).unwrap();
+        assert!(ctx.vault_path.starts_with(tmp.join("home")));
+        assert!(!ctx.project_local_vault());
+
+        let marker = enable_project_local_vault(&root_a).unwrap();
+        assert!(marker.is_file());
+        assert!(root_a.join(".memnoth").join(".gitignore").is_file());
+        let local = AppContext::resolve(&cli(Some(root_a.clone()), None, "default")).unwrap();
+        assert_eq!(local.vault_path, root_a.join(".memnoth").join("vault.db"));
+        assert!(local.project_local_vault());
+        let explicit = AppContext::resolve(&cli(
+            Some(root_a.clone()),
+            Some(tmp.join("explicit.db")),
+            "default",
+        ))
+        .unwrap();
+        assert_eq!(explicit.vault_path, tmp.join("explicit.db"));
+        assert!(!explicit.project_local_vault());
+
+        // `/cd` follows a marked project, and returns to the user vault when the
+        // new root has no marker.
+        ctx.retarget(root_b.clone());
+        assert!(ctx.vault_path.starts_with(tmp.join("home")));
+        enable_project_local_vault(&root_b).unwrap();
+        ctx.retarget(root_b.clone());
+        assert_eq!(ctx.vault_path, root_b.join(".memnoth").join("vault.db"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn physical_path_resolves_a_link_even_when_the_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!("memnoth-physical-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("real").join("home");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = dir.join("alias");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let made = {
+            use std::os::windows::process::CommandExt as _;
+            let mut command = std::process::Command::new("cmd");
+            command.arg("/C");
+            command.raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ));
+            command.status().is_ok_and(|status| status.success())
+        };
+        #[cfg(not(any(unix, windows)))]
+        let made = false;
+        if made {
+            let logical = link.join("vault.db");
+            let real = physical_path(&logical).expect("resolved through link");
+            let expected = simplify_canonical_path(target.canonicalize().unwrap()).join("vault.db");
+            assert!(
+                same_path_location(&real, &expected),
+                "{} vs {}",
+                real.display(),
+                expected.display()
+            );
+            assert!(aliased_path(&logical).is_some());
+            let plain = target.join("vault.db");
+            assert!(aliased_path(&plain).is_none(), "{}", plain.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
