@@ -109,6 +109,7 @@ fn directory_tab(verb: &Verb) -> Option<crate::tui::overlays::DirectoryTab> {
 /// Show a verb's answer, and file it against the line that asked for it.
 fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done: VerbDone) {
     app.running_verb = None;
+    app.verb_cancel = None;
     app.verb_row = None;
     // A verb answer is not an agent turn; any offers on screen belong to an
     // older answer and must not survive this one.
