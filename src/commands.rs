@@ -131,7 +131,13 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Receipt(args) => receipt::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Audit(args) => audit_cmd::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Vault(args) => match &args.action {
-            VaultCommand::Init => vault::init(ctx),
+            VaultCommand::Init { local } => {
+                if *local {
+                    vault::init_local(ctx)
+                } else {
+                    vault::init(ctx)
+                }
+            }
             VaultCommand::Status => vault::status(ctx),
             VaultCommand::Sync { project, team } => {
                 vault::sync_cloud_scoped(ctx, project.as_deref(), team.as_deref())

@@ -474,7 +474,13 @@ fn verbs_parse_to_the_same_commands_the_cli_exposes() {
     assert!(matches!(
         parse_line("/vault init"),
         Parsed::Run(Verb::Vault(VaultArgs {
-            action: VaultCommand::Init
+            action: VaultCommand::Init { local: false }
+        }))
+    ));
+    assert!(matches!(
+        parse_line("/vault init --local"),
+        Parsed::Run(Verb::Vault(VaultArgs {
+            action: VaultCommand::Init { local: true }
         }))
     ));
     assert!(matches!(

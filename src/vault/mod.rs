@@ -63,6 +63,61 @@ pub fn ensure(ctx: &AppContext) -> Result<()> {
 
 /// `memnoth vault init`.
 pub fn init(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
+    init_at(ctx, false)
+}
+
+/// `memnoth vault init --local`.
+///
+/// Creates the vault under `<root>/.memnoth` and writes the opt-in marker, so
+/// later commands in this workspace use it instead of `~/.memnoth/vault.db`.
+/// The per-user vault is left untouched; this does not migrate data.
+pub fn init_local(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
+    let local_vault =
+        crate::context::project_local_vault_path(&ctx.root, &ctx.namespace).map_err(|e| {
+            ErrorOutcome::new(
+                ExitCode::Unexpected,
+                "failed to resolve the project-local vault",
+            )
+            .with_cause(e.to_string())
+            .with_fix("check that the workspace path is readable")
+        })?;
+    let home_default = memnoth_engine::vault_path(&ctx.home, &ctx.namespace).ok();
+    let explicit_configured =
+        ctx.config.vault.is_some() || std::env::var_os("MEMNOTH_VAULT").is_some();
+    let already_local = ctx.vault_path == local_vault;
+    let looks_default_home = home_default
+        .as_ref()
+        .is_some_and(|path| *path == ctx.vault_path);
+    if !already_local && (explicit_configured || !looks_default_home) {
+        return Err(ErrorOutcome::usage(
+            "--local and an explicit vault path name two different vaults; pass one of them",
+        )
+        .with_fix("unset MEMNOTH_VAULT or the `vault` config key, or rerun without --local"));
+    }
+
+    let local_ctx = AppContext {
+        vault_path: local_vault,
+        ..ctx.clone()
+    };
+    let mut outcome = init_at(&local_ctx, true)?;
+    let marker = crate::context::enable_project_local_vault(&ctx.root).map_err(|e| {
+        ErrorOutcome::new(
+            ExitCode::Unexpected,
+            "failed to enable the project-local vault",
+        )
+        .with_cause(e.to_string())
+        .with_fix("check permissions on the workspace .memnoth directory")
+    })?;
+    outcome.data["marker"] = json!(marker.display().to_string());
+    outcome.data["gitignored"] = json!(ctx.root.join(".memnoth").join(".gitignore").is_file());
+    outcome.text.push_str(&format!(
+        "\n  marker     {}\n  scope      project-local (private to this workspace; .memnoth/.gitignore excludes it from git)",
+        marker.display()
+    ));
+    Ok(outcome)
+}
+
+fn init_at(ctx: &AppContext, project_local: bool) -> Result<Outcome, ErrorOutcome> {
     ctx.ensure_home().map_err(|e| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to ensure home directory")
             .with_cause(e.to_string())
@@ -84,22 +139,39 @@ pub fn init(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
     let bytes = std::fs::metadata(&ctx.vault_path)
         .map(|meta| meta.len())
         .unwrap_or(0);
+    let real_path =
+        crate::context::physical_path(&ctx.vault_path).unwrap_or_else(|| ctx.vault_path.clone());
+    let aliased = crate::context::aliased_path(&ctx.vault_path);
+    let scope = if project_local {
+        "project-local"
+    } else {
+        "user"
+    };
 
-    let text = format!(
-        "vault ready\n  path       {}\n  namespace  {}\n  entities   {}\n  relations  {}\n  facts      {}\n  bytes      {}\n\nRecord context with `memnoth vault remember <name> -- <fact>`, then ask what was\nbelieved at any instant with `memnoth vault asof --at <date>`.",
-        ctx.vault_path.display(),
+    let mut text = format!("vault ready\n  path       {}\n", ctx.vault_path.display());
+    if let Some(real) = &aliased {
+        text.push_str(&format!(
+            "  real       {} (through a shortcut/junction)\n",
+            real.display()
+        ));
+    }
+    text.push_str(&format!(
+        "  scope      {scope}\n  namespace  {}\n  entities   {}\n  relations  {}\n  facts      {}\n  bytes      {}\n\nRecord context with `memnoth vault remember <name> -- <fact>`, then ask what was\nbelieved at any instant with `memnoth vault asof --at <date>`.",
         ctx.namespace,
         stats.entities_current,
         stats.relations_current,
         stats.observations_total,
         human_bytes(bytes),
-    );
+    ));
 
     Ok(Outcome::new(
         "vault.init",
         text,
         json!({
             "vault": ctx.vault_path.display().to_string(),
+            "real_path": real_path.display().to_string(),
+            "aliased": aliased.is_some(),
+            "scope": scope,
             "namespace": ctx.namespace,
             "entities_current": stats.entities_current,
             "relations_current": stats.relations_current,
@@ -153,9 +225,24 @@ pub fn status(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
         (None, vec![])
     };
 
+    let real_path =
+        crate::context::physical_path(&ctx.vault_path).unwrap_or_else(|| ctx.vault_path.clone());
+    let aliased = crate::context::aliased_path(&ctx.vault_path);
+    let scope = if ctx.project_local_vault() {
+        "project-local"
+    } else {
+        "user"
+    };
     let mut text = String::new();
     text.push_str("vault\n");
     text.push_str(&format!("  path        {}\n", ctx.vault_path.display()));
+    if let Some(real) = &aliased {
+        text.push_str(&format!(
+            "  real        {} (through a shortcut/junction)\n",
+            real.display()
+        ));
+    }
+    text.push_str(&format!("  scope       {scope}\n"));
     text.push_str(&format!("  namespace   {}\n", ctx.namespace));
     text.push_str(&format!(
         "  state       {}\n",
@@ -210,6 +297,9 @@ pub fn status(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
         text,
         json!({
             "vault": ctx.vault_path.display().to_string(),
+            "real_path": real_path.display().to_string(),
+            "aliased": aliased.is_some(),
+            "scope": scope,
             "namespace": ctx.namespace,
             "initialised": exists,
             "bytes": bytes,
@@ -3347,6 +3437,9 @@ pub fn restore(
     }
 
     let safety = PathBuf::from(format!("{}.pre-restore", ctx.vault_path.display()));
+    if let Ok(conn) = rusqlite::Connection::open(&ctx.vault_path) {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     std::fs::copy(&ctx.vault_path, &safety)
         .map_err(|e| vault_failure("restore", "failed to save the current vault", e))?;
     for suffix in ["-wal", "-shm"] {
@@ -5187,6 +5280,30 @@ mod tests {
     }
 
     #[test]
+    fn local_init_creates_the_workspace_vault_marker_and_gitignore() {
+        let dir = temp("local-init");
+        let ctx = context(&dir);
+        let outcome = init_local(&ctx).unwrap();
+        let local = dir.join(".memnoth").join("vault.db");
+        assert!(local.is_file(), "local vault created");
+        assert!(dir.join(".memnoth").join("local-vault").is_file());
+        let ignore = std::fs::read_to_string(dir.join(".memnoth").join(".gitignore")).unwrap();
+        assert!(ignore.contains('*'), "{ignore}");
+        assert_eq!(outcome.data["scope"], "project-local");
+        assert_eq!(outcome.data["vault"], local.display().to_string());
+        assert!(
+            !dir.join("home").join("vault.db").exists(),
+            "user vault untouched"
+        );
+        let status = status(&ctx).unwrap();
+        assert_eq!(
+            status.data["initialised"], false,
+            "plain ctx still points at the user vault"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn forget_verification_passes_after_forget_and_leaves_the_sibling_live() {
         let dir = temp("forgetverify");
         let ctx = context(&dir);
@@ -5623,10 +5740,47 @@ pub fn listing_with(engine: &memnoth_engine::MemoryEngine, limit: usize) -> Resu
         .query_map([limit as i64], read_entry)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
+    let mut by_entity: std::collections::HashMap<i64, Vec<VaultBelief>> =
+        std::collections::HashMap::new();
+    if !rows.is_empty() {
+        let now = memnoth_engine::now_ms();
+        let placeholders = std::iter::repeat_n("?", rows.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT entity_id, id, kind, content, confidence, valid_from, valid_to
+             FROM observations
+             WHERE entity_id IN ({placeholders})
+               AND (invalid_at IS NULL OR invalid_at > ?)
+             ORDER BY entity_id, valid_from DESC, id DESC"
+        );
+        let mut values: Vec<i64> = rows.iter().map(|entry| entry.id).collect();
+        values.push(now);
+        let mut beliefs = conn.prepare(&sql)?;
+        let fetched = beliefs
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    VaultBelief {
+                        id: row.get(1)?,
+                        kind: row.get(2)?,
+                        content: row.get(3)?,
+                        confidence: row.get(4)?,
+                        valid_from: row.get(5)?,
+                        valid_to: row.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (entity_id, belief) in fetched {
+            by_entity.entry(entity_id).or_default().push(belief);
+        }
+    }
+
     let mut entries = Vec::with_capacity(rows.len());
     let mut total_beliefs = 0;
     for mut entry in rows {
-        let found = beliefs_for(conn, entry.id)?;
+        let found = by_entity.remove(&entry.id).unwrap_or_default();
         total_beliefs += found.len();
         entry.beliefs = found;
         entries.push(entry);
