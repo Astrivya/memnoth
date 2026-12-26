@@ -44,6 +44,8 @@ pub enum OverlayAction {
 pub enum OverlayKind {
     /// Down from the empty chat composer: live agents, shell work, and terminals.
     Activity,
+    /// Live terminal view for one managed run opened from Work.
+    Terminal,
     Search,
     Context,
     Diff,
@@ -371,6 +373,7 @@ impl OverlayStack {
 pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
     match kind {
         OverlayKind::Activity => Box::new(activity::ActivityOverlay::new()),
+        OverlayKind::Terminal => Box::new(graph::terminal::TerminalOverlay::new()),
         OverlayKind::Search => Box::new(SearchOverlay::new()),
         OverlayKind::Context => Box::new(ContextOverlay::new()),
         OverlayKind::Diff => Box::new(DiffOverlay::new()),
@@ -454,6 +457,7 @@ pub(crate) use graph::popover;
 /// fields: one file per family, dispatched from `spec_for`.
 pub(crate) use graph::popover_specs;
 pub(crate) use graph::stats;
+pub(crate) use graph::terminal;
 pub use questions::QuestionOverlay;
 pub(crate) use session::checkpoints;
 pub(crate) use session::dossier;
@@ -524,6 +528,7 @@ mod reachability {
     /// has to be added here — and the test below then proves it can be closed.
     const ALL: &[OverlayKind] = &[
         OverlayKind::Activity,
+        OverlayKind::Terminal,
         OverlayKind::Search,
         OverlayKind::Context,
         OverlayKind::Diff,

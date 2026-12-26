@@ -13,7 +13,12 @@ fn frame_clock_dependent(app: &App) -> bool {
         || app.stream_answer.is_some()
         || app.stream_think.is_some()
         || app.entries.iter().any(|entry| entry.live)
-        || app.jobs.iter().any(|job| job.status.is_live())
+        || app
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|job| job.status.is_live())
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FrameSignature {
@@ -193,8 +198,14 @@ impl FrameSignature {
             stream_answer: app.stream_answer,
             stream_think: app.stream_think,
             turn_started_ms: app.turn_started_ms,
-            jobs: app.jobs.iter().count(),
-            live_jobs: app.jobs.iter().filter(|job| job.status.is_live()).count(),
+            jobs: {
+                let jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.iter().count()
+            },
+            live_jobs: {
+                let jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.iter().filter(|job| job.status.is_live()).count()
+            },
             tasks: app.tasks_pane.tasks.len(),
             tasks_selected: app.tasks_pane.selected,
             active_pane: app.active_pane,

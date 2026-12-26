@@ -137,7 +137,8 @@ impl MissionOverlay {
                 }
             }
         }
-        for job in app.jobs.iter() {
+        let jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.iter() {
             if job.status.is_live() {
                 self.labels.insert(job.id.clone(), job.command.clone());
                 items.push(crate::mission_board::WorkItem {

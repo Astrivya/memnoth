@@ -7,3 +7,4 @@ pub(crate) mod mission;
 pub(crate) mod popover;
 pub(crate) mod popover_specs;
 pub(crate) mod stats;
+pub(crate) mod terminal;

@@ -71,18 +71,19 @@ impl ActivityOverlay {
 
         // Commands — background jobs plus recent model tool calls.
         if filter != WorkFilter::Runs {
-            for job in app.jobs.newest_first() {
+            let jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for job in jobs.newest_first() {
                 let state = job_status(job.status).to_string();
                 let tail = job.tail(1).pop().unwrap_or_default();
-                let detail = format!(
-                    "{} · {}",
-                    ellipsize(&job.command, 34),
-                    ellipsize(tail.trim(), 28)
-                );
+                let detail = if tail.trim().is_empty() {
+                    format!("#{}", job.id)
+                } else {
+                    format!("#{} · {}", job.id, ellipsize(tail.trim(), 40))
+                };
                 rows.push(WorkRow {
                     kind: WorkKind::Command,
                     state: state.clone(),
-                    title: format!("#{}", job.id),
+                    title: ellipsize(&job.command, 34),
                     detail,
                     badge: job.exit.map(|code| code.to_string()).unwrap_or_default(),
                     rank: state,
@@ -132,27 +133,31 @@ impl ActivityOverlay {
             }
         }
 
-        // Actions are always available and sort last.
-        rows.push(WorkRow {
-            kind: WorkKind::Action,
-            state: String::new(),
-            title: "delegate a run".to_string(),
-            detail: "Spawn a scoped agent with its own worktree".to_string(),
-            badge: String::new(),
-            rank: "action".to_string(),
-            depth: 0,
-            action: RowAction::Delegate,
-        });
-        rows.push(WorkRow {
-            kind: WorkKind::Action,
-            state: String::new(),
-            title: "open system shell".to_string(),
-            detail: "Keep a shell open at the workspace root while you work".to_string(),
-            badge: String::new(),
-            rank: "action".to_string(),
-            depth: 0,
-            action: RowAction::RunCommand,
-        });
+        // Actions are always available in the All view and sort last; the Runs
+        // and Commands filters list real work only, and tab counts never count
+        // these affordances as runs.
+        if filter == WorkFilter::All {
+            rows.push(WorkRow {
+                kind: WorkKind::Action,
+                state: String::new(),
+                title: "delegate a run".to_string(),
+                detail: "Spawn a scoped agent with its own worktree".to_string(),
+                badge: String::new(),
+                rank: "action".to_string(),
+                depth: 0,
+                action: RowAction::Delegate,
+            });
+            rows.push(WorkRow {
+                kind: WorkKind::Action,
+                state: String::new(),
+                title: "open system shell".to_string(),
+                detail: "Keep a shell open at the workspace root while you work".to_string(),
+                badge: String::new(),
+                rank: "action".to_string(),
+                depth: 0,
+                action: RowAction::RunCommand,
+            });
+        }
 
         // One ranked list: needs-you first, then live work, then history.
         rows.sort_by_key(|row| urgency(&row.rank));
@@ -335,16 +340,11 @@ impl ActivityOverlay {
                 OverlayAction::Push(OverlayKind::Focus)
             }
             RowAction::Job(id) => {
-                if let Some(job) = app.jobs.get(&id) {
-                    let tail = job.tail(40);
-                    let body = if tail.is_empty() {
-                        format!("{} · {} · no output yet", id, job.status.label())
-                    } else {
-                        format!("{} · {}\n{}", id, job.status.label(), tail.join("\n"))
-                    };
-                    app.push(EntryRole::Answer, body);
-                }
-                OverlayAction::Close
+                crate::tui::overlays::present(
+                    app,
+                    Box::new(crate::tui::overlays::terminal::TerminalOverlay::for_job(id)),
+                );
+                OverlayAction::None
             }
             RowAction::Tool(text) => {
                 app.push(EntryRole::Answer, text);

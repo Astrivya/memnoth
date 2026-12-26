@@ -384,6 +384,7 @@ fn start_turn(
     );
     let root = ctx.root.clone();
     let worker_ctx = ctx.clone();
+    let shared_jobs = app.jobs.clone();
     let (tx, rx) = mpsc::channel();
     let asker = tx.clone();
     // One token per turn: a clone rides the worker (toolbox + request loop),
@@ -413,6 +414,7 @@ fn start_turn(
         });
         let sub_tx = tx.clone();
         let mut tools = provider::Toolbox::new(&worker_ctx)
+            .with_jobs(shared_jobs)
             .with_approver(approver)
             .with_questioner(Box::new(ScreenQuestions { tx: tx.clone() }))
             .with_mode(mode, autonomy)

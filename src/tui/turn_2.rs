@@ -78,10 +78,11 @@ fn submit(
             );
             None
         }
-        // `/delegate` and `/rename` change state the handler cannot see: the
-        // live session's spawn tree, and the name the session is written under.
+        // `/delegate` runs the real provider-backed delegate verb on a worker
+        // thread (same path as `mn delegate`), so the UI stays live and no
+        // synthetic worktree or vault proposal is ever fabricated here.
         Parsed::Run(Verb::Delegate(args)) => {
-            spawn_delegate(app, ctx, session, &args.name, &args.task);
+            run_verb(app, ctx, &line, Verb::Delegate(args));
             None
         }
         Parsed::Run(Verb::Rename(args)) => {
@@ -563,7 +564,12 @@ fn run_tasks(app: &mut App, ctx: &AppContext, command: TasksCommand) {
         },
         TasksCommand::Status => {
             app.sync_jobs();
-            app.push(EntryRole::Info, app.jobs.status_text());
+            let status_text = app
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status_text();
+            app.push(EntryRole::Info, status_text);
         }
         TasksCommand::Logs(id) => {
             app.sync_jobs();
@@ -585,6 +591,8 @@ fn start_job(app: &mut App, ctx: &AppContext, command: &str) {
     say_if_unconfined(app, &launch.confinement);
     let started = app
         .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .start_with(&launch.program, &launch.args, command, &ctx.root);
     match started {
         Ok(id) => {
@@ -600,21 +608,30 @@ fn start_job(app: &mut App, ctx: &AppContext, command: &str) {
 }
 /// Print the tail of one job into the transcript.
 fn push_job_logs(app: &mut App, id: &str) {
-    let Some(job) = app.jobs.get(id) else {
+    let snapshot = {
+        let jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get(id)
+            .map(|job| (job.status.label().to_string(), job.tail(40)))
+    };
+    let Some((status, tail)) = snapshot else {
         app.push(EntryRole::Error, format!("no job {id}"));
         return;
     };
-    let tail = job.tail(40);
     let text = if tail.is_empty() {
-        format!("{} · {} · no output yet", id, job.status.label())
+        format!("{} · {} · no output yet", id, status)
     } else {
-        format!("{} · {}\n{}", id, job.status.label(), tail.join("\n"))
+        format!("{} · {}\n{}", id, status, tail.join("\n"))
     };
     app.push(EntryRole::Answer, text);
 }
 /// Stop one job, reporting which of "stopped" and "already finished" happened.
 fn cancel_job(app: &mut App, id: &str) {
-    match app.jobs.cancel(id) {
+    let cancelled = app
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel(id);
+    match cancelled {
         Ok(true) => {
             app.sync_jobs();
             app.push(EntryRole::Info, format!("cancelled {id}"));

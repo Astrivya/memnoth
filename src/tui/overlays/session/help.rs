@@ -36,6 +36,7 @@ enum HelpTab {
 /// Every overlay kind, for the Overlays tab in `build_overlay_help`.
 const OVERLAY_KINDS: &[OverlayKind] = &[
     OverlayKind::Activity,
+    OverlayKind::Terminal,
     OverlayKind::Search,
     OverlayKind::Context,
     OverlayKind::Diff,
