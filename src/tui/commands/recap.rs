@@ -1,4 +1,4 @@
-//! `/recap` — what this session actually did, from its own record.
+//! `/recap` - what this session actually did, from its own record.
 //!
 //! The recap is a provider turn over the session's own messages, returned to the
 //! screen and never written back. With no model configured it refuses rather
@@ -10,14 +10,14 @@ use serde_json::json;
 use crate::checkpoint::latest_session;
 use crate::context::AppContext;
 use crate::output::{ErrorOutcome, Outcome};
-use crate::provider;
+use crate::provider::{self, CancelToken};
 use memnoth_session::{Role, Session};
 
 /// `/recap` summarises the transcript it already has in the prompt, so the
 /// turn is offered no tools at all.
 const ALLOWED_TOOLS: &[String] = &[];
 
-/// `/recap` — one-paragraph summary of this session.
+/// `/recap` - one-paragraph summary of this session.
 pub fn run(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
     recap(ctx).map_err(|error| ErrorOutcome::from_anyhow(&error))
 }
@@ -30,27 +30,50 @@ fn recap(ctx: &AppContext) -> Result<Outcome> {
     if session.messages.is_empty() {
         bail!("{session_name} has no messages to recap");
     }
+    recap_session(ctx, &session, &session_name, None)
+}
 
+/// Summarise the live in-memory session on a worker thread. The optional
+/// cancellation token stops the provider request/stream when Esc cancels the
+/// verb; nothing is written back in either case.
+pub(crate) fn recap_live(
+    ctx: &AppContext,
+    session: &Session,
+    cancel: Option<CancelToken>,
+) -> Result<Outcome> {
+    if session.messages.is_empty() {
+        bail!("nothing to recap yet - ask something first");
+    }
+    recap_session(ctx, session, &session.id, cancel)
+}
+
+fn recap_session(
+    ctx: &AppContext,
+    session: &Session,
+    session_name: &str,
+    cancel: Option<CancelToken>,
+) -> Result<Outcome> {
     let settings = provider::Settings::load(&ctx.config)?;
     if !settings.ready() {
         bail!(
-            "no model configured ({}) — /recap needs one; /models connects a provider",
+            "no model configured ({}) - /recap needs one; /models connects a provider",
             settings.key_hint()
         );
     }
 
     let mut tools = provider::Toolbox::new(ctx);
     let mut silent = |_line: &str| {};
-    let answer = provider::run_turn_scoped(
+    let answer = provider::run_turn_scoped_with_cancel(
         &settings,
         &ctx.root,
         &[],
-        &recap_prompt(&session),
+        &recap_prompt(session),
         &mut tools,
         &mut silent,
         "",
         &mut |_| {},
         ALLOWED_TOOLS,
+        cancel,
     )?;
 
     Ok(Outcome::new(

@@ -319,6 +319,7 @@ impl App {
             progress_lines: VecDeque::new(),
             progress_hidden: false,
             running_verb: None,
+            verb_cancel: None,
             provider_test_tx,
             provider_test_rx,
             mcp_token_tx,

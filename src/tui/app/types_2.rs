@@ -617,8 +617,10 @@ pub struct App {
     pub progress_lines: VecDeque<String>,
     pub progress_hidden: bool,
     /// The line whose verb is still running, so a second one is refused by name
-    /// instead of interleaving its answer with the first.
+    /// instead of interleaving its answer with the first. A cancellable worker
+    /// (`/compact`, `/recap`) carries a token here so Esc can stop it.
     pub running_verb: Option<String>,
+    pub verb_cancel: Option<crate::provider::CancelToken>,
     /// Surface back stack: surfaces visited since the last root return.
     pub back_stack: Vec<String>,
     /// Current focus owner: which surface owns the composer and input.
