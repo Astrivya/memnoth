@@ -245,6 +245,23 @@ fn profile_name(profile: Profile) -> &'static str {
 }
 /// NDJSON JSON-RPC loop over any byte transport. Split out of
 /// `run_stdio_server` so tests can drive the real loop over in-memory pipes.
+///
+/// The loop has two halves, and the split is why `notifications/cancelled`
+/// works on stdio:
+///
+/// * the **reader** (this task) parses lines, answers the few that need no tool
+///   work, registers every request that carries an id, and queues the rest;
+/// * one **dispatcher** thread runs the queued requests against the engine and
+///   sends its answers back over a channel.
+///
+/// A single thread cannot do both: while it ran a tool it could not read the
+/// cancellation line naming that tool, so the notification only took effect
+/// after the work it was meant to stop. The dispatcher is one thread, not a
+/// pool, because `MemoryEngine` owns a single SQLite connection (`Send`, not
+/// `Sync`): one request at a time is what the store can do. The queue in front
+/// of it is bounded, and a full queue is answered with an error instead of
+/// blocking the reader — a reader that blocked on the queue could not read a
+/// cancellation either.
 pub(crate) async fn serve<R, W>(
     engine: MemoryEngine,
     coord: Coord,
@@ -258,99 +275,361 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let registry = std::sync::Arc::new(RequestRegistry::new());
+    // Answers from the dispatcher. Unbounded on purpose and bounded in
+    // practice: at most `MAX_IN_FLIGHT_REQUESTS` answers can be outstanding,
+    // and progress notifications on the same channel pass through the already
+    // bounded global queue.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job>(MAX_IN_FLIGHT_REQUESTS);
+
+    let worker_vault = vault.map(Path::to_path_buf);
+    let dispatcher = {
+        let registry = std::sync::Arc::clone(&registry);
+        std::thread::Builder::new()
+            .name("memnoth-mcp-dispatch".to_string())
+            .spawn(move || {
+                dispatch_loop(job_rx, engine, coord, profile, worker_vault, registry, out_tx)
+            })
+            .map_err(|error| anyhow::anyhow!("starting the request dispatcher: {error}"))?
+    };
 
     let mut lines = BufReader::new(stdin).lines();
     // A stdio process is a single connection. `initialize` selects the
     // legacy response envelope for the rest of this process; modern clients
     // can still start directly with `server/discover` or another RPC.
     let mut legacy = false;
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(error) => {
-                // A malformed line is a JSON-RPC parse error, not silence:
-                // the host is waiting on an id it will never see otherwise.
-                // Reply -32700 with a null id and keep serving.
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32700,
-                        "message": format!("Parse error: {error}"),
+
+    loop {
+        tokio::select! {
+            // Biased so a finished answer goes out before the next line is
+            // read: a response that waited for more input would look like a
+            // hang to the host.
+            biased;
+            answer = out_rx.recv() => {
+                match answer {
+                    Some(answer) => {
+                        let answer = if legacy { legacy_response(answer) } else { answer };
+                        write_line(&mut stdout, &answer).await?;
                     }
-                });
-                let resp = if legacy { legacy_response(resp) } else { resp };
-                stdout.write_all(resp.to_string().as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
-                continue;
-            }
-        };
-        match msg.get("method").and_then(Value::as_str) {
-            Some("initialize") => {
-                if let Some(resp) = legacy_initialize(&msg) {
-                    legacy = resp.get("result").is_some();
-                    stdout.write_all(resp.to_string().as_bytes()).await?;
-                    stdout.write_all(b"\n").await?;
-                    stdout.flush().await?;
-                    // First connect to a fresh repo: build its graph in the
-                    // background, after the handshake answer has gone out.
-                    if legacy {
-                        crate::kg_index::maybe_autoindex(vault);
-                    }
+                    // The dispatcher is gone. Nothing can answer any more, so
+                    // the reader stops too.
+                    None => break,
                 }
-                continue;
             }
-            // The initialized notification is the second half of the 2025
-            // lifecycle. JSON-RPC notifications are acknowledged by silence.
-            Some("notifications/initialized") => continue,
-            _ => {}
-        }
-        if let Some(resp) = maybe_agent_response(profile, agent.as_deref(), &msg).await {
-            let resp = if legacy { legacy_response(resp) } else { resp };
-            stdout.write_all(resp.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
-            // Drained here too, and this `continue` is exactly why: the agent bridge handles the
-            // *longest*-running calls in the server, so it is the path where progress matters most.
-            // Returning to the top of the loop without draining would leave those notifications
-            // queued until some unrelated later request — which is the same silence the feature
-            // exists to remove.
-            for notification in drain_notifications() {
-                stdout
-                    .write_all(notification.to_string().as_bytes())
+            incoming = lines.next_line() => {
+                let Some(line) = incoming? else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let msg: Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        // A malformed line is a JSON-RPC parse error, not silence:
+                        // the host is waiting on an id it will never see otherwise.
+                        // Reply -32700 with a null id and keep serving.
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {
+                                "code": -32700,
+                                "message": format!("Parse error: {error}"),
+                            }
+                        });
+                        let resp = if legacy { legacy_response(resp) } else { resp };
+                        write_line(&mut stdout, &resp).await?;
+                        continue;
+                    }
+                };
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        if let Some(resp) = legacy_initialize(&msg) {
+                            legacy = resp.get("result").is_some();
+                            write_line(&mut stdout, &resp).await?;
+                            // First connect to a fresh repo: build its graph in the
+                            // background, after the handshake answer has gone out.
+                            if legacy {
+                                crate::kg_index::maybe_autoindex(vault);
+                            }
+                        }
+                        continue;
+                    }
+                    // The initialized notification is the second half of the 2025
+                    // lifecycle. JSON-RPC notifications are acknowledged by silence.
+                    Some("notifications/initialized") => continue,
+                    // The one notification that must be handled *while* work runs.
+                    // This arm is the reason the reader is not the dispatcher.
+                    Some("notifications/cancelled") => {
+                        cancel_in_flight(&registry, &msg);
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let Some(resp) = maybe_agent_response(profile, agent.as_deref(), &msg).await {
+                    let resp = if legacy { legacy_response(resp) } else { resp };
+                    write_line(&mut stdout, &resp).await?;
+                    // Drained here too, and this `continue` is exactly why: the agent bridge handles the
+                    // *longest*-running calls in the server, so it is the path where progress matters most.
+                    // Returning to the top of the loop without draining would leave those notifications
+                    // queued until some unrelated later request — which is the same silence the feature
+                    // exists to remove.
+                    forward_notifications(&mut stdout).await?;
+                    continue;
+                }
+                // A request is queued only if its id can name it in a cancellation
+                // notification. Anything else — a notification, a null id, an id
+                // the protocol forbids (boolean, array, object) — still goes to the
+                // dispatcher, because the dispatcher owns the engine, but it is
+                // untracked: nothing can cancel it and its answer (if any) is
+                // written as it is.
+                let tracked = msg
+                    .get("id")
+                    .and_then(RequestId::parse)
+                    .map(|id| {
+                        let entry = registry.register(id.clone());
+                        (id, entry)
+                    });
+                let tracked = match tracked {
+                    None => None,
+                    Some((_, Registered::Duplicate)) => {
+                        write_line(
+                            &mut stdout,
+                            &request_error(
+                                &msg.get("id").cloned().unwrap_or(Value::Null),
+                                -32600,
+                                "duplicate request id: a request with this id is still in flight",
+                            ),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Some((_id, Registered::Full)) => {
+                        write_line(
+                            &mut stdout,
+                            &request_error(
+                                &msg.get("id").cloned().unwrap_or(Value::Null),
+                                -32000,
+                                "server busy: too many requests in flight, retry after an answer",
+                            ),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Some((id, Registered::Entry(entry))) => Some((id, entry)),
+                };
+                // `register` happened before this send, and the reader is the only
+                // thread that registers, so a cancellation for this id always finds
+                // an entry. That is what removes the need for an early-cancellation
+                // map.
+                let refused = match job_tx.try_send(Job {
+                    msg,
+                    tracked: tracked.clone(),
+                }) {
+                    Ok(()) => None,
+                    // `Err` hands the job back, so the ids can be released.
+                    Err(std::sync::mpsc::TrySendError::Full(job)) => Some(job),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(job)) => Some(job),
+                };
+                if let Some(job) = refused
+                    && let Some((id, _)) = &job.tracked
+                {
+                    registry.unregister(id);
+                    // A request that was never taken must be answered rather than
+                    // left hanging.
+                    write_line(
+                        &mut stdout,
+                        &request_error(
+                            &job.msg.get("id").cloned().unwrap_or(Value::Null),
+                            -32000,
+                            "server busy: too many requests in flight, retry after an answer",
+                        ),
+                    )
                     .await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
+                }
             }
-            continue;
         }
-        // stdio has no transport-level principal to bind to: the process *is*
-        // the user, so the multi-round-trip state omits the claim rather than
-        // inventing an identity (see `mrtr`).
-        if let Some(resp) = handle_message_for_profile(&engine, &coord, profile, msg, None, vault) {
-            let resp = if legacy { legacy_response(resp) } else { resp };
-            stdout.write_all(resp.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
-        }
-        // Anything a tool queued while answering goes out **after** its response. The order is
-        // load-bearing: a `progressToken` is the client's handle on a request, so progress that
-        // arrived before the client had seen the request would have nothing to attach to.
-        for notification in drain_notifications() {
-            stdout
-                .write_all(notification.to_string().as_bytes())
-                .await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
-        }
+    }
+
+    // End of input. Closing the queue lets the dispatcher finish the request it
+    // is on; joining before the last drain is what keeps that request's answer
+    // from being lost with the process.
+    drop(job_tx);
+    if dispatcher.join().is_err() {
+        eprintln!("memnoth-mcp: request dispatcher stopped unexpectedly");
+    }
+    while let Some(answer) = out_rx.recv().await {
+        let answer = if legacy { legacy_response(answer) } else { answer };
+        write_line(&mut stdout, &answer).await?;
+    }
+    let cancelled = registry.cancelled_count();
+    if cancelled > 0 {
+        eprintln!("memnoth-mcp: {cancelled} request(s) cancelled by the client");
     }
     Ok(())
 }
+
+/// One queued request, and the registry entry that owns its id when it has one.
+struct Job {
+    msg: Value,
+    tracked: Option<(RequestId, std::sync::Arc<RequestEntry>)>,
+}
+
+/// The dispatcher thread: take one job at a time until the reader closes the
+/// queue.
+fn dispatch_loop(
+    jobs: std::sync::mpsc::Receiver<Job>,
+    engine: MemoryEngine,
+    coord: Coord,
+    profile: Profile,
+    vault: Option<PathBuf>,
+    registry: std::sync::Arc<RequestRegistry>,
+    out: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    for job in jobs {
+        run_job(
+            &engine,
+            &coord,
+            profile,
+            vault.as_deref(),
+            &registry,
+            &out,
+            job,
+        );
+    }
+}
+
+/// Run one request to a terminal outcome.
+///
+/// Every path leaves the registry clean, including a panic inside a tool: the
+/// guard removes the entry while unwinding.
+fn run_job(
+    engine: &MemoryEngine,
+    coord: &Coord,
+    profile: Profile,
+    vault: Option<&Path>,
+    registry: &std::sync::Arc<RequestRegistry>,
+    out: &tokio::sync::mpsc::UnboundedSender<Value>,
+    job: Job,
+) {
+    // Cleanup on success, error, cancellation and panic alike.
+    let _cleanup = job
+        .tracked
+        .as_ref()
+        .map(|(id, _)| EntryGuard::new(std::sync::Arc::clone(registry), id.clone()));
+
+    // A cancellation that arrived while this request waited in the queue wins
+    // here: the work never starts and no response is sent.
+    if job
+        .tracked
+        .as_ref()
+        .is_some_and(|(_, entry)| entry.is_cancelled())
+    {
+        return;
+    }
+
+    let id_value = job.msg.get("id").cloned().unwrap_or(Value::Null);
+    let token = job.tracked.as_ref().map(|(_, entry)| entry.token().clone());
+    // The token becomes this thread's request context, which is how a tool body
+    // that already takes a `CancelToken` reaches it (see `request_cancel`). A
+    // panic is caught so one bad tool cannot take the server down or leave its
+    // id claimed.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Test-only barrier: lets a test hold this request inside the dispatcher
+        // so a cancellation can arrive while the work is still running. Compiled
+        // out of production builds.
+        #[cfg(test)]
+        crate::tests::part_07::gate::maybe_block(&job.msg);
+        with_request_token(token.as_ref(), || {
+            handle_message_for_profile(engine, coord, profile, job.msg, None, vault)
+        })
+    }));
+
+    let answer = match outcome {
+        Ok(Some(answer)) => answer,
+        // A notification-shaped message produces no answer.
+        Ok(None) => return,
+        Err(_) => request_error(
+            &id_value,
+            -32603,
+            "internal error: the tool panicked, the request was not completed",
+        ),
+    };
+
+    // The commitment point. A cancellation that won before this line suppresses
+    // the response; one that arrives after it is too late, which the protocol
+    // allows — the client can ignore an answer it no longer wants.
+    let committed = job
+        .tracked
+        .as_ref()
+        .is_none_or(|(_, entry)| entry.commit() == Commit::Write);
+    if committed {
+        let _ = out.send(answer);
+    }
+    for notification in drain_notifications() {
+        let _ = out.send(notification);
+    }
+}
+
+/// Apply a `notifications/cancelled` line. Always silent: the notification is
+/// not a request, so it gets no answer, and an unknown or already finished id is
+/// a normal event rather than an error.
+fn cancel_in_flight(registry: &RequestRegistry, msg: &Value) {
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let Some(entry) = registry.cancel_request(&params) else {
+        return;
+    };
+    match entry.reason() {
+        // The reason is the client's own text and is logged as such. The id is
+        // logged with `Debug`; no request payload is ever logged here.
+        Some(reason) => eprintln!(
+            "memnoth-mcp: request {:?} cancelled by the client: {reason}",
+            entry.id()
+        ),
+        None => eprintln!(
+            "memnoth-mcp: request {:?} cancelled by the client",
+            entry.id()
+        ),
+    }
+}
+
+/// A JSON-RPC error answer for a request this server refused or could not run.
+fn request_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message},
+    })
+}
+
+/// Write one NDJSON message and flush it, so the host sees it immediately.
+async fn write_line<W>(out: &mut W, value: &Value) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    out.write_all(value.to_string().as_bytes()).await?;
+    out.write_all(b"\n").await?;
+    out.flush().await?;
+    Ok(())
+}
+
+/// Send everything a tool queued (progress, mostly) straight to the transport.
+///
+/// The reader answers a few paths itself and drains the queue there; the
+/// dispatcher sends the same queue over its channel after each answer, so the
+/// order "response first, then its progress" holds on both paths.
+async fn forward_notifications<W>(out: &mut W) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    for notification in drain_notifications() {
+        write_line(out, &notification).await?;
+    }
+    Ok(())
+}
+
 /// Remove modern-only envelope and cache fields from ordinary results. An
 /// interim result has no valid 2025 representation, so return an explicit
 /// error instead of a success the legacy host cannot continue.

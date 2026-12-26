@@ -435,7 +435,9 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_MEM_INGEST,
-        call: |args, surface| run_mem_ingest(args, surface.engine(), None),
+        call: |args, surface| {
+            run_mem_ingest(args, surface.engine(), current_request_token().as_ref())
+        },
     });
 
     registry.add(McpTool {
@@ -758,7 +760,13 @@ fn mcp_registry() -> Registry {
     // ── code-graph surface ───────────────────────────────────────────────
     registry.add(McpTool {
         def: &TOOL_KG_INDEX,
-        call: |args, _surface| crate::kg_index::run_kg_index(args, None),
+        // The request's own token, when the stdio dispatcher installed one: an
+        // inline `kg_index` then stops at its checkpoints instead of running to
+        // the end for a client that has already cancelled. `None` on HTTP and in
+        // tests, which is exactly the behaviour before request cancellation.
+        call: |args, _surface| {
+            crate::kg_index::run_kg_index(args, current_request_token().as_ref())
+        },
     });
 
     registry.add(McpTool {
