@@ -715,27 +715,28 @@ impl Graph {
         Ok(out)
     }
 
-    /// Mentions of `names` inside one declaration, capped at `limit`.
+    /// Keep up to `limit` matching sites inside one declaration. Only the
+    /// caller can check the source line, so apply the cap after filtering.
     ///
     /// This is the callee half of the graph: `refs.container` is the innermost
     /// declaration a mention sits in, so filtering on it is what keeps a call
     /// made in `caller()` from being reported as a call made by `callee()` just
     /// because both names appear in the same file.
-    pub fn refs_in_container(
+    pub fn refs_in_container<T>(
         &self,
         names: &[String],
         container: &str,
         limit: usize,
-    ) -> Result<Vec<RefRow>> {
+        mut classify: impl FnMut(RefRow) -> Option<T>,
+    ) -> Result<Vec<T>> {
         if names.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let sql = format!(
             "SELECT DISTINCT name, path, line, COALESCE(container, '')
              FROM refs WHERE name IN ({}) AND COALESCE(container, '') = ?
-             ORDER BY path, line LIMIT {}",
-            placeholders(names.len()),
-            limit
+             ORDER BY path, line, name",
+            placeholders(names.len())
         );
         let container = container.to_string();
         let mut statement = self.conn.prepare(&sql)?;
@@ -752,7 +753,12 @@ impl Graph {
         )?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            if let Some(hit) = classify(row?) {
+                out.push(hit);
+                if out.len() == limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
