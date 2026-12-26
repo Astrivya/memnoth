@@ -679,6 +679,10 @@ name = "staged_restore"
 path = "tests/vault/staged_restore.rs"
 
 [[test]]
+name = "vault_affected"
+path = "tests/vault/vault_affected.rs"
+
+[[test]]
 name = "vault_asof_known"
 path = "tests/vault/vault_asof_known.rs"
 

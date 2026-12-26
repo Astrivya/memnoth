@@ -727,6 +727,9 @@ _memnoth() {
             memnoth__subcmd__telemetry,status)
                 cmd="memnoth__subcmd__telemetry__subcmd__status"
                 ;;
+            memnoth__subcmd__vault,affected)
+                cmd="memnoth__subcmd__vault__subcmd__affected"
+                ;;
             memnoth__subcmd__vault,asof)
                 cmd="memnoth__subcmd__vault__subcmd__asof"
                 ;;
@@ -8485,12 +8488,50 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__vault)
-            opts="-h --root --vault --namespace --json --quiet --resume --help init status sync remember recall asof history contradictions"
+            opts="-h --root --vault --namespace --json --quiet --resume --help init status sync remember recall asof history affected contradictions"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__vault__subcmd__affected)
+            opts="-h --term --limit --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --term)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --limit)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

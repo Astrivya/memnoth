@@ -5311,6 +5311,20 @@ pub enum VaultCommand {
         /// Entity name.
         name: String,
     },
+    /// Commits and chats that mention a belief while an old version stood.
+    ///
+    /// Run it after `vault correct` to find work that may need another look.
+    /// A mention is a lead, not proof that the work relied on the belief.
+    Affected {
+        /// Entity name.
+        name: String,
+        /// Another word to search for, such as a constant's name. Repeatable.
+        #[arg(long = "term", value_name = "WORD")]
+        terms: Vec<String>,
+        /// Maximum commits and chats to print per version. JSON has them all.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Beliefs that were explicitly contradicted, both sources kept.
     ///
     /// `disputed` is the same verb under the name the team docs use; both

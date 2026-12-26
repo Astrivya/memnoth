@@ -4336,6 +4336,29 @@ memnoth vault history auth
 
 ---
 
+### `memnoth vault affected`
+
+Commits and chats that mention a belief while an old version stood
+
+**Examples:**
+
+```bash
+memnoth vault affected auth --term session_ttl
+```
+
+**Required arguments:**
+
+- `--name` (string) — Entity name
+
+**Optional arguments:**
+
+- `--term` (string) — Another word to search for (default: "")
+- `--limit` (integer) — Maximum rows to print per version (default: 20)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
 ### `memnoth vault contradictions`
 
 Beliefs explicitly contradicted, both sources kept
