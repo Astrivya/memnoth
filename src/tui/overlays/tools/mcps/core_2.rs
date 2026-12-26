@@ -208,6 +208,7 @@ impl McpsOverlay {
         };
         match crate::mcp::list(ctx) {
             Ok(report) => {
+                self.host_refresh_fingerprint = host_state_fingerprint(&report).ok();
                 self.endpoint = report.url.clone();
                 let env_token = ctx.mcp_token();
                 let endpoint = self.endpoint.clone();
@@ -260,6 +261,7 @@ impl McpsOverlay {
                     .collect();
             }
             Err(error) => {
+                self.host_refresh_fingerprint = None;
                 self.note = Some(format!("could not read host configs: {error:#}"));
                 self.hosts.clear();
                 self.registrations.clear();
@@ -387,6 +389,48 @@ impl McpsOverlay {
             self.selected = self.selected.min(self.rows().len().saturating_sub(1));
         }
         self.note.is_none()
+    }
+
+    /// Check host configs on a worker thread so changes from `mcp watch` (or
+    /// another local writer) appear in an already-open `/mcps` screen. Only a
+    /// changed fingerprint triggers the more complete UI reload.
+    fn poll_host_state(&mut self) {
+        if let Some(rx) = self.host_refresh_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(fingerprint)) => {
+                    let changed = self.host_refresh_fingerprint != Some(fingerprint);
+                    self.host_refresh_fingerprint = Some(fingerprint);
+                    if changed {
+                        let note = self.note.take();
+                        self.reload();
+                        if self.note.is_none() {
+                            self.note = note;
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => self.host_refresh_rx = Some(rx),
+            }
+        }
+
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+        let due = self
+            .host_refresh_started
+            .is_none_or(|started| started.elapsed() >= REFRESH_INTERVAL);
+        if self.host_refresh_rx.is_none() && due {
+            let Some(ctx) = self.ctx.clone() else {
+                return;
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.host_refresh_rx = Some(rx);
+            self.host_refresh_started = Some(Instant::now());
+            std::thread::spawn(move || {
+                let result = crate::mcp::list(&ctx)
+                    .and_then(|report| host_state_fingerprint(&report).map_err(anyhow::Error::msg))
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(result);
+            });
+        }
     }
 
     fn host_row(&self, client: &str) -> Option<&HostRow> {
@@ -825,4 +869,15 @@ impl McpsOverlay {
         crate::mcp::clients::snippet(kind, &entry)
     }
 
+}
+
+/// Hash only the local MCP list report. The serialized bytes stay in memory;
+/// the fingerprint is never displayed or sent to the cloud.
+fn host_state_fingerprint(report: &crate::mcp::ListReport) -> anyhow::Result<u64> {
+    use std::hash::{Hash, Hasher};
+
+    let bytes = serde_json::to_vec(&(&report.clients, &report.registrations))?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Ok(hasher.finish())
 }

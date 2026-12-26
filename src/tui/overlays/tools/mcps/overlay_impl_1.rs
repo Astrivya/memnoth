@@ -45,6 +45,7 @@ impl Overlay for McpsOverlay {
         if self.tab == Tab::Live {
             self.live.poll();
         }
+        self.poll_host_state();
         // A finished mint parks on the app (the run loop drained it there);
         // an open screen collects it here, a closed one on its next open.
         if let Some(minted) = app.pending_mcp_token.take() {

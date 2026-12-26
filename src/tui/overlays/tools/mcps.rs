@@ -36,6 +36,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Stdio,
@@ -433,6 +434,13 @@ pub struct McpsOverlay {
     probes: BTreeMap<String, HostLaunch>,
     /// A probe runs off the UI thread because it launches real processes.
     probe_rx: Option<Receiver<Vec<HostLaunch>>>,
+    /// A lightweight local MCP config read, used to notice changes applied by
+    /// the paired companion while this overlay remains open.
+    host_refresh_rx: Option<Receiver<Result<u64, String>>>,
+    /// Hash of the last host state this overlay rendered.
+    host_refresh_fingerprint: Option<u64>,
+    /// Last start time for the background host-state read.
+    host_refresh_started: Option<Instant>,
     /// Per-host scope preference for the Connect-host tab: `true` = project
     /// scope. Only hosts with a project config file consult it; the default
     /// (absent) is project, matching what `mn mcp add` writes today.
