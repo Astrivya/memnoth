@@ -489,6 +489,7 @@ fn settle(
             persist(app, store, session, &busy.prompt, &answer.text);
         }
         Err(error) => {
+            app.finish_stream();
             app.push(EntryRole::Error, format!("{error:#}"));
             app.clear_follow_ups();
             // The question is kept and the answer is empty: a failed turn has to
