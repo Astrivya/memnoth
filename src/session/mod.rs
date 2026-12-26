@@ -9,7 +9,10 @@
 //! otherwise. Resuming carries decisions and corrections forward because the
 //! graph is the memory and the session is only the conversation that reads it.
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -47,6 +50,10 @@ pub struct SessionStore {
     /// never reach `Session::save`. [`SessionMode::Normal`] unless a caller
     /// sets it with [`SessionStore::with_session_mode`].
     session_mode: SessionMode,
+    /// Last session bytes this store wrote (or loaded), per path, with the
+    /// file length they produced. An unchanged prefix appends only the new
+    /// JSONL rows; any other change falls back to an atomic rewrite.
+    last_written: Arc<Mutex<HashMap<PathBuf, (Session, u64)>>>,
 }
 
 /// One row of the session list.
@@ -99,6 +106,7 @@ impl SessionStore {
         Self {
             dir: dir.into(),
             session_mode: SessionMode::Normal,
+            last_written: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -198,9 +206,50 @@ impl SessionStore {
                 self.dir.display()
             );
         }
-        session
+        let path = session.path(&self.dir);
+        let mut cache = self
+            .last_written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Append-only fast path: when this store wrote the file last and the
+        // session only grew, the existing bytes stay untouched and one small
+        // delta lands at the end. Rewind, compaction, a replaced row, or an
+        // external editor trip the length/content check and rewrite atomically.
+        if let Some((previous, written_len)) = cache.get(&path).cloned()
+            && std::fs::metadata(&path)
+                .map(|metadata| metadata.len() == written_len)
+                .unwrap_or(false)
+            && let Some(delta) = session.append_delta(&previous)?
+        {
+            if delta.is_empty() {
+                return Ok(path);
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .with_context(|| format!("cannot append {}", path.display()))?;
+            file.write_all(delta.as_bytes())
+                .with_context(|| format!("cannot append {}", path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("cannot sync {}", path.display()))?;
+            cache.insert(
+                path.clone(),
+                (session.clone(), written_len + delta.len() as u64),
+            );
+            return Ok(path);
+        }
+        drop(cache);
+        let written = session
             .save(&self.dir)
-            .with_context(|| format!("cannot write the session under {}", self.dir.display()))
+            .with_context(|| format!("cannot write the session under {}", self.dir.display()))?;
+        let len = std::fs::metadata(&written)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        self.last_written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(written.clone(), (session.clone(), len));
+        Ok(written)
     }
 
     /// The sidecar that remembers a session's working directory.
@@ -985,6 +1034,39 @@ mod tests {
         assert!(session.is_incognito());
         assert!(store.save(&session).is_err());
         assert!(!store.path("strict-one").unwrap().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growing_session_appends_only_new_rows_and_loads_back() {
+        let dir =
+            std::env::temp_dir().join(format!("memnoth-append-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir);
+        let (mut session, _) = store.load_or_create("append").unwrap();
+        session.push(Role::User, "first");
+        let path = store.save(&session).unwrap();
+        let first = std::fs::read(&path).unwrap();
+
+        session.push(Role::Assistant, "second");
+        store.save(&session).unwrap();
+        let second = std::fs::read(&path).unwrap();
+        assert!(
+            second.starts_with(&first),
+            "the existing file bytes must stay untouched on an append"
+        );
+        assert!(second.len() > first.len());
+        let loaded = Session::load(&path).unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[1].content, "second");
+
+        // A non-append change (removing the last message) trips the prefix
+        // check and falls back to a full atomic rewrite.
+        session.messages.pop();
+        store.save(&session).unwrap();
+        let rewritten = Session::load(&path).unwrap();
+        assert_eq!(rewritten.messages.len(), 1);
+        assert_eq!(rewritten.messages[0].content, "first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

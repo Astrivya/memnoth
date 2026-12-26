@@ -317,24 +317,12 @@ impl Session {
         sessions_dir.join(format!("{}.jsonl", self.id))
     }
 
-    /// Write the session, creating the directory if needed. Returns the path written.
+    /// The complete canonical JSONL representation of this session.
     ///
-    /// An incognito session ([`Session::is_incognito`]) is refused with an
-    /// error before anything touches the filesystem — no directory is
-    /// created and no file is written — so a caller that forgets to check
-    /// cannot persist one by accident. The refusal is an error rather than
-    /// a silent no-op so the caller notices: silently "succeeding" at not
-    /// saving is how a session the user expected to resume vanishes.
-    pub fn save(&self, sessions_dir: &Path) -> Result<PathBuf> {
-        if self.incognito {
-            anyhow::bail!(
-                "incognito session {} is not saved: incognito sessions stay in memory and are never written to disk",
-                self.id
-            );
-        }
-        fs::create_dir_all(sessions_dir)
-            .with_context(|| format!("cannot create {}", sessions_dir.display()))?;
-        let path = self.path(sessions_dir);
+    /// One header line followed by every body row, each newline-terminated.
+    /// Exposed so a store can compare versions and append only newly added
+    /// rows without re-serialising the public row types itself.
+    pub fn to_jsonl(&self) -> Result<String> {
         let mut out = String::new();
         out.push_str(&serde_json::to_string(&Header {
             // Each row kind past messages bumped the version (see
@@ -377,6 +365,61 @@ impl Session {
             out.push_str(&serde_json::to_string(loss)?);
             out.push('\n');
         }
+        Ok(out)
+    }
+
+    /// Body rows appended since `previous`, when `previous` is an exact prefix
+    /// of every section and the header is unchanged.
+    ///
+    /// `None` means the change was not append-only (a rewind, a compaction, a
+    /// renamed header), so the caller must rewrite the whole file. An empty
+    /// string means nothing changed.
+    pub fn append_delta(&self, previous: &Session) -> Result<Option<String>> {
+        let same_header = self.id == previous.id
+            && self.model == previous.model
+            && self.created_ms == previous.created_ms
+            && self.project_id == previous.project_id
+            && self.incognito == previous.incognito;
+        if !same_header {
+            return Ok(None);
+        }
+        let mut out = String::new();
+        if !append_new_rows(&self.messages, &previous.messages, &mut out)?
+            || !append_new_rows(&self.receipts, &previous.receipts, &mut out)?
+            || !append_new_rows(&self.writes, &previous.writes, &mut out)?
+            || !append_new_rows(&self.checkpoints, &previous.checkpoints, &mut out)?
+            || !append_new_rows(&self.approvals, &previous.approvals, &mut out)?
+            || !append_new_rows(&self.subagents, &previous.subagents, &mut out)?
+            || !append_new_rows(
+                &self.compaction_losses,
+                &previous.compaction_losses,
+                &mut out,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// Write the session, creating the directory if needed. Returns the path written.
+    ///
+    /// An incognito session ([`Session::is_incognito`]) is refused with an
+    /// error before anything touches the filesystem — no directory is
+    /// created and no file is written — so a caller that forgets to check
+    /// cannot persist one by accident. The refusal is an error rather than
+    /// a silent no-op so the caller notices: silently "succeeding" at not
+    /// saving is how a session the user expected to resume vanishes.
+    pub fn save(&self, sessions_dir: &Path) -> Result<PathBuf> {
+        if self.incognito {
+            anyhow::bail!(
+                "incognito session {} is not saved: incognito sessions stay in memory and are never written to disk",
+                self.id
+            );
+        }
+        fs::create_dir_all(sessions_dir)
+            .with_context(|| format!("cannot create {}", sessions_dir.display()))?;
+        let path = self.path(sessions_dir);
+        let out = self.to_jsonl()?;
         // Write-then-rename: a crash mid-save leaves the previous session intact rather
         // than a half-written file that reads as a short conversation.
         let tmp = path.with_extension("jsonl.tmp");
@@ -493,4 +536,21 @@ impl Session {
         };
         Ok((session, report))
     }
+}
+
+/// Serialize only the suffix of `current` beyond `prior`, or return `false`
+/// when `prior` is not an exact prefix (a rewrite is required).
+fn append_new_rows<T: PartialEq + serde::Serialize>(
+    current: &[T],
+    prior: &[T],
+    out: &mut String,
+) -> Result<bool> {
+    if prior.len() > current.len() || current[..prior.len()] != *prior {
+        return Ok(false);
+    }
+    for row in &current[prior.len()..] {
+        out.push_str(&serde_json::to_string(row)?);
+        out.push('\n');
+    }
+    Ok(true)
 }
