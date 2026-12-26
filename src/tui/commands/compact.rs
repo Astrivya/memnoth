@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::checkpoint::{CheckpointStore, latest_session};
 use crate::context::AppContext;
 use crate::output::{ErrorOutcome, Outcome};
-use crate::provider;
+use crate::provider::{self, CancelToken};
 use memnoth_session::{Role, Session};
 
 /// Messages kept verbatim after the summary. The last exchange is what a
@@ -21,6 +21,27 @@ pub(crate) const KEEP_TAIL: usize = 2;
 /// Compaction summarises the transcript it already has in the prompt, so the
 /// turn is offered no tools at all.
 const ALLOWED_TOOLS: &[String] = &[];
+
+/// Soft per-map-chunk character budget for large transcripts. A session that
+/// fits in one chunk keeps the single-shot prompt; beyond it, chunks are
+/// summarised independently and reduced, so no old message is silently omitted.
+const MAP_CHUNK_CHARS: usize = 40_000;
+/// One oversized message is clipped at this budget before entering a chunk.
+const MAX_MESSAGE_CHARS: usize = 80_000;
+/// Bound on the reduce prompt; each partial summary gets a fair share.
+const MAX_REDUCE_CHARS: usize = 120_000;
+
+/// The summariser's answer plus enough accounting to price a map-reduce run.
+#[derive(Debug, Clone)]
+struct SummaryAnswer {
+    text: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    input_reported: bool,
+    output_reported: bool,
+    prompt_chars: usize,
+    output_chars: usize,
+}
 
 /// `/compact [focus]` — compact the newest conversation.
 pub fn run(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome, ErrorOutcome> {
@@ -55,6 +76,7 @@ pub(crate) fn compact_live(
     ctx: &AppContext,
     source: &Session,
     focus: Option<&str>,
+    cancel: Option<CancelToken>,
 ) -> Result<TuiCompaction> {
     if source.messages.is_empty() {
         bail!("nothing to compact yet — ask something first");
@@ -73,20 +95,7 @@ pub(crate) fn compact_live(
         "before compact",
         Some(&ctx.root),
     )?;
-    let prompt = summary_prompt(source, focus);
-    let mut tools = provider::Toolbox::new(ctx);
-    let mut silent = |_line: &str| {};
-    let answer = provider::run_turn_scoped(
-        &settings,
-        &ctx.root,
-        &[],
-        &prompt,
-        &mut tools,
-        &mut silent,
-        "",
-        &mut |_| {},
-        ALLOWED_TOOLS,
-    )?;
+    let answer = summarize_session(ctx, &settings, source, focus, cancel.as_ref())?;
     let compacted = build_compacted(source, &answer.text, KEEP_TAIL);
     let loss = crate::compaction_loss::record_from_manual(
         &session_name,
@@ -104,15 +113,15 @@ pub(crate) fn compact_live(
         .map(|message| message.content.chars().count())
         .sum();
     let context_after = (chars.div_ceil(4)).max(1) as u64;
-    let input_estimated = !answer.input_usage_reported || answer.input_tokens == 0;
-    let output_estimated = !answer.output_usage_reported || answer.output_tokens == 0;
+    let input_estimated = !answer.input_reported || answer.input_tokens == 0;
+    let output_estimated = !answer.output_reported || answer.output_tokens == 0;
     let input_tokens = if input_estimated {
-        (prompt.chars().count().div_ceil(4)).max(1) as u64
+        (answer.prompt_chars.div_ceil(4)).max(1) as u64
     } else {
         answer.input_tokens
     };
     let output_tokens = if output_estimated {
-        (answer.text.chars().count().div_ceil(4)).max(1) as u64
+        (answer.output_chars.div_ceil(4)).max(1) as u64
     } else {
         answer.output_tokens
     };
@@ -160,20 +169,7 @@ fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {
         Some(&ctx.root),
     )?;
 
-    let prompt = summary_prompt(&session, focus);
-    let mut tools = provider::Toolbox::new(ctx);
-    let mut silent = |_line: &str| {};
-    let answer = provider::run_turn_scoped(
-        &settings,
-        &ctx.root,
-        &[],
-        &prompt,
-        &mut tools,
-        &mut silent,
-        "",
-        &mut |_| {},
-        ALLOWED_TOOLS,
-    )?;
+    let answer = summarize_session(ctx, &settings, &session, focus, None)?;
 
     let mut compacted = build_compacted(&session, &answer.text, KEEP_TAIL);
 
@@ -240,6 +236,208 @@ fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {
     ))
 }
 
+/// Run the map-reduce summary pipeline for one session.
+///
+/// A transcript that fits one prompt keeps the single-shot path. Larger
+/// transcripts are split into bounded chunks, each summarised independently,
+/// then the partial summaries are reduced into the final continuation summary.
+/// That keeps old paths/commands/errors in the result instead of dropping the
+/// oldest messages at the prompt budget.
+fn summarize_session(
+    ctx: &AppContext,
+    settings: &provider::Settings,
+    source: &Session,
+    focus: Option<&str>,
+    cancel: Option<&CancelToken>,
+) -> Result<SummaryAnswer> {
+    let prompts = summary_prompts(source, focus);
+    if prompts.len() <= 1 {
+        let Some(prompt) = prompts.first() else {
+            bail!("nothing to summarise");
+        };
+        return run_summary_turn(ctx, settings, prompt, cancel);
+    }
+    let total = prompts.len();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut input_reported = true;
+    let mut output_reported = true;
+    let mut prompt_chars = 0usize;
+    let mut output_chars = 0usize;
+    let mut parts = Vec::with_capacity(total);
+    for (index, prompt) in prompts.iter().enumerate() {
+        check_summary_cancelled(cancel)?;
+        let answer = run_summary_turn(ctx, settings, prompt, cancel)?;
+        input_tokens = input_tokens.saturating_add(answer.input_tokens);
+        output_tokens = output_tokens.saturating_add(answer.output_tokens);
+        input_reported &= answer.input_reported;
+        output_reported &= answer.output_reported;
+        prompt_chars = prompt_chars.saturating_add(answer.prompt_chars);
+        output_chars = output_chars.saturating_add(answer.output_chars);
+        parts.push(format!(
+            "Part {}/{}:\n{}",
+            index + 1,
+            total,
+            answer.text.trim()
+        ));
+    }
+    check_summary_cancelled(cancel)?;
+    let reduce = reduce_prompt(&parts, focus, source.messages.len());
+    let answer = run_summary_turn(ctx, settings, &reduce, cancel)?;
+    input_tokens = input_tokens.saturating_add(answer.input_tokens);
+    output_tokens = output_tokens.saturating_add(answer.output_tokens);
+    input_reported &= answer.input_reported;
+    output_reported &= answer.output_reported;
+    prompt_chars = prompt_chars.saturating_add(answer.prompt_chars);
+    output_chars = output_chars.saturating_add(answer.output_chars);
+    Ok(SummaryAnswer {
+        text: answer.text,
+        input_tokens,
+        output_tokens,
+        input_reported,
+        output_reported,
+        prompt_chars,
+        output_chars,
+    })
+}
+
+fn check_summary_cancelled(cancel: Option<&CancelToken>) -> Result<()> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        bail!("cancelled; the original session is unchanged");
+    }
+    Ok(())
+}
+
+fn run_summary_turn(
+    ctx: &AppContext,
+    settings: &provider::Settings,
+    prompt: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<SummaryAnswer> {
+    check_summary_cancelled(cancel)?;
+    let mut tools = provider::Toolbox::new(ctx);
+    let mut silent = |_line: &str| {};
+    let answer = provider::run_turn_scoped_with_cancel(
+        settings,
+        &ctx.root,
+        &[],
+        prompt,
+        &mut tools,
+        &mut silent,
+        "",
+        &mut |_| {},
+        ALLOWED_TOOLS,
+        cancel.cloned(),
+    )?;
+    Ok(SummaryAnswer {
+        input_tokens: answer.input_tokens,
+        output_tokens: answer.output_tokens,
+        input_reported: answer.input_usage_reported,
+        output_reported: answer.output_usage_reported,
+        prompt_chars: prompt.chars().count(),
+        output_chars: answer.text.chars().count(),
+        text: answer.text,
+    })
+}
+
+/// One prompt per map chunk, or the original single prompt when the whole
+/// transcript fits.
+fn summary_prompts(session: &Session, focus: Option<&str>) -> Vec<String> {
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for message in &session.messages {
+        let role = match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+            Role::Tool => "tool",
+        };
+        let mut line = format!("{role}: {}\n\n", message.content);
+        if line.chars().count() > MAX_MESSAGE_CHARS {
+            line = line.chars().take(MAX_MESSAGE_CHARS).collect();
+            line.push_str("\n[message truncated to stay within the summariser chunk budget]\n\n");
+        }
+        let len = line.chars().count();
+        if !current.is_empty() && used.saturating_add(len) > MAP_CHUNK_CHARS {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        used = used.saturating_add(len);
+        current.push(line);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.len() <= 1 {
+        return vec![summary_prompt(session, focus)];
+    }
+    let total = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, lines)| chunk_prompt(index + 1, total, &lines, focus))
+        .collect()
+}
+
+fn chunk_prompt(index: usize, total: usize, lines: &[String], focus: Option<&str>) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "Summarise part {index} of {total} of a coding session for a later merge. Preserve, \
+         verbatim: file paths, commands run, errors seen, decisions made, and anything still \
+         unresolved. Do not call tools or ask questions; if anything is unclear, state your \
+         assumption or note the gap. Answer with the summary only.\n"
+    ));
+    if let Some(focus) = focus.map(str::trim).filter(|focus| !focus.is_empty()) {
+        prompt.push_str(&format!("Focus on: {focus}\n"));
+    }
+    prompt.push_str(&format!(
+        "\n{} message(s) follow in this part.\n\n",
+        lines.len()
+    ));
+    for line in lines {
+        prompt.push_str(line);
+    }
+    prompt
+}
+
+/// Reduce partial summaries into one continuation summary, sharing the input
+/// budget across parts so no part is silently dropped.
+fn reduce_prompt(parts: &[String], focus: Option<&str>, message_count: usize) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(
+        "Combine these partial summaries of one coding session into a single continuation \
+         summary. Preserve verbatim: file paths, commands run, errors seen, decisions made, and \
+         anything still unresolved. Reconcile duplicates instead of repeating them. Do not call \
+         tools or ask questions. Answer with the summary only.\n",
+    );
+    if let Some(focus) = focus.map(str::trim).filter(|focus| !focus.is_empty()) {
+        prompt.push_str(&format!("Focus on: {focus}\n"));
+    }
+    prompt.push_str(&format!(
+        "\n{message_count} original messages are covered by {} partial summaries.\n\n",
+        parts.len()
+    ));
+    let per_part = MAX_REDUCE_CHARS / parts.len().max(1);
+    for (index, part) in parts.iter().enumerate() {
+        let mut text = part.as_str();
+        let clipped;
+        if text.chars().count() > per_part {
+            clipped = format!(
+                "{}\n[part truncated to fit the reduce budget]",
+                text.chars().take(per_part).collect::<String>()
+            );
+            text = &clipped;
+        }
+        prompt.push_str(&format!(
+            "--- summary {} ---\n{}\n\n",
+            index + 1,
+            text.trim()
+        ));
+    }
+    prompt
+}
+
 /// The prompt a summariser is asked for.
 ///
 /// It names what must survive: a summary that drops a file path or an error is
@@ -259,6 +457,8 @@ pub(crate) fn summary_prompt(session: &Session, focus: Option<&str>) -> String {
         "\n{} messages follow.\n\n",
         session.messages.len()
     ));
+    const MAX_SUMMARY_INPUT_CHARS: usize = 120_000;
+    let mut lines: Vec<String> = Vec::with_capacity(session.messages.len());
     for message in &session.messages {
         let role = match message.role {
             Role::User => "user",
@@ -266,7 +466,30 @@ pub(crate) fn summary_prompt(session: &Session, focus: Option<&str>) -> String {
             Role::System => "system",
             Role::Tool => "tool",
         };
-        prompt.push_str(&format!("{role}: {}\n\n", message.content));
+        let mut line = format!("{role}: {}\n\n", message.content);
+        if line.chars().count() > MAX_SUMMARY_INPUT_CHARS {
+            line = line.chars().take(MAX_SUMMARY_INPUT_CHARS).collect();
+            line.push_str("\n[message truncated to stay within the summariser budget]\n\n");
+        }
+        lines.push(line);
+    }
+    let mut used = 0usize;
+    let mut first_kept = lines.len();
+    for (index, line) in lines.iter().enumerate().rev() {
+        let len = line.chars().count();
+        if used + len > MAX_SUMMARY_INPUT_CHARS {
+            break;
+        }
+        used += len;
+        first_kept = index;
+    }
+    if first_kept > 0 {
+        prompt.push_str(&format!(
+            "[{first_kept} older message(s) omitted to stay within the summariser budget]\n\n"
+        ));
+    }
+    for line in &lines[first_kept..] {
+        prompt.push_str(line);
     }
     prompt
 }
@@ -339,6 +562,50 @@ mod tests {
         assert!(compacted.messages[0].content.contains("4 messages"));
         assert_eq!(compacted.messages[1].content, "now add a test");
         assert_eq!(compacted.messages[2].content, "added tests/login.rs");
+    }
+
+    #[test]
+    fn large_sessions_split_into_bounded_map_chunks_and_reduce() {
+        let mut large = Session::new("memnoth-local");
+        large.id = "large".to_string();
+        for index in 0..40 {
+            large.push(Role::User, format!("user-{index} {}", "x".repeat(2_000)));
+            large.push(
+                Role::Assistant,
+                format!("assistant-{index} edited src/file_{index}.rs"),
+            );
+        }
+        let prompts = summary_prompts(&large, Some("the redirect"));
+        assert!(
+            prompts.len() > 1,
+            "large session must map over several chunks"
+        );
+        let joined = prompts.join("\n");
+        assert!(joined.contains("user-0 "), "oldest message must survive");
+        assert!(joined.contains("assistant-39 edited src/file_39.rs"));
+        let parts: Vec<String> = (0..prompts.len())
+            .map(|index| format!("Part {}: summary {}", index + 1, index))
+            .collect();
+        let reduce = reduce_prompt(&parts, Some("the redirect"), large.messages.len());
+        assert!(reduce.contains("Focus on: the redirect"));
+        assert!(reduce.contains("40 original messages") || reduce.contains("80 original messages"));
+        assert!(reduce.contains("summary 1"));
+    }
+
+    #[test]
+    fn a_short_session_keeps_the_single_shot_prompt() {
+        let prompts = summary_prompts(&session(), None);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("4 messages follow"));
+    }
+
+    #[test]
+    fn a_cancelled_summary_stops_before_any_request() {
+        let token = CancelToken::new();
+        token.cancel();
+        let error = check_summary_cancelled(Some(&token)).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(check_summary_cancelled(None).is_ok());
     }
 
     #[test]

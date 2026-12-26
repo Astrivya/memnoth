@@ -40,6 +40,31 @@ pub use costs::{
 pub use health::{Check, Health};
 pub use protocol::PROTOCOL_VERSION;
 pub use recovery::RecoveryPolicy;
+/// Out-of-band in-memory hosted tokens keyed by env var name. Kept out of the
+/// process environment so child processes (`run_command`, `/tasks`, MCP stdio)
+/// cannot inherit a minted bearer through the environment.
+static RUNTIME_TOKENS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+pub fn remember_runtime_token(name: &str, token: &str) {
+    if let Ok(mut tokens) = RUNTIME_TOKENS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+    {
+        tokens.insert(name.to_string(), token.to_string());
+    }
+}
+
+/// Resolve a token remembered by [`remember_runtime_token`].
+pub fn runtime_token(name: &str) -> Option<String> {
+    RUNTIME_TOKENS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+        .ok()
+        .and_then(|tokens| tokens.get(name).cloned())
+}
+
 pub use transport::{HttpTransport, StdioTransport, Transport};
 
 #[cfg(test)]

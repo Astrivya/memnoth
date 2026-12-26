@@ -8,9 +8,18 @@ fn parse_vault(args: &[String]) -> Parsed {
     let rest = &args[1..];
     match action.as_str() {
         "help" => Parsed::Usage(VAULT_USAGE.to_string()),
-        "init" => Parsed::Run(Verb::Vault(VaultArgs {
-            action: VaultCommand::Init,
-        })),
+        "init" => {
+            let (flags, positional) = split_flags(rest);
+            if let Some(extra) = positional.first() {
+                return Parsed::Unknown(format!("unexpected argument {extra:?} for /vault init"));
+            }
+            let local = flags
+                .get("local")
+                .is_some_and(|value| value != "false" && value != "0");
+            Parsed::Run(Verb::Vault(VaultArgs {
+                action: VaultCommand::Init { local },
+            }))
+        }
         "status" => Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Status,
         })),

@@ -222,15 +222,79 @@ impl StdioTransport {
         env: &BTreeMap<String, String>,
         cwd: Option<&Path>,
     ) -> Result<Self> {
+        Self::spawn_in_with(command, args, env, cwd, false)
+    }
+
+    /// Start an agent-owned server with a scrubbed environment: no provider
+    /// keys, hosted tokens or other `MEMNOTH_*` variables leak into third-party
+    /// MCP children. The caller's configured `env` still applies on top.
+    pub fn spawn_scrubbed(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+    ) -> Result<Self> {
+        Self::spawn_in_with(command, args, env, cwd, true)
+    }
+
+    fn spawn_in_with(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+        scrub: bool,
+    ) -> Result<Self> {
         let mut process = command_for(command);
         process
             .args(args)
-            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if scrub {
+            process.env_clear();
+            const SAFE_ENV: &[&str] = &[
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "USER",
+                "USERNAME",
+                "LOGNAME",
+                "SystemRoot",
+                "SYSTEMROOT",
+                "WINDIR",
+                "ComSpec",
+                "COMSPEC",
+                "PATHEXT",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "TERM",
+                "LANG",
+                "LANGUAGE",
+                "LC_ALL",
+                "LC_CTYPE",
+                "TZ",
+                "SHELL",
+            ];
+            for (key, value) in std::env::vars_os() {
+                if key
+                    .to_str()
+                    .is_some_and(|name| SAFE_ENV.iter().any(|safe| safe.eq_ignore_ascii_case(name)))
+                {
+                    process.env(key, value);
+                }
+            }
+        }
+        process.envs(env);
         if let Some(cwd) = cwd {
             process.current_dir(cwd);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            process.process_group(0);
         }
         let mut child = process
             .spawn()
@@ -413,9 +477,29 @@ impl Transport for StdioTransport {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        // A server that outlives the client is a leaked process on someone's machine. A kill that
-        // fails means it already exited — the normal case on the error path — so only an
-        // unexpected failure is reported.
+        // A server that outlives the client is a leaked process on someone's machine. A `.cmd`
+        // wrapper or a shell around the real server can leave grandchildren holding the pipes,
+        // so kill the whole tree/process group, not only the direct child.
+        #[cfg(windows)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid, "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = std::process::Command::new("sh")
+                .args(["-c", &format!("kill -KILL -{pid} 2>/dev/null")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        // A kill that fails means it already exited — the normal case on the error path — so
+        // only an unexpected failure is reported.
         if let Err(error) = self.child.kill()
             && error.kind() != std::io::ErrorKind::InvalidInput
         {
@@ -461,6 +545,8 @@ impl HttpTransport {
     ) -> Result<Self> {
         let url = url.into();
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .context("cannot build the HTTP client")?;
         Ok(Self {
@@ -503,8 +589,8 @@ impl HttpTransport {
             map.insert(name, value);
         }
         if let Some(env_name) = &self.token_env {
-            let token = std::env::var(env_name)
-                .ok()
+            let token = crate::runtime_token(env_name)
+                .or_else(|| std::env::var(env_name).ok())
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty())
                 .ok_or_else(|| {
@@ -547,7 +633,7 @@ impl HttpTransport {
 impl Transport for HttpTransport {
     fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value> {
         let id = reply_id(message)?;
-        let response = self.post(message, timeout)?;
+        let mut response = self.post(message, timeout)?;
         let status = response.status();
         let content_type = match response.headers().get("content-type") {
             Some(value) => match value.to_str() {
@@ -556,9 +642,29 @@ impl Transport for HttpTransport {
             },
             None => String::new(),
         };
-        let body = response
-            .text()
-            .with_context(|| format!("cannot read the reply from `{}`", self.label))?;
+        if status.is_redirection() {
+            bail!(
+                "`{}` answered with a redirect ({status}); redirects are refused for MCP endpoints",
+                self.label
+            );
+        }
+        const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+        let mut body = String::new();
+        {
+            use std::io::Read as _;
+            response
+                .by_ref()
+                .take((MAX_HTTP_BODY + 1) as u64)
+                .read_to_string(&mut body)
+                .with_context(|| format!("cannot read the reply from `{}`", self.label))?;
+        }
+        if body.len() > MAX_HTTP_BODY {
+            bail!(
+                "`{}` reply exceeds the {} MiB MCP response limit",
+                self.label,
+                MAX_HTTP_BODY / (1024 * 1024)
+            );
+        }
         if !status.is_success() {
             bail!(
                 "`{}` answered {status}: {}",

@@ -71,7 +71,13 @@ impl provider::Approver for PolicyApprover {
         }
         let local_write = matches!(
             request.tool,
-            "run_command" | "edit_file" | "write_file" | "create_dir" | "vault_remember"
+            "run_command"
+                | "start_run"
+                | "run_control"
+                | "edit_file"
+                | "write_file"
+                | "create_dir"
+                | "vault_remember"
         );
         if local_write {
             // An Ask-classified decision is not waivable by mode or
@@ -182,7 +188,12 @@ fn inline_cd(
     args: &crate::cli::CdArgs,
 ) {
     app.push(EntryRole::User, line);
-    let live_job = app.jobs.iter().any(|job| job.status.is_live());
+    let live_job = app
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|job| job.status.is_live());
     if busy_running(app) || live_job || app.steer_next || app.pending_submit {
         app.push(
             EntryRole::Info,

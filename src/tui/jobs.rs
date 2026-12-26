@@ -14,10 +14,15 @@
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+/// Shared handle to the session's background runs. The TUI and the agent
+/// toolbox hold clones of the same Arc, so a server started by a tool call is
+/// the same job the Work deck shows and can stop.
+pub type JobsHandle = Arc<Mutex<Jobs>>;
 
 /// How many output lines one job keeps. Enough to read a failure, bounded so a
 /// chatty job cannot grow the session without limit.
@@ -77,11 +82,24 @@ pub struct Job {
     pub exit: Option<i32>,
     lines: Arc<Mutex<VecDeque<String>>>,
     child: Option<Child>,
-    readers: Vec<JoinHandle<()>>,
+    _readers: Vec<JoinHandle<()>>,
     cancelled: bool,
+    program: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    scrubbed: bool,
 }
 
 impl Job {
+    /// The most recent `limit` lines across any live jobs, oldest first.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|child| child.id())
+    }
+
     /// The last `limit` lines, oldest first.
     pub fn tail(&self, limit: usize) -> Vec<String> {
         let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,6 +113,22 @@ impl Job {
 pub struct Jobs {
     next_id: u32,
     items: Vec<Job>,
+}
+
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        // Last owner leaving (TUI exit or end of a headless run) must not
+        // leave dev servers or shells running in the background.
+        let live: Vec<String> = self
+            .items
+            .iter()
+            .filter(|job| job.status.is_live() || job.child.is_some())
+            .map(|job| job.id.clone())
+            .collect();
+        for id in live {
+            let _ = self.cancel(&id);
+        }
+    }
 }
 
 impl Jobs {
@@ -114,6 +148,65 @@ impl Jobs {
         command: &str,
         cwd: &Path,
     ) -> Result<String> {
+        self.start_program(program, args, command, cwd, false)
+    }
+
+    /// Start an agent-owned command with the scrubbed environment: no
+    /// `*_API_KEY`, `*_TOKEN` or `MEMNOTH_*` crosses into the child.
+    pub fn start_scrubbed(
+        &mut self,
+        program: &str,
+        args: &[String],
+        command: &str,
+        cwd: &Path,
+    ) -> Result<String> {
+        self.start_program(program, args, command, cwd, true)
+    }
+
+    fn start_program(
+        &mut self,
+        program: &str,
+        args: &[String],
+        command: &str,
+        cwd: &Path,
+        scrubbed: bool,
+    ) -> Result<String> {
+        let mut builder = Command::new(program);
+        builder.args(args);
+        if scrubbed {
+            builder.env_clear();
+            for (key, value) in memnoth_engine::hooks::scrubbed_env() {
+                builder.env(key, value);
+            }
+        }
+        self.start_builder(&mut builder, program, args, command, cwd, scrubbed)
+    }
+
+    /// Restart a job with its original program, arguments, cwd and env policy.
+    pub fn restart(&mut self, id: &str) -> Result<String> {
+        let Some(job) = self.items.iter().find(|job| job.id == id) else {
+            anyhow::bail!("no job {id}");
+        };
+        let program = job.program.clone();
+        let args = job.args.clone();
+        let command = job.command.clone();
+        let cwd = job.cwd.clone();
+        let scrubbed = job.scrubbed;
+        if job.status.is_live() {
+            let _ = self.cancel(id)?;
+        }
+        self.start_program(&program, &args, &command, &cwd, scrubbed)
+    }
+
+    fn start_builder(
+        &mut self,
+        builder: &mut Command,
+        program: &str,
+        args: &[String],
+        command: &str,
+        cwd: &Path,
+        scrubbed: bool,
+    ) -> Result<String> {
         let command = command.trim();
         if command.is_empty() {
             anyhow::bail!("nothing to run");
@@ -121,15 +214,18 @@ impl Jobs {
         self.next_id += 1;
         let id = format!("job-{}", self.next_id);
 
-        let mut builder = Command::new(program);
-        builder.args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            builder.process_group(0);
+        }
         let mut child = builder
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("cannot start {command}"))?;
+            .with_context(|| format!("cannot start {command} in {}", cwd.display()))?;
 
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let mut readers = Vec::new();
@@ -148,8 +244,12 @@ impl Jobs {
             exit: None,
             lines,
             child: Some(child),
-            readers,
+            _readers: readers,
             cancelled: false,
+            program: program.to_string(),
+            args: args.to_vec(),
+            cwd: cwd.to_path_buf(),
+            scrubbed,
         });
         Ok(id)
     }
@@ -163,7 +263,8 @@ impl Jobs {
         self.start_with(&program, &args, command, cwd)
     }
 
-    /// Reap finished children and release their reader threads.
+    /// Reap finished children. Reader threads finish on EOF off the UI thread
+    /// and must never be joined while the session is live.
     pub fn poll(&mut self) {
         for job in &mut self.items {
             // A cancelled job is no longer live but still owns a child that has
@@ -185,7 +286,6 @@ impl Jobs {
                         };
                     }
                     job.child = None;
-                    finish_readers(job);
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -193,7 +293,6 @@ impl Jobs {
                         job.status = JobStatus::Failed;
                     }
                     job.child = None;
-                    finish_readers(job);
                 }
             }
         }
@@ -215,6 +314,17 @@ impl Jobs {
                 let pid = child.id().to_string();
                 let _ = std::process::Command::new("taskkill")
                     .args(["/PID", &pid, "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(unix)]
+            {
+                // Every job is spawned in its own process group (pgid == child
+                // pid), so killing the group reaches the real server under sh.
+                let pid = child.id().to_string();
+                let _ = std::process::Command::new("sh")
+                    .args(["-c", &format!("kill -KILL -{pid} 2>/dev/null")])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -290,12 +400,6 @@ fn read_lines<R: std::io::Read + Send + 'static>(
             kept.push_back(line);
         }
     })
-}
-
-fn finish_readers(job: &mut Job) {
-    for reader in job.readers.drain(..) {
-        let _ = reader.join();
-    }
 }
 
 #[cfg(test)]

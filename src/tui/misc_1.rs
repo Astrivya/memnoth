@@ -134,7 +134,7 @@ fn refresh_with_graph(ctx: &AppContext, app: &mut App, session: &Session, graph:
     // request after every command.
     fetch_team_updates(ctx, app);
     app.home_reset_cursor();
-    app.context = context_pane(ctx, session);
+    app.context = context_pane_with_settings(ctx, session, Some(&settings));
     refresh_provider_status(app, session, Some(&settings));
 }
 /// A failed background index must not look like a fresh graph.
@@ -489,6 +489,7 @@ fn settle(
             persist(app, store, session, &busy.prompt, &answer.text);
         }
         Err(error) => {
+            app.finish_stream();
             app.push(EntryRole::Error, format!("{error:#}"));
             app.clear_follow_ups();
             // The question is kept and the answer is empty: a failed turn has to

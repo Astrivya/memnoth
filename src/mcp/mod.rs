@@ -948,6 +948,25 @@ fn run_host_launch(
     // workspace when the entry names none — exactly what `launch_cwd_for`
     // decides, so a probe never silently substitutes its own directory.
     let cwd = clients::launch_cwd_for(&launch, &ctx.root);
+    if let Some(missing) = clients::missing_registered_vault(&launch, &ctx.root) {
+        return HostLaunch {
+            client: client.to_string(),
+            path,
+            command,
+            started: false,
+            initialized: false,
+            tool_count: 0,
+            tools_list_ok: false,
+            probed_at_ms: Some(crate::session::now_ms()),
+            protocol: None,
+            server_version: None,
+            read_only: read_only_flag(&launch),
+            detail: format!(
+                "stale registration: vault `{}` not found; refused to launch so no empty vault is created - re-run `mn mcp add --local` or restore the vault",
+                missing.display()
+            ),
+        };
+    }
     let mut process = Command::new(&launch.argv[0]);
     process
         .args(&launch.argv[1..])
@@ -1274,6 +1293,12 @@ pub fn verify_host(
     };
     if launch.argv.is_empty() {
         return fail("the registered entry names no command".to_string());
+    }
+    if let Some(missing) = clients::missing_registered_vault(&launch, &ctx.root) {
+        return fail(format!(
+            "stale registration: vault `{}` not found; refused to launch so no empty vault is created - re-run `mn mcp add --local` or restore the vault",
+            missing.display()
+        ));
     }
     let cwd = clients::launch_cwd_for(&launch, &ctx.root);
     let mut process = Command::new(&launch.argv[0]);
@@ -1969,6 +1994,19 @@ pub(crate) fn build_local_entry(
         }
         None => absolute_vault(db.unwrap_or_else(|| ctx.vault_path.clone()))?,
     };
+    // A local registration promises a real vault: when the selected file does
+    // not exist yet, create it now (unless this is a dry run) so the saved argv
+    // passes the stale-vault preflight on the first host launch. An existing
+    // file is left untouched; it may be a real vault already, or a fixture for
+    // a custom server that the host is meant to read as-is.
+    if !dry_run && !vault.exists() {
+        if let Some(parent) = vault.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create vault directory {}", parent.display()))?;
+        }
+        memnoth_engine::open_vault(&vault)
+            .with_context(|| format!("cannot initialize vault {}", vault.display()))?;
+    }
     let command_str = command.to_string_lossy().to_string();
     let vault_str = vault.to_string_lossy().to_string();
     let mut server_env = std::collections::BTreeMap::new();

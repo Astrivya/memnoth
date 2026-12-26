@@ -191,6 +191,11 @@ impl TurnLimits {
         None
     }
 
+    /// Whether the next-request token estimate is needed for a budget check.
+    fn needs_token_estimate(&self) -> bool {
+        self.max_tokens.is_some() || self.max_usd.is_some()
+    }
+
     /// A USD ceiling needs a price to be checked against. Without one it is
     /// refused up front rather than silently not enforced.
     pub(crate) fn unenforceable(&self, settings: &Settings) -> Option<String> {
@@ -1695,6 +1700,20 @@ pub trait Tools {
         Vec::new()
     }
 
+    /// Whether this call may join a parallel batch with other read-only calls.
+    /// Default implementations stay serial so a custom toolbox never gains
+    /// concurrency it did not opt into.
+    fn can_parallel_call(&self, _name: &str, _input: &Value) -> bool {
+        false
+    }
+
+    /// Run a batch of calls that [`Tools::can_parallel_call`] accepted. Returns
+    /// `None` when the implementation cannot parallelise this batch and the
+    /// caller should fall back to serial dispatch.
+    fn call_parallel_batch(&mut self, _calls: &[(String, Value)]) -> Option<Vec<Result<String>>> {
+        None
+    }
+
     /// Bind the turn's resolved provider settings before the tool loop starts.
     ///
     /// A toolbox that can spawn delegated children uses this to give them the
@@ -1891,6 +1910,8 @@ pub fn requires_approval(name: &str) -> bool {
             | "write_file"
             | "create_dir"
             | "run_command"
+            | "start_run"
+            | "run_control"
             | "mcp_add"
             | "mcp_call"
             | "mcp_host_control"
@@ -1989,6 +2010,68 @@ fn ctx_activatable(ctx: &crate::context::AppContext) -> bool {
     ctx.trust_folder || crate::trust::is_trusted(&ctx.root)
 }
 
+type McpClientPool =
+    Arc<Mutex<std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>>>;
+
+/// One shared MCP client pool per Memnoth home. A TUI session builds a fresh
+/// Toolbox each turn; reusing the pool keeps MCP servers alive and initialized
+/// across turns instead of respawning them. Config fingerprints still replace
+/// a stale connection when a server entry changes.
+fn shared_mcp_pool(home: &Path) -> McpClientPool {
+    static POOLS: std::sync::OnceLock<Mutex<std::collections::BTreeMap<PathBuf, McpClientPool>>> =
+        std::sync::OnceLock::new();
+    let homes = POOLS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    let mut homes = homes.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        homes
+            .entry(home.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(std::collections::BTreeMap::new()))),
+    )
+}
+
+/// Read-only tools that are safe to run concurrently when the model asks for
+/// several in one round. Shell, MCP, web, edits, vault writes and run control
+/// stay serial: they either need an approval card or mutate shared state.
+fn is_parallel_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "search_text"
+            | "get_diagnostics"
+            | "kg_search"
+            | "kg_impact"
+            | "kg_explore"
+            | "kg_callers"
+            | "kg_callees"
+            | "kg_def"
+            | "kg_refs"
+            | "kg_status"
+            | "vault_recall"
+            | "vault_history"
+            | "vault_asof"
+            | "vault_contradictions"
+    )
+}
+
+/// Snapshot of the toolbox fields a worker needs to build its own independent
+/// runner on a scoped thread. It deliberately excludes the interactive
+/// approver/questioner and collected receipts, so the parent toolbox never
+/// needs to cross a thread boundary (and never needs to be `Sync`).
+struct ParallelConfig<'a> {
+    ctx: &'a crate::context::AppContext,
+    hooks: Vec<HookCommand>,
+    hooks_error: Option<String>,
+    activatable: bool,
+    mode: crate::mode::Mode,
+    autonomy: crate::mode::Autonomy,
+    cancel: Option<CancelToken>,
+    settings: Option<Settings>,
+    jobs: crate::tui::jobs::JobsHandle,
+    observer: Option<Arc<Mutex<SubagentObserver<'a>>>>,
+    mcp_clients: McpClientPool,
+    turn_id: Option<usize>,
+}
+
 /// The vault, the code graph and the workspace, as the model sees them.
 pub struct Toolbox<'a> {
     ctx: &'a crate::context::AppContext,
@@ -2016,7 +2099,9 @@ pub struct Toolbox<'a> {
     /// and a stateful server was cold on every turn. The connection is dropped
     /// — and the child process killed — when the turn's toolbox is dropped, or
     /// when the server's config entry changes underneath it.
-    mcp_clients: std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>,
+    /// Session-level MCP client pool keyed by home and server name, with the
+    /// config fingerprint each connection was opened for. Reused across turns.
+    mcp_clients: McpClientPool,
     /// When each server's tool list was last re-read. A connection caches its
     /// list for its lifetime, which is correct for a session but wrong for a
     /// long-running TUI: a server upgraded between turns would otherwise stay
@@ -2049,6 +2134,9 @@ pub struct Toolbox<'a> {
     /// and the child sees the same endpoint, environment and credentials as
     /// the parent.
     settings: Option<Settings>,
+    /// Shared session runs. The TUI passes its own handle so a server started
+    /// by `start_run` appears in the Work deck and can be stopped there.
+    jobs: crate::tui::jobs::JobsHandle,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
@@ -2071,7 +2159,7 @@ impl<'a> Toolbox<'a> {
             hooks,
             hooks_error,
             subagent_observer: None,
-            mcp_clients: std::collections::BTreeMap::new(),
+            mcp_clients: shared_mcp_pool(&ctx.home),
             mcp_refreshed_at: BTreeMap::new(),
             mcp_failed: BTreeSet::new(),
             mode: crate::mode::Mode::default(),
@@ -2081,6 +2169,116 @@ impl<'a> Toolbox<'a> {
             activatable,
             cancel: None,
             settings: None,
+            jobs: Arc::new(Mutex::new(crate::tui::jobs::Jobs::new())),
+        }
+    }
+
+    /// Share the session's run registry with this turn.
+    pub fn with_jobs(mut self, jobs: crate::tui::jobs::JobsHandle) -> Self {
+        self.jobs = jobs;
+        self
+    }
+
+    /// Copy the thread-safe slice of this toolbox needed to build an
+    /// independent runner on a scoped worker thread.
+    fn parallel_config(&self) -> ParallelConfig<'a> {
+        ParallelConfig {
+            ctx: self.ctx,
+            hooks: self.hooks.clone(),
+            hooks_error: self.hooks_error.clone(),
+            activatable: self.activatable,
+            mode: self.mode,
+            autonomy: self.autonomy,
+            cancel: self.cancel.clone(),
+            settings: self.settings.clone(),
+            jobs: Arc::clone(&self.jobs),
+            observer: self.subagent_observer.clone(),
+            mcp_clients: Arc::clone(&self.mcp_clients),
+            turn_id: self.turn_id,
+        }
+    }
+
+    /// Build an independent runner for one parallel call. It has no approver
+    /// or questioner because only calls that cannot ask have been admitted.
+    fn from_parallel(cfg: &ParallelConfig<'a>) -> Self {
+        let mut runner = Self::new(cfg.ctx);
+        runner.hooks = cfg.hooks.clone();
+        runner.hooks_error = cfg.hooks_error.clone();
+        runner.activatable = cfg.activatable;
+        runner.mode = cfg.mode;
+        runner.autonomy = cfg.autonomy;
+        runner.cancel = cfg.cancel.clone();
+        runner.settings = cfg.settings.clone();
+        runner.jobs = Arc::clone(&cfg.jobs);
+        runner.subagent_observer = cfg.observer.clone();
+        runner.mcp_clients = Arc::clone(&cfg.mcp_clients);
+        runner.turn_id = cfg.turn_id;
+        runner
+    }
+
+    /// Whether this exact call can join a parallel read-only/delegate batch.
+    fn can_run_parallel(&self, name: &str, input: &Value) -> bool {
+        if self.check_cancelled().is_err() || self.hooks_error.is_some() {
+            return false;
+        }
+        if name == "delegate" {
+            let Some(spec_name) = input["name"].as_str() else {
+                return false;
+            };
+            let Ok(spec) = self.resolve_delegate_spec(spec_name) else {
+                return false;
+            };
+            if spec.isolation != memnoth_agent::Isolation::Readonly
+                || isolation_refusal(&spec).is_some()
+                || input["task"]
+                    .as_str()
+                    .is_none_or(|task| task.trim().is_empty())
+            {
+                return false;
+            }
+            let (allowed, mcp, _, _) = Self::delegate_tools(Some(&spec));
+            if !mcp.is_empty() {
+                return false;
+            }
+            if allowed.iter().any(|tool| {
+                matches!(
+                    tool.as_str(),
+                    "edit_file"
+                        | "write_file"
+                        | "create_dir"
+                        | "run_command"
+                        | "start_run"
+                        | "run_control"
+                        | "mcp_call"
+                        | "mcp_list"
+                        | "mcp_add"
+                        | "mcp_hosts"
+                        | "mcp_host_control"
+                        | "web_search"
+                        | "web_fetch"
+                        | "vault_remember"
+                        | "ask_user"
+                        | "delegate"
+                        | "kg_index"
+                )
+            }) {
+                return false;
+            }
+            // KG readers auto-index a missing graph, which is a write. Keep
+            // those serial unless the graph already exists.
+            !allowed.iter().any(|tool| {
+                tool.starts_with("kg_") && tool != "kg_status" && !self.ctx.graph_path.is_file()
+            })
+        } else if is_parallel_read_only_tool(name) {
+            if requires_approval(name) || self.denied(name).is_some() {
+                return false;
+            }
+            if name.starts_with("kg_") && name != "kg_status" && !self.ctx.graph_path.is_file() {
+                return false;
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -2294,16 +2492,16 @@ impl<'a> Toolbox<'a> {
                     self.mcp_refreshed_at.get(&server.name).copied(),
                     Instant::now(),
                 );
-            let (listed, tail) = match self.mcp_client(server) {
-                Ok(client) => {
-                    let listed = if refresh {
-                        client.refresh_tools().map(|tools| tools.to_vec())
-                    } else {
-                        client.tools().map(|tools| tools.to_vec())
-                    };
-                    let tail = client.stderr_tail();
-                    (listed, tail)
-                }
+            let (listed, tail) = match self.with_mcp_client(server, |client| {
+                let listed = if refresh {
+                    client.refresh_tools().map(|tools| tools.to_vec())
+                } else {
+                    client.tools().map(|tools| tools.to_vec())
+                };
+                let tail = client.stderr_tail();
+                (listed, tail)
+            }) {
+                Ok(pair) => pair,
                 Err(error) => {
                     // Stale cached names must not be advertised next turn.
                     let _ = crate::agent_mcp::forget_tools_in(&ctx.home, &server.name);
@@ -2355,7 +2553,9 @@ impl<'a> Toolbox<'a> {
                     // advertise tools this server no longer offers.
                     let _ = crate::agent_mcp::forget_tools_in(&ctx.home, &server.name);
                     self.mcp_failed.insert(server.name.clone());
-                    self.mcp_clients.remove(&server.name);
+                    if let Ok(mut pool) = self.mcp_clients.lock() {
+                        pool.remove(&server.name);
+                    }
                     out.push_str(&format!(
                         "{} [error] — tools/list failed: {error:#}\n",
                         server.name
@@ -2390,26 +2590,35 @@ impl<'a> Toolbox<'a> {
     /// Keyed by name with the config fingerprint it was opened for: an entry
     /// replaced between two calls (`mcp_add` replaces by name) must not be
     /// served by a process started for the old command.
-    fn mcp_client(
+    fn with_mcp_client<R>(
         &mut self,
         server: &memnoth_mcp_client::ServerConfig,
-    ) -> Result<&mut memnoth_mcp_client::Client> {
+        use_client: impl FnOnce(&mut memnoth_mcp_client::Client) -> R,
+    ) -> Result<R> {
         use std::collections::btree_map::Entry;
         let fingerprint = mcp_fingerprint(server);
         let connect = || {
-            memnoth_mcp_client::Client::connect(server.transport()?, Duration::from_secs(20))
-                .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
+            memnoth_mcp_client::Client::connect(
+                server.transport_scrubbed()?,
+                Duration::from_secs(20),
+            )
+            .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
         };
-        match self.mcp_clients.entry(server.name.clone()) {
+        let mut pool = self
+            .mcp_clients
+            .lock()
+            .map_err(|_| anyhow::anyhow!("MCP client pool is poisoned"))?;
+        let entry = match pool.entry(server.name.clone()) {
             Entry::Occupied(mut entry) => {
                 if entry.get().0 != fingerprint {
                     let client = connect()?;
                     entry.insert((fingerprint, client));
                 }
-                Ok(&mut entry.into_mut().1)
+                entry.into_mut()
             }
-            Entry::Vacant(entry) => Ok(&mut entry.insert((fingerprint, connect()?)).1),
-        }
+            Entry::Vacant(entry) => entry.insert((fingerprint, connect()?)),
+        };
+        Ok(use_client(&mut entry.1))
     }
 
     /// Run one tool on one enabled server. The caller has already asked the
@@ -2438,16 +2647,17 @@ impl<'a> Toolbox<'a> {
             );
         }
         let started = std::time::Instant::now();
-        let outcome = match self.mcp_client(&server) {
-            Ok(client) => client.call(&tool, arguments),
-            // A client that could not even be reached must not stay pooled: the
-            // next attempt should start a fresh process, not reuse a dead one.
-            Err(error) => Err(error),
-        }
-        .inspect_err(|_| {
-            self.mcp_clients.remove(&server_name);
-        })
-        .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
+        let outcome = self
+            .with_mcp_client(&server, |client| client.call(&tool, arguments))
+            .and_then(|outcome| outcome)
+            // A client that could not reach the server must not stay pooled:
+            // the next attempt should start a fresh process.
+            .inspect_err(|_| {
+                if let Ok(mut pool) = self.mcp_clients.lock() {
+                    pool.remove(&server_name);
+                }
+            })
+            .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
         // The shared ledger answers "which clients called memnoth?"; the agent
         // is one of those clients. Only the server, tool, verdict and duration
         // are recorded — arguments and results are the caller's content.
@@ -2617,9 +2827,7 @@ impl<'a> Toolbox<'a> {
             return None;
         }
         let minted = crate::mcp::token(ctx).ok()?;
-        // Edition 2024 marks environment mutation unsafe; this runs at a tool
-        // boundary before any MCP request, like the process-start proxy stripping.
-        unsafe { std::env::set_var("MEMNOTH_MCP_TOKEN", minted.token) };
+        memnoth_mcp_client::remember_runtime_token("MEMNOTH_MCP_TOKEN", &minted.token);
         Some("MEMNOTH_MCP_TOKEN".to_string())
     }
 
@@ -2788,6 +2996,25 @@ impl<'a> Toolbox<'a> {
             observer,
         };
         let mut silent = |_line: &str| {};
+        // The child log is advertised in outcome/delegate output; create it and
+        // record lifecycle rows even though tool boundaries live in the observer.
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = writeln!(
+                    file,
+                    "{}",
+                    json!({"event": "run.start", "run_id": run_id, "agent": name, "task": task})
+                );
+            }
+        }
         let result = run_turn_scoped_activatable(
             &settings,
             &root,
@@ -2804,6 +3031,25 @@ impl<'a> Toolbox<'a> {
         );
         let tool_calls = child_tools.calls;
         drop(child_tools);
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let event = if result.is_ok() {
+                    "run.done"
+                } else {
+                    "run.failed"
+                };
+                let _ = writeln!(
+                    file,
+                    "{}",
+                    json!({"event": event, "run_id": run_id, "tool_calls": tool_calls})
+                );
+            }
+        }
         match result {
             Ok(answer) => {
                 // A child a limit stopped before its first request spent
@@ -2820,10 +3066,15 @@ impl<'a> Toolbox<'a> {
                         + 160
                         + (tool_calls as u64 * 120)
                 };
-                let usd = settings
-                    .cost_micros(answer.input_tokens, answer.output_tokens)
-                    .map(|micros| micros as f64 / 1_000_000.0)
-                    .unwrap_or(0.0);
+                let usd = if measured {
+                    settings.cost_micros(answer.input_tokens, answer.output_tokens)
+                } else {
+                    // Price estimated tokens with a 75/25 input/output split
+                    // instead of pricing the zero reported counts at $0.
+                    settings.cost_micros(tokens.saturating_mul(3) / 4, tokens / 4)
+                }
+                .map(|micros| micros as f64 / 1_000_000.0)
+                .unwrap_or(0.0);
                 let usage = SubagentUsage {
                     tokens,
                     usd,
@@ -2885,6 +3136,7 @@ impl<'a> Toolbox<'a> {
             SpecSet::with_builtins()
         };
         let _ = set.load_dir(&self.ctx.home.join("agents"), memnoth_agent::Layer::User);
+        let _ = set.check_cycles();
         set
     }
 
@@ -2915,6 +3167,8 @@ impl<'a> Toolbox<'a> {
                 "fs_mkdir" | "create_dir" => Some("create_dir"),
                 "get_diagnostics" | "fs_diagnostics" => Some("get_diagnostics"),
                 "command" | "bash" | "shell" | "run_command" => Some("run_command"),
+                "start_run" => Some("start_run"),
+                "run_control" => Some("run_control"),
                 "code_search" | "grep" | "glob_search" | "search_text" => Some("search_text"),
                 "web_search" => Some("web_search"),
                 "web_fetch" => Some("web_fetch"),
@@ -2955,6 +3209,19 @@ impl<'a> Toolbox<'a> {
                 ToolPattern::Mcp { .. } => None,
             })
             .collect();
+        // `memory: none` means no vault slice at all, including read tools.
+        if spec.is_some_and(|spec| spec.memory == memnoth_agent::MemoryAccess::None) {
+            allowed.retain(|tool| {
+                !matches!(
+                    tool.as_str(),
+                    "vault_recall"
+                        | "vault_history"
+                        | "vault_asof"
+                        | "vault_contradictions"
+                        | "vault_remember"
+                )
+            });
+        }
         let mcp: Vec<McpGrant> = spec
             .into_iter()
             .flat_map(|spec| spec.tools.iter())
@@ -2991,6 +3258,21 @@ impl<'a> Toolbox<'a> {
             .flat_map(|spec| spec.tools.iter())
             .filter(granted)
             .filter_map(&translate)
+            .filter(|pattern| {
+                !spec.is_some_and(|spec| spec.memory == memnoth_agent::MemoryAccess::None)
+                    || !matches!(
+                        pattern,
+                        ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. }
+                            if matches!(
+                                name.as_str(),
+                                "vault_recall"
+                                    | "vault_history"
+                                    | "vault_asof"
+                                    | "vault_contradictions"
+                                    | "vault_remember"
+                            )
+                    )
+            })
             .collect();
         let disallowed: Vec<ToolPattern> = spec
             .into_iter()
@@ -3078,10 +3360,28 @@ impl<'a> Toolbox<'a> {
     /// nobody can see is not a check.
     fn run_command(&mut self, input: &Value) -> Result<String> {
         let command = text_arg("run_command", input, "command")?;
+        if let Some(reason) = detach_guard(&command) {
+            bail!(
+                "{reason}; use `start_run` with `cwd` for applications and servers. \
+                 `run_command` captures output and kills the process tree on timeout."
+            );
+        }
         let timeout_ms = input["timeout_ms"]
             .as_u64()
             .unwrap_or(120_000)
             .clamp(2_000, 600_000);
+        let cwd = match input["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(relative) => crate::edit::resolve_dir(&self.ctx.root, relative)?,
+            None => self
+                .ctx
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| self.ctx.root.clone()),
+        };
 
         let rules_path = self.ctx.home.join("rules.txt");
         let user_rules = match std::fs::read_to_string(&rules_path) {
@@ -3141,7 +3441,7 @@ impl<'a> Toolbox<'a> {
         command_process
             .arg(if cfg!(windows) { "/C" } else { "-c" })
             .arg(&command)
-            .current_dir(&self.ctx.root)
+            .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -3230,6 +3530,249 @@ impl<'a> Toolbox<'a> {
             text.push_str("(no output)\n");
         }
         Ok(text)
+    }
+
+    /// Start a long-running application or service as a managed session run.
+    ///
+    /// This is the supported path for "run the application": the process is
+    /// spawned directly in a verified workspace `cwd` (never through
+    /// `start`/`cd /d`), gets the scrubbed environment, and is registered in
+    /// the same run registry the Work deck and `/tasks` read.
+    fn start_run(&mut self, input: &Value) -> Result<String> {
+        let name = input["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("run")
+            .to_string();
+        let command = text_arg("start_run", input, "command")?;
+        if let Some(reason) = detach_guard(&command) {
+            bail!(
+                "{reason}; `start_run` already manages the background process. \
+                 Pass the direct command, name and cwd instead."
+            );
+        }
+        let relative_cwd = input["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(".");
+        let cwd = crate::edit::resolve_dir(&self.ctx.root, relative_cwd)?;
+        let wait_ms = input["wait_ms"].as_u64().unwrap_or(1200).clamp(0, 30_000);
+        let ready_port = input["ready_port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0);
+
+        let rules_path = self.ctx.home.join("rules.txt");
+        let user_rules = match std::fs::read_to_string(&rules_path) {
+            Ok(text) => memnoth_sandbox::rules::parse_rules(&text)
+                .with_context(|| format!("{}: unparseable rule file", rules_path.display()))?,
+            Err(_) => Vec::new(),
+        };
+        let rule_set = memnoth_sandbox::rules::RuleSet::with_user_rules(user_rules);
+        match memnoth_sandbox::rules::decide(&rule_set, "Bash", &command) {
+            memnoth_sandbox::rules::RuleDecision::Allow { .. } => {
+                if matches!(self.mode, crate::mode::Mode::Ask | crate::mode::Mode::Plan) {
+                    self.confirm(&ApprovalRequest {
+                        tool: "start_run",
+                        title: format!("start {name}: {}", clip(&command, 70)),
+                        body: format!(
+                            "Service: {name}\nWorking directory: {relative_cwd}\nCommand:\n{command}\n\nStart this managed run?"
+                        ),
+                        classification: ApprovalClassification::Allow,
+                    })?;
+                }
+            }
+            memnoth_sandbox::rules::RuleDecision::Deny { reason, rule } => {
+                bail!("denied by policy: {reason} (rule: {rule}); the run was not started")
+            }
+            memnoth_sandbox::rules::RuleDecision::Ask { reason, .. } => {
+                self.confirm(&ApprovalRequest {
+                    tool: "start_run",
+                    title: format!("start {name}: {}", clip(&command, 70)),
+                    body: format!(
+                        "{reason}\n\nService: {name}\nWorking directory: {relative_cwd}\nCommand:\n{command}\n\nStart this managed run?"
+                    ),
+                    classification: ApprovalClassification::Ask,
+                })?;
+            }
+        }
+        self.check_cancelled()?;
+
+        let (program, args) = crate::tui::jobs::shell_argv(&command);
+        let id = {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+            jobs.start_scrubbed(&program, &args, &command, &cwd)?
+        };
+        let mut ready = if ready_port.is_none() {
+            Some(false)
+        } else {
+            None
+        };
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(wait_ms.max(if ready_port.is_some() {
+                100
+            } else {
+                0
+            }));
+        loop {
+            self.check_cancelled()?;
+            let live = {
+                let mut jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+                jobs.poll();
+                jobs.get(&id).is_some_and(|job| job.status.is_live())
+            };
+            if let Some(port) = ready_port
+                && let Ok(address) = format!("127.0.0.1:{port}").parse::<std::net::SocketAddr>()
+                && std::net::TcpStream::connect_timeout(
+                    &address,
+                    std::time::Duration::from_millis(80),
+                )
+                .is_ok()
+            {
+                ready = Some(true);
+                break;
+            }
+            if !live {
+                if ready_port.is_some() {
+                    ready = Some(false);
+                }
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                let _ = jobs.cancel(&id);
+            }
+            self.check_cancelled()?;
+        }
+        let jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+        let Some(job) = jobs.get(&id) else {
+            bail!("run {id} disappeared from the registry");
+        };
+        let tail = job.tail(12);
+        let pid = job.pid();
+        let reported_status = if ready == Some(true) {
+            "ready"
+        } else if ready_port.is_some() && job.status.is_live() {
+            "starting"
+        } else {
+            job.status.label()
+        };
+        Ok(serde_json::to_string_pretty(&json!({
+            "run_id": id,
+            "name": name,
+            "status": reported_status,
+            "process_status": job.status.label(),
+            "ready": ready,
+            "ready_port": ready_port,
+            "exit": job.exit,
+            "pid": pid,
+            "cwd": relative_cwd,
+            "absolute_cwd": cwd.display().to_string(),
+            "command": command,
+            "recent_log": tail,
+            "hint": if job.status.is_live() {
+                "Running in the Work deck. Use run_control(action=\"logs\"/\"stop\"/\"wait\") with this run_id."
+            } else {
+                "The process exited during startup; inspect recent_log and fix the cause."
+            }
+        }))?)
+    }
+
+    /// Inspect or stop a run started by `start_run`.
+    fn run_control(&mut self, input: &Value) -> Result<String> {
+        let action = input["action"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or("status")
+            .to_ascii_lowercase();
+        if !matches!(action.as_str(), "status" | "logs" | "wait" | "stop") {
+            bail!("run_control action must be one of status, logs, wait, stop (got `{action}`)");
+        }
+        let run_id = text_arg("run_control", input, "run_id")?;
+        if action == "stop" {
+            let stopped = {
+                let mut jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+                jobs.cancel(&run_id)?
+            };
+            return Ok(serde_json::to_string_pretty(&json!({
+                "run_id": run_id,
+                "stopped": stopped,
+                "status": if stopped { "stopped" } else { "already finished" }
+            }))?);
+        }
+        let wait_ms = if action == "wait" {
+            input["timeout_ms"]
+                .as_u64()
+                .unwrap_or(10_000)
+                .clamp(0, 60_000)
+        } else {
+            0
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            self.check_cancelled()?;
+            {
+                let mut jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+                jobs.poll();
+            }
+            if action != "wait" || std::time::Instant::now() >= deadline {
+                break;
+            }
+            let live = {
+                let jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+                jobs.get(&run_id).is_some_and(|job| job.status.is_live())
+            };
+            if !live {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("run registry is unavailable"))?;
+        let Some(job) = jobs.get(&run_id) else {
+            bail!("no run `{run_id}` in this session");
+        };
+        let limit = input["lines"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
+        serde_json::to_string_pretty(&json!({
+            "run_id": run_id,
+            "status": job.status.label(),
+            "exit": job.exit,
+            "pid": job.pid(),
+            "command": job.command,
+            "recent_log": job.tail(limit),
+        }))
+        .map_err(Into::into)
     }
 
     /// Ask the person a set of multiple-choice questions.
@@ -3563,6 +4106,8 @@ impl<'a> Toolbox<'a> {
                 return crate::web_research::fetch(&url);
             }
             "run_command" => return self.run_command(input),
+            "start_run" => return self.start_run(input),
+            "run_control" => return self.run_control(input),
             "ask_user" => return self.ask_user(input),
             "edit_file" => return self.edit_file(input),
             "write_file" => return self.write_file(input),
@@ -3783,6 +4328,7 @@ fn grant_permitted(spec: &memnoth_agent::AgentSpec, pattern: &ToolPattern) -> bo
                 ..
             }
         ),
+        "start_run" | "run_control" | "mcp_add" | "mcp_call" | "mcp_host_control" => false,
         _ => true,
     }
 }
@@ -3930,13 +4476,13 @@ impl Tools for ChildTools<'_, '_> {
                  instead of calling again"
             );
         }
-        self.calls = self.calls.saturating_add(1);
-        if self.calls > self.max_calls {
+        if self.calls >= self.max_calls {
             bail!(
                 "the subagent used its {} tool calls; return what you have instead of calling again",
                 self.max_calls
             );
         }
+        self.calls = self.calls.saturating_add(1);
         self.report(format!("tool: {}", describe_call(name, input)));
         let result = self.inner.call(name, input);
         match &result {
@@ -4018,6 +4564,39 @@ impl Tools for Toolbox<'_> {
 
     fn take_approvals(&mut self) -> Vec<memnoth_session::ApprovalRecord> {
         std::mem::take(&mut self.approvals)
+    }
+
+    fn can_parallel_call(&self, name: &str, input: &Value) -> bool {
+        self.can_run_parallel(name, input)
+    }
+
+    fn call_parallel_batch(&mut self, calls: &[(String, Value)]) -> Option<Vec<Result<String>>> {
+        if calls.len() < 2 {
+            return None;
+        }
+        let cfg = self.parallel_config();
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = calls
+                .iter()
+                .map(|(name, input)| {
+                    let cfg = &cfg;
+                    let name = name.as_str();
+                    scope.spawn(move || {
+                        let mut runner = Toolbox::from_parallel(cfg);
+                        runner.call(name, input)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("a parallel tool worker panicked")))
+                })
+                .collect::<Vec<_>>()
+        });
+        Some(results)
     }
 
     fn bind_settings(&mut self, settings: &Settings) {
@@ -4848,9 +5427,39 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command line to run, e.g. `cargo test -p app lenient`." },
+                    "cwd": { "type": "string", "description": "Working directory relative to the workspace root (default: root). Use this instead of `cd /d ... &&`." },
                     "timeout_ms": { "type": "integer", "description": "Kill it after this long; default 120000, max 600000." }
                 },
                 "required": ["command"]
+            }),
+        ),
+        (
+            "start_run",
+            "Start a long-running application, dev server or service in the background as a managed run. Use this instead of `run_command`, `start`, `nohup` or `&` whenever the person asks to run/start/serve an application. Pass the direct command and a workspace-relative `cwd` (for example cwd `backend`, command `npm run dev`) — never wrap it in `cmd /c`, `start` or `cd /d`. The run is registered in the Work deck, streams its output, and can be inspected or stopped. Returns a run_id, status, pid, recent log lines and startup outcome.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short service name, e.g. backend or frontend." },
+                    "command": { "type": "string", "description": "Direct command line, e.g. `npm run dev`." },
+                    "cwd": { "type": "string", "description": "Directory relative to the workspace root, e.g. `backend`." },
+                    "wait_ms": { "type": "integer", "description": "How long to capture startup output before returning (default 1200, max 30000)." },
+                    "ready_port": { "type": "integer", "description": "Optional local port expected to accept connections." }
+                },
+                "required": ["name", "command"]
+            }),
+        ),
+        (
+            "run_control",
+            "Inspect, wait for, read logs from, or stop a managed run created by `start_run`. Actions: status, logs, wait, stop.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "logs", "wait", "stop"], "description": "What to do with the run." },
+                    "run_id": { "type": "string", "description": "The run_id returned by start_run." },
+                    "lines": { "type": "integer", "description": "Log lines to return for status/logs/wait (default 40)." },
+                    "timeout_ms": { "type": "integer", "description": "For wait: maximum milliseconds to wait for exit (default 10000)." }
+                },
+                "required": ["action", "run_id"]
             }),
         ),
         (
@@ -4884,23 +5493,45 @@ fn wire_tools_with(
     allowed: Option<&[String]>,
     blocked: Option<&BTreeSet<String>>,
 ) -> Value {
-    let tools: Vec<Value> = spec()
-        .into_iter()
-        .filter(|(name, _, _)| {
+    // Build the full wire schema once per provider kind, then filter references
+    // to it. Rebuilding ~40 json! schemas on every model round was significant
+    // allocation in long tool turns.
+    static ANTHROPIC: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    static OPENAI: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    let (slot, shape) = match kind {
+        Kind::Anthropic => (&ANTHROPIC, Kind::Anthropic),
+        Kind::OpenAi | Kind::Memnoth | Kind::Kilo => (&OPENAI, Kind::OpenAi),
+    };
+    let all = slot.get_or_init(|| {
+        spec()
+            .into_iter()
+            .map(|(name, description, parameters)| match shape {
+                Kind::Anthropic => json!({
+                    "name": name,
+                    "description": description,
+                    "input_schema": parameters,
+                }),
+                Kind::OpenAi | Kind::Memnoth | Kind::Kilo => json!({
+                    "type": "function",
+                    "function": { "name": name, "description": description, "parameters": parameters },
+                }),
+            })
+            .collect()
+    });
+    let tools: Vec<Value> = all
+        .iter()
+        .filter(|tool| {
+            let name = match shape {
+                Kind::Anthropic => tool["name"].as_str(),
+                Kind::OpenAi | Kind::Memnoth | Kind::Kilo => tool["function"]["name"].as_str(),
+            };
+            let Some(name) = name else {
+                return false;
+            };
             allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
-                && blocked.is_none_or(|blocked| !blocked.contains(*name))
+                && blocked.is_none_or(|blocked| !blocked.contains(name))
         })
-        .map(|(name, description, parameters)| match kind {
-            Kind::Anthropic => json!({
-                "name": name,
-                "description": description,
-                "input_schema": parameters,
-            }),
-            Kind::OpenAi | Kind::Memnoth | Kind::Kilo => json!({
-                "type": "function",
-                "function": { "name": name, "description": description, "parameters": parameters },
-            }),
-        })
+        .cloned()
         .collect();
     Value::Array(tools)
 }
@@ -4918,6 +5549,47 @@ fn cmd_failure_hint(stderr: &str) -> Option<&'static str> {
         )
 }
 
+/// Obvious shell detach idioms that belong to `start_run` for long-lived work.
+/// Returns the reason so callers can give one actionable error. A quoted `&`
+/// (for example `rg "a & b"`) is content, not a detach operator.
+fn detach_guard(command: &str) -> Option<&'static str> {
+    let mut unquoted = String::with_capacity(command.len());
+    let mut quote = None::<char>;
+    for ch in command.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None => unquoted.push(ch),
+        }
+    }
+    let lower = unquoted.trim().to_ascii_lowercase();
+    // Strip a leading `cmd /c`/`cmd /d /c` wrapper before checking the verb.
+    let mut core = lower.as_str();
+    loop {
+        let next = core
+            .strip_prefix("cmd /c ")
+            .or_else(|| core.strip_prefix("cmd /d /c "));
+        match next {
+            Some(rest) => core = rest.trim_start(),
+            None => break,
+        }
+    }
+    let starts_with_start = core == "start"
+        || core.starts_with("start ")
+        || core.starts_with("start\t")
+        || core.starts_with("start/");
+    let powershell_detach = core.contains("start-process") || core.contains("start-job");
+    let unix_detach = core.ends_with('&') || core.starts_with("nohup ");
+    let chained_start = core.split(['&', ';', '|']).any(|segment| {
+        segment.trim_start().starts_with("start ") || segment.trim_start() == "start"
+    });
+    if starts_with_start || powershell_detach || unix_detach || chained_start {
+        return Some("detached shell launch (start/nohup/&) is not allowed for managed runs");
+    }
+    None
+}
+
 /// The shell `run_command` uses on this platform, and the command style the
 /// model should write for it. Stated in the prompt so the model does not
 /// assume a Unix shell on Windows and burn rounds on `ls`/`cat`/`head`.
@@ -4925,13 +5597,17 @@ fn shell_guidance() -> &'static str {
     if cfg!(windows) {
         "Shell: `run_command` runs through Windows `cmd.exe` (`cmd /C`). Use cmd-compatible \
          commands (`dir`, `type`, `findstr`, `where`, `more`); do not use Unix commands such as \
-         `ls`, `cat`, `head`, `grep`, or `pwd` unless a POSIX shell is confirmed. If a command \
-         fails because of the shell, explain the failure briefly and retry once with a \
-         cmd-compatible alternative."
+         `ls`, `cat`, `head`, `grep`, or `pwd` unless a POSIX shell is confirmed. All paths and \
+         `cwd` are relative to the workspace root shown above; never guess an absolute Desktop \
+         or user-profile path, and never wrap commands in `cd /d ... &&` (pass `cwd` instead). \
+         If a command fails because of the shell, explain the failure briefly and retry once \
+         with a cmd-compatible alternative."
     } else {
-        "Shell: `run_command` runs through `sh -c`. Use POSIX shell commands; if a command \
-         fails because of the shell, explain the failure briefly and retry once with a \
-         compatible alternative."
+        "Shell: `run_command` runs through `sh -c`. Use POSIX shell commands; paths and `cwd` \
+         are relative to the workspace root shown above; never guess an absolute path or use \
+         `cd` inside the command (pass `cwd` instead). For a long-running application or server \
+         use `start_run`, not `run_command`, `&` or `nohup`. If a command fails, briefly explain \
+         and retry at most once with a compatible alternative."
     }
 }
 
@@ -4967,6 +5643,17 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
     } else {
         String::new()
     };
+    let app_para = if has("start_run") {
+        "When the person asks to run, start or serve an application: inspect the project's \
+         manifests, then use `start_run` once per service with the direct command and a \
+         workspace-relative `cwd` (for example name `backend`, command `npm run dev`, cwd \
+         `backend`). Never use `start`, `cd /d`, `nohup`, `&` or nested `cmd /c` to launch a \
+         server; `start_run` manages it and shows it in the Work deck. Verify with `run_control` \
+         or its returned startup log before telling the person it is running, and report the \
+         URL/port and run id.\n\n"
+    } else {
+        ""
+    };
     let mcp = if !mcp_tools {
         "This subagent has no MCP tools; say so if asked and do not promise one.".to_string()
     } else {
@@ -4990,6 +5677,7 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          about this codebase or this team's history, not for a directory or note-only action.\n\n\
          Tools that change state: `kg_index` builds the code graph, `vault_remember` records a \
          belief, `edit_file`/`write_file`/`create_dir` change files, `get_diagnostics` checks a file, `run_command` runs a command, \
+         `start_run` starts a managed service, `run_control` inspects or stops it, \
          `mcp_add` connects a new MCP server and `mcp_call` runs a tool on one. Indexing is \
          derived data, so call `kg_index` yourself whenever the graph is missing or `kg_status` \
          says it is stale - never ask the person to run `memnoth kg index` for you. The mode \
@@ -5021,6 +5709,7 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          rounds max; each tool result is clipped to 4,000 characters and expires after 5 \
          minutes - re-call to verify.\n\n\
          {shell_para}\
+         {app_para}\
          {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
@@ -5690,6 +6379,39 @@ pub fn run_turn_scoped(
     )
 }
 
+/// [`run_turn_scoped`] with an optional cancellation token, so background
+/// maintenance turns (`/compact`, `/recap`) stop between requests or streamed
+/// chunks when the person cancels them.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_scoped_with_cancel(
+    settings: &Settings,
+    root: &Path,
+    history: &[Exchange],
+    prompt: &str,
+    tools: &mut dyn Tools,
+    on_note: &mut dyn FnMut(&str),
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    allowed_tools: &[String],
+    cancel: Option<CancelToken>,
+) -> Result<Answer> {
+    run_turn_attached_activatable(
+        settings,
+        root,
+        history,
+        prompt,
+        &[],
+        Some(allowed_tools),
+        tools,
+        on_note,
+        session_id,
+        emit,
+        root_activatable(root),
+        cancel,
+        TurnLimits::default(),
+    )
+}
+
 /// [`run_turn_scoped`] with the parent toolbox's activation and cancellation
 /// state threaded through, so a child of a restricted (untrusted) parent
 /// sees the same prompt surface and stops on the same token.
@@ -5908,13 +6630,7 @@ pub(crate) fn run_turn_attached_activatable(
         emit(ApiEvent::Compacted);
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(TIMEOUT_SECONDS))
-        .user_agent(concat!("memnoth/", env!("CARGO_PKG_VERSION")))
-        .redirect(crate::net_guard::redirect_policy())
-        .no_proxy()
-        .build()
-        .context("cannot build the HTTP client")?;
+    let client = shared_http_client()?;
 
     let mut conversation = Conversation::new_with(
         settings,
@@ -5999,8 +6715,22 @@ pub(crate) fn run_turn_attached_activatable(
         } else if round >= limits.wrap_up_round() && !recovery.active() {
             conversation.nudge_wrap_up();
         }
-        let (body, url, headers) = conversation.request();
-        let next_tokens = estimate_tokens(&body.to_string());
+        let (mut body, url, headers) = conversation.request();
+        // Estimate whenever a budget is active or a multi-round turn may grow
+        // past the context window; round 0 of an unbudgeted turn skips the
+        // full-body serialization as a fast path.
+        let budget_tokens = settings.prompt_budget() as u64;
+        let mut next_tokens = if limits.needs_token_estimate() || round > 0 {
+            estimate_tokens(&body.to_string())
+        } else {
+            0
+        };
+        if round > 0 && next_tokens > budget_tokens && conversation.evict_for_budget(budget_tokens)
+        {
+            let refreshed = conversation.request();
+            body = refreshed.0;
+            next_tokens = estimate_tokens(&body.to_string());
+        }
         if let Some(stop) = limits.stop_before(
             settings,
             spent(&conversation, estimated),
@@ -6022,7 +6752,7 @@ pub(crate) fn run_turn_attached_activatable(
         let stream_body = streaming_body(&body, settings);
         let session_id = session_id.to_string();
         let streamed = crate::provider_stream::post_stream(
-            &client,
+            client,
             &url,
             headers.clone(),
             &stream_body,
@@ -6056,9 +6786,12 @@ pub(crate) fn run_turn_attached_activatable(
                 step
             }
             Err(crate::provider_stream::StreamError::Fallback(_)) => {
+                if conversation.cancelled() {
+                    bail!("cancelled before the fallback request; nothing further was sent");
+                }
                 conversation.provider_requests = conversation.provider_requests.saturating_add(1);
                 let reply = post_json(
-                    &client,
+                    client,
                     &url,
                     headers,
                     &body,
@@ -6121,6 +6854,10 @@ pub(crate) fn run_turn_attached_activatable(
         }
 
         let mut results = Vec::new();
+        let call_count = step.calls.len();
+        let mut prestarted = vec![false; call_count];
+        let mut parallel_results: std::collections::HashMap<usize, Result<String>> =
+            std::collections::HashMap::new();
         for (call_index, call) in step.calls.iter().enumerate() {
             if conversation.cancelled() {
                 bail!(
@@ -6128,30 +6865,87 @@ pub(crate) fn run_turn_attached_activatable(
                     call.name
                 );
             }
+            // A consecutive run of calls that cannot ask questions and do not
+            // mutate state runs together: two reads, two searches, or a pair
+            // of read-only delegates no longer wait on each other. Events for
+            // the whole batch are announced up front so the transcript shows
+            // them as concurrent, then results land in provider order.
+            if !prestarted[call_index] {
+                let eligible = |index: usize| {
+                    let candidate = &step.calls[index];
+                    !candidate.malformed
+                        && !conversation.blocked_tools.contains(&candidate.name)
+                        && allowed_tools.is_none_or(|allowed| {
+                            allowed.iter().any(|tool| tool == &candidate.name)
+                        })
+                        && tools.can_parallel_call(&candidate.name, &candidate.input)
+                };
+                let mut end = call_index;
+                while end < call_count && end - call_index < 8 && eligible(end) {
+                    end += 1;
+                }
+                if end - call_index >= 2 {
+                    for (index, started) in
+                        prestarted.iter_mut().enumerate().take(end).skip(call_index)
+                    {
+                        let call = &step.calls[index];
+                        let event_call_id = lifecycle_call_id(&call.id, round, index);
+                        emit(ApiEvent::ToolStart {
+                            session_id: session_id.to_string(),
+                            call_id: event_call_id.clone(),
+                            name: call.name.clone(),
+                        });
+                        emit(ApiEvent::ToolInputDelta {
+                            session_id: session_id.to_string(),
+                            call_id: event_call_id.clone(),
+                            name: call.name.clone(),
+                            delta: call.input.to_string(),
+                        });
+                        emit(ApiEvent::ToolExec {
+                            session_id: session_id.to_string(),
+                            call_id: event_call_id,
+                            name: call.name.clone(),
+                        });
+                        on_note(&describe_call(&call.name, &call.input));
+                        *started = true;
+                    }
+                    let batch: Vec<(String, Value)> = step.calls[call_index..end]
+                        .iter()
+                        .map(|call| (call.name.clone(), call.input.clone()))
+                        .collect();
+                    if let Some(outputs) = tools.call_parallel_batch(&batch) {
+                        for (offset, output) in outputs.into_iter().enumerate() {
+                            parallel_results.insert(call_index + offset, output);
+                        }
+                    }
+                }
+            }
             // Step ingestion already normalized ids (empty/duplicate ids
             // synthesized deterministically and rewritten into the raw
             // echo), so the id events carry is the id the results answer.
             let event_call_id = lifecycle_call_id(&call.id, round, call_index);
-            emit(ApiEvent::ToolStart {
-                session_id: session_id.to_string(),
-                call_id: event_call_id.clone(),
-                name: call.name.clone(),
-            });
-            // The validated input is what turns a bare tool name into a row a
-            // person can read: `Read src/tui/app.rs`, not `read_file`.
-            emit(ApiEvent::ToolInputDelta {
-                session_id: session_id.to_string(),
-                call_id: event_call_id.clone(),
-                name: call.name.clone(),
-                delta: call.input.to_string(),
-            });
-            emit(ApiEvent::ToolExec {
-                session_id: session_id.to_string(),
-                call_id: event_call_id.clone(),
-                name: call.name.clone(),
-            });
             let label = describe_call(&call.name, &call.input);
-            on_note(&label);
+            if !prestarted[call_index] {
+                emit(ApiEvent::ToolStart {
+                    session_id: session_id.to_string(),
+                    call_id: event_call_id.clone(),
+                    name: call.name.clone(),
+                });
+                // The validated input is what turns a bare tool name into a row a
+                // person can read: `Read src/tui/app.rs`, not `read_file`.
+                emit(ApiEvent::ToolInputDelta {
+                    session_id: session_id.to_string(),
+                    call_id: event_call_id.clone(),
+                    name: call.name.clone(),
+                    delta: call.input.to_string(),
+                });
+                emit(ApiEvent::ToolExec {
+                    session_id: session_id.to_string(),
+                    call_id: event_call_id.clone(),
+                    name: call.name.clone(),
+                });
+                on_note(&label);
+            }
             let blocked = conversation.blocked_tools.contains(&call.name);
             // The allowlist filters the wire, but enforcement belongs here: a
             // model that emits an unlisted call anyway (headless read-only
@@ -6199,7 +6993,10 @@ pub(crate) fn run_turn_attached_activatable(
                     Some("tool blocked after repeated identical failures".to_string()),
                 )
             } else {
-                let result = tools.call(&call.name, &call.input);
+                let result = match parallel_results.remove(&call_index) {
+                    Some(result) => result,
+                    None => tools.call(&call.name, &call.input),
+                };
                 let failure = match &result {
                     Ok(text) => tool_output_failure(&call.name, text),
                     Err(error) => Some(format!("{error:#}")),
@@ -6294,7 +7091,7 @@ pub(crate) fn run_turn_attached_activatable(
         let stream_body = streaming_body(&body, settings);
         let final_session_id = session_id.to_string();
         let streamed = crate::provider_stream::post_stream(
-            &client,
+            client,
             &url,
             headers.clone(),
             &stream_body,
@@ -6329,32 +7126,37 @@ pub(crate) fn run_turn_attached_activatable(
                 synthesis_failure = Some(clip(&format!("{error:#}"), 300));
             }
             Err(crate::provider_stream::StreamError::Fallback(_)) => {
-                conversation.provider_requests = conversation.provider_requests.saturating_add(1);
-                match post_json(
-                    &client,
-                    &url,
-                    headers,
-                    &body,
-                    settings.kind,
-                    settings.provider_name.as_deref(),
-                    settings.api_key.as_deref(),
-                ) {
-                    Ok(reply) => match conversation.absorb(&reply) {
-                        Ok(step) => {
-                            final_truncated = step.truncated;
-                            if step.text.trim().is_empty() {
-                                synthesis_failure =
-                                    Some("the final request returned no text".to_string());
-                            } else {
-                                final_text = Some(step.text);
+                if conversation.cancelled() {
+                    synthesis_failure = Some("cancelled before the fallback request".to_string());
+                } else {
+                    conversation.provider_requests =
+                        conversation.provider_requests.saturating_add(1);
+                    match post_json(
+                        client,
+                        &url,
+                        headers,
+                        &body,
+                        settings.kind,
+                        settings.provider_name.as_deref(),
+                        settings.api_key.as_deref(),
+                    ) {
+                        Ok(reply) => match conversation.absorb(&reply) {
+                            Ok(step) => {
+                                final_truncated = step.truncated;
+                                if step.text.trim().is_empty() {
+                                    synthesis_failure =
+                                        Some("the final request returned no text".to_string());
+                                } else {
+                                    final_text = Some(step.text);
+                                }
                             }
-                        }
+                            Err(error) => {
+                                synthesis_failure = Some(clip(&format!("{error:#}"), 300));
+                            }
+                        },
                         Err(error) => {
                             synthesis_failure = Some(clip(&format!("{error:#}"), 300));
                         }
-                    },
-                    Err(error) => {
-                        synthesis_failure = Some(clip(&format!("{error:#}"), 300));
                     }
                 }
             }
@@ -7160,16 +7962,29 @@ impl<'a> Conversation<'a> {
     fn request(&self) -> (Value, String, Vec<(String, String)>) {
         match self.settings.kind {
             Kind::Anthropic => {
+                let mut tools = wire_tools_with(
+                    Kind::Anthropic,
+                    self.allowed_tools.as_deref(),
+                    Some(&self.blocked_tools),
+                );
+                // Explicit Anthropic prompt-cache breakpoint on the stable
+                // system prefix and last tool block. Without cache_control,
+                // every round re-bills the whole prefix and tool schemas.
+                if let Some(last) = tools.as_array_mut().and_then(|items| items.last_mut())
+                    && let Some(object) = last.as_object_mut()
+                {
+                    object.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
                 let body = self.sampled(json!({
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
-                    "system": format!("{}\n\n{}", self.prefix, self.tail),
+                    "system": [{
+                        "type": "text",
+                        "text": format!("{}\n\n{}", self.prefix, self.tail),
+                        "cache_control": { "type": "ephemeral" }
+                    }],
                     "messages": self.messages,
-                    "tools": wire_tools_with(
-                        Kind::Anthropic,
-                        self.allowed_tools.as_deref(),
-                        Some(&self.blocked_tools),
-                    ),
+                    "tools": tools,
                 }));
                 let url = turn_url(self.settings);
                 let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
@@ -7718,6 +8533,44 @@ impl<'a> Conversation<'a> {
         self.record_new_results(now, results);
     }
 
+    /// Evict oldest evictable tool results until the request fits `budget_tokens`.
+    /// Returns whether anything was evicted.
+    fn evict_for_budget(&mut self, budget_tokens: u64) -> bool {
+        let mut candidates: Vec<(i64, usize)> = self
+            .tool_results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| {
+                !result.evicted && !matches!(result.name.as_str(), "ask_user" | "delegate")
+            })
+            .map(|(index, result)| (result.at_ms, index))
+            .collect();
+        candidates.sort_unstable_by_key(|(at, _)| *at);
+        for (_, index) in candidates {
+            let hint = evicted_result_summary(
+                &self.tool_results[index].name,
+                &self.tool_results[index].content,
+            );
+            let id = self.tool_results[index].id.clone();
+            self.replace_tool_result_content(&id, &hint);
+            self.tool_results[index].content = hint;
+            self.tool_results[index].evicted = true;
+            let estimate = estimate_tokens(
+                &self
+                    .request()
+                    .0
+                    .get("messages")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+                    .to_string(),
+            );
+            if estimate <= budget_tokens {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Replace the body of any tool result older than
     /// [`TOOL_RESULT_MAX_AGE_MS`] with a compact status summary, keeping the
     /// call id and name on the record so the model still knows whether the
@@ -7869,6 +8722,25 @@ fn streaming_body(body: &Value, settings: &Settings) -> Value {
         }
     }
     streaming
+}
+
+/// One process-wide provider HTTP client: TLS setup and connection pooling are
+/// reused across turns and delegated children instead of rebuilt per request.
+fn shared_http_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(TIMEOUT_SECONDS))
+            .user_agent(concat!("memnoth/", env!("CARGO_PKG_VERSION")))
+            .redirect(crate::net_guard::redirect_policy())
+            .no_proxy()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(error) => bail!("cannot build the HTTP client: {error}"),
+    }
 }
 
 fn post_json(
@@ -8069,6 +8941,18 @@ pub fn describe_call(name: &str, input: &Value) -> String {
             input["path"].as_str().map(str::to_string)
         }
         "run_command" => input["command"].as_str().map(|c| clip(c, 60)),
+        "start_run" => input["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                format!(
+                    "{name}: {}",
+                    clip(input["command"].as_str().unwrap_or(""), 52)
+                )
+            })
+            .or_else(|| input["command"].as_str().map(|c| clip(c, 60))),
+        "run_control" => input["run_id"].as_str().map(str::to_string),
         "web_fetch" => input["url"].as_str().map(|u| {
             u.split("://")
                 .nth(1)
@@ -8578,6 +9462,8 @@ mod tests {
                     | "create_dir"
                     | "search_text"
                     | "run_command"
+                    | "start_run"
+                    | "run_control"
                     | "ask_user"
                     | "kg_index"
                     | "delegate"
@@ -8599,6 +9485,9 @@ mod tests {
     #[test]
     fn only_the_write_tools_ask_the_person_first() {
         assert!(requires_approval("vault_remember"));
+        assert!(requires_approval("run_command"));
+        assert!(requires_approval("start_run"));
+        assert!(requires_approval("run_control"));
         assert!(requires_approval("edit_file"));
         assert!(requires_approval("write_file"));
         assert!(requires_approval("mcp_add"));
@@ -9344,6 +10233,84 @@ mod tests {
             out.contains("HA37PATH=set"),
             "allowlisted PATH did not reach the child: {out}"
         );
+    }
+
+    #[test]
+    fn nested_workspace_cwd_resolves_from_the_root_and_repairs_a_repeated_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trail-mem").join("ashoes-eweb");
+        let backend = root.join("backend");
+        std::fs::create_dir_all(&backend).unwrap();
+        std::fs::write(backend.join("marker.txt"), "backend-marker").unwrap();
+        let ctx = test_context(&root);
+        let shared = crate::tui::jobs::JobsHandle::default();
+        let mut tools = Toolbox::new(&ctx)
+            .with_jobs(shared)
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Auto);
+        let command = if cfg!(windows) {
+            "type marker.txt"
+        } else {
+            "cat marker.txt"
+        };
+        for cwd in [
+            "backend",
+            "ashoes-eweb\\backend",
+            "trail-mem/ashoes-eweb/backend",
+        ] {
+            let out = tools
+                .call("run_command", &json!({ "command": command, "cwd": cwd }))
+                .unwrap_or_else(|error| panic!("cwd {cwd}: {error:#}"));
+            assert!(out.contains("backend-marker"), "cwd {cwd}: {out}");
+        }
+        let error = tools
+            .call(
+                "run_command",
+                &json!({ "command": command, "cwd": "missing-dir" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a directory"), "{error}");
+        assert!(error.contains("backend"), "lists the real folder: {error}");
+    }
+
+    #[test]
+    fn start_run_registers_a_service_and_rejects_detached_shell_hacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let shared = crate::tui::jobs::JobsHandle::default();
+        let mut tools = Toolbox::new(&ctx)
+            .with_jobs(shared.clone())
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Auto);
+        let started = tools
+            .call(
+                "start_run",
+                &json!({ "name": "smoke", "command": "echo memnoth-start-run", "wait_ms": 800 }),
+            )
+            .expect("start_run");
+        let report: Value = serde_json::from_str(&started).unwrap();
+        let run_id = report["run_id"].as_str().expect("run id").to_string();
+        assert!(run_id.starts_with("job-"), "{report}");
+        assert_eq!(shared.lock().unwrap().iter().count(), 1);
+        let logs = tools
+            .call(
+                "run_control",
+                &json!({ "action": "logs", "run_id": run_id }),
+            )
+            .expect("logs");
+        assert!(logs.contains("memnoth-start-run"), "{logs}");
+
+        for hack in [
+            "start \"backend\" cmd /c \"npm run dev\"",
+            "start /b npm run dev",
+            "nohup npm run dev &",
+            "npm run dev &",
+        ] {
+            let error = tools
+                .call("run_command", &json!({ "command": hack }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("start_run"), "{hack}: {error}");
+        }
     }
 
     #[test]
@@ -12088,6 +13055,48 @@ mod attachment_tests {
                 .collect::<Vec<_>>(),
             vec!["true"]
         );
+    }
+
+    #[test]
+    fn parallel_read_only_batch_returns_results_in_provider_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let read_a = json!({ "path": "a.txt" });
+        let read_b = json!({ "path": "b.txt" });
+        assert!(tools.can_parallel_call("read_file", &read_a));
+        assert!(tools.can_parallel_call("read_file", &read_b));
+        assert!(!tools.can_parallel_call("run_command", &json!({ "command": "echo hi" })));
+        assert!(!tools.can_parallel_call("mcp_call", &json!({})));
+
+        let batch = vec![
+            ("read_file".to_string(), read_a),
+            ("read_file".to_string(), read_b),
+        ];
+        let outputs = tools
+            .call_parallel_batch(&batch)
+            .expect("read-only batch runs in parallel");
+        assert_eq!(outputs.len(), 2);
+        assert!(
+            outputs[0].as_ref().unwrap().contains("alpha"),
+            "{:?}",
+            outputs[0]
+        );
+        assert!(
+            outputs[1].as_ref().unwrap().contains("beta"),
+            "{:?}",
+            outputs[1]
+        );
+
+        // A read-only delegate (explore) may parallelise once the graph exists;
+        // without a graph it auto-indexes, which is a write and stays serial.
+        let delegate = json!({ "name": "explore", "task": "find a symbol" });
+        assert!(!tools.can_parallel_call("delegate", &delegate));
+        std::fs::create_dir_all(ctx.graph_path.parent().unwrap()).unwrap();
+        std::fs::write(&ctx.graph_path, b"graph placeholder").unwrap();
+        assert!(tools.can_parallel_call("delegate", &delegate));
     }
 
     #[test]

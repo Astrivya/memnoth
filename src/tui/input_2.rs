@@ -274,15 +274,24 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         }
     }
 
-    // While a verb is running, Esc hides the progress overlay first; the
-    // operation continues. A second Esc reaches the normal composer behavior.
+    // While a verb is running, Esc hides a visible progress overlay first.
+    // For a cancellable worker (`/compact`, `/recap`), the next Esc cancels
+    // the in-flight provider turn; other verbs keep the old behavior.
     if key.code == KeyCode::Esc
-        && app.running_verb.is_some()
-        && !app.progress_lines.is_empty()
-        && !app.progress_hidden
+        && let Some(running) = app.running_verb.clone()
     {
-        app.progress_hidden = true;
-        return;
+        if !app.progress_lines.is_empty() && !app.progress_hidden {
+            app.progress_hidden = true;
+            return;
+        }
+        if let Some(cancel) = app.verb_cancel.clone() {
+            cancel.cancel();
+            app.push(
+                crate::tui::app::EntryRole::Info,
+                format!("cancelling {running} - the original session is unchanged"),
+            );
+            return;
+        }
     }
 
     // Card preview owns one key on an empty prompt, where it is otherwise a

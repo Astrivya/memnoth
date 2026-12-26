@@ -557,7 +557,7 @@ fn file_age(path: &std::path::Path) -> Option<String> {
 /// Every read is allowed to fail independently; a missing vault must not blank
 /// the coordination section, and a stale coordination row must not hide the
 /// vault's decisions.
-fn context_pane(ctx: &AppContext, session: &Session) -> String {
+fn context_sources(ctx: &AppContext) -> String {
     let mut out = String::new();
 
     out.push_str("vault\n");
@@ -625,10 +625,77 @@ fn context_pane(ctx: &AppContext, session: &Session) -> String {
         }
     }
 
+    out
+}
+/// File identity for the cached vault/coordination pane: mtime plus length.
+fn context_stamp(path: &Path) -> Option<(i64, u128)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as i64)
+        .unwrap_or(0);
+    Some((mtime, metadata.len() as u128))
+}
+/// The pane's vault and coordination sections, cached by both files'
+/// identity. Opening the vault and reading its brain feed used to happen on
+/// every refresh, including every streamed frame drain; unchanged files now
+/// return the cached string instead.
+fn context_sources_cached(ctx: &AppContext) -> String {
+    type Key = (
+        Option<(i64, u128)>,
+        Option<(i64, u128)>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    );
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Key, String)>>> =
+        std::sync::OnceLock::new();
+    let coord_path = ctx.coord_path();
+    let key: Key = (
+        context_stamp(&ctx.vault_path),
+        context_stamp(&coord_path),
+        ctx.vault_path.clone(),
+        coord_path,
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(cache) = cache.lock()
+        && let Some((cached_key, text)) = &*cache
+        && *cached_key == key
+    {
+        return text.clone();
+    }
+    let text = context_sources(ctx);
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((key, text.clone()));
+    }
+    text
+}
+/// The context pane: what the vault believes, and who else is in the room.
+///
+/// Every read is allowed to fail independently; a missing vault must not blank
+/// the coordination section, and a stale coordination row must not hide the
+/// vault's decisions.
+fn context_pane(ctx: &AppContext, session: &Session) -> String {
+    let settings = provider::Settings::load(&ctx.config).map_err(|error| error.to_string());
+    context_pane_with_settings(ctx, session, Some(&settings))
+}
+/// [`context_pane`] with an already-resolved provider settings snapshot, so a
+/// UI refresh does not walk the credential store again.
+fn context_pane_with_settings(
+    ctx: &AppContext,
+    session: &Session,
+    settings: Option<&Result<provider::Settings, String>>,
+) -> String {
+    let mut out = context_sources_cached(ctx);
     out.push_str("\nusage\n");
-    let model = match provider::Settings::load(&ctx.config) {
-        Ok(settings) if settings.ready() => settings.model,
-        _ => "local only".to_string(),
+    let model = match settings {
+        Some(Ok(settings)) if settings.ready() => settings.model.clone(),
+        Some(_) => "local only".to_string(),
+        None => match provider::Settings::load(&ctx.config) {
+            Ok(settings) if settings.ready() => settings.model,
+            _ => "local only".to_string(),
+        },
     };
     out.push_str(&format!("  {}\n", ellipsize(&model, 24)));
     if session.receipts.is_empty() {

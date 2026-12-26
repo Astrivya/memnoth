@@ -1412,19 +1412,21 @@ fn read_only_modes_refuse_local_writes_with_a_reason_and_no_prompt() {
             mode_decided: false,
             mode_refusal: None,
         };
-        assert!(
-            !approver.approve(&provider::ApprovalRequest {
-                tool: "run_command",
-                title: "run cargo test".into(),
-                body: String::new(),
-                classification: provider::ApprovalClassification::Allow,
-            }),
-            "{mode} must not ask the screen or run the command"
-        );
-        let reason = approver.refusal_reason().expect("a rule-based refusal");
-        assert!(reason.contains(mode.as_str()), "{reason}");
-        assert!(reason.contains("read-only"), "{reason}");
-        assert_eq!(approver.decision_rule(), Some("mode"));
+        for tool in ["run_command", "start_run"] {
+            assert!(
+                !approver.approve(&provider::ApprovalRequest {
+                    tool,
+                    title: format!("run {tool}"),
+                    body: String::new(),
+                    classification: provider::ApprovalClassification::Allow,
+                }),
+                "{mode} must not ask the screen or run {tool}"
+            );
+            let reason = approver.refusal_reason().expect("a rule-based refusal");
+            assert!(reason.contains(mode.as_str()), "{reason}");
+            assert!(reason.contains("read-only"), "{reason}");
+            assert_eq!(approver.decision_rule(), Some("mode"));
+        }
     }
 }
 
@@ -2627,7 +2629,11 @@ fn a_background_job_asks_the_same_question_as_a_foreground_one() {
         pending.prompt()
     );
     assert!(
-        app.jobs.get("job-1").is_none(),
+        app.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("job-1")
+            .is_none(),
         "nothing started unapproved"
     );
 }
@@ -2645,7 +2651,13 @@ fn a_denied_command_never_becomes_a_job() {
     let last = app.entries.last().expect("a line saying why");
     assert!(format!("{last:?}").contains("denied"), "{last:?}");
     assert!(app.pending_shell.is_none(), "a deny is not a question");
-    assert!(app.jobs.get("job-1").is_none());
+    assert!(
+        app.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("job-1")
+            .is_none()
+    );
 }
 
 #[test]

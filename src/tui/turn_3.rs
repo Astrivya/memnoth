@@ -109,6 +109,7 @@ fn directory_tab(verb: &Verb) -> Option<crate::tui::overlays::DirectoryTab> {
 /// Show a verb's answer, and file it against the line that asked for it.
 fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done: VerbDone) {
     app.running_verb = None;
+    app.verb_cancel = None;
     app.verb_row = None;
     // A verb answer is not an agent turn; any offers on screen belong to an
     // older answer and must not survive this one.
@@ -384,6 +385,7 @@ fn start_turn(
     );
     let root = ctx.root.clone();
     let worker_ctx = ctx.clone();
+    let shared_jobs = app.jobs.clone();
     let (tx, rx) = mpsc::channel();
     let asker = tx.clone();
     // One token per turn: a clone rides the worker (toolbox + request loop),
@@ -413,6 +415,7 @@ fn start_turn(
         });
         let sub_tx = tx.clone();
         let mut tools = provider::Toolbox::new(&worker_ctx)
+            .with_jobs(shared_jobs)
             .with_approver(approver)
             .with_questioner(Box::new(ScreenQuestions { tx: tx.clone() }))
             .with_mode(mode, autonomy)

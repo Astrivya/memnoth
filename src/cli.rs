@@ -5245,7 +5245,15 @@ pub struct VaultArgs {
 #[derive(Debug, Subcommand)]
 pub enum VaultCommand {
     /// Create the vault (idempotent; safe to run once per machine).
-    Init,
+    ///
+    /// With `--local`, keep this workspace's vault in `<workspace>/.memnoth`
+    /// instead of `~/.memnoth` and remember the choice in this workspace.
+    Init {
+        /// Keep the vault in this workspace's `.memnoth` directory, excluded
+        /// from git by `.memnoth/.gitignore`. Private to this project.
+        #[arg(long)]
+        local: bool,
+    },
     /// What the vault holds now: namespaces, counts, path, size.
     Status,
     /// Sync local beliefs to the console `/vault` or team projection and pull edits back.

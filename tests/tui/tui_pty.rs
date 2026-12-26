@@ -126,10 +126,28 @@ impl Session {
     /// Same session, explicit geometry. The pty and the `vt100` parser must be
     /// given the same size or a wrapped line is a parser artefact, not a defect.
     fn open_sized(rows: u16, cols: u16, args: &[&str]) -> Self {
+        Self::open_inner(rows, cols, args, None)
+    }
+
+    /// Open the terminal with a saved `main` session already on disk, so a
+    /// resumed fleet can be exercised without a configured model provider.
+    fn open_with_seed(args: &[&str], seed: &memnoth_session::Session) -> Self {
+        Self::open_inner(ROWS, COLS, args, Some(seed))
+    }
+
+    fn open_inner(
+        rows: u16,
+        cols: u16,
+        args: &[&str],
+        seed: Option<&memnoth_session::Session>,
+    ) -> Self {
         ensure_console();
         let dir = tempfile::tempdir().expect("temp dir");
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).expect("home");
+        if let Some(seed) = seed {
+            seed.save(&home.join("sessions")).expect("seed session");
+        }
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -344,6 +362,47 @@ impl Session {
     }
 }
 
+/// A saved `main` session carrying one finished delegated child. The TUI
+/// restores the fleet from the session on resume; `/delegate` itself now needs
+/// a configured provider, so terminal deck/trace tests seed the persisted row
+/// instead of relying on the old offline placeholder.
+fn seeded_child_session(task: &str) -> memnoth_session::Session {
+    let mut session = memnoth_session::Session::new("memnoth-local");
+    session.id = "main".to_string();
+    session.push(memnoth_session::Role::User, task);
+    session.subagents.push(memnoth_session::SubagentRecord {
+        record: memnoth_session::SubagentRecord::KIND.to_string(),
+        agent_id: "run-seeded".to_string(),
+        parent_id: None,
+        root_id: None,
+        session_id: Some("main".to_string()),
+        role: "scout".to_string(),
+        task: task.to_string(),
+        status: "done".to_string(),
+        spawn_seq: 1,
+        depth: 1,
+        model: Some("memnoth-local".to_string()),
+        worktree: None,
+        unread: false,
+        remote: true,
+        activity: vec![
+            "tool.use read_file src/retry.rs".to_string(),
+            "run.done {\"summary\":\"find the retry loop\",\"changed_files\":[]}".to_string(),
+        ],
+        usage: Some(memnoth_session::SubagentUsageRecord {
+            tokens: 1_200,
+            usd: 0.0,
+            turns: 1,
+            tool_calls: 1,
+            estimated: false,
+        }),
+        started_ms: Some(1_000),
+        finished_ms: Some(2_000),
+        current: None,
+    });
+    session
+}
+
 #[test]
 fn screen_predicate_requires_present_and_absent_needles() {
     let prompt_stable = ScreenPredicate {
@@ -470,32 +529,19 @@ fn the_deck_focus_round_trip_at_eighty_columns() {
         );
         return;
     }
-    // W13-24/W13-25: the deck is a list plus one detail block at 80x24, status
-    // reads without colour, Enter focuses the child with a visible composer
-    // target, and Esc returns to the deck and then to the prompt.
-    let mut session = Session::open(&["--trust-folder"]);
+    // The deck is a list plus one detail block at 80x24, status reads without
+    // colour, Enter focuses the child with a visible composer target, and Esc
+    // returns to the deck and then to the prompt. Seed the saved fleet because
+    // `/delegate` requires a configured provider now.
+    let seed = seeded_child_session("find the retry loop");
+    let mut session = Session::open_with_seed(&["--trust-folder"], &seed);
     assert!(
         session.wait_for_any(&["session", "memnoth"], Duration::from_secs(60)),
         "no frame within 60s:\n{}",
         session.diagnose()
     );
     session.dismiss_onboarding();
-    // Delegate: the child runs, the card lands in the timeline (W13-18).
-    session.send("/delegate scout find the retry loop\r");
-    assert!(
-        session.wait_for_any(&["delegated to scout"], Duration::from_secs(20)),
-        "the delegation card did not land:\n{}",
-        session.diagnose()
-    );
-    assert!(
-        session.wait_for_any(
-            &["[Enter] open", "receipt: [p] view"],
-            Duration::from_secs(10)
-        ),
-        "the result card did not carry its action keys and receipt:\n{}",
-        session.diagnose()
-    );
-    session.dump("after /delegate at 80x24");
+    session.dump("seeded child at 80x24");
     // Alt+A opens the deck: roster plus inspector, never two columns.
     session.send(&alt('a'));
     assert!(
@@ -592,20 +638,16 @@ fn the_deck_focus_round_trip_at_eighty_columns() {
 )]
 fn alt_t_opens_the_trace_at_eighty_columns() {
     // W13-21: the trace is the nested tree plus the selected child's
-    // timeline, both inside the 80x24 frame.
-    let mut session = Session::open(&["--trust-folder"]);
+    // timeline, both inside the 80x24 frame. The child comes from a seeded
+    // saved session (real `/delegate` needs a configured provider).
+    let seed = seeded_child_session("check the retry loop");
+    let mut session = Session::open_with_seed(&["--trust-folder"], &seed);
     assert!(
         session.wait_for_any(&["session", "memnoth"], Duration::from_secs(60)),
         "no frame within 60s:\n{}",
         session.diagnose()
     );
     session.dismiss_onboarding();
-    session.send("/delegate reviewer check the retry loop\r");
-    assert!(
-        session.wait_for_any(&["delegated to reviewer"], Duration::from_secs(20)),
-        "the delegation card did not land:\n{}",
-        session.diagnose()
-    );
     session.send(&alt('t'));
     assert!(
         session.wait_for_any(&["Agent Trace"], Duration::from_secs(10)),
@@ -787,22 +829,16 @@ fn org_overview_offers_its_operations_at_eighty_columns() {
               cargo test --test tui_pty` (see the module header)."
 )]
 fn deck_opens_with_a_seeded_child_at_eighty_columns() {
-    let mut session = Session::open(&["--trust-folder"]);
+    let seed = seeded_child_session("find the retry loop");
+    let mut session = Session::open_with_seed(&["--trust-folder"], &seed);
     assert!(
         session.wait_for_any(&["session", "memnoth"], Duration::from_secs(60)),
         "no frame within 60s:\n{}",
         session.diagnose()
     );
     session.dismiss_onboarding();
-    // Offline seed: the TUI's delegate path runs an in-memory executor with no
-    // model and no network, then stages the child's proposals in the local
-    // vault. The "delegated to scout" card proves the seed actually ran.
-    session.send("/delegate scout find the retry loop\r");
-    assert!(
-        session.wait_for_any(&["delegated to scout"], Duration::from_secs(20)),
-        "the offline delegation seed did not run:\n{}",
-        session.diagnose()
-    );
+    // The saved session restores its delegated fleet; Alt+A opens the deck
+    // over that real run without needing a model provider in the test.
     session.send(&alt('a'));
     assert!(
         session.wait_for_any(&["Agent Deck"], Duration::from_secs(10)),

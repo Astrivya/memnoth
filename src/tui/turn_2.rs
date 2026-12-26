@@ -78,10 +78,11 @@ fn submit(
             );
             None
         }
-        // `/delegate` and `/rename` change state the handler cannot see: the
-        // live session's spawn tree, and the name the session is written under.
+        // `/delegate` runs the real provider-backed delegate verb on a worker
+        // thread (same path as `mn delegate`), so the UI stays live and no
+        // synthetic worktree or vault proposal is ever fabricated here.
         Parsed::Run(Verb::Delegate(args)) => {
-            spawn_delegate(app, ctx, session, &args.name, &args.task);
+            run_verb(app, ctx, &line, Verb::Delegate(args));
             None
         }
         Parsed::Run(Verb::Rename(args)) => {
@@ -192,6 +193,10 @@ fn submit(
         }
         Parsed::Run(Verb::Compact(args)) => {
             start_compact(app, ctx, store, session, &line, args.focus.as_deref());
+            None
+        }
+        Parsed::Run(Verb::Recap) => {
+            start_recap(app, ctx, session, &line);
             None
         }
         Parsed::Run(verb) => {
@@ -563,7 +568,12 @@ fn run_tasks(app: &mut App, ctx: &AppContext, command: TasksCommand) {
         },
         TasksCommand::Status => {
             app.sync_jobs();
-            app.push(EntryRole::Info, app.jobs.status_text());
+            let status_text = app
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status_text();
+            app.push(EntryRole::Info, status_text);
         }
         TasksCommand::Logs(id) => {
             app.sync_jobs();
@@ -585,6 +595,8 @@ fn start_job(app: &mut App, ctx: &AppContext, command: &str) {
     say_if_unconfined(app, &launch.confinement);
     let started = app
         .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .start_with(&launch.program, &launch.args, command, &ctx.root);
     match started {
         Ok(id) => {
@@ -600,21 +612,30 @@ fn start_job(app: &mut App, ctx: &AppContext, command: &str) {
 }
 /// Print the tail of one job into the transcript.
 fn push_job_logs(app: &mut App, id: &str) {
-    let Some(job) = app.jobs.get(id) else {
+    let snapshot = {
+        let jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get(id)
+            .map(|job| (job.status.label().to_string(), job.tail(40)))
+    };
+    let Some((status, tail)) = snapshot else {
         app.push(EntryRole::Error, format!("no job {id}"));
         return;
     };
-    let tail = job.tail(40);
     let text = if tail.is_empty() {
-        format!("{} · {} · no output yet", id, job.status.label())
+        format!("{} · {} · no output yet", id, status)
     } else {
-        format!("{} · {}\n{}", id, job.status.label(), tail.join("\n"))
+        format!("{} · {}\n{}", id, status, tail.join("\n"))
     };
     app.push(EntryRole::Answer, text);
 }
 /// Stop one job, reporting which of "stopped" and "already finished" happened.
 fn cancel_job(app: &mut App, id: &str) {
-    match app.jobs.cancel(id) {
+    let cancelled = app
+        .jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel(id);
+    match cancelled {
         Ok(true) => {
             app.sync_jobs();
             app.push(EntryRole::Info, format!("cancelled {id}"));
@@ -674,6 +695,48 @@ fn sign_out(app: &mut App, ctx: &AppContext) {
         Err(error) => app.push(EntryRole::Error, format!("sign out: {error:#}")),
     }
 }
+/// `/recap` in a live session: snapshot the in-memory transcript, run the
+/// summary on a worker thread with a cancellation token, and post the answer
+/// back through the verb channel. Esc cancels the provider turn; nothing is
+/// written back either way.
+fn start_recap(app: &mut App, ctx: &AppContext, session: &Session, prompt: &str) {
+    app.push(crate::tui::app::EntryRole::User, prompt);
+    if let Some(running) = app.running_verb.clone() {
+        app.push(
+            crate::tui::app::EntryRole::Info,
+            format!("still running: {running} - wait for it, or quit and start again"),
+        );
+        return;
+    }
+    if session.messages.is_empty() {
+        app.push(
+            crate::tui::app::EntryRole::Info,
+            "nothing to recap yet - ask something first",
+        );
+        return;
+    }
+    app.running_verb = Some(prompt.to_string());
+    app.note_verb(prompt);
+    app.progress_lines.clear();
+    app.progress_hidden = false;
+    let cancel = crate::provider::CancelToken::new();
+    app.verb_cancel = Some(cancel.clone());
+    let snapshot = session.clone();
+    let ctx = ctx.clone();
+    let prompt_owned = prompt.to_string();
+    let tx = app.verb_tx.clone();
+    std::thread::spawn(move || {
+        let result = crate::tui::commands::recap::recap_live(&ctx, &snapshot, Some(cancel))
+            .map_err(|error| format!("{error:#}"));
+        let _ = tx.send(crate::tui::app::VerbDone {
+            prompt: prompt_owned,
+            result,
+            directory: None,
+            compacted: None,
+        });
+    });
+}
+
 /// `/compact [focus]` in a live session: checkpoint on the worker thread,
 /// summarise through the configured model with no tools, then show one calm
 /// card in chat and replace the live session's history with the summary plus
@@ -716,6 +779,8 @@ fn start_compact(
     app.note_verb(prompt);
     app.progress_lines.clear();
     app.progress_hidden = false;
+    let cancel = crate::provider::CancelToken::new();
+    app.verb_cancel = Some(cancel.clone());
 
     let before = session.messages.len();
     let live = crate::tui::app::Entry {
@@ -750,10 +815,16 @@ fn start_compact(
     let ctx = ctx.clone();
     let prompt_owned = prompt.to_string();
     let tx = app.verb_tx.clone();
+    let worker_cancel = cancel;
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let result = crate::tui::commands::compact::compact_live(&ctx, &snapshot, focus.as_deref())
-            .map(|mut compacted| {
+        let result = crate::tui::commands::compact::compact_live(
+            &ctx,
+            &snapshot,
+            focus.as_deref(),
+            Some(worker_cancel),
+        )
+        .map(|mut compacted| {
                 compacted.elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
                 compacted
             });
@@ -795,6 +866,7 @@ fn finish_compaction(
     compacted: crate::tui::commands::compact::TuiCompaction,
 ) {
     app.running_verb = None;
+    app.verb_cancel = None;
     app.verb_row = None;
     session.messages = compacted.messages.clone();
     if let Some(loss) = compacted.loss.clone()
