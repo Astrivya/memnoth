@@ -1,3 +1,14 @@
+/// A cheap snapshot of one job, taken under the shared registry lock so the
+/// UI never renders while holding it.
+struct JobSnapshot {
+    id: String,
+    command: String,
+    status: crate::tui::jobs::JobStatus,
+    started_at: String,
+    exit: Option<i32>,
+    tail: Vec<String>,
+}
+
 /// The structured payload behind a finished tool row, when the provider's
 /// call carried enough to draw a case-file card: what was claimed, where,
 /// and what it replaced. Built from the call's own arguments at input
@@ -493,8 +504,9 @@ pub struct App {
     pub transcript_pane: TranscriptPane,
     /// Tasks pane
     pub tasks_pane: TasksPane,
-    /// Real child processes behind the rail.
-    pub jobs: Jobs,
+    /// Real child processes behind the rail and the Work deck. Shared with the
+    /// agent worker so `start_run` jobs appear here live.
+    pub jobs: crate::tui::jobs::JobsHandle,
     /// Diff pane
     pub diff_pane: DiffPane,
     /// Active pane focus: 0 = transcript, 1 = context, 2 = tasks, 3 = diff

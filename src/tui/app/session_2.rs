@@ -363,8 +363,21 @@ impl App {
     /// twice keeps the rail, `/tasks status` and the detail view reading from
     /// one set of facts.
     pub fn sync_jobs(&mut self) {
-        self.jobs.poll();
-        for job in self.jobs.newest_first() {
+        let snapshot: Vec<JobSnapshot> = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.poll();
+            jobs.newest_first()
+                .map(|job| JobSnapshot {
+                    id: job.id.clone(),
+                    command: job.command.clone(),
+                    status: job.status,
+                    started_at: job.started_at.clone(),
+                    exit: job.exit,
+                    tail: job.tail(3),
+                })
+                .collect()
+        };
+        for job in snapshot {
             let status = match job.status {
                 JobStatus::Running => crate::tui::panes::tasks::TaskStatus::Running,
                 JobStatus::Completed => crate::tui::panes::tasks::TaskStatus::Completed,
@@ -372,7 +385,7 @@ impl App {
                 JobStatus::Cancelled => crate::tui::panes::tasks::TaskStatus::Cancelled,
             };
             let detail = {
-                let tail = job.tail(3).join("\n");
+                let tail = job.tail.join("\n");
                 if tail.is_empty() {
                     job.command.clone()
                 } else {

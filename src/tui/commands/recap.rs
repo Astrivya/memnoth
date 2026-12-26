@@ -77,6 +77,8 @@ pub(crate) fn recap_prompt(session: &Session) -> String {
          what is still open. Do not call tools or ask questions; if anything is unclear, state \
          your assumption or note the gap instead of asking. Answer with the paragraph only.\n\n",
     );
+    const MAX_RECAP_INPUT_CHARS: usize = 60_000;
+    let mut lines: Vec<String> = Vec::with_capacity(session.messages.len());
     for message in &session.messages {
         let role = match message.role {
             Role::User => "user",
@@ -84,7 +86,30 @@ pub(crate) fn recap_prompt(session: &Session) -> String {
             Role::System => "system",
             Role::Tool => "tool",
         };
-        prompt.push_str(&format!("{role}: {}\n\n", message.content));
+        let mut line = format!("{role}: {}\n\n", message.content);
+        if line.chars().count() > MAX_RECAP_INPUT_CHARS {
+            line = line.chars().take(MAX_RECAP_INPUT_CHARS).collect();
+            line.push_str("\n[message truncated]\n\n");
+        }
+        lines.push(line);
+    }
+    let mut used = 0usize;
+    let mut first_kept = lines.len();
+    for (index, line) in lines.iter().enumerate().rev() {
+        let len = line.chars().count();
+        if used + len > MAX_RECAP_INPUT_CHARS {
+            break;
+        }
+        used += len;
+        first_kept = index;
+    }
+    if first_kept > 0 {
+        prompt.push_str(&format!(
+            "[{first_kept} older message(s) omitted to stay within the recap budget]\n\n"
+        ));
+    }
+    for line in &lines[first_kept..] {
+        prompt.push_str(line);
     }
     prompt
 }

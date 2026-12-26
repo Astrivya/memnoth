@@ -289,7 +289,7 @@ impl App {
             motion: crate::motion::MotionPolicy::default(),
             transcript_pane: TranscriptPane::new(),
             tasks_pane: TasksPane::new(),
-            jobs: Jobs::new(),
+            jobs: std::sync::Arc::new(std::sync::Mutex::new(Jobs::new())),
             diff_pane: DiffPane::new(),
             pane_layout: 0,
             active_pane: 0,

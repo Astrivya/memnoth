@@ -315,6 +315,122 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Resolve a directory argument (a command's `cwd`) inside the workspace.
+///
+/// Like [`resolve`], but requires an existing directory and repairs one common
+/// model mistake: repeating the workspace's own trailing components, e.g.
+/// passing `ashoes-eweb/backend` when the root is already `.../ashoes-eweb`.
+/// Missing directories list the immediate choices instead of surfacing a raw
+/// shell "cannot find" error later.
+pub fn resolve_dir(root: &Path, relative: &str) -> Result<PathBuf> {
+    let trimmed = relative.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" || trimmed == ".\\" {
+        let canonical = root
+            .canonicalize()
+            .with_context(|| format!("workspace {} is unreadable", root.display()))?;
+        if canonical.is_dir() {
+            return Ok(canonical);
+        }
+        bail!("workspace {} is not a directory", canonical.display());
+    }
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("workspace {} is unreadable", root.display()))?;
+    if trimmed.contains("..") || Path::new(&relative.replace('\\', "/")).is_absolute() {
+        bail!("{trimmed} is not a plain relative directory");
+    }
+    let ordered_text = relative.replace('\\', "/");
+    let ordered = Path::new(&ordered_text);
+    if ordered.components().any(|part| {
+        matches!(
+            part,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        bail!("{trimmed} is not a plain relative directory");
+    }
+    let mut candidates = vec![trimmed.to_string()];
+    if let Some(repaired) = strip_repeated_root_prefix(&canonical_root, trimmed) {
+        candidates.push(repaired);
+    }
+    let mut last_error = None;
+    for candidate in &candidates {
+        match resolve(root, candidate) {
+            Ok(path) if path.is_dir() => return Ok(path),
+            Ok(path) => last_error = Some(format!("{} is a file, not a directory", path.display())),
+            Err(error) => last_error = Some(format!("{error:#}")),
+        }
+    }
+    let available = immediate_subdirectories(&canonical_root);
+    let choices = if available.is_empty() {
+        "(none)".to_string()
+    } else {
+        available.join(", ")
+    };
+    bail!(
+        "cwd `{trimmed}` is not a directory under workspace {}. Available folders: {choices}. {}",
+        canonical_root.display(),
+        last_error.unwrap_or_default()
+    )
+}
+
+/// Strip leading components of `relative` that merely repeat the tail of the
+/// workspace root, e.g. root `.../trail-mem/ashoes-eweb` + `ashoes-eweb/backend`.
+fn strip_repeated_root_prefix(root: &Path, relative: &str) -> Option<String> {
+    let root_parts: Vec<String> = root
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let input_parts: Vec<String> = Path::new(&relative.replace('\\', "/"))
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if input_parts.len() <= 1 || root_parts.is_empty() {
+        return None;
+    }
+    for count in (1..input_parts.len()).rev() {
+        if count <= root_parts.len()
+            && root_parts[root_parts.len() - count..] == input_parts[..count]
+        {
+            let original: Vec<String> = Path::new(&relative.replace('\\', "/"))
+                .components()
+                .filter_map(|part| match part {
+                    Component::Normal(name) => Some(name.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect();
+            return Some(original[count..].join("/"));
+        }
+    }
+    None
+}
+
+fn immediate_subdirectories(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            !matches!(
+                name.as_str(),
+                "node_modules" | ".git" | ".memnoth" | "target" | "dist" | "build"
+            )
+        })
+        .collect();
+    names.sort();
+    names.truncate(16);
+    names
+}
+
 /// Whether `relative` resolves — canonically, symlinks included — to a plan
 /// document: a `.md` file under the workspace's `plans/` or
 /// `.memnoth/plans/`.

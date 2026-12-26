@@ -64,7 +64,11 @@ impl Overlay for ActivityOverlay {
                     ..
                 }) = self.rows(app).get(self.selected)
                 {
-                    match app.jobs.cancel(id) {
+                    let cancelled = {
+                        let mut jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        jobs.cancel(id)
+                    };
+                    match cancelled {
                         Ok(true) => {
                             app.sync_jobs();
                             self.notice = Some(format!("Stopped job {id}."));
@@ -146,7 +150,12 @@ impl Overlay for ActivityOverlay {
         self.clamp(rows.len());
         let counts: Vec<usize> = FILTERS
             .iter()
-            .map(|filter| self.rows_for_filter(app, *filter).len())
+            .map(|filter| {
+                self.rows_for_filter(app, *filter)
+                    .into_iter()
+                    .filter(|row| row.kind != WorkKind::Action)
+                    .count()
+            })
             .collect();
         let header = self.header_lines(&counts, inner.width as usize, t);
         let chunks = Layout::default()

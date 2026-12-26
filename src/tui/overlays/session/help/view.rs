@@ -28,6 +28,7 @@ fn binding_style(selected: bool, t: Tokens) -> Style {
 fn overlay_label(kind: OverlayKind) -> &'static str {
     match kind {
         OverlayKind::Activity => "Work (Activity)",
+        OverlayKind::Terminal => "Terminal",
         OverlayKind::Search => "Search Overlay",
         OverlayKind::Context => "Context Overlay",
         OverlayKind::Diff => "Diff Overlay",

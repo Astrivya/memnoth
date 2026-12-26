@@ -259,6 +259,8 @@ pub(crate) fn summary_prompt(session: &Session, focus: Option<&str>) -> String {
         "\n{} messages follow.\n\n",
         session.messages.len()
     ));
+    const MAX_SUMMARY_INPUT_CHARS: usize = 120_000;
+    let mut lines: Vec<String> = Vec::with_capacity(session.messages.len());
     for message in &session.messages {
         let role = match message.role {
             Role::User => "user",
@@ -266,7 +268,30 @@ pub(crate) fn summary_prompt(session: &Session, focus: Option<&str>) -> String {
             Role::System => "system",
             Role::Tool => "tool",
         };
-        prompt.push_str(&format!("{role}: {}\n\n", message.content));
+        let mut line = format!("{role}: {}\n\n", message.content);
+        if line.chars().count() > MAX_SUMMARY_INPUT_CHARS {
+            line = line.chars().take(MAX_SUMMARY_INPUT_CHARS).collect();
+            line.push_str("\n[message truncated to stay within the summariser budget]\n\n");
+        }
+        lines.push(line);
+    }
+    let mut used = 0usize;
+    let mut first_kept = lines.len();
+    for (index, line) in lines.iter().enumerate().rev() {
+        let len = line.chars().count();
+        if used + len > MAX_SUMMARY_INPUT_CHARS {
+            break;
+        }
+        used += len;
+        first_kept = index;
+    }
+    if first_kept > 0 {
+        prompt.push_str(&format!(
+            "[{first_kept} older message(s) omitted to stay within the summariser budget]\n\n"
+        ));
+    }
+    for line in &lines[first_kept..] {
+        prompt.push_str(line);
     }
     prompt
 }
