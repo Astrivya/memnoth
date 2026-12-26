@@ -1,17 +1,17 @@
 //! Focus overlay: one child owns the composer.
 //!
-//! Child transcript, `composer → <agent>` target chip, per-child draft and
+//! Child transcript, `composer -> <agent>` target chip, per-child draft and
 //! scroll, `Esc` back to the exact parent state, `Tab`/`Shift+Tab` sibling
 //! cycling, `Ctrl+↑` parent.
 
 use std::collections::HashMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::tui::agents::ChildInfo;
 use crate::tui::app::App;
@@ -46,12 +46,142 @@ fn clip_line(text: &str, width: usize) -> String {
     format!("{}…", value.trim_end())
 }
 
+/// Visual tone for one transcript row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Accent,
+    Success,
+    Error,
+    Warning,
+    Muted,
+}
+
+fn tone_style(tone: Tone, t: crate::tui::theme::Tokens) -> Style {
+    match tone {
+        Tone::Accent => Style::default().fg(t.accent),
+        Tone::Success => Style::default().fg(t.success),
+        Tone::Error => Style::default().fg(t.error),
+        Tone::Warning => Style::default().fg(t.warning),
+        Tone::Muted => Style::default().fg(t.muted),
+    }
+}
+
+/// One normalized row of the child's activity feed. The raw log stays intact;
+/// this is presentation only, so a tool error reads as an error row instead of
+/// a wall of monospaced prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivityRow {
+    glyph: &'static str,
+    label: String,
+    body: String,
+    tone: Tone,
+}
+
+fn normalize_activity_line(line: &str) -> ActivityRow {
+    let (raw_head, raw_body) = if let Some((head, body)) = line.split_once('\t') {
+        (head, body)
+    } else if let Some((head, body)) = line.split_once(':') {
+        (head, body)
+    } else {
+        ("", line)
+    };
+    let event = raw_head.trim().to_ascii_lowercase();
+    let body = raw_body.trim().to_string();
+    match event.as_str() {
+        "tool" | "tool.use" | "tool_use" => ActivityRow {
+            glyph: "▸",
+            label: "tool".to_string(),
+            body,
+            tone: Tone::Accent,
+        },
+        "done" | "tool.done" | "tool_done" | "completed" => ActivityRow {
+            glyph: "✓",
+            label: "done".to_string(),
+            body,
+            tone: Tone::Success,
+        },
+        "error" | "failed" | "failure" | "run.failed" => ActivityRow {
+            glyph: "✗",
+            label: "error".to_string(),
+            body,
+            tone: Tone::Error,
+        },
+        "returned" | "result" | "run.done" | "finished" => ActivityRow {
+            glyph: "◆",
+            label: "result".to_string(),
+            body,
+            tone: Tone::Success,
+        },
+        "start" | "started" | "spawn" | "run.start" | "run.spawn" => ActivityRow {
+            glyph: "●",
+            label: "start".to_string(),
+            body,
+            tone: Tone::Accent,
+        },
+        "steer" | "steered" | "steer.recorded" => ActivityRow {
+            glyph: "↳",
+            label: "steer".to_string(),
+            body,
+            tone: Tone::Warning,
+        },
+        "attention" | "question" | "attention.queued" | "permission" => ActivityRow {
+            glyph: "!",
+            label: "notice".to_string(),
+            body,
+            tone: Tone::Warning,
+        },
+        "run.cancelled" | "cancelled" | "stopped" => ActivityRow {
+            glyph: "■",
+            label: "stopped".to_string(),
+            body,
+            tone: Tone::Warning,
+        },
+        "" => ActivityRow {
+            glyph: "·",
+            label: String::new(),
+            body,
+            tone: if raw_body.trim_start().starts_with("returned:") {
+                Tone::Success
+            } else {
+                Tone::Muted
+            },
+        },
+        other => ActivityRow {
+            glyph: "·",
+            label: clip_line(other, 12),
+            body,
+            tone: Tone::Muted,
+        },
+    }
+}
+
+fn activity_line(row: ActivityRow, t: crate::tui::theme::Tokens) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{} ", row.glyph),
+        tone_style(row.tone, t),
+    )];
+    if !row.label.is_empty() {
+        spans.push(Span::styled(
+            format!("{:<8}", row.label),
+            tone_style(row.tone, t).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let body_style = match row.tone {
+        Tone::Error => Style::default().fg(t.error),
+        Tone::Muted => Style::default().fg(t.muted),
+        _ => Style::default().fg(t.text),
+    };
+    spans.push(Span::styled(row.body, body_style));
+    Line::from(spans)
+}
+
 /// Focus: one child agent with its transcript and composer target chip.
 #[derive(Debug)]
 pub struct AgentFocus {
     visible: bool,
     child: Option<ChildInfo>,
     transcript: Vec<String>,
+    /// Lines scrolled up from the newest row. `0` follows the tail.
     scroll: usize,
     /// Per-child draft text, kept when the view switches siblings.
     drafts: HashMap<String, String>,
@@ -60,6 +190,9 @@ pub struct AgentFocus {
     /// The parent composer state as it was when Focus opened, so `Esc`
     /// returns to exactly what was there — input, cursor, and scroll.
     saved_parent: Option<(String, usize, usize)>,
+    /// Clamped maximum scroll and visible body height from the last draw.
+    max_scroll: usize,
+    body_height: usize,
 }
 
 impl AgentFocus {
@@ -72,6 +205,8 @@ impl AgentFocus {
             drafts: HashMap::new(),
             scrolls: HashMap::new(),
             saved_parent: None,
+            max_scroll: 0,
+            body_height: 1,
         }
     }
 
@@ -190,6 +325,14 @@ impl AgentFocus {
             app.scroll = *scroll;
         }
     }
+
+    fn scroll_older(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_add(lines).min(self.max_scroll);
+    }
+
+    fn scroll_newer(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
 }
 
 impl Default for AgentFocus {
@@ -273,7 +416,7 @@ impl Overlay for AgentFocus {
                 let trimmed = draft.trim().to_string();
                 if !trimmed.is_empty() && self.child.as_ref().is_some_and(|child| child.remote) {
                     self.transcript
-                        .push("read-only run · its provider owns the child".to_string());
+                        .push("read-only run — its provider owns the child".to_string());
                 } else if !trimmed.is_empty()
                     && let Some(child) = self.child.clone()
                     && let Some(delegator) = app.delegator.as_mut()
@@ -324,11 +467,27 @@ impl Overlay for AgentFocus {
             }
             KeyCode::Up => {
                 // Scroll is an offset from the bottom: up walks into history.
-                self.scroll += 1;
+                self.scroll_older(1);
                 OverlayAction::None
             }
             KeyCode::Down => {
-                self.scroll = self.scroll.saturating_sub(1);
+                self.scroll_newer(1);
+                OverlayAction::None
+            }
+            KeyCode::PageUp => {
+                self.scroll_older(self.body_height.max(1));
+                OverlayAction::None
+            }
+            KeyCode::PageDown => {
+                self.scroll_newer(self.body_height.max(1));
+                OverlayAction::None
+            }
+            KeyCode::Home => {
+                self.scroll = self.max_scroll;
+                OverlayAction::None
+            }
+            KeyCode::End => {
+                self.scroll = 0;
                 OverlayAction::None
             }
             KeyCode::Char('x') if !ctrl => {
@@ -392,9 +551,30 @@ impl Overlay for AgentFocus {
         }
     }
 
+    fn handle_mouse(&mut self, mouse: MouseEvent, _app: &mut App) -> OverlayAction {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_older(3),
+            MouseEventKind::ScrollDown => self.scroll_newer(3),
+            _ => {}
+        }
+        OverlayAction::None
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
-        crate::tui::theme::clear_with(frame, area, crate::tui::theme::tokens().surface);
         let t = crate::tui::theme::tokens();
+        crate::tui::theme::clear_with(frame, area, t.surface);
+        if area.width < 8 || area.height < 4 {
+            return;
+        }
+        let pad_x = if area.width >= 20 { 2 } else { 0 };
+        let pad_y = if area.height >= 8 { 1 } else { 0 };
+        let inner = Rect {
+            x: area.x + pad_x,
+            y: area.y + pad_y,
+            width: area.width.saturating_sub(pad_x * 2),
+            height: area.height.saturating_sub(pad_y * 2),
+        };
+
         let status_color = match self.child.as_ref().map(|child| child.status) {
             Some(crate::tui::agents::AgentStatus::Done) => t.success,
             Some(crate::tui::agents::AgentStatus::Failed) => t.error,
@@ -407,49 +587,76 @@ impl Overlay for AgentFocus {
             .as_ref()
             .map(|child| child.role.clone())
             .unwrap_or_else(|| "agent".to_string());
-        let (status_glyph, status_label) = match self.child.as_ref() {
-            Some(child) => (child.status.glyph(), child.status.label()),
-            None => ("·", "idle"),
-        };
-        let mut header = vec![Line::from(vec![
-            Span::styled(
-                "◆ ",
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                role,
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  {status_glyph} {status_label}"),
-                Style::default().fg(status_color),
-            ),
-            Span::styled(
-                format!("  ·  {}", self.usage_text()),
-                Style::default().fg(t.muted),
-            ),
-        ])];
-        if let Some(child) = &self.child {
-            header.push(Line::from(vec![
-                Span::styled("assignment  ", Style::default().fg(t.muted)),
-                Span::styled(child.task.clone(), Style::default().fg(t.muted)),
-            ]));
-            if let Some(current) = &child.current {
+
+        let mut header: Vec<Line<'static>> = Vec::new();
+        match &self.child {
+            Some(child) => {
+                let status_glyph = child.status.glyph();
+                let status_label = child.status.label();
                 header.push(Line::from(vec![
-                    Span::styled("now  ", Style::default().fg(t.muted)),
-                    Span::styled(current.clone(), Style::default().fg(t.text)),
+                    Span::styled(
+                        "◆ ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        role.clone(),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("   {status_glyph} {status_label}"),
+                        Style::default().fg(status_color),
+                    ),
+                    Span::styled(
+                        format!("   ·   {}", self.usage_text()),
+                        Style::default().fg(t.muted),
+                    ),
                 ]));
+                header.push(Line::from(vec![
+                    Span::styled("assignment  ", Style::default().fg(t.muted)),
+                    Span::styled(child.task.clone(), Style::default().fg(t.text)),
+                ]));
+                if let Some(current) = &child.current {
+                    header.push(Line::from(vec![
+                        Span::styled("now         ", Style::default().fg(t.muted)),
+                        Span::styled(current.clone(), Style::default().fg(t.text)),
+                    ]));
+                }
+                let mut meta = vec![format!("run {}", clip_line(&child.agent_id, 18))];
+                meta.push(format!("depth {}", child.depth));
+                if let Some(model) = &child.model {
+                    meta.push(format!("model {}", clip_line(model, 24)));
+                }
+                if child.remote {
+                    meta.push("read-only".to_string());
+                } else if child.worktree.is_some() {
+                    meta.push("isolated worktree".to_string());
+                } else {
+                    meta.push("steerable".to_string());
+                }
+                header.push(Line::from(Span::styled(
+                    meta.join("  ·  "),
+                    Style::default().fg(t.muted),
+                )));
+            }
+            None => {
+                header.push(Line::from(Span::styled(
+                    "◆ agent   ·   idle",
+                    Style::default().fg(t.muted),
+                )));
             }
         }
-        header.push(Line::from(""));
-        let header_len = header.len() as u16;
-        let footer_height = 1.min(area.height);
-        let composer_height = 3.min(area.height.saturating_sub(footer_height));
-        let header_height =
-            header_len.min(area.height.saturating_sub(footer_height + composer_height));
-        let body_height = area
+        let header_height = Paragraph::new(header.clone())
+            .wrap(Wrap { trim: true })
+            .line_count(inner.width) as u16;
+        let header_height = header_height
+            .clamp(1, 7)
+            .min(inner.height.saturating_sub(2));
+        let footer_height = 1u16.min(inner.height.saturating_sub(header_height));
+        let composer_height = 3u16.min(inner.height.saturating_sub(header_height + footer_height));
+        let body_height = inner
             .height
-            .saturating_sub(header_height + composer_height + footer_height);
+            .saturating_sub(header_height + composer_height + footer_height)
+            .max(1);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -458,79 +665,103 @@ impl Overlay for AgentFocus {
                 Constraint::Length(composer_height),
                 Constraint::Length(footer_height),
             ])
-            .split(area);
-        frame.render_widget(
-            Paragraph::new(header).wrap(ratatui::widgets::Wrap { trim: true }),
-            chunks[0],
-        );
+            .split(inner);
+        frame.render_widget(Paragraph::new(header).wrap(Wrap { trim: true }), chunks[0]);
 
-        // Transcript with a quiet rail: event lines carry the event name as a
-        // small accent label, plain report lines keep their semantic ink.
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for line in &self.transcript {
-            let (head, body) = line.split_once('\t').unwrap_or(("", line.as_str()));
-            if head.is_empty() {
-                let color = if line.starts_with("returned:") {
-                    t.success
-                } else if line.starts_with("failed:") {
-                    t.error
-                } else {
-                    t.muted
-                };
-                lines.push(Line::from(vec![
-                    Span::styled("│ ", Style::default().fg(t.border)),
-                    Span::styled(line.clone(), Style::default().fg(color)),
-                ]));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::styled("│ ", Style::default().fg(t.border)),
-                    Span::styled(format!("{head}  "), Style::default().fg(t.accent)),
-                    Span::styled(body.to_string(), Style::default().fg(t.muted)),
-                ]));
-            }
-        }
-        if lines.is_empty() {
-            lines.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(t.border)),
-                Span::styled("no activity yet", Style::default().fg(t.muted)),
+        // Transcript card: a quiet border and event-aware rows make the child
+        // read as a real activity feed. Wrapping, scroll offset and line count
+        // all use the same Paragraph so PageUp/PageDown and Home/End land on
+        // exact visual lines instead of guessing from raw event count.
+        let event_count = self.transcript.len();
+        let body_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(t.border))
+            .title(Line::from(vec![
+                Span::styled(
+                    " activity ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " {event_count} event{} ",
+                        if event_count == 1 { "" } else { "s" }
+                    ),
+                    Style::default().fg(t.muted),
+                ),
             ]));
+        let body_inner = body_block.inner(chunks[1]);
+        frame.render_widget(body_block, chunks[1]);
+
+        if body_inner.width == 0 || body_inner.height == 0 {
+            return;
         }
-        let viewport = chunks[1].height as usize;
-        let start = lines
-            .len()
-            .saturating_sub(viewport + self.scroll.min(lines.len()));
+        let mut transcript: Vec<Line<'static>> = self
+            .transcript
+            .iter()
+            .map(|line| activity_line(normalize_activity_line(line), t))
+            .collect();
+        if transcript.is_empty() {
+            transcript.push(Line::from(Span::styled(
+                "waiting for the child's first report",
+                Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+            )));
+        }
+        let paragraph = Paragraph::new(transcript).wrap(Wrap { trim: false });
+        let line_count = paragraph.line_count(body_inner.width);
+        let max_scroll = line_count.saturating_sub(body_inner.height as usize);
+        self.max_scroll = max_scroll;
+        self.body_height = (body_inner.height as usize).max(1);
+        self.scroll = self.scroll.min(max_scroll);
+        let top = max_scroll.saturating_sub(self.scroll);
         frame.render_widget(
-            Paragraph::new(lines.into_iter().skip(start).collect::<Vec<_>>())
-                .wrap(ratatui::widgets::Wrap { trim: true }),
-            chunks[1],
+            paragraph.scroll(((top.min(u16::MAX as usize)) as u16, 0)),
+            body_inner,
         );
 
         let read_only = self.child.as_ref().is_some_and(|child| child.remote);
         let prompt_color = if read_only { t.muted } else { t.accent };
-        let composer = vec![
-            Line::from(Span::styled(
-                "─".repeat(area.width as usize),
-                Style::default().fg(t.border),
-            )),
+        let separator = Line::from(Span::styled(
+            "─".repeat(chunks[2].width as usize),
+            Style::default().fg(t.border),
+        ));
+        let input_line = if read_only {
+            Line::from(vec![
+                Span::styled("  ›  ", Style::default().fg(t.border)),
+                Span::styled(
+                    "read-only run — its provider owns this child; steering is unavailable",
+                    Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+                ),
+            ])
+        } else {
+            let draft = self.draft();
             Line::from(vec![
                 Span::styled(
-                    "↳ ",
+                    "  ›  ",
                     Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(self.composer_chip(), Style::default().fg(t.muted)),
-            ]),
-            Line::from(vec![
-                Span::styled("› ", Style::default().fg(prompt_color)),
-                Span::styled(
-                    self.draft(),
-                    Style::default().fg(if read_only { t.muted } else { t.text }),
-                ),
-                Span::styled("▏", Style::default().fg(prompt_color)),
-            ]),
-        ];
+                Span::styled(draft, Style::default().fg(t.text)),
+                Span::styled("▌", Style::default().fg(prompt_color)),
+            ])
+        };
+        let chip_line = Line::from(vec![
+            Span::styled("  ", Style::default().fg(t.muted)),
+            Span::styled(self.composer_chip(), Style::default().fg(t.muted)),
+        ]);
+        let composer = vec![separator, input_line, chip_line];
         frame.render_widget(Paragraph::new(composer), chunks[2]);
+
+        let base_footer = self.footer_hint();
+        let footer_text = if self.max_scroll > 0 {
+            format!(
+                "{base_footer}  ·  rows {}/{}",
+                (top + 1).min(line_count.max(1)),
+                line_count.max(1)
+            )
+        } else {
+            base_footer.to_string()
+        };
         frame.render_widget(
-            Paragraph::new(clip_line(self.footer_hint(), chunks[3].width as usize))
+            Paragraph::new(clip_line(&footer_text, chunks[3].width as usize))
                 .style(Style::default().fg(t.muted)),
             chunks[3],
         );
@@ -541,7 +772,8 @@ impl Overlay for AgentFocus {
             ("Esc/q", "return to exact parent state"),
             ("Tab / Shift+Tab", "sibling"),
             ("Ctrl+↑", "parent"),
-            ("↑↓", "scroll"),
+            ("↑↓ / PgUp/PgDn", "scroll transcript"),
+            ("Home / End", "oldest / newest"),
             ("type + Enter", "steer this child"),
             ("x", "stop"),
             ("r", "revive"),
@@ -602,8 +834,10 @@ impl AgentFocus {
     /// stays in `help_text`.
     fn footer_hint(&self) -> &'static str {
         match &self.child {
-            Some(child) if child.remote => "read-only  ·  Esc deck  ·  Tab sibling  ·  ↑↓ scroll",
-            Some(_) => "Enter steer  ·  Esc deck  ·  Tab sibling  ·  ↑↓ scroll",
+            Some(child) if child.remote => {
+                "read-only  ·  Esc deck  ·  Tab sibling  ·  ↑↓ scroll  ·  PgUp/PgDn page"
+            }
+            Some(_) => "Enter steer  ·  Esc deck  ·  Tab sibling  ·  ↑↓ scroll  ·  PgUp/PgDn page",
             None => "Esc deck",
         }
     }
@@ -631,6 +865,52 @@ impl AgentFocus {
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
+
+    fn remote_child(activity: Vec<String>) -> ChildInfo {
+        ChildInfo {
+            agent_id: "run-1".to_string(),
+            parent_id: None,
+            root_id: None,
+            session_id: None,
+            role: "scout".to_string(),
+            task: "map the session endpoints".to_string(),
+            status: crate::tui::agents::AgentStatus::Done,
+            spawn_seq: 1,
+            depth: 1,
+            model: None,
+            worktree: None,
+            unread: true,
+            remote: true,
+            activity,
+            usage: Some(crate::provider::SubagentUsage {
+                tokens: 2_140,
+                usd: 0.0,
+                turns: 2,
+                tool_calls: 2,
+                estimated: true,
+            }),
+            started_ms: Some(1_000),
+            finished_ms: Some(2_800),
+            current: None,
+        }
+    }
+
+    fn render_to_string(focus: &mut AgentFocus, app: &App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| focus.render(frame, frame.area(), app))
+            .expect("draw child chat");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
     fn successful_response_clears_only_the_request_being_answered() {
@@ -695,53 +975,63 @@ mod tests {
 
     #[test]
     fn focus_reads_like_a_chat_and_names_the_child_spend() {
-        let mut child = ChildInfo {
-            agent_id: "run-1".to_string(),
-            parent_id: None,
-            root_id: None,
-            session_id: None,
-            role: "scout".to_string(),
-            task: "map the session endpoints".to_string(),
-            status: crate::tui::agents::AgentStatus::Done,
-            spawn_seq: 1,
-            depth: 1,
-            model: None,
-            worktree: None,
-            unread: true,
-            remote: true,
-            activity: vec!["returned: mapped 4 endpoints".to_string()],
-            usage: Some(crate::provider::SubagentUsage {
-                tokens: 2_140,
-                usd: 0.0,
-                turns: 2,
-                tool_calls: 2,
-                estimated: true,
-            }),
-            started_ms: Some(1_000),
-            finished_ms: Some(2_800),
-            current: None,
-        };
-        child.status = crate::tui::agents::AgentStatus::Done;
+        let child = remote_child(vec!["returned: mapped 4 endpoints".to_string()]);
         let mut focus = AgentFocus::new().with_child(child);
         focus.transcript = vec!["returned: mapped 4 endpoints".to_string()];
         let app = App::new("s", false);
-        let backend = ratatui::backend::TestBackend::new(120, 30);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|frame| focus.render(frame, frame.area(), &app))
-            .expect("draw child chat");
-        let text = (0..30)
-            .map(|y| {
-                (0..120)
-                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = render_to_string(&mut focus, &app, 120, 30);
         assert!(text.contains("◆ scout"), "{text}");
         assert!(text.contains("assignment"), "{text}");
         assert!(text.contains("~2.1k tok"), "{text}");
         assert!(text.contains("read-only"), "{text}");
         assert!(text.contains("mapped 4 endpoints"), "{text}");
+        assert!(text.contains("result"), "{text}");
+    }
+
+    #[test]
+    fn focus_scrolls_wrapped_rows_and_clamps_at_both_ends() {
+        let activity = (0..40)
+            .map(|index| {
+                format!(
+                    "tool: search_text · query: rust-{index} {}",
+                    "long detail ".repeat(8)
+                )
+            })
+            .collect();
+        let child = remote_child(activity);
+        let mut focus = AgentFocus::new().with_child(child);
+        focus.transcript = focus.child.as_ref().unwrap().activity.clone();
+        let mut app = App::new("s", false);
+        let _ = render_to_string(&mut focus, &app, 80, 20);
+        assert!(focus.max_scroll > 4, "wrapped transcript must overflow");
+        assert_eq!(focus.scroll, 0);
+
+        focus.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &mut app);
+        assert_eq!(focus.scroll, 1);
+        focus.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &mut app);
+        assert!(focus.scroll > 1);
+        focus.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), &mut app);
+        assert_eq!(focus.scroll, focus.max_scroll);
+        focus.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &mut app);
+        assert_eq!(focus.scroll, 0);
+        focus.handle_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &mut app,
+        );
+        assert_eq!(focus.scroll, 0);
+
+        let mut wheel = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        focus.handle_mouse(wheel, &mut app);
+        assert_eq!(focus.scroll, 3);
+        focus.max_scroll = 2;
+        focus.scroll = 2;
+        wheel.kind = MouseEventKind::ScrollDown;
+        focus.handle_mouse(wheel, &mut app);
+        assert_eq!(focus.scroll, 0, "newer scroll clamps at zero");
     }
 }

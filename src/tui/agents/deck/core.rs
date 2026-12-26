@@ -22,6 +22,10 @@ impl AgentDeck {
             detail_run_id: None,
             detail_page: DetailPage::Overview,
             detail_scroll: 0,
+            inspector_scroll: 0,
+            inspector_max_scroll: 0,
+            inspector_viewport: 1,
+            inspector_run_id: None,
             steer: SteerComposer::default(),
             steer_open: false,
             review_notice: None,
@@ -738,6 +742,15 @@ impl AgentDeck {
 
     /// Resolve the detailed run by id, so a refresh that reorders the roster
     /// cannot switch the page to a different child.
+    fn scroll_inspector_by(&mut self, delta: isize) {
+        let next = if delta >= 0 {
+            self.inspector_scroll.saturating_add(delta as usize)
+        } else {
+            self.inspector_scroll.saturating_sub(delta.unsigned_abs())
+        };
+        self.inspector_scroll = next.min(self.inspector_max_scroll);
+    }
+
     fn detail_child(&self) -> Option<ChildInfo> {
         let id = self.detail_run_id.as_ref()?;
         self.children

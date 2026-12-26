@@ -81,6 +81,12 @@ pub struct AgentDeck {
     detail_run_id: Option<String>,
     detail_page: DetailPage,
     detail_scroll: usize,
+    /// Scroll offset for the always-visible inspector rail, in wrapped rows.
+    inspector_scroll: usize,
+    inspector_max_scroll: usize,
+    inspector_viewport: usize,
+    /// Run whose inspector was last drawn, so selection changes reset scroll.
+    inspector_run_id: Option<String>,
     /// The steer composer, opened with `s` for the selected run.
     steer: SteerComposer,
     steer_open: bool,

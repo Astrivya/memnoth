@@ -294,6 +294,49 @@ fn narrow_roster_uses_two_lines_per_run_without_clipping_the_task_row() {
 }
 
 #[test]
+fn inspector_scrolls_a_long_dossier_with_keys_and_wheel() {
+    let temp = tempfile::tempdir().expect("temporary agent directory");
+    let mut delegator = memnoth_agent::Delegator::new(temp.path().join("agents"));
+    let long_task = format!("mapping task {}", "detail ".repeat(500));
+    delegator
+        .root(None, "explore", &long_task)
+        .expect("long run");
+    let mut app = App::new("s", false);
+    app.delegator = Some(delegator);
+    let mut deck = AgentDeck::new();
+    deck.refresh(&app);
+    let backend = ratatui::backend::TestBackend::new(100, 24);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| deck.render(frame, frame.area(), &app))
+        .expect("draw long inspector");
+    assert!(
+        deck.inspector_max_scroll > 0,
+        "long task must overflow the inspector"
+    );
+    let ctrl = KeyModifiers::CONTROL;
+    deck.handle_key(KeyEvent::new(KeyCode::PageDown, ctrl), &mut app);
+    assert!(deck.inspector_scroll > 0);
+    let scrolled = deck.inspector_scroll;
+    terminal
+        .draw(|frame| deck.render(frame, frame.area(), &app))
+        .expect("draw scrolled inspector");
+    assert_eq!(deck.inspector_scroll, scrolled);
+    deck.handle_key(KeyEvent::new(KeyCode::Home, ctrl), &mut app);
+    assert_eq!(deck.inspector_scroll, 0);
+    deck.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 80,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        &mut app,
+    );
+    assert!(deck.inspector_scroll > 0, "wheel scrolls the inspector");
+}
+
+#[test]
 fn wide_deck_uses_a_borderless_roster_and_selected_run_rail() {
     let temp = tempfile::tempdir().expect("temporary agent directory");
     let mut delegator = memnoth_agent::Delegator::new(temp.path().join("agents"));

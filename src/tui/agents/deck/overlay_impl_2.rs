@@ -134,6 +134,32 @@ impl Overlay for AgentDeck {
                 };
                 OverlayAction::None
             }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_inspector_by(-1);
+                OverlayAction::None
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_inspector_by(1);
+                OverlayAction::None
+            }
+            KeyCode::PageUp if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let page = self.inspector_viewport.max(1) as isize;
+                self.scroll_inspector_by(-page);
+                OverlayAction::None
+            }
+            KeyCode::PageDown if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let page = self.inspector_viewport.max(1) as isize;
+                self.scroll_inspector_by(page);
+                OverlayAction::None
+            }
+            KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.inspector_scroll = 0;
+                OverlayAction::None
+            }
+            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.inspector_scroll = self.inspector_max_scroll;
+                OverlayAction::None
+            }
             KeyCode::Up => {
                 match self.mode {
                     Mode::Roster => {
@@ -395,6 +421,17 @@ impl Overlay for AgentDeck {
         if self.detail_open || self.steer_open || self.searching {
             return OverlayAction::None;
         }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_inspector_by(-3);
+                return OverlayAction::None;
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_inspector_by(3);
+                return OverlayAction::None;
+            }
+            _ => {}
+        }
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             return OverlayAction::None;
         }
@@ -533,7 +570,7 @@ impl Overlay for AgentDeck {
         let columns = if show_rail {
             Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+                .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
                 .split(body)
         } else {
             Layout::default()
@@ -833,17 +870,6 @@ impl Overlay for AgentDeck {
                 width: content_width,
                 height: 1.min(detail_area.height),
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    if self.mode == Mode::Inbox {
-                        "Request"
-                    } else {
-                        "INSPECTOR"
-                    },
-                    Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-                ))),
-                detail_title,
-            );
             let detail = if self.mode == Mode::Inbox {
                 self.attention_review_lines(app)
             } else {
@@ -892,10 +918,56 @@ impl Overlay for AgentDeck {
                 width: content_width,
                 height: detail_area.height.saturating_sub(2),
             };
+            let paragraph = Paragraph::new(styled)
+                .style(Style::default().fg(t.muted))
+                .wrap(ratatui::widgets::Wrap { trim: true });
+            let total_rows = paragraph.line_count(detail_content.width);
+            let selection_key = match self.mode {
+                Mode::Roster => self
+                    .selected_child()
+                    .map(|child| format!("run:{}", child.agent_id)),
+                Mode::Inbox => Some(format!(
+                    "inbox:{}",
+                    self.inbox_selected_id.as_deref().unwrap_or("none")
+                )),
+            };
+            if self.inspector_run_id != selection_key {
+                self.inspector_run_id = selection_key;
+                self.inspector_scroll = 0;
+            }
+            let max_scroll = total_rows.saturating_sub(detail_content.height as usize);
+            self.inspector_max_scroll = max_scroll;
+            self.inspector_viewport = (detail_content.height as usize).max(1);
+            self.inspector_scroll = self.inspector_scroll.min(max_scroll);
+            let title_text = if self.mode == Mode::Inbox {
+                "REQUEST"
+            } else {
+                "INSPECTOR"
+            };
+            let scroll_note = if total_rows > detail_content.height as usize {
+                format!(
+                    "   {}/{}   Ctrl+↑↓",
+                    (self.inspector_scroll + 1).min(total_rows.max(1)),
+                    total_rows
+                )
+            } else {
+                String::new()
+            };
             frame.render_widget(
-                Paragraph::new(styled)
-                    .style(Style::default().fg(t.muted))
-                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        title_text,
+                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(scroll_note, Style::default().fg(t.muted)),
+                ])),
+                detail_title,
+            );
+            frame.render_widget(
+                paragraph.scroll((
+                    self.inspector_scroll.min(u16::MAX as usize) as u16,
+                    0,
+                )),
                 detail_content,
             );
         }
@@ -929,6 +1001,8 @@ impl Overlay for AgentDeck {
             ("↑↓", "navigate"),
             ("Home/End", "first / last run"),
             ("PgUp/PgDn", "move by page"),
+            ("Ctrl+↑↓ / wheel", "scroll the inspector"),
+            ("Ctrl+PgUp/PgDn", "page the inspector"),
             ("F5", "refresh roster"),
             ("/", "search runs or requests"),
             ("Enter", "open the child run as a conversation"),
