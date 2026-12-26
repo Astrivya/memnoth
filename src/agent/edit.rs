@@ -453,6 +453,48 @@ pub fn resolved_is_plan_doc(root: &Path, relative: &str) -> Result<bool> {
         || resolved.starts_with(canonical_root.join(".memnoth").join("plans")))
 }
 
+/// List a workspace directory for `read_file` when the path names a folder.
+///
+/// Models regularly try to "read" a directory before discovering whether it is
+/// a file. Returning a sorted inventory with a hint for the right next tool is
+/// more useful than a hard error and keeps the call a success.
+pub fn list_directory(root: &Path, relative: &str, limit: usize) -> Result<String> {
+    let dir = resolve(root, relative)?;
+    if !dir.is_dir() {
+        bail!("{} is not a directory", relative.trim());
+    }
+    let mut entries: Vec<(String, bool)> = std::fs::read_dir(&dir)
+        .with_context(|| format!("cannot list {}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            (entry.file_name().to_string_lossy().to_string(), is_dir)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    let total = entries.len();
+    let shown = total.min(limit.max(1));
+    let mut out = format!(
+        "{} is a directory ({total} entries). Pass a file path to `read_file`, or use `search_text` with `path` set to this directory.\n",
+        relative.trim()
+    );
+    for (name, is_dir) in entries.iter().take(shown) {
+        out.push_str("  ");
+        out.push_str(name);
+        if *is_dir {
+            out.push('/');
+        }
+        out.push('\n');
+    }
+    if shown < total {
+        out.push_str(&format!("  … {} more entries\n", total - shown));
+    }
+    Ok(out)
+}
+
 /// Read a file for the model, optionally a line range.
 ///
 /// Raw text, not numbered lines: an edit is a byte-exact replacement, and line

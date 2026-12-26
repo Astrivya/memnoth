@@ -2222,17 +2222,26 @@ impl<'a> Toolbox<'a> {
             return false;
         }
         if name == "delegate" {
-            let Some(spec_name) = input["name"].as_str() else {
+            let Some(spec_name) = ["name", "agent", "subagent", "role", "agent_name"]
+                .iter()
+                .find_map(|key| input.get(*key).and_then(Value::as_str))
+            else {
                 return false;
             };
             let Ok(spec) = self.resolve_delegate_spec(spec_name) else {
                 return false;
             };
+            let has_task = ["task", "prompt", "assignment", "instruction", "message"]
+                .iter()
+                .any(|key| {
+                    input
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|task| !task.trim().is_empty())
+                });
             if spec.isolation != memnoth_agent::Isolation::Readonly
                 || isolation_refusal(&spec).is_some()
-                || input["task"]
-                    .as_str()
-                    .is_none_or(|task| task.trim().is_empty())
+                || !has_task
             {
                 return false;
             }
@@ -2839,8 +2848,16 @@ impl<'a> Toolbox<'a> {
     /// return event. A child with no configured model fails honestly rather
     /// than pretending a scripted read was an answer.
     fn delegate_tool(&mut self, input: &Value) -> Result<String> {
-        let name = text_arg("delegate", input, "name")?;
-        let task = text_arg("delegate", input, "task")?;
+        let name = first_text_arg(
+            "delegate",
+            input,
+            &["name", "agent", "subagent", "role", "agent_name"],
+        )?;
+        let task = first_text_arg(
+            "delegate",
+            input,
+            &["task", "prompt", "assignment", "instruction", "message"],
+        )?;
         let spec = self
             .resolve_delegate_spec(&name)
             .map_err(|message| anyhow::anyhow!(message))?;
@@ -2864,13 +2881,87 @@ impl<'a> Toolbox<'a> {
         name: &str,
     ) -> Result<memnoth_agent::AgentSpec, String> {
         let set = self.delegate_set();
-        match set.get(name) {
-            Some(spec) => Ok(spec.clone()),
-            None => Err(format!(
-                "no subagent named `{name}`; this workspace offers {}. A project spec lives in .memnoth/agents.",
-                set.names().join(", ")
-            )),
+        let raw = name.trim().trim_start_matches('@');
+        if let Some(spec) = set.get(raw) {
+            return Ok(spec.clone());
         }
+        let names = set.names();
+        let normalized = normalize_spec_name(raw);
+        if normalized.is_empty() {
+            return Err(format!(
+                "no subagent named `{name}`; this workspace offers {}.",
+                names.join(", ")
+            ));
+        }
+        // Friendly role names models commonly invent (`explorer`, `reviewer`,
+        // `scout`, `tester`) map to the nearest built-in before failing.
+        if let Some(alias) = delegate_alias(&normalized) {
+            let wanted = normalize_spec_name(alias);
+            if let Some(found) = names
+                .iter()
+                .copied()
+                .find(|candidate| normalize_spec_name(candidate) == wanted)
+            {
+                return set.get(found).cloned().ok_or_else(|| {
+                    format!("subagent `{found}` disappeared while resolving `{name}`")
+                });
+            }
+        }
+        // Exact match ignoring case and separators (`general purpose`,
+        // `test_runner`, `Explore`).
+        let direct: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|candidate| normalize_spec_name(candidate) == normalized)
+            .collect();
+        if let [only] = direct.as_slice()
+            && let Some(spec) = set.get(only)
+        {
+            return Ok(spec.clone());
+        }
+        // Unique prefix/suffix match for truncated names (`explor`, `migrat`).
+        let partial: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|candidate| {
+                let candidate_norm = normalize_spec_name(candidate);
+                candidate_norm.len() >= 4
+                    && (candidate_norm.starts_with(&normalized)
+                        || normalized.starts_with(&candidate_norm))
+            })
+            .collect();
+        if let [only] = partial.as_slice()
+            && let Some(spec) = set.get(only)
+        {
+            return Ok(spec.clone());
+        }
+        // One-character typo with a unique nearest candidate is safe to repair;
+        // anything farther away gets a suggestion instead of guessing a role.
+        let mut nearest: Option<(&str, usize)> = None;
+        for candidate in &names {
+            let distance = edit_distance(&normalized, &normalize_spec_name(candidate));
+            match nearest {
+                Some((_, best)) if best <= distance => {}
+                _ => nearest = Some((candidate, distance)),
+            }
+        }
+        if let Some((candidate, distance)) = nearest {
+            if distance <= 1
+                && let Some(spec) = set.get(candidate)
+            {
+                return Ok(spec.clone());
+            }
+            if distance <= 4 {
+                return Err(format!(
+                    "no subagent named `{name}`; did you mean `{candidate}`? This workspace offers {}. A project spec lives in .memnoth/agents.",
+                    names.join(", ")
+                ));
+            }
+        }
+        Err(format!(
+            "no subagent named `{name}`; this workspace offers {}. A project spec lives in .memnoth/agents.",
+            names.join(", ")
+        ))
     }
 
     /// Run one resolved spec against a task. Shared by the in-session model
@@ -3312,9 +3403,14 @@ impl<'a> Toolbox<'a> {
     /// and nothing called it, while the graph's own miss message told the model
     /// to use `grep`, which no tool offered: a dead end dressed as advice.
     fn search_text(&mut self, input: &Value) -> Result<String> {
-        let query = text_arg("search_text", input, "query")?;
-        let scope = input["path"]
-            .as_str()
+        let query = first_text_arg(
+            "search_text",
+            input,
+            &["query", "pattern", "text", "q", "search", "term"],
+        )?;
+        let scope = ["path", "dir", "directory", "root", "folder"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
             .map(str::trim)
             .filter(|path| !path.is_empty());
         if let Some(scope) = scope {
@@ -3323,15 +3419,25 @@ impl<'a> Toolbox<'a> {
             // the tool that reads the one directory everyone forgot about.
             crate::edit::resolve(&self.ctx.root, scope)?;
         }
-        let limit = input["limit"]
-            .as_u64()
-            .map(|value| value as usize)
+        let limit = opt_usize_arg(input, &["limit", "max_results", "max", "count"])
             .unwrap_or(60)
             .clamp(1, 200);
+        let regex = ["regex", "is_regex", "use_regex"]
+            .iter()
+            .find_map(|key| opt_bool_arg(input, key))
+            .unwrap_or(false);
+        let glob = ["glob", "include", "file_glob"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .map(str::to_string);
+        let file_type = ["file_type", "filetype", "type"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .map(str::to_string);
         let args = memnoth_search::cli::GrepArgs {
             query,
-            regex: input["regex"].as_bool().unwrap_or(false),
-            file_type: input["file_type"].as_str().map(str::to_string),
+            regex,
+            file_type,
             json: false,
             paths_only: false,
             hidden: false,
@@ -3339,7 +3445,7 @@ impl<'a> Toolbox<'a> {
             // build output would bury the answer under the same string.
             no_ignore: false,
             path: scope.map(str::to_string),
-            glob: input["glob"].as_str().map(str::to_string),
+            glob,
         };
         let result = memnoth_search::search::run_grep(&self.ctx.root, &args)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -4072,9 +4178,13 @@ impl<'a> Toolbox<'a> {
                 return self.mcp_host_control(input);
             }
             "read_file" => {
-                let path = text_arg(name, input, "path")?;
-                let start = input["start"].as_u64().map(|value| value as usize);
-                let end = input["end"].as_u64().map(|value| value as usize);
+                let path = first_text_arg(name, input, &["path", "file", "file_path", "filename"])?;
+                let start = opt_usize_arg(input, &["start", "start_line", "line"]);
+                let end = opt_usize_arg(input, &["end", "end_line"]);
+                let resolved = crate::edit::resolve(&self.ctx.root, &path)?;
+                if resolved.is_dir() {
+                    return crate::edit::list_directory(&self.ctx.root, &path, 200);
+                }
                 return crate::edit::read(&self.ctx.root, &path, start, end);
             }
             "search_text" => return self.search_text(input),
@@ -4900,6 +5010,119 @@ fn text_arg(tool: &str, input: &Value, key: &str) -> Result<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .with_context(|| format!("{tool} needs a `{key}` string"))
+}
+
+/// A required string argument accepting the common alias spellings a model may
+/// use for one field. Returns the canonical key name in the error when none of
+/// the spellings were supplied.
+fn first_text_arg(tool: &str, input: &Value, keys: &[&str]) -> Result<String> {
+    for key in keys {
+        if let Some(value) = input
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(value.to_string());
+        }
+    }
+    let wanted = keys.first().copied().unwrap_or("value");
+    let aliases = if keys.len() > 1 {
+        format!(" (also accepted: {})", keys[1..].join(", "))
+    } else {
+        String::new()
+    };
+    anyhow::bail!("{tool} needs a `{wanted}` string{aliases}")
+}
+
+/// An optional non-negative integer argument, accepting numeric strings too.
+fn opt_usize_arg(input: &Value, keys: &[&str]) -> Option<usize> {
+    for key in keys {
+        match input.get(*key) {
+            Some(Value::Number(number)) => {
+                if let Some(value) = number.as_u64() {
+                    return usize::try_from(value).ok();
+                }
+            }
+            Some(Value::String(text)) => {
+                if let Ok(value) = text.trim().parse::<usize>() {
+                    return Some(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An optional boolean argument, accepting the string spellings models emit.
+fn opt_bool_arg(input: &Value, key: &str) -> Option<bool> {
+    match input.get(key) {
+        Some(Value::Bool(value)) => Some(*value),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" | "on" => Some(true),
+            "false" | "no" | "0" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Normalize a spec name for tolerant matching: case, separators and repeated
+/// words are ignored.
+fn normalize_spec_name(name: &str) -> String {
+    name.trim()
+        .trim_start_matches('@')
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Common names models use for the built-in roles, mapped to the canonical
+/// spec name. Explicit project/user specs with one of these names still win via
+/// exact lookup first.
+fn delegate_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "explorer" | "exploration" | "scout" | "researcher" | "codeexplorer" => Some("explore"),
+        "reviewer" | "code-reviewer" | "codereviewer" | "criticreviewer" => Some("review"),
+        "planner" | "architect" | "designer" => Some("plan"),
+        "tester" | "testrunner" | "testexecutor" | "qa" => Some("test-runner"),
+        "general" | "generalagent" | "generalpurpose" | "worker" | "assistant" => {
+            Some("general-purpose")
+        }
+        "docs" | "documenter" | "documentation" | "techwriter" | "technicalwriter" => {
+            Some("docs-writer")
+        }
+        "migration" | "migrator" | "migrationspecialist" => Some("migration-specialist"),
+        "browser" | "browserverifier" | "verifier" => Some("browser-verifier"),
+        "release" | "releasemechanic" | "releaser" => Some("release-mechanic"),
+        "cartographer" | "mapper" | "graph" => Some("cartographer"),
+        "historian" | "history" => Some("historian"),
+        "librarian" | "librarians" => Some("librarian"),
+        "sentinel" | "security" | "securityreviewer" => Some("sentinel"),
+        "curator" | "vaultcurator" => Some("curator"),
+        _ => None,
+    }
+}
+
+/// Tiny edit distance used only to suggest the nearest configured spec after
+/// an unknown `/delegate` name, so the model gets a one-step repair instead of
+/// another blind guess.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            current[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut current);
+    }
+    prev[b.len()]
 }
 
 /// Map a tool call onto the verb of the same name.
@@ -10340,6 +10563,60 @@ mod tests {
             recalled.contains("capped at eight"),
             "recall must return the belief, not only its name: {recalled}"
         );
+    }
+
+    #[test]
+    fn role_aliases_and_common_typos_resolve_to_configured_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let tools = Toolbox::new(&ctx);
+        for alias in ["explorer", "scout", "Explore", "explor", "explore-agent"] {
+            let spec = tools
+                .resolve_delegate_spec(alias)
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            assert_eq!(spec.name, "explore", "{alias}");
+        }
+        assert_eq!(
+            tools.resolve_delegate_spec("reviewer").unwrap().name,
+            "review"
+        );
+        assert_eq!(
+            tools.resolve_delegate_spec("test_runner").unwrap().name,
+            "test-runner"
+        );
+        assert_eq!(
+            tools.resolve_delegate_spec("general purpose").unwrap().name,
+            "general-purpose"
+        );
+        let error = tools.resolve_delegate_spec("ghost").unwrap_err();
+        assert!(error.contains("no subagent named `ghost`"), "{error}");
+    }
+
+    #[test]
+    fn read_file_lists_a_directory_and_accepts_alias_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("crates").join("core")).unwrap();
+        std::fs::write(
+            dir.path().join("crates").join("lib.rs"),
+            "pub fn hello() {}\n",
+        )
+        .unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let listing = tools
+            .call("read_file", &json!({ "file": "crates" }))
+            .expect("a directory read becomes a useful listing");
+        assert!(listing.contains("is a directory"), "{listing}");
+        assert!(listing.contains("core/"), "{listing}");
+        assert!(listing.contains("lib.rs"), "{listing}");
+        assert!(listing.contains("search_text"), "{listing}");
+        let file = tools
+            .call(
+                "read_file",
+                &json!({ "path": "crates/lib.rs", "start": "1", "end": "1" }),
+            )
+            .expect("numeric string ranges are accepted");
+        assert!(file.contains("pub fn hello"), "{file}");
     }
 
     #[test]
