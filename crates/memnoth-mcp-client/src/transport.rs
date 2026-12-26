@@ -589,8 +589,8 @@ impl HttpTransport {
             map.insert(name, value);
         }
         if let Some(env_name) = &self.token_env {
-            let token = std::env::var(env_name)
-                .ok()
+            let token = crate::runtime_token(env_name)
+                .or_else(|| std::env::var(env_name).ok())
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty())
                 .ok_or_else(|| {
