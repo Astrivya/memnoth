@@ -104,6 +104,8 @@ fn apply_w1_migrations(conn: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO consolidation_watermark (id, last_run_at) VALUES (1, 0);
         CREATE INDEX IF NOT EXISTS idx_entities_content_hash ON entities(content_hash);
         CREATE INDEX IF NOT EXISTS idx_entities_invalid_at   ON entities(invalid_at);
+        CREATE INDEX IF NOT EXISTS idx_entities_canonical    ON entities(canonical_name);
+        CREATE INDEX IF NOT EXISTS idx_entities_valid_from   ON entities(valid_from);
         -- Drop the pre-W1 definition (`WHERE valid_to IS NULL`) so an
         -- expiry-staged row stops blocking a fresh belief under the same name.
         -- `IF NOT EXISTS` alone could not replace an existing index.

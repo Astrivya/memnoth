@@ -152,10 +152,13 @@ impl MemoryEngine {
 
         let tx = self.conn.unchecked_transaction()?;
         // close old + journal it (shared instant `at`)
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE entities SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
             params![at, entity_id],
         )?;
+        if changed == 0 {
+            anyhow::bail!("entity {entity_id} was closed concurrently; no successor created");
+        }
         self.journal_entity(&old, Some(at), reason)?;
 
         // open successor — carrying lineage links in `metadata` so history
@@ -316,10 +319,15 @@ impl MemoryEngine {
         let old = self
             .entity_at(entity_id, at)?
             .with_context(|| format!("entity {entity_id} not found"))?;
-        tx.execute(
-            "UPDATE entities SET valid_to = ?1 WHERE id = ?2",
+        let changed = tx.execute(
+            "UPDATE entities SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
             params![at, entity_id],
         )?;
+        if changed == 0 {
+            anyhow::bail!(
+                "entity {entity_id} is already closed; revoke cannot rewrite its history"
+            );
+        }
         self.journal_entity(&old, Some(at), &format!("revoked: {reason}"))?;
         let author = self.audit_actor();
         append_belief_event(
@@ -450,6 +458,40 @@ impl MemoryEngine {
                 e.valid_at(as_of) && invalid_at.is_none_or(|t| t > as_of)
             });
         Ok(row.map(|(e, _)| e))
+    }
+
+    /// Batch form of [`Self::entity_at`] for fused-search candidate lists.
+    pub fn entities_at_ids(
+        &self,
+        ids: &[i64],
+        as_of: i64,
+    ) -> Result<std::collections::HashMap<i64, Entity>> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let as_of = normalize_instant(as_of);
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, kind, name, canonical_name, summary, confidence, valid_from, valid_to, metadata
+             FROM entities
+             WHERE id IN ({placeholders})
+               AND valid_from <= ?
+               AND (valid_to IS NULL OR valid_to > ?)
+               AND (invalid_at IS NULL OR invalid_at > ?)"
+        );
+        let mut values: Vec<i64> = ids.to_vec();
+        values.extend([as_of, as_of, as_of]);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), Self::row_to_entity)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for entity in rows {
+            out.insert(entity.id, entity);
+        }
+        Ok(out)
     }
 
     /// All entities believed at `as_of`. Half-open + expiry-staged.

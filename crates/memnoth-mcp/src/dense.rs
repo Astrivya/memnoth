@@ -151,21 +151,30 @@ fn embed_cached(text: &str) -> Option<Arc<EmbeddingVec>> {
 /// moved row is exactly what this catches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
-    entities: (i64, i64),
-    observations: (i64, i64, i64),
+    entities: (i64, i64, i64, i64),
+    observations: (i64, i64, i64, i64, i64),
 }
 
 fn fingerprint(engine: &MemoryEngine) -> Result<Fingerprint> {
     let conn = engine.connection();
-    let entities: (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM entities",
+    // Temporal mutations (revoke, expiry, forgetting) are UPDATEs and leave
+    // COUNT/MAX/SUM(id) unchanged, so include closed/invalid counts to make the
+    // cached corpus miss after any revocation or staged expiry.
+    let entities: (i64, i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0),
+                COALESCE(SUM(CASE WHEN valid_to IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN invalid_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+           FROM entities",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let observations: (i64, i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(entity_id), 0) FROM observations",
+    let observations: (i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(SUM(entity_id), 0),
+                COALESCE(SUM(CASE WHEN valid_to IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN invalid_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+           FROM observations",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     Ok(Fingerprint {
         entities,

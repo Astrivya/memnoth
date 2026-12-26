@@ -857,6 +857,12 @@ fn index_at(
                 truncated = true;
                 break;
             }
+            let Some(text) = texts.get(&file.relative) else {
+                // No cached text for this file: skip it without deleting any
+                // existing refs. Deleting before checking `texts` wiped callers
+                // for every unchanged file whenever a new symbol name appeared.
+                continue;
+            };
             // A rewritten file already lost its old rows with `delete_file`; an
             // unchanged file being rescanned has not.
             if !rewritten {
@@ -867,9 +873,6 @@ fn index_at(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let budget = MAX_REFS - references_written;
-            let Some(text) = texts.get(&file.relative) else {
-                continue;
-            };
             let refs = scan_refs(text, symbols, &names, budget);
             if refs.len() >= budget {
                 truncated = true;

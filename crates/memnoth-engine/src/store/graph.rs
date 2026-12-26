@@ -104,10 +104,13 @@ impl MemoryEngine {
         let new_confidence = confidence.unwrap_or(old.confidence);
 
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE relations SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
             params![at, relation_id],
         )?;
+        if changed == 0 {
+            anyhow::bail!("relation {relation_id} was closed concurrently; no successor created");
+        }
         self.journal_relation(&old, Some(at), reason)?;
 
         tx.execute(
@@ -188,11 +191,30 @@ impl MemoryEngine {
     /// One-hop neighborhood expansion used by retrieval's graph stage:
     /// edges out of `ids` believed at `as_of`.
     pub fn expand_frontier(&self, ids: &[i64], as_of: i64) -> Result<Vec<Relation>> {
-        let mut out = Vec::new();
-        for id in ids {
-            out.extend(self.outgoing_relations(*id, as_of)?);
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let as_of = normalize_instant(as_of);
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, source_id, target_id, kind, confidence, valid_from, valid_to, revoked_at, metadata
+             FROM relations
+             WHERE source_id IN ({placeholders})
+               AND valid_from <= ?
+               AND (valid_to IS NULL OR valid_to > ?)
+               AND (revoked_at IS NULL OR revoked_at > ?)
+               AND (invalid_at IS NULL OR invalid_at > ?)
+             ORDER BY id"
+        );
+        let mut values: Vec<i64> = ids.to_vec();
+        values.extend([as_of, as_of, as_of, as_of]);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), Self::row_to_relation)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// S5 — link-type weight for spreading (Hindsight
