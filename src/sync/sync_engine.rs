@@ -927,6 +927,7 @@ struct RemoteEntity {
 }
 
 struct RemoteObservation {
+    id: i64,
     entity_id: i64,
     content: String,
     kind: String,
@@ -946,6 +947,7 @@ struct RemoteObservation {
 }
 
 struct RemoteRelation {
+    id: i64,
     source_id: i64,
     target_id: i64,
     kind: String,
@@ -956,6 +958,7 @@ struct RemoteRelation {
     metadata: String,
     invalid_at: Option<i64>,
     recorded_at: Option<i64>,
+    forgotten_at: Option<i64>,
     provenance: String,
 }
 
@@ -965,6 +968,58 @@ struct RemoteVersion {
     valid_from: i64,
     valid_to: Option<i64>,
     change_reason: Option<String>,
+}
+
+struct RemoteMemoryLink {
+    source_id: i64,
+    target_id: i64,
+    kind: String,
+    reason: Option<String>,
+    created_at: i64,
+}
+
+struct RemoteRelationVersion {
+    relation_id: i64,
+    snapshot: String,
+    valid_from: i64,
+    valid_to: Option<i64>,
+    change_reason: Option<String>,
+}
+
+struct RemoteBeliefEvent {
+    seq: i64,
+    at: i64,
+    action: String,
+    author: String,
+    target: String,
+    outcome: String,
+    entity_id: Option<i64>,
+    observation_id: Option<i64>,
+    proposal_id: Option<i64>,
+    content_hash: Option<String>,
+    approved_by: Option<String>,
+    approved_at: Option<i64>,
+    supersedes_id: Option<i64>,
+    successor_id: Option<i64>,
+    reason: Option<String>,
+    detail_json: String,
+    prev: String,
+    hash: String,
+}
+
+/// Whether an attached database has a table. Older vaults can predate the
+/// history tables this merge copies, so absent tables are skipped rather than
+/// failing the whole pull.
+fn remote_has_table(conn: &rusqlite::Connection, table: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM remote.sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            rusqlite::params![table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
 }
 
 /// Insert remote entities, facts, aliases, relations, and entity versions that
@@ -1019,29 +1074,30 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
 
     let observations = {
         let mut stmt = conn.prepare(
-            "SELECT entity_id, content, kind, confidence, valid_from, valid_to,
+            "SELECT id, entity_id, content, kind, confidence, valid_from, valid_to,
                     content_hash, invalid_at, recorded_at, provenance,
                     predicate, object, forgotten_at, trust, episode_id, idem_key
                FROM remote.observations ORDER BY id",
         )?;
         stmt.query_map([], |r| {
             Ok(RemoteObservation {
-                entity_id: r.get(0)?,
-                content: r.get(1)?,
-                kind: r.get(2)?,
-                confidence: r.get(3)?,
-                valid_from: r.get(4)?,
-                valid_to: r.get(5)?,
-                content_hash: r.get(6)?,
-                invalid_at: r.get(7)?,
-                recorded_at: r.get(8)?,
-                provenance: r.get(9)?,
-                predicate: r.get(10)?,
-                object: r.get(11)?,
-                forgotten_at: r.get(12)?,
-                trust: r.get(13)?,
-                episode_id: r.get(14)?,
-                idem_key: r.get(15)?,
+                id: r.get(0)?,
+                entity_id: r.get(1)?,
+                content: r.get(2)?,
+                kind: r.get(3)?,
+                confidence: r.get(4)?,
+                valid_from: r.get(5)?,
+                valid_to: r.get(6)?,
+                content_hash: r.get(7)?,
+                invalid_at: r.get(8)?,
+                recorded_at: r.get(9)?,
+                provenance: r.get(10)?,
+                predicate: r.get(11)?,
+                object: r.get(12)?,
+                forgotten_at: r.get(13)?,
+                trust: r.get(14)?,
+                episode_id: r.get(15)?,
+                idem_key: r.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1049,23 +1105,25 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
 
     let relations = {
         let mut stmt = conn.prepare(
-            "SELECT source_id, target_id, kind, confidence, valid_from, valid_to,
-                    revoked_at, metadata, invalid_at, recorded_at, provenance
+            "SELECT id, source_id, target_id, kind, confidence, valid_from, valid_to,
+                    revoked_at, metadata, invalid_at, recorded_at, forgotten_at, provenance
                FROM remote.relations ORDER BY id",
         )?;
         stmt.query_map([], |r| {
             Ok(RemoteRelation {
-                source_id: r.get(0)?,
-                target_id: r.get(1)?,
-                kind: r.get(2)?,
-                confidence: r.get(3)?,
-                valid_from: r.get(4)?,
-                valid_to: r.get(5)?,
-                revoked_at: r.get(6)?,
-                metadata: r.get(7)?,
-                invalid_at: r.get(8)?,
-                recorded_at: r.get(9)?,
-                provenance: r.get(10)?,
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                target_id: r.get(2)?,
+                kind: r.get(3)?,
+                confidence: r.get(4)?,
+                valid_from: r.get(5)?,
+                valid_to: r.get(6)?,
+                revoked_at: r.get(7)?,
+                metadata: r.get(8)?,
+                invalid_at: r.get(9)?,
+                recorded_at: r.get(10)?,
+                forgotten_at: r.get(11)?,
+                provenance: r.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1088,13 +1146,95 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    let memory_links = if remote_has_table(&conn, "memory_links")? {
+        let mut stmt = conn.prepare(
+            "SELECT source_id, target_id, kind, reason, created_at
+               FROM remote.memory_links ORDER BY id",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(RemoteMemoryLink {
+                source_id: r.get(0)?,
+                target_id: r.get(1)?,
+                kind: r.get(2)?,
+                reason: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
+    let relation_versions = if remote_has_table(&conn, "relation_versions")? {
+        let mut stmt = conn.prepare(
+            "SELECT relation_id, snapshot, valid_from, valid_to, change_reason
+               FROM remote.relation_versions ORDER BY id",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(RemoteRelationVersion {
+                relation_id: r.get(0)?,
+                snapshot: r.get(1)?,
+                valid_from: r.get(2)?,
+                valid_to: r.get(3)?,
+                change_reason: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
+    let belief_events = if remote_has_table(&conn, "belief_events")? {
+        let mut stmt = conn.prepare(
+            "SELECT seq, at, action, author, target, outcome, entity_id, observation_id,
+                    proposal_id, content_hash, approved_by, approved_at, supersedes_id,
+                    successor_id, reason, detail_json, prev, hash
+               FROM remote.belief_events ORDER BY seq ASC",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(RemoteBeliefEvent {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                action: r.get(2)?,
+                author: r.get(3)?,
+                target: r.get(4)?,
+                outcome: r.get(5)?,
+                entity_id: r.get(6)?,
+                observation_id: r.get(7)?,
+                proposal_id: r.get(8)?,
+                content_hash: r.get(9)?,
+                approved_by: r.get(10)?,
+                approved_at: r.get(11)?,
+                supersedes_id: r.get(12)?,
+                successor_id: r.get(13)?,
+                reason: r.get(14)?,
+                detail_json: r.get(15)?,
+                prev: r.get(16)?,
+                hash: r.get(17)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS sync_entity_map (
              remote_id INTEGER PRIMARY KEY,
              local_id  INTEGER NOT NULL
          );
-         DELETE FROM sync_entity_map;",
+         CREATE TEMP TABLE IF NOT EXISTS sync_observation_map (
+             remote_id INTEGER PRIMARY KEY,
+             local_id  INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS sync_relation_map (
+             remote_id INTEGER PRIMARY KEY,
+             local_id  INTEGER NOT NULL
+         );
+         DELETE FROM sync_entity_map;
+         DELETE FROM sync_observation_map;
+         DELETE FROM sync_relation_map;",
     )?;
 
     for entity in &entities {
@@ -1183,7 +1323,11 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 |r| r.get(0),
             )
             .optional()?;
-        if exists.is_some() {
+        if let Some(local_id) = exists {
+            tx.execute(
+                "INSERT INTO sync_observation_map(remote_id, local_id) VALUES (?1, ?2)",
+                rusqlite::params![observation.id, local_id],
+            )?;
             continue;
         }
         let overlapping: i64 = tx.query_row(
@@ -1220,6 +1364,11 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 observation.idem_key,
             ],
         )?;
+        let local_observation = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO sync_observation_map(remote_id, local_id) VALUES (?1, ?2)",
+            rusqlite::params![observation.id, local_observation],
+        )?;
         outcome.events += 1;
         if overlapping > 0 {
             outcome.conflicts += 1;
@@ -1241,8 +1390,8 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
         tx.execute(
             "INSERT INTO relations
              (source_id, target_id, kind, confidence, valid_from, valid_to,
-              revoked_at, metadata, invalid_at, recorded_at, provenance)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+              revoked_at, metadata, invalid_at, recorded_at, forgotten_at, provenance)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
               WHERE NOT EXISTS (
                   SELECT 1 FROM relations
                    WHERE source_id = ?1 AND target_id = ?2 AND kind = ?3 AND valid_from = ?5
@@ -1258,8 +1407,20 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
                 relation.metadata,
                 relation.invalid_at,
                 relation.recorded_at,
+                relation.forgotten_at,
                 relation.provenance,
             ],
+        )?;
+        let local_relation: i64 = tx.query_row(
+            "SELECT id FROM relations
+              WHERE source_id = ?1 AND target_id = ?2 AND kind = ?3 AND valid_from = ?4
+              ORDER BY id LIMIT 1",
+            rusqlite::params![source, target, relation.kind, relation.valid_from],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO sync_relation_map(remote_id, local_id) VALUES (?1, ?2)",
+            rusqlite::params![relation.id, local_relation],
         )?;
     }
 
@@ -1286,9 +1447,193 @@ fn merge_vaults(local: &Path, remote: &Path) -> Result<MergeOutcome> {
         )?;
     }
 
+    // Append-only links: both sides survive; identity includes reason and
+    // creation time so two machines recording the same conclusion do not
+    // duplicate it, while a distinct decision under the same kind still lands.
+    for link in &memory_links {
+        let (Some(source), Some(target)) = (
+            mapped_id(&tx, "sync_entity_map", Some(link.source_id))?,
+            mapped_id(&tx, "sync_entity_map", Some(link.target_id))?,
+        ) else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO memory_links(source_id, target_id, kind, reason, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM memory_links
+                   WHERE source_id = ?1 AND target_id = ?2 AND kind = ?3
+                     AND COALESCE(reason, '') = COALESCE(?4, '') AND created_at = ?5
+              )",
+            rusqlite::params![source, target, link.kind, link.reason, link.created_at],
+        )?;
+    }
+
+    for version in &relation_versions {
+        let Some(local_relation) = mapped_id(&tx, "sync_relation_map", Some(version.relation_id))?
+        else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO relation_versions(relation_id, snapshot, valid_from, valid_to, change_reason)
+             SELECT ?1, ?2, ?3, ?4, ?5
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM relation_versions
+                   WHERE relation_id = ?1 AND valid_from = ?3 AND snapshot = ?2
+              )",
+            rusqlite::params![
+                local_relation,
+                version.snapshot,
+                version.valid_from,
+                version.valid_to,
+                version.change_reason,
+            ],
+        )?;
+    }
+
+    // The belief ledger is a hash chain, so remote rows cannot be copied with
+    // their old seq/prev/hash. Each unseen remote event is re-sealed as the
+    // next local link with its ids remapped; the original source seq/hash ride
+    // in detail_json so repeated pulls skip it and audit can trace provenance.
+    let mut chain_seq: i64 =
+        tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM belief_events", [], |r| {
+            r.get(0)
+        })?;
+    let mut chain_hash: String = if chain_seq == 0 {
+        String::new()
+    } else {
+        tx.query_row(
+            "SELECT hash FROM belief_events WHERE seq = ?1",
+            rusqlite::params![chain_seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default()
+    };
+    for event in &belief_events {
+        let marker = format!("\"sync_source_hash\":\"{}\"", event.hash);
+        let already: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM belief_events WHERE instr(detail_json, ?1) > 0 LIMIT 1",
+                rusqlite::params![marker],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already.is_some() {
+            continue;
+        }
+        let entity_id = mapped_id(&tx, "sync_entity_map", event.entity_id)?;
+        let observation_id = mapped_id(&tx, "sync_observation_map", event.observation_id)?;
+        let supersedes_id = mapped_id(&tx, "sync_entity_map", event.supersedes_id)?;
+        let successor_id = mapped_id(&tx, "sync_entity_map", event.successor_id)?;
+        let mut detail = serde_json::from_str::<serde_json::Value>(&event.detail_json)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("author".to_string(), serde_json::json!(event.author));
+            object.insert("entity_id".to_string(), serde_json::json!(entity_id));
+            object.insert(
+                "observation_id".to_string(),
+                serde_json::json!(observation_id),
+            );
+            // Proposals are not synced, so a remote proposal id would point at
+            // an unrelated local row; the decision text/hash is kept instead.
+            object.insert("proposal_id".to_string(), serde_json::Value::Null);
+            object.insert(
+                "content_hash".to_string(),
+                serde_json::json!(event.content_hash),
+            );
+            object.insert(
+                "approved_by".to_string(),
+                serde_json::json!(event.approved_by),
+            );
+            object.insert(
+                "approved_at".to_string(),
+                serde_json::json!(event.approved_at),
+            );
+            object.insert(
+                "supersedes_id".to_string(),
+                serde_json::json!(supersedes_id),
+            );
+            object.insert("successor_id".to_string(), serde_json::json!(successor_id));
+            object.insert("reason".to_string(), serde_json::json!(event.reason));
+            object.insert("sync_source_seq".to_string(), serde_json::json!(event.seq));
+            object.insert(
+                "sync_source_hash".to_string(),
+                serde_json::json!(event.hash),
+            );
+            object.insert(
+                "sync_source_prev".to_string(),
+                serde_json::json!(event.prev),
+            );
+            object.insert(
+                "sync_source_proposal_id".to_string(),
+                serde_json::json!(event.proposal_id),
+            );
+        }
+        let detail_json = serde_json::to_string(&detail)?;
+        let seq = chain_seq + 1;
+        let hash = memnoth_engine::audit::seal_hash(
+            seq as u64,
+            event.at,
+            &event.action,
+            &event.target,
+            &event.outcome,
+            &detail_json,
+            &chain_hash,
+        );
+        tx.execute(
+            "INSERT INTO belief_events
+                (seq, at, action, author, target, outcome, entity_id, observation_id,
+                 proposal_id, content_hash, approved_by, approved_at, supersedes_id,
+                 successor_id, reason, detail_json, prev, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17)",
+            rusqlite::params![
+                seq,
+                event.at,
+                event.action,
+                event.author,
+                event.target,
+                event.outcome,
+                entity_id,
+                observation_id,
+                event.content_hash,
+                event.approved_by,
+                event.approved_at,
+                supersedes_id,
+                successor_id,
+                event.reason,
+                detail_json,
+                chain_hash,
+                hash,
+            ],
+        )?;
+        chain_seq = seq;
+        chain_hash = hash;
+    }
+
     tx.commit()?;
     conn.execute_batch("DETACH DATABASE remote; PRAGMA wal_checkpoint(TRUNCATE);")?;
     Ok(outcome)
+}
+
+/// Look up one remote id in a temp mapping table created by [`merge_vaults`].
+fn mapped_id(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    remote_id: Option<i64>,
+) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let Some(remote_id) = remote_id else {
+        return Ok(None);
+    };
+    // `table` is one of the three fixed temp-table names above, never input.
+    let sql = format!("SELECT local_id FROM {table} WHERE remote_id = ?1");
+    Ok(tx
+        .query_row(&sql, rusqlite::params![remote_id], |r| r.get(0))
+        .optional()?)
 }
 
 /// Journal a merge overlap so `vault contradictions` can show both sides.
@@ -1929,6 +2274,122 @@ mod tests {
         assert!(push(&paths, &transport, "phrase", "org:test", "laptop").is_err());
         assert!(transport.manifests.borrow().is_empty());
         assert!(load_state(&paths).unwrap().pending.is_some());
+    }
+
+    #[test]
+    fn merge_preserves_links_relation_history_and_the_belief_chain() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let local_vault = local.path().join("vault.db");
+        let remote_vault = remote.path().join("vault.db");
+        make_vault(&local_vault);
+        make_vault(&remote_vault);
+
+        // Local id 1 is unrelated, so every remote entity id must remap.
+        let local_engine = memnoth_engine::open_vault(&local_vault).unwrap();
+        local_engine
+            .add_entity(memnoth_engine::EntityKind::Concept, "local-only", 0.9, 1)
+            .unwrap();
+        local_engine.checkpoint().unwrap();
+        drop(local_engine);
+
+        let remote_engine = memnoth_engine::open_vault(&remote_vault).unwrap();
+        let alpha = remote_engine
+            .add_entity(memnoth_engine::EntityKind::Concept, "alpha", 0.9, 1_000)
+            .unwrap();
+        let beta = remote_engine
+            .add_entity(memnoth_engine::EntityKind::Concept, "beta", 0.9, 1_000)
+            .unwrap();
+        let relation = remote_engine
+            .add_relation(alpha, beta, "uses", 0.8, 1_000)
+            .unwrap();
+        remote_engine
+            .add_memory_link(alpha, beta, "contradicts", "merged history", 1_010)
+            .unwrap();
+        remote_engine
+            .connection()
+            .execute(
+                "INSERT INTO relation_versions(relation_id, snapshot, valid_from, valid_to, change_reason)
+                 VALUES (?1, '{\"snapshot\":true}', 1000, NULL, 'seeded')",
+                rusqlite::params![relation],
+            )
+            .unwrap();
+        {
+            let tx = remote_engine.connection().unchecked_transaction().unwrap();
+            memnoth_engine::append_belief_event(
+                &tx,
+                &memnoth_engine::BeliefEventInput::new(
+                    "belief.approved",
+                    "agent-1",
+                    "alpha",
+                    "applied",
+                    1_020,
+                    serde_json::json!({"seeded": true}),
+                )
+                .entity_id(alpha)
+                .content_hash("hash-alpha"),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        remote_engine.checkpoint().unwrap();
+        drop(remote_engine);
+
+        merge_vaults(&local_vault, &remote_vault).unwrap();
+        // Re-running the same pull is idempotent for history too.
+        merge_vaults(&local_vault, &remote_vault).unwrap();
+
+        let merged = memnoth_engine::open_vault(&local_vault).unwrap();
+        let conn = merged.connection();
+        let alpha_local: i64 = conn
+            .query_row(
+                "SELECT id FROM entities WHERE name = 'alpha' AND valid_to IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let beta_local: i64 = conn
+            .query_row(
+                "SELECT id FROM entities WHERE name = 'beta' AND valid_to IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(alpha_local, alpha, "remote ids must be remapped locally");
+
+        let link: (i64, i64, String) = conn
+            .query_row(
+                "SELECT source_id, target_id, kind FROM memory_links WHERE kind = 'contradicts'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(link, (alpha_local, beta_local, "contradicts".to_string()));
+
+        let relation_version: (i64, String) = conn
+            .query_row(
+                "SELECT relation_id, change_reason FROM relation_versions WHERE change_reason = 'seeded'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let local_relation: i64 = conn
+            .query_row(
+                "SELECT id FROM relations WHERE source_id = ?1 AND target_id = ?2 AND kind = 'uses'",
+                rusqlite::params![alpha_local, beta_local],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(relation_version.0, local_relation);
+
+        let verdict = memnoth_engine::verify_belief_chain(conn).unwrap();
+        assert!(verdict.ok, "{verdict:?}");
+        assert_eq!(verdict.events, 1);
+        let event = memnoth_engine::all_belief_events(conn, 0).unwrap();
+        assert_eq!(event.len(), 1);
+        assert_eq!(event[0].entity_id, Some(alpha_local));
+        assert_eq!(event[0].content_hash.as_deref(), Some("hash-alpha"));
+        merged.checkpoint().unwrap();
     }
 
     #[test]
