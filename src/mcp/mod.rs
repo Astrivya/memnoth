@@ -1994,10 +1994,12 @@ pub(crate) fn build_local_entry(
         }
         None => absolute_vault(db.unwrap_or_else(|| ctx.vault_path.clone()))?,
     };
-    // A local registration promises a real vault: create it now (unless this
-    // is a dry run) so the saved argv passes the stale-vault preflight on the
-    // very first host launch instead of being parked for a missing file.
-    if !dry_run {
+    // A local registration promises a real vault: when the selected file does
+    // not exist yet, create it now (unless this is a dry run) so the saved argv
+    // passes the stale-vault preflight on the first host launch. An existing
+    // file is left untouched; it may be a real vault already, or a fixture for
+    // a custom server that the host is meant to read as-is.
+    if !dry_run && !vault.exists() {
         if let Some(parent) = vault.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create vault directory {}", parent.display()))?;
