@@ -57,6 +57,17 @@ impl ServerConfig {
     ///
     /// Exactly one of `command` / `url` must be set: both is ambiguous and neither is a typo, and
     /// guessing which one the user meant is how a session ends up talking to the wrong thing.
+    /// Connect this server for an agent turn with a scrubbed environment for
+    /// stdio children; HTTP servers keep their normal token-env auth.
+    pub fn transport_scrubbed(&self) -> Result<Box<dyn Transport>> {
+        match (&self.command, &self.url) {
+            (Some(command), None) => Ok(Box::new(StdioTransport::spawn_scrubbed(
+                command, &self.args, &self.env, None,
+            )?)),
+            _ => self.transport(),
+        }
+    }
+
     pub fn transport(&self) -> Result<Box<dyn Transport>> {
         match (&self.command, &self.url) {
             (Some(command), None) => Ok(Box::new(StdioTransport::spawn(
@@ -130,15 +141,18 @@ pub fn save_config(path: &Path, servers: &[ServerConfig]) -> Result<()> {
     })
     .context("cannot serialize the server list")?;
     #[cfg(unix)]
-    let mode = std::fs::metadata(path).ok().map(|meta| {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode()
-    });
+    let mode = std::fs::metadata(path)
+        .ok()
+        .map(|meta| {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode()
+        })
+        .unwrap_or(0o600);
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, format!("{text}\n"))
         .with_context(|| format!("cannot write {}", temp.display()))?;
     #[cfg(unix)]
-    if let Some(mode) = mode {
+    {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode));
     }
