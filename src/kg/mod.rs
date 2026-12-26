@@ -1588,30 +1588,30 @@ pub fn refs(ctx: &AppContext, symbol: &str, limit: usize) -> Result<RefsReport> 
     }
 
     let mut lines = LineCache::new(&ctx.root);
-    let references: Vec<ImpactHit> = graph
-        .refs_for(&names, limit)?
-        .into_iter()
-        .map(|row| {
-            let context =
-                lines
-                    .get(&row.path, row.line)
-                    .unwrap_or_else(|| match row.container.as_deref() {
+    let rows = graph.refs_for(&names, limit.saturating_add(1))?;
+    let truncated = rows.len() > limit;
+    let references: Vec<ImpactHit> =
+        rows.into_iter()
+            .take(limit)
+            .map(|row| {
+                let context = lines.get(&row.path, row.line).unwrap_or_else(|| {
+                    match row.container.as_deref() {
                         Some(container) => format!("{} mentioned in {container}", row.name),
                         None => format!("{} mentioned", row.name),
-                    });
-            let call = lines
-                .raw(&row.path, row.line)
-                .is_some_and(|source| is_call_shaped(&source, &row.name));
-            ImpactHit {
-                context,
-                path: row.path,
-                line: row.line,
-                kind: if call { "call" } else { "reference" }.to_string(),
-                call_shaped: call,
-            }
-        })
-        .collect();
-    let truncated = references.len() >= limit;
+                    }
+                });
+                let call = lines
+                    .raw(&row.path, row.line)
+                    .is_some_and(|source| is_call_shaped(&source, &row.name));
+                ImpactHit {
+                    context,
+                    path: row.path,
+                    line: row.line,
+                    kind: if call { "call" } else { "reference" }.to_string(),
+                    call_shaped: call,
+                }
+            })
+            .collect();
 
     Ok(RefsReport {
         symbol: symbol.to_string(),
@@ -1649,8 +1649,9 @@ pub fn callers(ctx: &AppContext, symbol: &str, limit: usize) -> Result<CallersRe
     }
 
     let mut lines = LineCache::new(&ctx.root);
-    let callers = find_callers(&graph, &names, &mut lines, limit)?;
-    let truncated = callers.len() >= limit;
+    let mut callers = find_callers(&graph, &names, &mut lines, limit.saturating_add(1))?;
+    let truncated = callers.len() > limit;
+    callers.truncate(limit);
 
     Ok(CallersReport {
         symbol: symbol.to_string(),
@@ -1688,8 +1689,9 @@ pub fn callees(ctx: &AppContext, symbol: &str, limit: usize) -> Result<CalleesRe
     }
 
     let mut lines = LineCache::new(&ctx.root);
-    let callees = find_callees(&graph, &names, &mut lines, limit)?;
-    let truncated = callees.len() >= limit;
+    let mut callees = find_callees(&graph, &names, &mut lines, limit.saturating_add(1))?;
+    let truncated = callees.len() > limit;
+    callees.truncate(limit);
 
     Ok(CalleesReport {
         symbol: symbol.to_string(),
@@ -1956,27 +1958,22 @@ fn find_callees(
         if callee_names.is_empty() {
             continue;
         }
-        for row in graph.refs_in_container(&callee_names, container, limit)? {
-            let Some(source) = lines.raw(&row.path, row.line) else {
-                continue;
-            };
-            if !memnoth_codegraph::is_call_shaped(&source, &row.name) {
-                continue;
+        let hits = graph.refs_in_container(&callee_names, container, limit - out.len(), |row| {
+            let source = lines.raw(&row.path, row.line)?;
+            if !is_call_shaped(&source, &row.name)
+                || !seen.insert((row.path.clone(), row.line, row.name))
+            {
+                return None;
             }
-            if !seen.insert((row.path.clone(), row.line, row.name.clone())) {
-                continue;
-            }
-            out.push(ImpactHit {
+            Some(ImpactHit {
                 context: lines.get(&row.path, row.line).unwrap_or(source),
                 path: row.path,
                 line: row.line,
                 kind: "callee".to_string(),
                 call_shaped: true,
-            });
-            if out.len() >= limit {
-                break;
-            }
-        }
+            })
+        })?;
+        out.extend(hits);
     }
     Ok(out)
 }
@@ -3951,6 +3948,37 @@ mod tests {
         .unwrap();
         let status = super::status(&ctx).unwrap();
         assert!(status.stale_files >= 1, "{}", status.stale_files);
+    }
+
+    #[test]
+    fn callees_skip_plain_mentions_before_applying_the_limit() {
+        let (dir, ctx) = fixture();
+        std::fs::write(
+            dir.path().join("src/calls.rs"),
+            "fn target() {}\nfn launch() {\n    let _first = target;\n    let _second = target;\n    target();\n}\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let outgoing = callees(&ctx, "launch", 1).unwrap();
+        assert_eq!(outgoing.callees.len(), 1);
+        assert_eq!(outgoing.callees[0].line, 5);
+        assert!(!outgoing.truncated);
+        assert_eq!(refs(&ctx, "target", 10).unwrap().references.len(), 3);
+    }
+
+    #[test]
+    fn full_pages_are_truncated_only_when_another_hit_exists() {
+        let (_dir, ctx) = fixture();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        assert!(!refs(&ctx, "callee", 2).unwrap().truncated);
+        assert!(refs(&ctx, "callee", 1).unwrap().truncated);
+        assert!(!callers(&ctx, "callee", 2).unwrap().truncated);
+        assert!(callers(&ctx, "callee", 1).unwrap().truncated);
+        assert!(!callees(&ctx, "caller", 1).unwrap().truncated);
+        assert!(!callees(&ctx, "callee", 0).unwrap().truncated);
+        let empty = callees(&ctx, "caller", 0).unwrap();
+        assert!(empty.callees.is_empty());
+        assert!(empty.truncated);
     }
 
     #[test]
