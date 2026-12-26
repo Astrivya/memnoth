@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use super::binaries;
 use crate::cli::DoctorArgs;
 use crate::completion;
 use crate::context::AppContext;
@@ -34,6 +35,7 @@ pub fn report(ctx: &AppContext) -> Result<Outcome> {
     let instructions = instruction_section(ctx);
     let sandbox = sandbox_section(ctx);
     let rows = checks(ctx)?;
+    let state_alias = crate::context::aliased_path(&ctx.home);
 
     let mut text = String::new();
     text.push_str(&format!(
@@ -44,7 +46,14 @@ pub fn report(ctx: &AppContext) -> Result<Outcome> {
     ));
     text.push_str(&format!("workspace   {}\n", ctx.root.display()));
     text.push_str(&format!("state       {}\n", ctx.home.display()));
-    text.push_str(&format!("config      {}\n\n", ctx.config_path.display()));
+    if let Some(real) = &state_alias {
+        text.push_str(&format!(
+            "real state  {} (through a shortcut/junction)\n",
+            real.display()
+        ));
+    }
+    text.push_str(&format!("config      {}\n", ctx.config_path.display()));
+    text.push_str(&format!("binary      {}\n\n", ctx.exe_path.display()));
 
     for section in [
         &vault,
@@ -76,7 +85,10 @@ pub fn report(ctx: &AppContext) -> Result<Outcome> {
         "version": env!("CARGO_PKG_VERSION"),
         "workspace": ctx.root.display().to_string(),
         "state": ctx.home.display().to_string(),
+        "state_real": state_alias.as_ref().map(|path| path.display().to_string()),
+        "state_aliased": state_alias.is_some(),
         "config": ctx.config_path.display().to_string(),
+        "binary": ctx.exe_path.display().to_string(),
         "vault": vault.data,
         "graph": graph.data,
         "provider": provider.data,
@@ -291,7 +303,8 @@ fn checks(ctx: &AppContext) -> Result<Vec<Check>> {
     let mut rows = Vec::new();
 
     rows.push(if ctx.home.is_dir() {
-        observed("state", ctx.home.display().to_string())
+        let detail = state_detail(&ctx.home);
+        observed("state", detail)
     } else {
         warn("state", format!("{} missing", ctx.home.display()), true)
     });
@@ -311,6 +324,7 @@ fn checks(ctx: &AppContext) -> Result<Vec<Check>> {
 
     let shell = completion::detect_shell();
     rows.push(path_check(ctx, shell));
+    rows.push(binaries_check(ctx));
     rows.push(completions_check(shell)?);
 
     rows.push(mcp_config_check(ctx)?);
@@ -486,39 +500,47 @@ fn mcp_config_check(ctx: &AppContext) -> Result<Check> {
     let mut missing = Vec::new();
     let mut unregistered = Vec::new();
     let mut parse_errors = Vec::new();
+    let mut stale = Vec::new();
 
     for kind in ClientKind::ALL {
-        let status = clients::status_for_workspace(kind, &home, Some(&ctx.root), &ctx.mcp_url());
+        let (status, registration) =
+            clients::status_with_registration(kind, &home, Some(&ctx.root), &ctx.mcp_url());
         if !status.present {
             missing.push(kind.name().to_string());
         } else if !status.registered {
             unregistered.push(kind.name().to_string());
+        }
+        if let Some(registration) = registration
+            && status.registered
+            && registration.transport == clients::Transport::Stdio
+            && (!registration.command_exists || registration.vault_exists == Some(false))
+        {
+            stale.push(kind.name().to_string());
         }
         if !status.ok && status.detail.contains("cannot parse") {
             parse_errors.push(kind.name().to_string());
         }
     }
 
-    if parse_errors.is_empty() && unregistered.is_empty() && missing.is_empty() {
+    if parse_errors.is_empty() && stale.is_empty() && unregistered.is_empty() && missing.is_empty()
+    {
         return Ok(observed("mcp_config", "MCP clients registered".to_string()));
     }
 
     let mut detail = String::new();
-    if !unregistered.is_empty() {
-        detail.push_str(&format!("not registered: {}", unregistered.join(", ")));
-    }
-    if !missing.is_empty() {
+    let mut push_bucket = |label: &str, names: &[String]| {
+        if names.is_empty() {
+            return;
+        }
         if !detail.is_empty() {
             detail.push_str("; ");
         }
-        detail.push_str(&format!("no config: {}", missing.join(", ")));
-    }
-    if !parse_errors.is_empty() {
-        if !detail.is_empty() {
-            detail.push_str("; ");
-        }
-        detail.push_str(&format!("unparseable: {}", parse_errors.join(", ")));
-    }
+        detail.push_str(&format!("{label}: {}", names.join(", ")));
+    };
+    push_bucket("not registered", &unregistered);
+    push_bucket("no config", &missing);
+    push_bucket("unparseable", &parse_errors);
+    push_bucket("stale registration", &stale);
 
     Ok(warn("mcp_config", detail, !unregistered.is_empty()))
 }
@@ -810,6 +832,81 @@ fn canonical_call_receipt_value(value: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+fn state_detail(home: &Path) -> String {
+    match crate::context::aliased_path(home) {
+        Some(real) => format!(
+            "{} -> {} (through a shortcut/junction)",
+            home.display(),
+            real.display()
+        ),
+        None => home.display().to_string(),
+    }
+}
+
+/// Which `mn`/`memnoth` copy a shell would actually run.
+///
+/// The running binary can be correct while `PATH` still resolves another
+/// install (the npm shim often sits before the installer directory). Doctor
+/// names the winner, lists every copy and their versions, and never deletes a
+/// binary: which package manager owns which copy is the person's choice.
+fn binaries_check(ctx: &AppContext) -> Check {
+    let found = binaries::discover_cli_binaries(Some(&ctx.exe_path));
+    if found.is_empty() {
+        return warn(
+            "binaries",
+            format!(
+                "no `mn` or `memnoth` command found on PATH (running {})",
+                ctx.exe_path.display()
+            ),
+            false,
+        );
+    }
+    let mut groups: std::collections::BTreeMap<PathBuf, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for binary in &found {
+        let dir = binary
+            .path
+            .parent()
+            .map(|dir| crate::context::physical_path(dir).unwrap_or_else(|| dir.to_path_buf()))
+            .unwrap_or_default();
+        let version =
+            binaries::version_at(&binary.path).unwrap_or_else(|| "version unknown".to_string());
+        let mut label = format!("{} {version}", binary.command);
+        if binary.winner {
+            label.push_str(" (wins PATH)");
+        }
+        if binary.current {
+            label.push_str(" (this binary)");
+        }
+        groups.entry(dir).or_default().push(label);
+    }
+    let parts: Vec<String> = groups
+        .iter()
+        .map(|(dir, labels)| format!("{}: {}", dir.display(), labels.join(", ")))
+        .collect();
+    if let Some(winner) = binaries::shadowing_binary(&ctx.exe_path, &found) {
+        return warn(
+            "binaries",
+            format!(
+                "this binary ({}) is not what `{}` resolves to on PATH: {} wins. Copies: {}",
+                ctx.exe_path.display(),
+                winner.command,
+                winner.path.display(),
+                parts.join("; ")
+            ),
+            false,
+        );
+    }
+    if groups.len() > 1 {
+        return warn(
+            "binaries",
+            format!("{} installs on PATH: {}", groups.len(), parts.join("; ")),
+            false,
+        );
+    }
+    observed("binaries", parts.join("; "))
 }
 
 fn path_check(ctx: &AppContext, shell: Option<completion::Shell>) -> Check {
@@ -1321,6 +1418,9 @@ fn next_step_for(check: &Check) -> Option<String> {
         "state" | "config" | "path" | "keyring" | "lock_files" => {
             Some("mn doctor --fix".to_string())
         }
+        "binaries" => Some(
+            "keep the copy that wins PATH and remove the other, or reorder PATH; then run `mn doctor`".to_string(),
+        ),
         "vault" => Some("mn vault init".to_string()),
         "graph" => Some("mn kg index".to_string()),
         "completions" => Some("mn completion install".to_string()),
@@ -1349,6 +1449,7 @@ fn mcp_config_remedy(detail: &str) -> Option<String> {
     let mut unregistered: Vec<&str> = Vec::new();
     let mut missing: Vec<&str> = Vec::new();
     let mut unparseable: Vec<&str> = Vec::new();
+    let mut stale: Vec<&str> = Vec::new();
     for segment in detail.split("; ") {
         let Some((label, names)) = segment.split_once(": ") else {
             continue;
@@ -1362,15 +1463,16 @@ fn mcp_config_remedy(detail: &str) -> Option<String> {
             "not registered" => unregistered = names,
             "no config" => missing = names,
             "unparseable" => unparseable = names,
+            "stale registration" => stale = names,
             _ => {}
         }
     }
-    if unregistered.is_empty() && missing.is_empty() && unparseable.is_empty() {
+    if unregistered.is_empty() && missing.is_empty() && unparseable.is_empty() && stale.is_empty() {
         return None;
     }
     if !unparseable.is_empty() {
         let mut rest: Vec<&str> = Vec::new();
-        for name in unregistered.iter().chain(&missing) {
+        for name in unregistered.iter().chain(&missing).chain(&stale) {
             if !unparseable.contains(name) && !rest.contains(name) {
                 rest.push(name);
             }
@@ -1388,16 +1490,21 @@ fn mcp_config_remedy(detail: &str) -> Option<String> {
             )
         });
     }
-    if !missing.is_empty() {
-        let mut writable: Vec<&str> = Vec::new();
-        for name in unregistered.iter().chain(&missing) {
-            if !writable.contains(name) {
-                writable.push(name);
+    if !missing.is_empty() || !stale.is_empty() {
+        let mut rewrite: Vec<&str> = Vec::new();
+        for name in unregistered.iter().chain(&missing).chain(&stale) {
+            if !rewrite.contains(name) {
+                rewrite.push(name);
             }
         }
+        let why = if stale.is_empty() {
+            "doctor --fix writes existing configs only; it does not create missing ones"
+        } else {
+            "stale paths are rewritten by mcp add, not by doctor --fix"
+        };
         return Some(format!(
-            "mn mcp add --local --clients {} (doctor --fix writes existing configs only; it does not create missing ones)",
-            writable.join(",")
+            "mn mcp add --local --clients {} ({why})",
+            rewrite.join(",")
         ));
     }
     Some("mn doctor --fix".to_string())
@@ -1470,13 +1577,27 @@ fn vault_section(ctx: &AppContext) -> Section {
     let bytes = std::fs::metadata(&ctx.vault_path)
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let mut text = format!(
-        "vault\n  path       {}\n  namespace  {}\n",
-        ctx.vault_path.display(),
+    let real_path =
+        crate::context::physical_path(&ctx.vault_path).unwrap_or_else(|| ctx.vault_path.clone());
+    let aliased = crate::context::aliased_path(&ctx.vault_path);
+    let local = ctx.project_local_vault();
+    let scope = if local { "project-local" } else { "user" };
+    let mut text = format!("vault\n  path       {}\n", ctx.vault_path.display());
+    if let Some(real) = &aliased {
+        text.push_str(&format!(
+            "  real       {} (through a shortcut/junction)\n",
+            real.display()
+        ));
+    }
+    text.push_str(&format!(
+        "  scope      {scope}\n  namespace  {}\n",
         ctx.namespace
-    );
+    ));
     let mut data = json!({
         "path": ctx.vault_path.display().to_string(),
+        "real_path": real_path.display().to_string(),
+        "aliased": aliased.is_some(),
+        "scope": scope,
         "namespace": ctx.namespace,
         "initialised": exists,
         "bytes": bytes,

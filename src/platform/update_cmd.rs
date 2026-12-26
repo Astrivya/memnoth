@@ -11,6 +11,7 @@
 //! harmless and `println!` in the TUI writes over the alternate screen, so the
 //! log is the outcome and each front end decides where it goes.
 
+use super::binaries;
 use anyhow::{Result, anyhow, bail};
 use memnoth_update::{
     Channel, Manifest, UpdateCheckResult, UpdateConfig, check_for_update, detect_managed_install,
@@ -1286,28 +1287,36 @@ fn apply(
     }
     let components = applied.components();
     let installed = components.join(", ");
+    let shadow_note = env::current_exe()
+        .ok()
+        .and_then(|running| binaries::shadow_warning(&running));
+    let mut text = format!(
+        "Updated {installed} to memnoth {} (channel: {}){}\n\n\
+         This process is the old binary until it exits. Run \
+         `memnoth version --components` to confirm what is now installed, \
+         then restart any open session.",
+        applied.version,
+        manifest.channel.dist_subdir(),
+        if args.no_verify {
+            "\nThe release signature was not checked (--no-verify); the artifact checksum was."
+        } else {
+            ""
+        }
+    );
+    if let Some(note) = &shadow_note {
+        text.push_str("\n\n");
+        text.push_str(note);
+    }
+    let mut data = serde_json::json!({
+        "installed_version": applied.version,
+        "channel": manifest.channel.dist_subdir(),
+        "components": components,
+    });
+    if let Some(note) = shadow_note {
+        data["path_warning"] = serde_json::json!(note);
+    }
 
-    Ok(Outcome::new(
-        "update",
-        format!(
-            "Updated {installed} to memnoth {} (channel: {}){}\n\n\
-             This process is the old binary until it exits. Run \
-             `memnoth version --components` to confirm what is now installed, \
-             then restart any open session.",
-            applied.version,
-            manifest.channel.dist_subdir(),
-            if args.no_verify {
-                "\nThe release signature was not checked (--no-verify); the artifact checksum was."
-            } else {
-                ""
-            }
-        ),
-        serde_json::json!({
-            "installed_version": applied.version,
-            "channel": manifest.channel.dist_subdir(),
-            "components": components,
-        }),
-    ))
+    Ok(Outcome::new("update", text, data))
 }
 
 /// Whether a plain shell should ask about releases after this verb.

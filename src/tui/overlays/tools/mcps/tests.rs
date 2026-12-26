@@ -284,12 +284,21 @@ fn connect_state_names_a_missing_binary_broken() {
         authorized: false,
         command: Some("gone-binary".into()),
         command_exists: false,
+        vault: None,
+        vault_exists: None,
         enabled: None,
     };
     assert_eq!(connect_state_of(&status, Some(&stale)), "broken");
+    let stale_vault = Registration {
+        command_exists: true,
+        vault_exists: Some(false),
+        ..stale
+    };
+    assert_eq!(connect_state_of(&status, Some(&stale_vault)), "broken");
     let live = Registration {
         command_exists: true,
-        ..stale
+        vault_exists: Some(true),
+        ..stale_vault
     };
     assert_eq!(connect_state_of(&status, Some(&live)), "connected");
 }

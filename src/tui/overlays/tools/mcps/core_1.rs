@@ -187,7 +187,8 @@ impl TokenState {
 /// One host's connection state at the scope that was read: entry present and
 /// its binary resolves (`connected`), entry present but the binary is gone
 /// (`broken`), no entry (`absent`), or a config that could not be read
-/// (`unreadable`). Pure so the row wording is pinned without a filesystem.
+/// (`unreadable`). A local entry whose command or `--db` vault disappeared is
+/// `broken` as well. Pure so the row wording is pinned without a filesystem.
 fn connect_state_of(
     status: &crate::mcp::clients::ClientStatus,
     registration: Option<&Registration>,
@@ -198,9 +199,10 @@ fn connect_state_of(
         "disabled"
     } else if !status.registered {
         "absent"
-    } else if registration
-        .is_some_and(|reg| reg.transport == ClientTransport::Stdio && !reg.command_exists)
-    {
+    } else if registration.is_some_and(|reg| {
+        reg.transport == ClientTransport::Stdio
+            && (!reg.command_exists || reg.vault_exists == Some(false))
+    }) {
         "broken"
     } else {
         "connected"

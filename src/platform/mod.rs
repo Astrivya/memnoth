@@ -1,6 +1,7 @@
 //! Grouped CLI modules: platform.
 
 pub mod auth;
+pub mod binaries;
 pub mod cd;
 pub mod commit_msg;
 pub mod completion;
