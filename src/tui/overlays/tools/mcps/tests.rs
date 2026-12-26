@@ -1612,6 +1612,8 @@ fn host_state_fingerprint_changes_when_a_host_is_enabled_or_disabled() {
                 command: Some("memnoth".into()),
                 command_exists: true,
                 enabled: Some(enabled),
+                vault: None,
+                vault_exists: None,
             },
         )]),
     };
