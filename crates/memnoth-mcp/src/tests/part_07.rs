@@ -9,7 +9,8 @@ use super::*;
 /// of every non-test build, and the production dispatcher has no branch on it
 /// beyond a `#[cfg(test)]` call.
 pub(crate) mod gate {
-    use serde_json::Value;
+    use anyhow::Result;
+    use serde_json::{Value, json};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     /// One named gate: "reached" and "released" are separate events so the
@@ -88,6 +89,142 @@ pub(crate) mod gate {
             .remove(name);
     }
 
+    /// A gate for the **asynchronous** path (an `agent_*` call).
+    ///
+    /// Same idea as [`Gate`], for a future instead of a thread: a test can hold
+    /// the call, release it, or wait until the call future was **dropped**. The
+    /// last one is how "cancellation stopped the local wait" is observed without
+    /// a sleep or a timeout.
+    pub(crate) struct AsyncGate {
+        entered: std::sync::atomic::AtomicBool,
+        entered_notify: tokio::sync::Notify,
+        released: std::sync::atomic::AtomicBool,
+        release_notify: tokio::sync::Notify,
+        abandoned: std::sync::atomic::AtomicBool,
+        abandon_notify: tokio::sync::Notify,
+        canned: Canned,
+    }
+
+    /// What the gate answers once it is released.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Canned {
+        Ok,
+        Err,
+    }
+
+    impl AsyncGate {
+        fn new(canned: Canned) -> Arc<Self> {
+            Arc::new(Self {
+                entered: std::sync::atomic::AtomicBool::new(false),
+                entered_notify: tokio::sync::Notify::new(),
+                released: std::sync::atomic::AtomicBool::new(false),
+                release_notify: tokio::sync::Notify::new(),
+                abandoned: std::sync::atomic::AtomicBool::new(false),
+                abandon_notify: tokio::sync::Notify::new(),
+                canned,
+            })
+        }
+
+        fn arrive(&self) {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.entered_notify.notify_waiters();
+        }
+
+        pub(crate) fn release(&self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release_notify.notify_waiters();
+        }
+
+        pub(crate) async fn wait_entered(self: Arc<Self>) {
+            loop {
+                let notified = self.entered_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.entered.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        pub(crate) async fn wait_abandoned(self: Arc<Self>) {
+            loop {
+                let notified = self.abandon_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.abandoned.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        /// Block until released. Being **dropped** before that is the signal a
+        /// test waits on: it means the caller stopped waiting instead of the gate
+        /// opening.
+        async fn wait_release(self: Arc<Self>) {
+            struct Marker(Arc<AsyncGate>);
+            impl Drop for Marker {
+                fn drop(&mut self) {
+                    use std::sync::atomic::Ordering;
+                    if !self.0.released.load(Ordering::SeqCst) {
+                        self.0.abandoned.store(true, Ordering::SeqCst);
+                        self.0.abandon_notify.notify_waiters();
+                    }
+                }
+            }
+
+            let _marker = Marker(Arc::clone(&self));
+            loop {
+                let notified = self.release_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    fn async_gates() -> &'static Mutex<std::collections::HashMap<String, Arc<AsyncGate>>> {
+        static GATES: OnceLock<Mutex<std::collections::HashMap<String, Arc<AsyncGate>>>> =
+            OnceLock::new();
+        GATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Arm a gate for the asynchronous path and return the handle the test acts on.
+    pub(crate) fn arm_async(name: &str, canned: Canned) -> Arc<AsyncGate> {
+        let gate = AsyncGate::new(canned);
+        async_gates()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), Arc::clone(&gate));
+        gate
+    }
+
+    /// Called by the agent task instead of a real bridge call when the request
+    /// carries a test gate. `None` means "no gate", so the real call runs.
+    pub(crate) async fn maybe_block_async(msg: &Value) -> Option<Result<Value>> {
+        let name = msg
+            .pointer("/params/_meta/testGate")
+            .and_then(Value::as_str)?;
+        let gate = async_gates()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()?;
+        gate.arrive();
+        let canned = gate.canned;
+        Arc::clone(&gate).wait_release().await;
+        Some(match canned {
+            Canned::Ok => Ok(json!({"canned": true})),
+            Canned::Err => Err(anyhow::anyhow!("test gate: canned agent failure")),
+        })
+    }
+
     /// Called on the dispatcher thread before a request's work starts.
     ///
     /// The name comes from the test-only `params._meta.testGate` field, which no
@@ -139,13 +276,17 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
+        Self::start_with(Profile::Full)
+    }
+
+    fn start_with(profile: Profile) -> Self {
         let (engine, coord) = setup();
         let (to_server, from_client) = tokio::io::duplex(16_384);
         let (to_client, from_server) = tokio::io::duplex(1 << 20);
         let task = tokio::spawn(serve(
             engine,
             coord,
-            Profile::Full,
+            profile,
             None,
             from_client,
             from_server,
@@ -188,6 +329,36 @@ impl Server {
         }
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}))
             .await;
+    }
+
+    /// One `agent_*` tools/call, optionally held by a test gate.
+    async fn agent_call(&mut self, id: Value, gate: Option<&str>) {
+        let mut params = json!({"name": "agent_wait", "arguments": {"session": "s", "text": "x"}});
+        if let Some(gate) = gate {
+            params["_meta"] = json!({"testGate": gate});
+        }
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": params,
+        }))
+        .await;
+    }
+
+    /// The next line the server wrote, whatever it is (answer or notification).
+    async fn next_line(&mut self) -> Value {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            let mut line = String::new();
+            if self.responses.read_line(&mut line).await.unwrap() == 0 {
+                panic!("the server closed the pipe");
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            return serde_json::from_str(&line).unwrap();
+        }
     }
 
     /// Wait for the next *answer*: a line with an id, not a notification.
@@ -272,6 +443,276 @@ fn answered(lines: &[Value]) -> Vec<Value> {
         .filter(|line| line.get("id").is_some() && line.get("method").is_none())
         .map(|line| line["id"].clone())
         .collect()
+}
+
+// --- agent bridge: the asynchronous request path ------------------------------
+//
+// `agent_*` tools await the harness, so they run on a spawned task instead of in
+// the reader. These tests hold that task at a test gate, which makes every step
+// deterministic: no live harness, no sleep, no timeout.
+
+use crate::tests::part_07::gate::Canned;
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn an_agent_request_is_registered_before_its_call_starts() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let g = gate::arm_async("p7_agent_registered", Canned::Ok);
+    let mut server = Server::start_with(Profile::Agent);
+    server
+        .agent_call(json!(1), Some("p7_agent_registered"))
+        .await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&g)).await;
+    // The call is held inside the task. A duplicate of its id is refused by the
+    // reader, which is only possible because the id was registered *before* the
+    // call started.
+    server.reader_caught_up(json!(1)).await;
+    g.release();
+    let answer = server.next_answer().await;
+    assert_eq!(answer["id"], json!(1));
+    assert!(answer["result"]["isError"].is_null(), "{answer}");
+    // Nothing else follows: one agent request, one line.
+    let lines = server.finish().await;
+    assert!(lines.is_empty(), "lines: {lines:?}");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn the_reader_takes_a_cancellation_while_an_agent_call_is_pending() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let g = gate::arm_async("p7_agent_cancel", Canned::Ok);
+    let mut server = Server::start_with(Profile::Agent);
+    server.agent_call(json!(1), Some("p7_agent_cancel")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&g)).await;
+    // The call is inside `AgentBridge::call` and has not answered. The reader
+    // must still take this line.
+    server.cancel(json!(1), Some("stop")).await;
+    // Proof that the cancellation reached the call: its future was dropped while
+    // the gate was still closed, so the gate reports abandonment instead of a
+    // release.
+    gate::AsyncGate::wait_abandoned(std::sync::Arc::clone(&g)).await;
+    g.release();
+    let lines = server.finish().await;
+    assert!(
+        answered(&lines).is_empty(),
+        "a cancelled agent request must not answer: {lines:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_cancelled_agent_request_never_answers_and_the_server_stays_live() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let cancelled = gate::arm_async("p7_agent_late", Canned::Ok);
+    let other = gate::arm_async("p7_agent_other", Canned::Ok);
+    let mut server = Server::start_with(Profile::Agent);
+    server.agent_call(json!(1), Some("p7_agent_late")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&cancelled)).await;
+    server.agent_call(json!("b"), Some("p7_agent_other")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&other)).await;
+    server.cancel(json!(1), None).await;
+    gate::AsyncGate::wait_abandoned(std::sync::Arc::clone(&cancelled)).await;
+    // Releasing the cancelled gate produces a result for a request that is
+    // already gone. It must not become a response, and the other id must not be
+    // touched by it.
+    cancelled.release();
+    other.release();
+    let lines = server.finish().await;
+    assert_eq!(answered(&lines), vec![json!("b")], "lines: {lines:?}");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_normal_agent_call_still_answers() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let g = gate::arm_async("p7_agent_ok", Canned::Ok);
+    let mut server = Server::start_with(Profile::Agent);
+    server.agent_call(json!(7), Some("p7_agent_ok")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&g)).await;
+    g.release();
+    let answer = server.next_answer().await;
+    assert_eq!(answer["id"], json!(7));
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("canned"), "{answer}");
+    assert!(answer["result"]["isError"].is_null(), "{answer}");
+    let lines = server.finish().await;
+    assert!(lines.is_empty(), "lines: {lines:?}");
+}
+
+/// An `agent_*` tools/call message, optionally held by a test gate.
+fn agent_msg(id: Value, gate: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "agent_wait",
+            "arguments": {"session": "s", "text": "x"},
+            "_meta": {"testGate": gate},
+        },
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn an_agent_answer_comes_before_its_progress() {
+    // `enqueue_notification` takes the queue's own lock, not this one, so holding
+    // this serialises the test without blocking the enqueue below.
+    let _queue = hold_notification_queue();
+    let g = gate::arm_async("p7_agent_progress", Canned::Ok);
+    let mut server = Server::start_with(Profile::Agent);
+    server.agent_call(json!(1), Some("p7_agent_progress")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&g)).await;
+    // Queued while the call is still pending. The dispatcher is idle in this
+    // profile, so only the agent task can drain it — after its own answer.
+    let marker = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"progressToken": "p7-progress", "progress": 1},
+    });
+    enqueue_notification(marker.clone());
+    g.release();
+    let mut lines = Vec::new();
+    loop {
+        let line = server.next_line().await;
+        let last = line == marker;
+        lines.push(line);
+        if last {
+            break;
+        }
+    }
+    let answer_at = lines
+        .iter()
+        .position(|line| line["id"] == json!(1))
+        .unwrap_or_else(|| panic!("no agent answer in {lines:?}"));
+    let marker_at = lines.iter().position(|line| *line == marker).unwrap();
+    assert!(
+        answer_at < marker_at,
+        "the answer must be written before its progress: {lines:?}"
+    );
+    let _ = server.finish().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn an_agent_job_releases_its_registry_entry_on_every_path() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let registry = std::sync::Arc::new(RequestRegistry::new());
+    let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Success.
+    let id = RequestId::Number("1".to_string());
+    let Registered::Entry(entry) = registry.register(id.clone()) else {
+        panic!("expected a fresh entry");
+    };
+    let g = gate::arm_async("p7_agent_cleanup", Canned::Ok);
+    g.release();
+    run_agent_job(
+        agent_msg(json!(1), "p7_agent_cleanup"),
+        Some((id, entry)),
+        None,
+        std::sync::Arc::clone(&registry),
+        out.clone(),
+    )
+    .await;
+    assert_eq!(registry.len(), 0, "the entry must be gone after success");
+    let answer = rx.recv().await.expect("an answer after success");
+    assert_eq!(answer["id"], json!(1));
+
+    // 2. Cancelled before the task starts: no answer, and no leak.
+    let id = RequestId::String("x".to_string());
+    let Registered::Entry(entry) = registry.register(id.clone()) else {
+        panic!("expected a fresh entry");
+    };
+    assert!(entry.cancel(None));
+    run_agent_job(
+        agent_msg(json!("x"), "p7_agent_cleanup"),
+        Some((id, entry)),
+        None,
+        std::sync::Arc::clone(&registry),
+        out.clone(),
+    )
+    .await;
+    assert_eq!(
+        registry.len(),
+        0,
+        "the entry must be gone after cancellation"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a cancelled agent request must not answer"
+    );
+
+    // 3. An untracked agent call (no usable id) is answered but never registered.
+    run_agent_job(
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "method": "tools/call",
+            "params": {"name": "agent_wait", "arguments": {}},
+        }),
+        None,
+        None,
+        std::sync::Arc::clone(&registry),
+        out.clone(),
+    )
+    .await;
+    assert_eq!(registry.len(), 0);
+    let answer = rx.recv().await.expect("an answer for an untracked call");
+    assert_eq!(answer["id"], json!(null));
+    assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn ending_input_does_not_wait_for_a_pending_agent_call() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let g = gate::arm_async("p7_agent_eof", Canned::Ok);
+    let mut server = Server::start_with(Profile::Agent);
+    server.agent_call(json!(1), Some("p7_agent_eof")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&g)).await;
+    // The gate is never released. Closing the input must abort the task instead
+    // of waiting for a harness reply that can no longer be delivered.
+    let lines = tokio::time::timeout(std::time::Duration::from_secs(10), server.finish())
+        .await
+        .expect("closing the input must not wait for an agent call");
+    assert!(answered(&lines).is_empty(), "{lines:?}");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn an_agent_error_still_answers_with_is_error() {
+    // The notification queue is process-wide; this lock serialises the
+    // tests that use it so one test cannot drain another's progress.
+    let _queue = hold_notification_queue();
+    let g = gate::arm_async("p7_agent_err", Canned::Err);
+    let mut server = Server::start_with(Profile::Agent);
+    server.agent_call(json!(3), Some("p7_agent_err")).await;
+    gate::AsyncGate::wait_entered(std::sync::Arc::clone(&g)).await;
+    g.release();
+    let answer = server.next_answer().await;
+    assert_eq!(answer["id"], json!(3));
+    assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("canned agent failure"), "{answer}");
+    let lines = server.finish().await;
+    assert!(lines.is_empty(), "lines: {lines:?}");
 }
 
 #[tokio::test]

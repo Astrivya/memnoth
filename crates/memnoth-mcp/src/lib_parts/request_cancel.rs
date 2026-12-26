@@ -102,6 +102,15 @@ pub(crate) struct RequestEntry {
     id: RequestId,
     cancel: tasks::CancelToken,
     state: Mutex<EntryState>,
+    /// Wakes an **async** waiter when this request is cancelled.
+    ///
+    /// The token above is atomic and its checkpoint is synchronous, which is
+    /// what a tool body on a worker thread needs. A future that is waiting on
+    /// something else — the agent bridge waiting on the harness — cannot poll an
+    /// atomic; it has to be woken. This is that wake-up, not a second token: the
+    /// same `cancel` call sets the token and notifies, and every waiter still
+    /// reads the token to decide what to do.
+    cancelled: tokio::sync::Notify,
 }
 
 impl RequestEntry {
@@ -113,6 +122,7 @@ impl RequestEntry {
                 outcome: Outcome::Running,
                 reason: None,
             }),
+            cancelled: tokio::sync::Notify::new(),
         }
     }
 
@@ -134,6 +144,25 @@ impl RequestEntry {
         self.state().outcome == Outcome::Cancelled
     }
 
+    /// Resolve as soon as this request is cancelled. Never resolves for a
+    /// request that is not cancelled, so it can be one arm of a `select!`.
+    ///
+    /// The notification future is registered **before** the flag is read, which
+    /// is what makes this free of a lost wake-up: a cancellation that lands
+    /// between the two still wakes the future, and the loop re-reads the flag
+    /// rather than trusting the notification.
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let notified = self.cancelled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Try to cancel. Returns `false` when the request already reached a
     /// terminal state — an unknown, finished or already-cancelled request is
     /// harmless and must stay silent.
@@ -148,6 +177,9 @@ impl RequestEntry {
                 state.outcome = Outcome::Cancelled;
                 state.reason = reason.map(|r| truncate_reason(&r));
                 self.cancel.request();
+                // After the token, and inside the same lock that decided the
+                // outcome, so a waiter that wakes always finds the token set.
+                self.cancelled.notify_waiters();
                 true
             }
             Outcome::Cancelled => false,

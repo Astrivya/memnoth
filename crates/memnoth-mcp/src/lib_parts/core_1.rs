@@ -284,6 +284,9 @@ where
     // bounded global queue.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job>(MAX_IN_FLIGHT_REQUESTS);
+    // The reader keeps a sender for the agent tasks it spawns; the dispatcher
+    // gets its own clone. The channel closes only when both are gone.
+    let worker_out = out_tx.clone();
 
     let worker_vault = vault.map(Path::to_path_buf);
     let dispatcher = {
@@ -291,10 +294,13 @@ where
         std::thread::Builder::new()
             .name("memnoth-mcp-dispatch".to_string())
             .spawn(move || {
-                dispatch_loop(job_rx, engine, coord, profile, worker_vault, registry, out_tx)
+                dispatch_loop(job_rx, engine, coord, profile, worker_vault, registry, worker_out)
             })
             .map_err(|error| anyhow::anyhow!("starting the request dispatcher: {error}"))?
     };
+    // Live `agent_*` calls. The registry admits at most
+    // `MAX_IN_FLIGHT_REQUESTS` of them at once, so this list is bounded too.
+    let mut agent_jobs: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let mut lines = BufReader::new(stdin).lines();
     // A stdio process is a single connection. `initialize` selects the
@@ -367,15 +373,31 @@ where
                     }
                     _ => {}
                 }
-                if let Some(resp) = maybe_agent_response(profile, agent.as_deref(), &msg).await {
-                    let resp = if legacy { legacy_response(resp) } else { resp };
-                    write_line(&mut stdout, &resp).await?;
-                    // Drained here too, and this `continue` is exactly why: the agent bridge handles the
-                    // *longest*-running calls in the server, so it is the path where progress matters most.
-                    // Returning to the top of the loop without draining would leave those notifications
-                    // queued until some unrelated later request — which is the same silence the feature
-                    // exists to remove.
-                    forward_notifications(&mut stdout).await?;
+                // `agent_*` tools are the one asynchronous request path: the
+                // bridge awaits the harness for as long as the model runs. It
+                // therefore runs on a spawned task, registered here first, so
+                // the reader can still read a cancellation while that wait is
+                // pending. The reader never awaits it, and the task writes its
+                // answer through the same single writer as everything else.
+                if is_agent_request(profile, &msg) {
+                    let tracked = match register_request(&registry, &msg) {
+                        Ok(tracked) => tracked,
+                        Err(error) => {
+                            write_line(&mut stdout, &error).await?;
+                            continue;
+                        }
+                    };
+                    let handle = tokio::spawn(run_agent_job(
+                        msg,
+                        tracked,
+                        agent.clone(),
+                        std::sync::Arc::clone(&registry),
+                        out_tx.clone(),
+                    ));
+                    // Drop finished handles so the list stays bounded by the
+                    // registry: at most `MAX_IN_FLIGHT_REQUESTS` live tasks.
+                    agent_jobs.retain(|handle| !handle.is_finished());
+                    agent_jobs.push(handle);
                     continue;
                 }
                 // A request is queued only if its id can name it in a cancellation
@@ -384,40 +406,12 @@ where
                 // dispatcher, because the dispatcher owns the engine, but it is
                 // untracked: nothing can cancel it and its answer (if any) is
                 // written as it is.
-                let tracked = msg
-                    .get("id")
-                    .and_then(RequestId::parse)
-                    .map(|id| {
-                        let entry = registry.register(id.clone());
-                        (id, entry)
-                    });
-                let tracked = match tracked {
-                    None => None,
-                    Some((_, Registered::Duplicate)) => {
-                        write_line(
-                            &mut stdout,
-                            &request_error(
-                                &msg.get("id").cloned().unwrap_or(Value::Null),
-                                -32600,
-                                "duplicate request id: a request with this id is still in flight",
-                            ),
-                        )
-                        .await?;
+                let tracked = match register_request(&registry, &msg) {
+                    Ok(tracked) => tracked,
+                    Err(error) => {
+                        write_line(&mut stdout, &error).await?;
                         continue;
                     }
-                    Some((_id, Registered::Full)) => {
-                        write_line(
-                            &mut stdout,
-                            &request_error(
-                                &msg.get("id").cloned().unwrap_or(Value::Null),
-                                -32000,
-                                "server busy: too many requests in flight, retry after an answer",
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                    Some((id, Registered::Entry(entry))) => Some((id, entry)),
                 };
                 // `register` happened before this send, and the reader is the only
                 // thread that registers, so a cancellation for this id always finds
@@ -452,10 +446,20 @@ where
         }
     }
 
-    // End of input. Closing the queue lets the dispatcher finish the request it
-    // is on; joining before the last drain is what keeps that request's answer
-    // from being lost with the process.
+    // End of input. A pending agent call has no connection left to answer, so
+    // its task is aborted: that drops its future and the registry guard it
+    // holds, instead of leaving the server waiting for a harness reply nobody
+    // will receive. The harness operation itself is not cancelled — see
+    // `run_agent_job`.
+    for handle in agent_jobs.drain(..) {
+        handle.abort();
+        let _ = handle.await;
+    }
+    // Closing the queue lets the dispatcher finish the request it is on;
+    // joining before the last drain is what keeps that request's answer from
+    // being lost with the process.
     drop(job_tx);
+    drop(out_tx);
     if dispatcher.join().is_err() {
         eprintln!("memnoth-mcp: request dispatcher stopped unexpectedly");
     }
@@ -468,6 +472,38 @@ where
         eprintln!("memnoth-mcp: {cancelled} request(s) cancelled by the client");
     }
     Ok(())
+}
+
+/// Claim a request's id before any work for it starts.
+///
+/// `Ok(None)` means the message has no id this registry can key on — a
+/// notification, a null id, or an id the protocol forbids — so it is answered
+/// but not cancellable. `Err` is the JSON-RPC error to answer with: a duplicate
+/// in-flight id, or a full registry.
+///
+/// Called by the reader for every request, in the order the lines arrive, so a
+/// cancellation for an id always finds the entry it names.
+fn register_request(
+    registry: &RequestRegistry,
+    msg: &Value,
+) -> std::result::Result<Option<(RequestId, std::sync::Arc<RequestEntry>)>, Value> {
+    let Some(id) = msg.get("id").and_then(RequestId::parse) else {
+        return Ok(None);
+    };
+    let id_value = msg.get("id").cloned().unwrap_or(Value::Null);
+    match registry.register(id.clone()) {
+        Registered::Entry(entry) => Ok(Some((id, entry))),
+        Registered::Duplicate => Err(request_error(
+            &id_value,
+            -32600,
+            "duplicate request id: a request with this id is still in flight",
+        )),
+        Registered::Full => Err(request_error(
+            &id_value,
+            -32000,
+            "server busy: too many requests in flight, retry after an answer",
+        )),
+    }
 }
 
 /// One queued request, and the registry entry that owns its id when it has one.
@@ -572,6 +608,96 @@ fn run_job(
     }
 }
 
+/// Run one `agent_*` `tools/call` on its own task.
+///
+/// This is the asynchronous twin of `run_job`, and it makes the same three
+/// guarantees: the id is registered before the call starts (the reader does
+/// that), the answer passes the same commitment point as any other request, and
+/// the registry entry is released on every path.
+///
+/// What a cancellation here can and cannot do:
+///
+/// * **It stops the local wait.** The bridge future is one arm of a `select!`,
+///   so a cancellation drops it instead of waiting for a harness reply.
+/// * **It suppresses the answer.** A cancellation that wins before `commit`
+///   means no response is written.
+/// * **It does not cancel the harness operation.** The harness API
+///   (`memnoth-harness-api`) has no cancel request. `agent_prompt` has already
+///   sent `SendMessage`, and the agent keeps working; only this server's interest
+///   in the result ends. `agent_wait` is a local poll over the event log, so for
+///   that tool the local wait *is* the whole operation.
+async fn run_agent_job(
+    msg: Value,
+    tracked: Option<(RequestId, std::sync::Arc<RequestEntry>)>,
+    agent: Option<std::sync::Arc<AgentBridge>>,
+    registry: std::sync::Arc<RequestRegistry>,
+    out: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    // Cleanup on success, error, cancellation and panic alike.
+    let _cleanup = tracked
+        .as_ref()
+        .map(|(id, _)| EntryGuard::new(std::sync::Arc::clone(&registry), id.clone()));
+
+    // A cancellation that arrived before this task was scheduled wins here.
+    if tracked
+        .as_ref()
+        .is_some_and(|(_, entry)| entry.is_cancelled())
+    {
+        return;
+    }
+
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let tool = params["name"]
+        .as_str()
+        .unwrap_or("agent_unknown")
+        .to_string();
+    let args = params.get("arguments").cloned();
+
+    let call = async {
+        // Test-only: a gate can hold this call or return a canned result, so a
+        // cancellation is testable without a live harness. Compiled out.
+        #[cfg(test)]
+        if let Some(canned) = crate::tests::part_07::gate::maybe_block_async(&msg).await {
+            return canned;
+        }
+        agent_execute(&tool, args.as_ref(), agent.as_deref()).await
+    };
+    tokio::pin!(call);
+
+    // Biased: when the cancellation and the result are both ready, the
+    // cancellation wins, so a result that lands at the same moment cannot become
+    // a response for a request the client already dropped.
+    let result = tokio::select! {
+        biased;
+        _ = wait_for_cancellation(tracked.as_ref().map(|(_, entry)| entry.as_ref())) => return,
+        result = &mut call => result,
+    };
+
+    let answer = agent_answer(&id, result);
+    let committed = tracked
+        .as_ref()
+        .is_none_or(|(_, entry)| entry.commit() == Commit::Write);
+    if committed {
+        let _ = out.send(answer);
+    }
+    // Response first, then the progress it caused, exactly as the synchronous
+    // path does.
+    for notification in drain_notifications() {
+        let _ = out.send(notification);
+    }
+}
+
+/// Wait until `entry` is cancelled. A request with no usable id cannot be named
+/// by a cancellation notification, so it waits for ever: that parks this arm of
+/// the `select!` without polling.
+async fn wait_for_cancellation(entry: Option<&RequestEntry>) {
+    match entry {
+        Some(entry) => entry.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Apply a `notifications/cancelled` line. Always silent: the notification is
 /// not a request, so it gets no answer, and an unknown or already finished id is
 /// a normal event rather than an error.
@@ -615,21 +741,6 @@ where
     Ok(())
 }
 
-/// Send everything a tool queued (progress, mostly) straight to the transport.
-///
-/// The reader answers a few paths itself and drains the queue there; the
-/// dispatcher sends the same queue over its channel after each answer, so the
-/// order "response first, then its progress" holds on both paths.
-async fn forward_notifications<W>(out: &mut W) -> Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    for notification in drain_notifications() {
-        write_line(out, &notification).await?;
-    }
-    Ok(())
-}
-
 /// Remove modern-only envelope and cache fields from ordinary results. An
 /// interim result has no valid 2025 representation, so return an explicit
 /// error instead of a success the legacy host cannot continue.
@@ -656,43 +767,36 @@ fn legacy_response(mut response: Value) -> Value {
     }
     response
 }
-/// Intercept `agent_*` tools/call requests before the synchronous dispatcher:
-/// agent tools need the async bridge and only exist under `Profile::Agent`.
-async fn maybe_agent_response(
-    profile: Profile,
-    agent: Option<&AgentBridge>,
-    msg: &Value,
-) -> Option<Value> {
-    if profile != Profile::Agent {
-        return None;
-    }
-    let is_agent_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
+/// True when this message is an `agent_*` `tools/call` under the agent profile.
+/// The transport decides *where* to run it; this only answers what it is.
+fn is_agent_request(profile: Profile, msg: &Value) -> bool {
+    profile == Profile::Agent
+        && msg.get("method").and_then(Value::as_str) == Some("tools/call")
         && msg
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
             .map(|n| n.starts_with("agent_"))
-            .unwrap_or(false);
-    if !is_agent_call {
-        return None;
-    }
+            .unwrap_or(false)
+}
+
+/// Run one agent tool and record what it cost.
+///
+/// Shared by the HTTP transport, which runs it inline on its own connection, and
+/// by the stdio agent task, so both count and journal a call the same way.
+async fn agent_execute(
+    tool: &str,
+    args: Option<&Value>,
+    agent: Option<&AgentBridge>,
+) -> Result<Value> {
     memnoth_mcp_auth::metrics::record_tool_call();
-    let id = msg.get("id")?.clone();
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let started = Instant::now();
-    let tool_name = params["name"]
-        .as_str()
-        .unwrap_or("agent_unknown")
-        .to_string();
+    let empty = json!({});
     let result = match agent {
         None => Err(anyhow::anyhow!(
             "agent tools require MEMNOTH_MCP_PROFILE=agent so the harness API bridge is attached"
         )),
-        Some(bridge) => {
-            let name = params["name"].as_str().unwrap_or_default().to_string();
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            bridge.call(&name, &args).await
-        }
+        Some(bridge) => bridge.call(tool, args.unwrap_or(&empty)).await,
     };
     let ok = result.is_ok();
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -700,6 +804,14 @@ async fn maybe_agent_response(
         Ok(_) => None,
         Err(e) => Some(e.to_string()),
     };
+    activity::record(tool, started, ok);
+    // No call receipt is minted on this path, so the journal mints its own.
+    activity::record_journal(tool, args, ok, latency_ms, None, journal_error.as_deref());
+    result
+}
+
+/// The `tools/call` result for an agent tool, in the shape every host expects.
+fn agent_answer(id: &Value, result: Result<Value>) -> Value {
     let response = match result {
         Ok(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
         Err(e) => json!({
@@ -707,17 +819,27 @@ async fn maybe_agent_response(
             "isError": true,
         }),
     };
-    activity::record(&tool_name, started, ok);
-    // No call receipt is minted on this path, so the journal mints its own.
-    activity::record_journal(
-        &tool_name,
-        params.get("arguments"),
-        ok,
-        latency_ms,
-        None,
-        journal_error.as_deref(),
-    );
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": response}))
+    json!({"jsonrpc": "2.0", "id": id, "result": response})
+}
+
+/// Intercept `agent_*` tools/call requests for the HTTP transport, which has no
+/// request registry and runs them inline on its own connection.
+async fn maybe_agent_response(
+    profile: Profile,
+    agent: Option<&AgentBridge>,
+    msg: &Value,
+) -> Option<Value> {
+    if !is_agent_request(profile, msg) {
+        return None;
+    }
+    let id = msg.get("id")?.clone();
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let tool = params["name"]
+        .as_str()
+        .unwrap_or("agent_unknown")
+        .to_string();
+    let args = params.get("arguments").cloned();
+    Some(agent_answer(&id, agent_execute(&tool, args.as_ref(), agent).await))
 }
 /// The identity carried on a stateless `server/discover` probe, when present.
 /// A missing or blank field names itself as `unknown` rather than inventing an
