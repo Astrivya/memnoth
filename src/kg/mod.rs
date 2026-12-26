@@ -778,9 +778,7 @@ fn index_at(
         .map(|symbol| symbol.name.clone())
         .collect();
     let added_names: Vec<String> = introduced.difference(&existing_names).cloned().collect();
-    let scan_all = rebuild || !added_names.is_empty();
-
-    if scan_all {
+    if !rebuild && !added_names.is_empty() {
         for file in &files {
             if extracted.contains_key(&file.relative) {
                 continue;
@@ -811,8 +809,6 @@ fn index_at(
     );
 
     progress("finding references");
-    let mut references_written = 0usize;
-    let mut truncated = false;
     graph.transaction(|graph| {
         for path in &deleted {
             graph.delete_file(path)?;
@@ -835,6 +831,10 @@ fn index_at(
             graph.insert_symbols(&file.relative, symbols)?;
         }
 
+        // Files outside the rescan keep their references. Count those rows
+        // against the same graph-wide budget as the replacement rows.
+        let mut references_written = graph.counts()?.references;
+        let mut truncated = false;
         for (index, file) in files.iter().enumerate() {
             // The mention scan is the longest phase on a large tree, so it
             // reports a count too. Throttled for the same reason.
@@ -849,27 +849,17 @@ fn index_at(
             if !extract::has_scanner(file.language) || is_generated(&file.relative) {
                 continue;
             }
-            let rewritten = extracted.contains_key(&file.relative);
-            if !rewritten && !scan_all {
+            // Only the files replaced above need new rows. An unchanged file
+            // that mentions no new names has no replacement text or symbols.
+            let Some(symbols) = extracted.get(&file.relative) else {
                 continue;
-            }
+            };
             if references_written >= MAX_REFS {
                 truncated = true;
                 break;
             }
-            // A rewritten file already lost its old rows with `delete_file`; an
-            // unchanged file being rescanned has not.
-            if !rewritten {
-                graph.delete_refs_for(&file.relative)?;
-            }
-            let symbols: &[ExtractedSymbol] = extracted
-                .get(&file.relative)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let text = &texts[&file.relative];
             let budget = MAX_REFS - references_written;
-            let Some(text) = texts.get(&file.relative) else {
-                continue;
-            };
             let refs = scan_refs(text, symbols, &names, budget);
             if refs.len() >= budget {
                 truncated = true;
@@ -3978,6 +3968,26 @@ mod tests {
             "callee does not call caller just because they share a file: {:?}",
             callee.callees
         );
+    }
+
+    #[test]
+    fn incremental_index_keeps_unaffected_references_and_finds_new_targets() {
+        let (dir, ctx) = fixture();
+        std::fs::write(
+            dir.path().join("src/pending.rs"),
+            "fn pending() { added(); }\n",
+        )
+        .unwrap();
+        let first = index(&ctx, false, true, &mut |_| {}).unwrap();
+
+        std::fs::write(dir.path().join("src/new.rs"), "pub fn added() {}\n").unwrap();
+        let updated = index(&ctx, false, true, &mut |_| {}).unwrap();
+        assert!(!updated.full);
+        assert_eq!(refs(&ctx, "added", 10).unwrap().references.len(), 1);
+        assert_eq!(refs(&ctx, "callee", 10).unwrap().references.len(), 2);
+        assert_eq!(updated.references, first.references + 1);
+        let rebuilt = index(&ctx, true, true, &mut |_| {}).unwrap();
+        assert_eq!(updated.references, rebuilt.references);
     }
 
     #[test]
