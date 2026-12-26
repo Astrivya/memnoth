@@ -324,6 +324,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     Err(TryRecvError::Disconnected) => {
                         running = false;
                         finished = true;
+                        app.finish_stream();
                         app.busy = false;
                         app.turn_mode = None;
                         app.approval = None;
