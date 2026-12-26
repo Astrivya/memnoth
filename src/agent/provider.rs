@@ -1700,6 +1700,20 @@ pub trait Tools {
         Vec::new()
     }
 
+    /// Whether this call may join a parallel batch with other read-only calls.
+    /// Default implementations stay serial so a custom toolbox never gains
+    /// concurrency it did not opt into.
+    fn can_parallel_call(&self, _name: &str, _input: &Value) -> bool {
+        false
+    }
+
+    /// Run a batch of calls that [`Tools::can_parallel_call`] accepted. Returns
+    /// `None` when the implementation cannot parallelise this batch and the
+    /// caller should fall back to serial dispatch.
+    fn call_parallel_batch(&mut self, _calls: &[(String, Value)]) -> Option<Vec<Result<String>>> {
+        None
+    }
+
     /// Bind the turn's resolved provider settings before the tool loop starts.
     ///
     /// A toolbox that can spawn delegated children uses this to give them the
@@ -1996,6 +2010,68 @@ fn ctx_activatable(ctx: &crate::context::AppContext) -> bool {
     ctx.trust_folder || crate::trust::is_trusted(&ctx.root)
 }
 
+type McpClientPool =
+    Arc<Mutex<std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>>>;
+
+/// One shared MCP client pool per Memnoth home. A TUI session builds a fresh
+/// Toolbox each turn; reusing the pool keeps MCP servers alive and initialized
+/// across turns instead of respawning them. Config fingerprints still replace
+/// a stale connection when a server entry changes.
+fn shared_mcp_pool(home: &Path) -> McpClientPool {
+    static POOLS: std::sync::OnceLock<Mutex<std::collections::BTreeMap<PathBuf, McpClientPool>>> =
+        std::sync::OnceLock::new();
+    let homes = POOLS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    let mut homes = homes.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        homes
+            .entry(home.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(std::collections::BTreeMap::new()))),
+    )
+}
+
+/// Read-only tools that are safe to run concurrently when the model asks for
+/// several in one round. Shell, MCP, web, edits, vault writes and run control
+/// stay serial: they either need an approval card or mutate shared state.
+fn is_parallel_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "search_text"
+            | "get_diagnostics"
+            | "kg_search"
+            | "kg_impact"
+            | "kg_explore"
+            | "kg_callers"
+            | "kg_callees"
+            | "kg_def"
+            | "kg_refs"
+            | "kg_status"
+            | "vault_recall"
+            | "vault_history"
+            | "vault_asof"
+            | "vault_contradictions"
+    )
+}
+
+/// Snapshot of the toolbox fields a worker needs to build its own independent
+/// runner on a scoped thread. It deliberately excludes the interactive
+/// approver/questioner and collected receipts, so the parent toolbox never
+/// needs to cross a thread boundary (and never needs to be `Sync`).
+struct ParallelConfig<'a> {
+    ctx: &'a crate::context::AppContext,
+    hooks: Vec<HookCommand>,
+    hooks_error: Option<String>,
+    activatable: bool,
+    mode: crate::mode::Mode,
+    autonomy: crate::mode::Autonomy,
+    cancel: Option<CancelToken>,
+    settings: Option<Settings>,
+    jobs: crate::tui::jobs::JobsHandle,
+    observer: Option<Arc<Mutex<SubagentObserver<'a>>>>,
+    mcp_clients: McpClientPool,
+    turn_id: Option<usize>,
+}
+
 /// The vault, the code graph and the workspace, as the model sees them.
 pub struct Toolbox<'a> {
     ctx: &'a crate::context::AppContext,
@@ -2023,7 +2099,9 @@ pub struct Toolbox<'a> {
     /// and a stateful server was cold on every turn. The connection is dropped
     /// — and the child process killed — when the turn's toolbox is dropped, or
     /// when the server's config entry changes underneath it.
-    mcp_clients: std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>,
+    /// Session-level MCP client pool keyed by home and server name, with the
+    /// config fingerprint each connection was opened for. Reused across turns.
+    mcp_clients: McpClientPool,
     /// When each server's tool list was last re-read. A connection caches its
     /// list for its lifetime, which is correct for a session but wrong for a
     /// long-running TUI: a server upgraded between turns would otherwise stay
@@ -2081,7 +2159,7 @@ impl<'a> Toolbox<'a> {
             hooks,
             hooks_error,
             subagent_observer: None,
-            mcp_clients: std::collections::BTreeMap::new(),
+            mcp_clients: shared_mcp_pool(&ctx.home),
             mcp_refreshed_at: BTreeMap::new(),
             mcp_failed: BTreeSet::new(),
             mode: crate::mode::Mode::default(),
@@ -2099,6 +2177,109 @@ impl<'a> Toolbox<'a> {
     pub fn with_jobs(mut self, jobs: crate::tui::jobs::JobsHandle) -> Self {
         self.jobs = jobs;
         self
+    }
+
+    /// Copy the thread-safe slice of this toolbox needed to build an
+    /// independent runner on a scoped worker thread.
+    fn parallel_config(&self) -> ParallelConfig<'a> {
+        ParallelConfig {
+            ctx: self.ctx,
+            hooks: self.hooks.clone(),
+            hooks_error: self.hooks_error.clone(),
+            activatable: self.activatable,
+            mode: self.mode,
+            autonomy: self.autonomy,
+            cancel: self.cancel.clone(),
+            settings: self.settings.clone(),
+            jobs: Arc::clone(&self.jobs),
+            observer: self.subagent_observer.clone(),
+            mcp_clients: Arc::clone(&self.mcp_clients),
+            turn_id: self.turn_id,
+        }
+    }
+
+    /// Build an independent runner for one parallel call. It has no approver
+    /// or questioner because only calls that cannot ask have been admitted.
+    fn from_parallel(cfg: &ParallelConfig<'a>) -> Self {
+        let mut runner = Self::new(cfg.ctx);
+        runner.hooks = cfg.hooks.clone();
+        runner.hooks_error = cfg.hooks_error.clone();
+        runner.activatable = cfg.activatable;
+        runner.mode = cfg.mode;
+        runner.autonomy = cfg.autonomy;
+        runner.cancel = cfg.cancel.clone();
+        runner.settings = cfg.settings.clone();
+        runner.jobs = Arc::clone(&cfg.jobs);
+        runner.subagent_observer = cfg.observer.clone();
+        runner.mcp_clients = Arc::clone(&cfg.mcp_clients);
+        runner.turn_id = cfg.turn_id;
+        runner
+    }
+
+    /// Whether this exact call can join a parallel read-only/delegate batch.
+    fn can_run_parallel(&self, name: &str, input: &Value) -> bool {
+        if self.check_cancelled().is_err() || self.hooks_error.is_some() {
+            return false;
+        }
+        if name == "delegate" {
+            let Some(spec_name) = input["name"].as_str() else {
+                return false;
+            };
+            let Ok(spec) = self.resolve_delegate_spec(spec_name) else {
+                return false;
+            };
+            if spec.isolation != memnoth_agent::Isolation::Readonly
+                || isolation_refusal(&spec).is_some()
+                || input["task"]
+                    .as_str()
+                    .is_none_or(|task| task.trim().is_empty())
+            {
+                return false;
+            }
+            let (allowed, mcp, _, _) = Self::delegate_tools(Some(&spec));
+            if !mcp.is_empty() {
+                return false;
+            }
+            if allowed.iter().any(|tool| {
+                matches!(
+                    tool.as_str(),
+                    "edit_file"
+                        | "write_file"
+                        | "create_dir"
+                        | "run_command"
+                        | "start_run"
+                        | "run_control"
+                        | "mcp_call"
+                        | "mcp_list"
+                        | "mcp_add"
+                        | "mcp_hosts"
+                        | "mcp_host_control"
+                        | "web_search"
+                        | "web_fetch"
+                        | "vault_remember"
+                        | "ask_user"
+                        | "delegate"
+                        | "kg_index"
+                )
+            }) {
+                return false;
+            }
+            // KG readers auto-index a missing graph, which is a write. Keep
+            // those serial unless the graph already exists.
+            !allowed.iter().any(|tool| {
+                tool.starts_with("kg_") && tool != "kg_status" && !self.ctx.graph_path.is_file()
+            })
+        } else if is_parallel_read_only_tool(name) {
+            if requires_approval(name) || self.denied(name).is_some() {
+                return false;
+            }
+            if name.starts_with("kg_") && name != "kg_status" && !self.ctx.graph_path.is_file() {
+                return false;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether this toolbox's root may activate project config (hooks,
@@ -2311,16 +2492,16 @@ impl<'a> Toolbox<'a> {
                     self.mcp_refreshed_at.get(&server.name).copied(),
                     Instant::now(),
                 );
-            let (listed, tail) = match self.mcp_client(server) {
-                Ok(client) => {
-                    let listed = if refresh {
-                        client.refresh_tools().map(|tools| tools.to_vec())
-                    } else {
-                        client.tools().map(|tools| tools.to_vec())
-                    };
-                    let tail = client.stderr_tail();
-                    (listed, tail)
-                }
+            let (listed, tail) = match self.with_mcp_client(server, |client| {
+                let listed = if refresh {
+                    client.refresh_tools().map(|tools| tools.to_vec())
+                } else {
+                    client.tools().map(|tools| tools.to_vec())
+                };
+                let tail = client.stderr_tail();
+                (listed, tail)
+            }) {
+                Ok(pair) => pair,
                 Err(error) => {
                     // Stale cached names must not be advertised next turn.
                     let _ = crate::agent_mcp::forget_tools_in(&ctx.home, &server.name);
@@ -2372,7 +2553,9 @@ impl<'a> Toolbox<'a> {
                     // advertise tools this server no longer offers.
                     let _ = crate::agent_mcp::forget_tools_in(&ctx.home, &server.name);
                     self.mcp_failed.insert(server.name.clone());
-                    self.mcp_clients.remove(&server.name);
+                    if let Ok(mut pool) = self.mcp_clients.lock() {
+                        pool.remove(&server.name);
+                    }
                     out.push_str(&format!(
                         "{} [error] — tools/list failed: {error:#}\n",
                         server.name
@@ -2407,10 +2590,11 @@ impl<'a> Toolbox<'a> {
     /// Keyed by name with the config fingerprint it was opened for: an entry
     /// replaced between two calls (`mcp_add` replaces by name) must not be
     /// served by a process started for the old command.
-    fn mcp_client(
+    fn with_mcp_client<R>(
         &mut self,
         server: &memnoth_mcp_client::ServerConfig,
-    ) -> Result<&mut memnoth_mcp_client::Client> {
+        use_client: impl FnOnce(&mut memnoth_mcp_client::Client) -> R,
+    ) -> Result<R> {
         use std::collections::btree_map::Entry;
         let fingerprint = mcp_fingerprint(server);
         let connect = || {
@@ -2420,16 +2604,21 @@ impl<'a> Toolbox<'a> {
             )
             .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
         };
-        match self.mcp_clients.entry(server.name.clone()) {
+        let mut pool = self
+            .mcp_clients
+            .lock()
+            .map_err(|_| anyhow::anyhow!("MCP client pool is poisoned"))?;
+        let entry = match pool.entry(server.name.clone()) {
             Entry::Occupied(mut entry) => {
                 if entry.get().0 != fingerprint {
                     let client = connect()?;
                     entry.insert((fingerprint, client));
                 }
-                Ok(&mut entry.into_mut().1)
+                entry.into_mut()
             }
-            Entry::Vacant(entry) => Ok(&mut entry.insert((fingerprint, connect()?)).1),
-        }
+            Entry::Vacant(entry) => entry.insert((fingerprint, connect()?)),
+        };
+        Ok(use_client(&mut entry.1))
     }
 
     /// Run one tool on one enabled server. The caller has already asked the
@@ -2458,16 +2647,17 @@ impl<'a> Toolbox<'a> {
             );
         }
         let started = std::time::Instant::now();
-        let outcome = match self.mcp_client(&server) {
-            Ok(client) => client.call(&tool, arguments),
-            // A client that could not even be reached must not stay pooled: the
-            // next attempt should start a fresh process, not reuse a dead one.
-            Err(error) => Err(error),
-        }
-        .inspect_err(|_| {
-            self.mcp_clients.remove(&server_name);
-        })
-        .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
+        let outcome = self
+            .with_mcp_client(&server, |client| client.call(&tool, arguments))
+            .and_then(|outcome| outcome)
+            // A client that could not reach the server must not stay pooled:
+            // the next attempt should start a fresh process.
+            .inspect_err(|_| {
+                if let Ok(mut pool) = self.mcp_clients.lock() {
+                    pool.remove(&server_name);
+                }
+            })
+            .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
         // The shared ledger answers "which clients called memnoth?"; the agent
         // is one of those clients. Only the server, tool, verdict and duration
         // are recorded — arguments and results are the caller's content.
@@ -2637,9 +2827,7 @@ impl<'a> Toolbox<'a> {
             return None;
         }
         let minted = crate::mcp::token(ctx).ok()?;
-        // Edition 2024 marks environment mutation unsafe; this runs at a tool
-        // boundary before any MCP request, like the process-start proxy stripping.
-        unsafe { std::env::set_var("MEMNOTH_MCP_TOKEN", minted.token) };
+        memnoth_mcp_client::remember_runtime_token("MEMNOTH_MCP_TOKEN", &minted.token);
         Some("MEMNOTH_MCP_TOKEN".to_string())
     }
 
@@ -4376,6 +4564,39 @@ impl Tools for Toolbox<'_> {
 
     fn take_approvals(&mut self) -> Vec<memnoth_session::ApprovalRecord> {
         std::mem::take(&mut self.approvals)
+    }
+
+    fn can_parallel_call(&self, name: &str, input: &Value) -> bool {
+        self.can_run_parallel(name, input)
+    }
+
+    fn call_parallel_batch(&mut self, calls: &[(String, Value)]) -> Option<Vec<Result<String>>> {
+        if calls.len() < 2 {
+            return None;
+        }
+        let cfg = self.parallel_config();
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = calls
+                .iter()
+                .map(|(name, input)| {
+                    let cfg = &cfg;
+                    let name = name.as_str();
+                    scope.spawn(move || {
+                        let mut runner = Toolbox::from_parallel(cfg);
+                        runner.call(name, input)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("a parallel tool worker panicked")))
+                })
+                .collect::<Vec<_>>()
+        });
+        Some(results)
     }
 
     fn bind_settings(&mut self, settings: &Settings) {
@@ -6158,6 +6379,39 @@ pub fn run_turn_scoped(
     )
 }
 
+/// [`run_turn_scoped`] with an optional cancellation token, so background
+/// maintenance turns (`/compact`, `/recap`) stop between requests or streamed
+/// chunks when the person cancels them.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_scoped_with_cancel(
+    settings: &Settings,
+    root: &Path,
+    history: &[Exchange],
+    prompt: &str,
+    tools: &mut dyn Tools,
+    on_note: &mut dyn FnMut(&str),
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    allowed_tools: &[String],
+    cancel: Option<CancelToken>,
+) -> Result<Answer> {
+    run_turn_attached_activatable(
+        settings,
+        root,
+        history,
+        prompt,
+        &[],
+        Some(allowed_tools),
+        tools,
+        on_note,
+        session_id,
+        emit,
+        root_activatable(root),
+        cancel,
+        TurnLimits::default(),
+    )
+}
+
 /// [`run_turn_scoped`] with the parent toolbox's activation and cancellation
 /// state threaded through, so a child of a restricted (untrusted) parent
 /// sees the same prompt surface and stops on the same token.
@@ -6600,6 +6854,10 @@ pub(crate) fn run_turn_attached_activatable(
         }
 
         let mut results = Vec::new();
+        let call_count = step.calls.len();
+        let mut prestarted = vec![false; call_count];
+        let mut parallel_results: std::collections::HashMap<usize, Result<String>> =
+            std::collections::HashMap::new();
         for (call_index, call) in step.calls.iter().enumerate() {
             if conversation.cancelled() {
                 bail!(
@@ -6607,30 +6865,87 @@ pub(crate) fn run_turn_attached_activatable(
                     call.name
                 );
             }
+            // A consecutive run of calls that cannot ask questions and do not
+            // mutate state runs together: two reads, two searches, or a pair
+            // of read-only delegates no longer wait on each other. Events for
+            // the whole batch are announced up front so the transcript shows
+            // them as concurrent, then results land in provider order.
+            if !prestarted[call_index] {
+                let eligible = |index: usize| {
+                    let candidate = &step.calls[index];
+                    !candidate.malformed
+                        && !conversation.blocked_tools.contains(&candidate.name)
+                        && allowed_tools.is_none_or(|allowed| {
+                            allowed.iter().any(|tool| tool == &candidate.name)
+                        })
+                        && tools.can_parallel_call(&candidate.name, &candidate.input)
+                };
+                let mut end = call_index;
+                while end < call_count && end - call_index < 8 && eligible(end) {
+                    end += 1;
+                }
+                if end - call_index >= 2 {
+                    for (index, started) in
+                        prestarted.iter_mut().enumerate().take(end).skip(call_index)
+                    {
+                        let call = &step.calls[index];
+                        let event_call_id = lifecycle_call_id(&call.id, round, index);
+                        emit(ApiEvent::ToolStart {
+                            session_id: session_id.to_string(),
+                            call_id: event_call_id.clone(),
+                            name: call.name.clone(),
+                        });
+                        emit(ApiEvent::ToolInputDelta {
+                            session_id: session_id.to_string(),
+                            call_id: event_call_id.clone(),
+                            name: call.name.clone(),
+                            delta: call.input.to_string(),
+                        });
+                        emit(ApiEvent::ToolExec {
+                            session_id: session_id.to_string(),
+                            call_id: event_call_id,
+                            name: call.name.clone(),
+                        });
+                        on_note(&describe_call(&call.name, &call.input));
+                        *started = true;
+                    }
+                    let batch: Vec<(String, Value)> = step.calls[call_index..end]
+                        .iter()
+                        .map(|call| (call.name.clone(), call.input.clone()))
+                        .collect();
+                    if let Some(outputs) = tools.call_parallel_batch(&batch) {
+                        for (offset, output) in outputs.into_iter().enumerate() {
+                            parallel_results.insert(call_index + offset, output);
+                        }
+                    }
+                }
+            }
             // Step ingestion already normalized ids (empty/duplicate ids
             // synthesized deterministically and rewritten into the raw
             // echo), so the id events carry is the id the results answer.
             let event_call_id = lifecycle_call_id(&call.id, round, call_index);
-            emit(ApiEvent::ToolStart {
-                session_id: session_id.to_string(),
-                call_id: event_call_id.clone(),
-                name: call.name.clone(),
-            });
-            // The validated input is what turns a bare tool name into a row a
-            // person can read: `Read src/tui/app.rs`, not `read_file`.
-            emit(ApiEvent::ToolInputDelta {
-                session_id: session_id.to_string(),
-                call_id: event_call_id.clone(),
-                name: call.name.clone(),
-                delta: call.input.to_string(),
-            });
-            emit(ApiEvent::ToolExec {
-                session_id: session_id.to_string(),
-                call_id: event_call_id.clone(),
-                name: call.name.clone(),
-            });
             let label = describe_call(&call.name, &call.input);
-            on_note(&label);
+            if !prestarted[call_index] {
+                emit(ApiEvent::ToolStart {
+                    session_id: session_id.to_string(),
+                    call_id: event_call_id.clone(),
+                    name: call.name.clone(),
+                });
+                // The validated input is what turns a bare tool name into a row a
+                // person can read: `Read src/tui/app.rs`, not `read_file`.
+                emit(ApiEvent::ToolInputDelta {
+                    session_id: session_id.to_string(),
+                    call_id: event_call_id.clone(),
+                    name: call.name.clone(),
+                    delta: call.input.to_string(),
+                });
+                emit(ApiEvent::ToolExec {
+                    session_id: session_id.to_string(),
+                    call_id: event_call_id.clone(),
+                    name: call.name.clone(),
+                });
+                on_note(&label);
+            }
             let blocked = conversation.blocked_tools.contains(&call.name);
             // The allowlist filters the wire, but enforcement belongs here: a
             // model that emits an unlisted call anyway (headless read-only
@@ -6678,7 +6993,10 @@ pub(crate) fn run_turn_attached_activatable(
                     Some("tool blocked after repeated identical failures".to_string()),
                 )
             } else {
-                let result = tools.call(&call.name, &call.input);
+                let result = match parallel_results.remove(&call_index) {
+                    Some(result) => result,
+                    None => tools.call(&call.name, &call.input),
+                };
                 let failure = match &result {
                     Ok(text) => tool_output_failure(&call.name, text),
                     Err(error) => Some(format!("{error:#}")),
@@ -12737,6 +13055,48 @@ mod attachment_tests {
                 .collect::<Vec<_>>(),
             vec!["true"]
         );
+    }
+
+    #[test]
+    fn parallel_read_only_batch_returns_results_in_provider_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let read_a = json!({ "path": "a.txt" });
+        let read_b = json!({ "path": "b.txt" });
+        assert!(tools.can_parallel_call("read_file", &read_a));
+        assert!(tools.can_parallel_call("read_file", &read_b));
+        assert!(!tools.can_parallel_call("run_command", &json!({ "command": "echo hi" })));
+        assert!(!tools.can_parallel_call("mcp_call", &json!({})));
+
+        let batch = vec![
+            ("read_file".to_string(), read_a),
+            ("read_file".to_string(), read_b),
+        ];
+        let outputs = tools
+            .call_parallel_batch(&batch)
+            .expect("read-only batch runs in parallel");
+        assert_eq!(outputs.len(), 2);
+        assert!(
+            outputs[0].as_ref().unwrap().contains("alpha"),
+            "{:?}",
+            outputs[0]
+        );
+        assert!(
+            outputs[1].as_ref().unwrap().contains("beta"),
+            "{:?}",
+            outputs[1]
+        );
+
+        // A read-only delegate (explore) may parallelise once the graph exists;
+        // without a graph it auto-indexes, which is a write and stays serial.
+        let delegate = json!({ "name": "explore", "task": "find a symbol" });
+        assert!(!tools.can_parallel_call("delegate", &delegate));
+        std::fs::create_dir_all(ctx.graph_path.parent().unwrap()).unwrap();
+        std::fs::write(&ctx.graph_path, b"graph placeholder").unwrap();
+        assert!(tools.can_parallel_call("delegate", &delegate));
     }
 
     #[test]
