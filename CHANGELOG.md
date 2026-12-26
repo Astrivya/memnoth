@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kg search` ranks exact names and prefixes before applying its 5,000-row cutoff, so common fragments can no longer hide an exact match. (#114)
 - Cloud sync preserves the project recorded in each saved session when the active project changes. Sessions saved without a project remain unassigned in the upload.
 
 ## [0.3.2] - 2026-12-26

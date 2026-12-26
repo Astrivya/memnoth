@@ -114,7 +114,7 @@ const MAX_IMPACT_REFS: usize = 500;
 /// References added by the second hop.
 const MAX_IMPACT_DEPTH_REFS: usize = 400;
 
-/// Rows scanned by one `search` before ranking.
+/// Maximum ranked name matches returned from storage.
 const MAX_SEARCH_SCAN: usize = 5_000;
 
 /// Mention paths inspected for the test list.
@@ -1402,32 +1402,9 @@ pub fn search(ctx: &AppContext, query: &[String], limit: usize) -> Result<Vec<Sy
         return Ok(Vec::new());
     }
     let graph = open_for_read(ctx)?;
-    let lowered = trimmed.to_lowercase();
-    let mut ranked: Vec<(u8, store::SearchRow)> = graph
-        .like_name(trimmed, MAX_SEARCH_SCAN)?
-        .into_iter()
-        .map(|row| {
-            let name = row.name.to_lowercase();
-            let rank = if name == lowered {
-                0
-            } else if name.starts_with(&lowered) {
-                1
-            } else {
-                2
-            };
-            (rank, row)
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-            .then_with(|| a.1.path.cmp(&b.1.path))
-            .then_with(|| a.1.line.cmp(&b.1.line))
-    });
-
     let mut seen: HashSet<(String, String, usize)> = HashSet::new();
     let mut hits = Vec::new();
-    for (_, row) in ranked {
+    for row in graph.like_name(trimmed, MAX_SEARCH_SCAN)? {
         if !seen.insert((row.name.clone(), row.path.clone(), row.line)) {
             continue;
         }
@@ -3999,6 +3976,20 @@ mod tests {
         assert!(full.full);
         assert_eq!(first.symbols, full.symbols);
         assert_eq!(first.files, full.files);
+    }
+
+    #[test]
+    fn search_ranks_exact_and_prefix_hits_before_the_scan_cutoff() {
+        let (dir, ctx) = fixture();
+        let mut source: String = (0..MAX_SEARCH_SCAN)
+            .map(|i| format!("fn a{i}_needle() {{}}\n"))
+            .collect();
+        source.push_str("fn needle_extra() {}\nfn needle() {}\n");
+        std::fs::write(dir.path().join("src/many.rs"), source).unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let hits = search(&ctx, &["NEEDLE".into()], 2).unwrap();
+        assert_eq!(hits[0].name, "needle");
+        assert_eq!(hits[1].name, "needle_extra");
     }
 
     #[test]
