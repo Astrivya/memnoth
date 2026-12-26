@@ -317,14 +317,6 @@ impl Graph {
         Ok(())
     }
 
-    /// Delete only a file's mention rows (used when its declarations are kept
-    /// but the reference scan has to run again).
-    pub fn delete_refs_for(&self, path: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM refs WHERE path = ?1", params![path])?;
-        Ok(())
-    }
-
     /// Insert or replace a file row.
     pub fn upsert_file(
         &self,
