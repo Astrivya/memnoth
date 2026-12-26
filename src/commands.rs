@@ -144,6 +144,9 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 limit,
             } => vault::asof(ctx, at.as_deref(), knew.as_deref(), name.as_deref(), *limit),
             VaultCommand::History { name } => vault::history(ctx, name),
+            VaultCommand::Affected { name, terms, limit } => {
+                vault::affected::run(ctx, name, terms, *limit)
+            }
             VaultCommand::Contradictions { name } => vault::contradictions(ctx, name.as_deref()),
             VaultCommand::Remember {
                 name,
