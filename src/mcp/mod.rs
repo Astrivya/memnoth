@@ -1994,6 +1994,17 @@ pub(crate) fn build_local_entry(
         }
         None => absolute_vault(db.unwrap_or_else(|| ctx.vault_path.clone()))?,
     };
+    // A local registration promises a real vault: create it now (unless this
+    // is a dry run) so the saved argv passes the stale-vault preflight on the
+    // very first host launch instead of being parked for a missing file.
+    if !dry_run {
+        if let Some(parent) = vault.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create vault directory {}", parent.display()))?;
+        }
+        memnoth_engine::open_vault(&vault)
+            .with_context(|| format!("cannot initialize vault {}", vault.display()))?;
+    }
     let command_str = command.to_string_lossy().to_string();
     let vault_str = vault.to_string_lossy().to_string();
     let mut server_env = std::collections::BTreeMap::new();
