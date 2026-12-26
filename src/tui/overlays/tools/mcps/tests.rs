@@ -1590,6 +1590,40 @@ fn the_agent_tab_lists_its_servers_and_a_click_on_enabled_toggles_one() {
 }
 
 #[test]
+fn host_state_fingerprint_changes_when_a_host_is_enabled_or_disabled() {
+    let report = |enabled| crate::mcp::ListReport {
+        url: "https://memnoth.example/mcp".into(),
+        token_present: false,
+        clients: vec![crate::mcp::clients::ClientStatus {
+            client: "gemini".into(),
+            path: "config.json".into(),
+            present: true,
+            registered: true,
+            found: true,
+            ok: true,
+            detail: "registered".into(),
+        }],
+        registrations: std::collections::BTreeMap::from([(
+            "gemini".into(),
+            crate::mcp::clients::Registration {
+                transport: crate::mcp::clients::Transport::Stdio,
+                url: None,
+                authorized: false,
+                command: Some("memnoth".into()),
+                command_exists: true,
+                enabled: Some(enabled),
+            },
+        )]),
+    };
+
+    assert_ne!(
+        host_state_fingerprint(&report(true)).unwrap(),
+        host_state_fingerprint(&report(false)).unwrap(),
+        "a host enabled-state change must trigger the open overlay refresh"
+    );
+}
+
+#[test]
 fn a_click_selects_its_row_and_a_tab_click_switches_section() {
     let mut overlay = McpsOverlay {
         visible: true,
