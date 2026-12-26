@@ -2246,7 +2246,7 @@ pub fn tree(ctx: &AppContext, dir: &str) -> Result<TreeReport> {
     // One query for the whole subtree, grouped by file. Asking per file with a
     // *name* lookup (what this did before) returned nothing for every file.
     let mut by_path: BTreeMap<String, Vec<TreeSymbol>> = BTreeMap::new();
-    for row in graph.symbols_under(&prefix).unwrap_or_default() {
+    for row in graph.symbols_under(&prefix)? {
         by_path
             .entry(row.path.clone())
             .or_default()
@@ -2259,7 +2259,7 @@ pub fn tree(ctx: &AppContext, dir: &str) -> Result<TreeReport> {
     }
     // A file with no declarations is still part of the tree: it is how the
     // reader learns the graph scanned it and found nothing.
-    for file in graph.existing_files().unwrap_or_default() {
+    for file in graph.existing_files()? {
         let under = prefix.is_empty()
             || file.path == prefix
             || file.path.starts_with(&format!("{prefix}/"));
@@ -4094,6 +4094,41 @@ mod tests {
         // A symbol in the same file that nothing calls is not a callee.
         let invented = callpath(&ctx, "callee", "other").unwrap();
         assert!(!invented.resolved, "callee does not call other");
+    }
+
+    #[test]
+    fn tree_treats_directory_names_as_literal_paths() {
+        let (dir, ctx) = fixture();
+        for path in ["api_v1", "apixv1", "api%"] {
+            std::fs::create_dir(dir.path().join(path)).unwrap();
+            std::fs::write(dir.path().join(path).join("lib.rs"), "fn load() {}\n").unwrap();
+        }
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        for path in ["api_v1", "api%"] {
+            let report = tree(&ctx, path).unwrap();
+            assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
+            assert_eq!(report.entries[0].path, format!("{path}/lib.rs"));
+        }
+    }
+
+    #[test]
+    fn name_fragments_are_literal_and_case_insensitive() {
+        let (dir, ctx) = fixture();
+        std::fs::write(
+            dir.path().join("src/names.rs"),
+            "fn load_user() {}\nfn loadXuser() {}\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let hits = search(&ctx, &["AD_u".into()], 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "load_user");
+        for expr in ["name:load_user", "load_user"] {
+            let report = query(&ctx, expr).unwrap();
+            assert_eq!(report.count, 1);
+            assert_eq!(report.results[0].symbol, "load_user");
+        }
+        assert!(search(&ctx, &["%".into()], 10).unwrap().is_empty());
     }
 
     #[test]
