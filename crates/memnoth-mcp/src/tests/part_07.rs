@@ -49,6 +49,12 @@ pub(crate) mod gate {
             }
         }
 
+        /// Whether a request has reached this gate yet. Used after the queue
+        /// has demonstrably drained, so a `false` here means "never ran".
+        pub(crate) fn has_entered(&self) -> bool {
+            *self.entered.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
         /// Let the held request continue.
         pub(crate) fn release(&self) {
             *self.released.lock().unwrap_or_else(|p| p.into_inner()) = true;

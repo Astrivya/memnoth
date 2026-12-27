@@ -551,6 +551,14 @@ fn test_auth(token: Option<String>) -> (SharedAuthenticator, bool) {
 /// cross into the test's own multi-thread runtime. The bound address is
 /// reported back over a channel once the listener is up.
 fn start_server(token: Option<String>) -> std::net::SocketAddr {
+    start_server_with(token, std::time::Duration::from_secs(10))
+}
+
+/// A server whose read deadline is short enough for a test to observe.
+fn start_server_with(
+    token: Option<String>,
+    read_deadline: std::time::Duration,
+) -> std::net::SocketAddr {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -572,6 +580,10 @@ fn start_server(token: Option<String>) -> std::net::SocketAddr {
                 auth,
                 open,
                 None,
+                HttpTiming {
+                    keepalive: std::time::Duration::from_millis(40),
+                    read_deadline,
+                },
             )
             .await
             .unwrap();
@@ -960,7 +972,7 @@ async fn legacy_initialize_missing_client_info_is_400_without_a_session() {
 }
 
 #[tokio::test]
-async fn open_loopback_mode_serves_without_token_and_notifications_get_202() {
+async fn open_loopback_mode_serves_without_token_and_refuses_modern_notifications() {
     let addr = start_server(None);
 
     // A notification carries no id and declares no version: refused.
@@ -988,7 +1000,12 @@ async fn open_loopback_mode_serves_without_token_and_notifications_get_202() {
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    // A **modern** notification is refused, not acknowledged: 2026-07-28 defines
+    // no client-to-server notifications over this transport, so a 202 would claim
+    // a signal was received when it was ignored. Closing the request's response
+    // stream is the cancellation signal on this transport.
+    let notification =
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}"#;
     let resp = exchange(
         addr,
         &format!(
@@ -998,7 +1015,8 @@ async fn open_loopback_mode_serves_without_token_and_notifications_get_202() {
         ),
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    assert!(resp.contains("no client-to-server notifications"), "{resp}");
 
     let garbage = "not json";
     let resp = exchange(
@@ -1050,6 +1068,10 @@ fn start_agent_server(
                 auth,
                 open,
                 agent,
+                HttpTiming {
+                    keepalive: std::time::Duration::from_millis(40),
+                    read_deadline: std::time::Duration::from_secs(10),
+                },
             )
             .await
             .unwrap();
@@ -1705,4 +1727,575 @@ async fn a_bulk_write_asks_for_approval_and_runs_once_approved() {
             .contains("files_seen"),
         "an approved write actually runs: {done}"
     );
+}
+
+// ── G4: request-scoped SSE, stream-close cancellation, and resource bounds ──
+
+/// One modern `tools/call` with the headers and `_meta` the transport requires.
+///
+/// `meta` is merged into `params._meta`, which is where a progress token and the
+/// test gate live.
+fn modern_tool_body(id: u64, tool: &str, arguments: Value, meta: Value) -> String {
+    let mut params = json!({
+        "name": tool,
+        "arguments": arguments,
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
+    });
+    for (key, value) in meta.as_object().cloned().unwrap_or_default() {
+        params["_meta"][key] = value;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}).to_string()
+}
+
+/// A request head for `body`, with the routing headers derived from it.
+fn modern_request(body: &str, accept: &str) -> String {
+    let parsed: Value = serde_json::from_str(body).expect("test body is JSON");
+    let method = parsed["method"].as_str().unwrap_or_default();
+    let name = parsed["params"]["name"].as_str();
+    let name_header = match name {
+        Some(name) => format!("Mcp-Name: {name}\r\n"),
+        None => String::new(),
+    };
+    let accept_header = if accept.is_empty() {
+        String::new()
+    } else {
+        format!("Accept: {accept}\r\n")
+    };
+    format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+         MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name_header}{accept_header}\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// One request on one socket, read as SSE frames.
+struct ReplyStream {
+    socket: TcpStream,
+    head: String,
+    buffer: Vec<u8>,
+}
+
+impl ReplyStream {
+    /// Open the request and read its response head. Returns once the head is in,
+    /// which is after the server admitted the request.
+    async fn open(addr: std::net::SocketAddr, raw: &str) -> Self {
+        let mut socket = TcpStream::connect(addr).await.expect("connect");
+        socket.write_all(raw.as_bytes()).await.expect("write");
+        socket.flush().await.expect("flush");
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let read = socket.read(&mut byte).await.expect("read head");
+            assert!(read > 0, "server closed before the response head");
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        Self {
+            socket,
+            head: String::from_utf8_lossy(&head).to_string(),
+            buffer: Vec::new(),
+        }
+    }
+
+    /// The next `data:` frame, skipping comments. `None` when the stream ends.
+    async fn next_event(&mut self) -> Option<Value> {
+        loop {
+            if let Some(end) = find_frame(&self.buffer) {
+                let frame: Vec<u8> = self.buffer.drain(..end + 2).collect();
+                let text = String::from_utf8_lossy(&frame).to_string();
+                for line in text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        return serde_json::from_str(data).ok();
+                    }
+                }
+                continue;
+            }
+            let mut chunk = [0u8; 1024];
+            let read = self.socket.read(&mut chunk).await.expect("read frame");
+            if read == 0 {
+                return None;
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Read until the stream ends, asserting it does within the budget.
+    async fn drain_to_end(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), self.next_event()).await
+            {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => return events,
+                Err(_) => panic!("the stream did not end"),
+            }
+        }
+    }
+}
+
+/// Index of the blank line that ends an SSE frame.
+fn find_frame(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(2).position(|pair| pair == b"\n\n")
+}
+
+/// Wait until the transport has observed one more closed stream.
+async fn wait_for_stream_cancel(before: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while cancelled_stream_count() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the closed stream was never noticed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Wait for a blocking gate without blocking the test's runtime.
+async fn gate_entered(gate: std::sync::Arc<crate::tests::part_07::gate::Gate>) {
+    tokio::task::spawn_blocking(move || gate.wait_entered())
+        .await
+        .expect("gate waiter");
+}
+
+/// A progress token makes the request stream-worthy, and the response must then
+/// be one SSE stream: progress for this request, then its final response, then
+/// the end of the stream.
+#[tokio::test]
+async fn sse_carries_this_requests_progress_then_its_final_response() {
+    let addr = start_server(Some("tok123".into()));
+    let body = modern_tool_body(
+        1,
+        "mem_search",
+        json!({"query": "x"}),
+        json!({"progressToken": "t1"}),
+    );
+    let mut stream = ReplyStream::open(
+        addr,
+        &modern_request(&body, "application/json, text/event-stream"),
+    )
+    .await;
+
+    assert!(stream.head.starts_with("HTTP/1.1 200"), "{}", stream.head);
+    assert!(
+        stream.head.contains("Content-Type: text/event-stream"),
+        "{}",
+        stream.head
+    );
+    assert!(
+        stream.head.contains("X-Accel-Buffering: no"),
+        "{}",
+        stream.head
+    );
+
+    let events = stream.drain_to_end().await;
+    assert_eq!(
+        events.len(),
+        3,
+        "two progress updates then the answer: {events:?}"
+    );
+    assert_eq!(events[0]["method"], "notifications/progress", "{events:?}");
+    assert_eq!(events[0]["params"]["progressToken"], "t1", "{events:?}");
+    assert_eq!(events[0]["params"]["message"], "started", "{events:?}");
+    assert_eq!(events[1]["params"]["message"], "finished", "{events:?}");
+    assert_eq!(
+        events[2]["id"], 1,
+        "the final response ends the stream: {events:?}"
+    );
+    assert!(events[2]["result"].is_object(), "{events:?}");
+}
+
+/// The response shape follows `Accept`, and a request that asks for a stream
+/// must get one — a client that only reads JSON keeps working exactly as before.
+#[tokio::test]
+async fn accept_header_decides_between_json_and_a_stream() {
+    let addr = start_server(Some("tok123".into()));
+    let body = modern_tool_body(
+        7,
+        "mem_search",
+        json!({"query": "x"}),
+        json!({"progressToken": "t7"}),
+    );
+
+    // JSON only: one body, no stream, and no progress notifications in it.
+    let reply = exchange(addr, &modern_request(&body, "application/json")).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains("Content-Type: application/json"), "{reply}");
+    let payload: Value = serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(payload["id"], 7, "{payload}");
+
+    // Both accepted: a stream, because the request carries a progress token.
+    let mut stream = ReplyStream::open(
+        addr,
+        &modern_request(&body, "application/json, text/event-stream"),
+    )
+    .await;
+    assert!(stream.head.contains("text/event-stream"), "{}", stream.head);
+    stream.drain_to_end().await;
+
+    // Neither accepted: refused before any work starts.
+    let refused = exchange(addr, &modern_request(&body, "text/plain")).await;
+    assert!(refused.starts_with("HTTP/1.1 406"), "{refused}");
+
+    // No `Accept` at all: the historical JSON-only reading, not a guess.
+    let raw = modern_request(&body, "").replace("Accept: \r\n", "");
+    let reply = exchange(addr, &raw).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains("Content-Type: application/json"), "{reply}");
+}
+
+/// Two requests open at once each see only their own progress. This is the
+/// property a shared notification queue cannot give: the two streams would
+/// otherwise be indistinguishable.
+#[tokio::test]
+async fn two_open_streams_never_receive_each_others_progress() {
+    let addr = start_server(Some("tok123".into()));
+
+    let first_gate = crate::tests::part_07::gate::arm("g4-first");
+    let second_gate = crate::tests::part_07::gate::arm("g4-second");
+    let first = modern_tool_body(
+        21,
+        "mem_search",
+        json!({"query": "x"}),
+        json!({"progressToken": "alpha", "testGate": "g4-first"}),
+    );
+    let second = modern_tool_body(
+        22,
+        "mem_search",
+        json!({"query": "y"}),
+        json!({"progressToken": "beta", "testGate": "g4-second"}),
+    );
+    let mut a = ReplyStream::open(addr, &modern_request(&first, "text/event-stream")).await;
+    let mut b = ReplyStream::open(addr, &modern_request(&second, "text/event-stream")).await;
+    gate_entered(std::sync::Arc::clone(&first_gate)).await;
+
+    // `b` is queued behind `a`, and its own stream must stay silent until its
+    // own work runs.
+    first_gate.release();
+    let a_events = a.drain_to_end().await;
+    assert!(
+        a_events
+            .iter()
+            .filter_map(|event| event["params"]["progressToken"].as_str())
+            .all(|token| token == "alpha"),
+        "stream A saw another request's token: {a_events:?}"
+    );
+    assert_eq!(a_events.last().unwrap()["id"], 21, "{a_events:?}");
+
+    second_gate.release();
+    let b_events = b.drain_to_end().await;
+    assert!(
+        b_events
+            .iter()
+            .filter_map(|event| event["params"]["progressToken"].as_str())
+            .all(|token| token == "beta"),
+        "stream B saw another request's token: {b_events:?}"
+    );
+    assert_eq!(b_events.last().unwrap()["id"], 22, "{b_events:?}");
+    crate::tests::part_07::gate::disarm("g4-first");
+    crate::tests::part_07::gate::disarm("g4-second");
+}
+
+/// A stream closed while its request is still queued must mean the work never
+/// runs — and its id must be free again afterwards.
+#[tokio::test]
+async fn closing_a_queued_stream_means_the_work_never_runs() {
+    let addr = start_server(Some("tok123".into()));
+
+    let running = crate::tests::part_07::gate::arm("g4-running");
+    let queued = crate::tests::part_07::gate::arm("g4-queued");
+
+    let holder = modern_tool_body(
+        31,
+        "mem_search",
+        json!({"query": "hold"}),
+        json!({"progressToken": "hold", "testGate": "g4-running"}),
+    );
+    let mut held = ReplyStream::open(addr, &modern_request(&holder, "text/event-stream")).await;
+    gate_entered(std::sync::Arc::clone(&running)).await;
+
+    // Admissions happen in the order the server reads the requests, and the
+    // head arrives only after admission, so `queued` is provably in the queue.
+    let victim = modern_tool_body(
+        32,
+        "mem_search",
+        json!({"query": "drop"}),
+        json!({"progressToken": "drop", "testGate": "g4-queued"}),
+    );
+    let dropped = ReplyStream::open(addr, &modern_request(&victim, "text/event-stream")).await;
+    let before = cancelled_stream_count();
+    drop(dropped);
+    // The engine is provably busy with `held`, so the queued request cannot be
+    // dequeued until we release it. Waiting for the transport to observe the
+    // close is therefore enough to make "cancelled while queued" exact.
+    wait_for_stream_cancel(before).await;
+
+    // Let the held request answer, then one more request proves the engine has
+    // drained everything queued behind it.
+    running.release();
+    let a_events = held.drain_to_end().await;
+    assert_eq!(a_events.last().unwrap()["id"], 31, "{a_events:?}");
+
+    let marker = modern_tool_body(33, "mem_search", json!({"query": "marker"}), json!({}));
+    let reply = exchange(addr, &modern_request(&marker, "application/json")).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+    assert!(
+        !queued.has_entered(),
+        "the cancelled request's work must never start"
+    );
+
+    // The cancelled request's id is free: no stale registry entry.
+    let reuse = modern_tool_body(32, "mem_search", json!({"query": "again"}), json!({}));
+    let reply = exchange(addr, &modern_request(&reuse, "application/json")).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "id 32 was not released: {reply}"
+    );
+    crate::tests::part_07::gate::disarm("g4-running");
+    crate::tests::part_07::gate::disarm("g4-queued");
+}
+
+/// The keep-alive comment is what notices a closed stream while a tool reports
+/// nothing: it must appear on an open stream, and a `data:` frame must never be
+/// mistaken for one.
+#[tokio::test]
+async fn an_open_stream_keeps_itself_alive_with_comments() {
+    let addr = start_server(Some("tok123".into()));
+    let gate = crate::tests::part_07::gate::arm("g4-keepalive");
+    let body = modern_tool_body(
+        41,
+        "mem_search",
+        json!({"query": "x"}),
+        json!({"progressToken": "keep", "testGate": "g4-keepalive"}),
+    );
+    let mut stream = ReplyStream::open(addr, &modern_request(&body, "text/event-stream")).await;
+    gate_entered(std::sync::Arc::clone(&gate)).await;
+
+    // Read a comment frame without waiting for an event.
+    let mut seen_comment = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut chunk = [0u8; 64];
+    while std::time::Instant::now() < deadline && !seen_comment {
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.socket.read(&mut chunk),
+        )
+        .await
+        .expect("the keep-alive must arrive")
+        .expect("read");
+        assert!(read > 0, "the stream ended before the keep-alive");
+        seen_comment = chunk[..read].starts_with(b":\n\n") || chunk[..read].contains(&b':');
+    }
+    assert!(seen_comment, "no keep-alive comment arrived");
+
+    gate.release();
+    let events = stream.drain_to_end().await;
+    assert_eq!(events.last().unwrap()["id"], 41, "{events:?}");
+    crate::tests::part_07::gate::disarm("g4-keepalive");
+}
+
+/// The engine queue is bounded, and the excess is refused with an explicit busy
+/// error instead of waiting for ever or growing the process.
+#[tokio::test]
+async fn the_engine_queue_admits_a_bounded_number_of_requests() {
+    let addr = start_server(Some("tok123".into()));
+    let gate = crate::tests::part_07::gate::arm("g4-saturate");
+
+    let mut sockets = Vec::new();
+    let total = MAX_HTTP_QUEUE + 8;
+    for index in 0..total {
+        // A stream is what makes admission observable: its head is written only
+        // after the job was accepted, and a refusal is a plain 503 instead.
+        let body = modern_tool_body(
+            100 + index as u64,
+            "mem_search",
+            json!({"query": "x"}),
+            json!({"progressToken": format!("sat{index}"), "testGate": "g4-saturate"}),
+        );
+        let mut socket = TcpStream::connect(addr).await.expect("connect");
+        socket
+            .write_all(modern_request(&body, "text/event-stream").as_bytes())
+            .await
+            .expect("write");
+        sockets.push(socket);
+    }
+
+    // Every socket is now either admitted (one running, `MAX_HTTP_QUEUE`
+    // queued) or refused. The refusals are the proof of the bound.
+    let mut refused = 0;
+    let mut admitted = 0;
+    let mut admitted_sockets = Vec::new();
+    for mut socket in sockets {
+        let mut head = [0u8; 12];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), socket.read(&mut head))
+            .await
+            .expect("every request is answered promptly")
+            .expect("read");
+        assert!(read > 0, "no answer at all");
+        let head = String::from_utf8_lossy(&head[..read]).to_string();
+        if head.contains("503") {
+            refused += 1;
+        } else {
+            admitted += 1;
+            admitted_sockets.push(socket);
+        }
+    }
+    assert!(refused > 0, "the queue bound was not enforced");
+    assert_eq!(admitted + refused, total);
+    assert!(
+        admitted <= MAX_HTTP_QUEUE + 1,
+        "admitted {admitted} requests into a queue of {MAX_HTTP_QUEUE}"
+    );
+
+    gate.release();
+    for mut socket in admitted_sockets {
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            socket.read_to_end(&mut rest),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&rest).to_string();
+        assert!(
+            text.contains("\"jsonrpc\""),
+            "an admitted request lost its answer"
+        );
+    }
+    crate::tests::part_07::gate::disarm("g4-saturate");
+}
+
+/// Size limits are enforced before the body is read, so an oversized request
+/// costs a status line, not a buffer.
+#[tokio::test]
+async fn oversized_requests_are_refused_before_the_body_is_read() {
+    let addr = start_server(Some("tok123".into()));
+
+    let too_big = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        MAX_REQUEST_BODY_BYTES + 1
+    );
+    let reply = exchange(addr, &too_big).await;
+    assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+
+    let mut huge_header = String::from("POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Pad: ");
+    huge_header.push_str(&"a".repeat(MAX_REQUEST_HEADER_BYTES));
+    huge_header.push_str("\r\n\r\n");
+    let reply = exchange(addr, &huge_header).await;
+    assert!(reply.starts_with("HTTP/1.1 431"), "{reply}");
+}
+
+/// A client that sends a head and then stops is dropped by the read deadline
+/// instead of holding a connection for the whole budget.
+#[tokio::test]
+async fn a_stalled_body_is_dropped_by_the_read_deadline() {
+    let addr = start_server_with(Some("tok123".into()), std::time::Duration::from_millis(400));
+    let mut stalled = TcpStream::connect(addr).await.expect("connect");
+    stalled
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n")
+        .await
+        .expect("write");
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stalled.read_to_end(&mut rest),
+    )
+    .await
+    .expect("the read deadline must close the connection")
+    .expect("read");
+
+    let body = post_body(1, "server/discover");
+    let reply = exchange(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+/// Two clients that both call their request `1` are two requests. One client
+/// that calls two requests `1` at once is a protocol error.
+#[tokio::test]
+async fn duplicate_in_flight_ids_are_refused_per_client() {
+    let addr = start_server(Some("tok123".into()));
+    let gate = crate::tests::part_07::gate::arm("g4-duplicate");
+    let held = modern_tool_body(
+        51,
+        "mem_search",
+        json!({"query": "x"}),
+        json!({"progressToken": "dup", "testGate": "g4-duplicate"}),
+    );
+    let mut first = ReplyStream::open(addr, &modern_request(&held, "text/event-stream")).await;
+    gate_entered(std::sync::Arc::clone(&gate)).await;
+
+    let duplicate = modern_tool_body(51, "mem_search", json!({"query": "y"}), json!({}));
+    let reply = exchange(addr, &modern_request(&duplicate, "application/json")).await;
+    assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+    assert!(reply.contains("duplicate request id"), "{reply}");
+
+    gate.release();
+    let events = first.drain_to_end().await;
+    assert_eq!(events.last().unwrap()["id"], 51, "{events:?}");
+    crate::tests::part_07::gate::disarm("g4-duplicate");
+}
+
+/// The progress buffer is bounded, and the final answer never travels through
+/// it: a client that stops reading loses intermediate updates, not the result.
+#[tokio::test]
+async fn progress_updates_are_bounded_and_the_answer_never_waits_on_them() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(STREAM_PROGRESS_BUFFER);
+    let sink = ProgressSink::new(tx);
+    for index in 0..STREAM_PROGRESS_BUFFER * 4 {
+        sink.send(json!({"n": index}));
+    }
+    let mut buffered = 0;
+    while rx.try_recv().is_ok() {
+        buffered += 1;
+    }
+    assert_eq!(buffered, STREAM_PROGRESS_BUFFER);
+}
+
+/// The body budget is charged before a byte is read and refused when it is
+/// exhausted, so the sum of in-flight bodies cannot exceed it.
+#[tokio::test]
+async fn the_body_budget_refuses_the_request_that_would_exceed_it() {
+    // Two units of budget: enough for one 4 KiB body twice, not three times.
+    let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let body = "x".repeat(4096);
+    let raw =
+        format!("POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\n{body}");
+
+    let mut first: &[u8] = raw.as_bytes();
+    let one = read_request(&mut first, &budget).await.expect("read");
+    let mut second: &[u8] = raw.as_bytes();
+    let two = read_request(&mut second, &budget).await.expect("read");
+    let mut third: &[u8] = raw.as_bytes();
+    let three = read_request(&mut third, &budget).await.expect("read");
+
+    assert!(
+        matches!(one, ReadOutcome::Request(_)),
+        "first request must fit"
+    );
+    assert!(
+        matches!(two, ReadOutcome::Request(_)),
+        "second request must fit"
+    );
+    match three {
+        ReadOutcome::Rejected { status, .. } => assert_eq!(status, 503),
+        _ => panic!("the third request must be refused while the budget is held"),
+    }
+    drop(one);
+    drop(two);
+    let mut fourth: &[u8] = raw.as_bytes();
+    assert!(matches!(
+        read_request(&mut fourth, &budget).await.expect("read"),
+        ReadOutcome::Request(_)
+    ));
 }

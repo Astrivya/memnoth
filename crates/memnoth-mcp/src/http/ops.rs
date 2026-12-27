@@ -93,6 +93,7 @@ pub async fn run_http_server(db_path: PathBuf) -> Result<()> {
         auth,
         open,
         agent,
+        HttpTiming::from_env(),
     )
     .await
 }
@@ -120,7 +121,17 @@ fn parse_allowed_origins(value: &str) -> Vec<String> {
         .map(|entry| entry.trim_end_matches('/').to_string())
         .collect()
 }
-async fn read_request<R>(reader: &mut R) -> Result<Option<HttpRequest>>
+/// Read one request head and body, or refuse it.
+///
+/// The order is what keeps the memory bound honest: the head is read first under
+/// its own cap, the declared body length is checked, and only then is the body
+/// charged to the shared budget and read. A body that cannot be charged is
+/// refused rather than buffered, so the sum of in-flight bodies cannot exceed
+/// [`MAX_HTTP_INFLIGHT_BYTES`] however many connections are open.
+async fn read_request<R>(
+    reader: &mut R,
+    budget: &Arc<tokio::sync::Semaphore>,
+) -> Result<ReadOutcome>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -132,11 +143,18 @@ where
         }
         let read = reader.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(None);
+            return Ok(ReadOutcome::Closed);
         }
         raw.extend_from_slice(&chunk[..read]);
-        if raw.len() > 1024 * 1024 {
-            anyhow::bail!("request headers exceed 1 MiB");
+        if raw.len() > MAX_REQUEST_HEADER_BYTES {
+            return Ok(ReadOutcome::Rejected {
+                status: 431,
+                reason: "Request Header Fields Too Large",
+                message: format!(
+                    "request headers exceed {} KiB",
+                    MAX_REQUEST_HEADER_BYTES / 1024
+                ),
+            });
         }
     };
 
@@ -155,6 +173,7 @@ where
     let mut session_id = None;
     let mut origin = None;
     let mut csrf = None;
+    let mut accept: Option<String> = None;
     let mut content_length = 0usize;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -171,15 +190,49 @@ where
             "mcp-session-id" => session_id = Some(value.to_string()),
             "origin" => origin = Some(value.to_string()),
             "x-memnoth-csrf" => csrf = Some(value.to_string()),
+            "accept" => {
+                // Repeated `Accept` headers are folded the way the grammar says
+                // they combine, so a client that splits its list across two
+                // lines is read the same as one that sends a single line.
+                match accept.as_mut() {
+                    Some(existing) => {
+                        existing.push(',');
+                        existing.push_str(value);
+                    }
+                    None => accept = Some(value.to_string()),
+                }
+            }
             "content-length" => {
                 content_length = value.parse().unwrap_or(usize::MAX);
-                if content_length > 8 * 1024 * 1024 {
-                    anyhow::bail!("request body exceeds 8 MiB");
+                if content_length > MAX_REQUEST_BODY_BYTES {
+                    return Ok(ReadOutcome::Rejected {
+                        status: 413,
+                        reason: "Content Too Large",
+                        message: format!(
+                            "request body exceeds {} MiB",
+                            MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+                        ),
+                    });
                 }
             }
             _ => {}
         }
     }
+
+    // Charge the body to the shared budget before reading it. The permit lives
+    // in the request, so it is returned exactly when the request is dropped.
+    let units = (content_length / HTTP_BUDGET_UNIT + 1) as u32;
+    let permit = match Arc::clone(budget).try_acquire_many_owned(units) {
+        Ok(permit) => permit,
+        Err(_) => {
+            return Ok(ReadOutcome::Rejected {
+                status: 503,
+                reason: "Service Unavailable",
+                message: "server busy: the in-flight request memory budget is exhausted, retry later"
+                    .to_string(),
+            });
+        }
+    };
 
     let mut body = raw[header_end..].to_vec();
     while body.len() < content_length {
@@ -191,7 +244,7 @@ where
     }
     body.truncate(content_length.min(body.len()));
 
-    Ok(Some(HttpRequest {
+    Ok(ReadOutcome::Request(Box::new(HttpRequest {
         method,
         path,
         host,
@@ -202,9 +255,12 @@ where
         session_id,
         origin,
         csrf,
+        accept,
         body,
-    }))
+        _body_budget: Some(permit),
+    })))
 }
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())

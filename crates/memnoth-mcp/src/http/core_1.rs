@@ -86,27 +86,45 @@ pub(crate) async fn serve_http(
     auth: SharedAuthenticator,
     open: bool,
     agent: Option<std::sync::Arc<crate::AgentBridge>>,
+    timing: HttpTiming,
 ) -> Result<()> {
-    let tenants = Arc::new(TenantVaults::from_env(vault));
-    // One vault handle, and a `rusqlite::Connection` is `Send` but not `Sync`,
-    // so the store cannot be shared by reference between tasks. The mutex is
-    // held for the dispatch phase only — never while a request is being read,
-    // which is what stops a stalled client from parking the server.
-    let store: SharedStore = Arc::new(tokio::sync::Mutex::new((engine, coord)));
-    // Legacy sessions live for this server's lifetime and are shared across
-    // its connections, which is what lets a later request on a new
-    // connection (every response here closes its connection) carry the id
-    // a legacy `initialize` minted.
-    let legacy_sessions = Arc::new(LegacySessions::new());
-    // Owned, because each connection task outlives this borrow.
-    let vault = vault.map(Path::to_path_buf);
+    let tenants = TenantVaults::from_env(vault);
     if tenants.enabled() {
         eprintln!(
             "memnoth-mcp: per-tenant vaults enabled (MEMNOTH_MCP_TENANTS) — vault dir {}",
             tenants.dir.display()
         );
     }
+    // The shared vault is owned by one thread (see `EngineQueue`), so this task
+    // holds no store and no lock: it only accepts, and hands each request over.
+    let vault = vault.map(Path::to_path_buf);
+    let context = std::sync::Arc::new(ServerContext {
+        profile,
+        auth,
+        open,
+        agent,
+        tenants,
+        legacy_sessions: LegacySessions::new(),
+        registry: std::sync::Arc::new(RequestRegistry::with_capacity(MAX_HTTP_IN_FLIGHT)),
+        engines: EngineQueue::start(engine, coord, profile, vault)?,
+        timing,
+        connections: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNECTIONS)),
+        body_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            MAX_HTTP_INFLIGHT_BYTES / HTTP_BUDGET_UNIT,
+        )),
+    });
     loop {
+        // Taken **before** the accept, so reaching the limit stops this loop
+        // rather than spawning a task: the surplus waits in the listening
+        // socket's backlog, which the kernel bounds, instead of in this process.
+        let permit = match std::sync::Arc::clone(&context.connections)
+            .acquire_owned()
+            .await
+        {
+            Ok(permit) => permit,
+            // Only reachable when the semaphore is closed, which nothing does.
+            Err(_) => anyhow::bail!("the HTTP connection semaphore was closed"),
+        };
         let (stream, _peer) = match listener.accept().await {
             Ok(conn) => conn,
             // A transient accept failure (EMFILE from a burst, ECONNABORTED
@@ -115,35 +133,22 @@ pub(crate) async fn serve_http(
             // briefly and keep serving; a persistently broken listener still
             // fails every iteration and is visible in the log.
             Err(e) => {
+                drop(permit);
                 eprintln!("memnoth-mcp: accept failed: {e}; retrying");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
         };
-        let store = Arc::clone(&store);
-        let legacy_sessions = Arc::clone(&legacy_sessions);
-        let tenants = Arc::clone(&tenants);
-        let auth = auth.clone();
-        let agent = agent.clone();
-        let vault = vault.clone();
+        let context = std::sync::Arc::clone(&context);
         // One task per connection, so accepting and reading overlap: a client
         // that opens a socket and stalls no longer blocks everyone behind it.
         // Errors are logged from the task because there is no caller left to
-        // return them to.
+        // return them to. The permit is held for the whole connection.
         tokio::spawn(async move {
+            let _permit = permit;
             let served = tokio::time::timeout(
                 CONNECTION_BUDGET,
-                handle_connection(
-                    &store,
-                    profile,
-                    vault.as_deref(),
-                    stream,
-                    &auth,
-                    open,
-                    agent.as_deref(),
-                    &tenants,
-                    &legacy_sessions,
-                ),
+                handle_connection(&context, stream),
             )
             .await;
             match served {
@@ -157,21 +162,33 @@ pub(crate) async fn serve_http(
         });
     }
 }
-#[allow(clippy::too_many_arguments)]
-async fn handle_connection(
-    store: &SharedStore,
-    profile: Profile,
-    vault: Option<&Path>,
-    stream: TcpStream,
-    auth: &SharedAuthenticator,
-    open: bool,
-    agent: Option<&crate::AgentBridge>,
-    tenants: &TenantVaults,
-    legacy_sessions: &LegacySessions,
-) -> Result<()> {
+async fn handle_connection(context: &ServerContext, stream: TcpStream) -> Result<()> {
+    // Bound to locals so the checks below read exactly as they did before the
+    // server grew a context: they are about the request, not about where the
+    // server keeps its state.
+    let auth = &context.auth;
+    let open = context.open;
+    let tenants = &context.tenants;
+
     let mut reader = BufReader::new(stream);
-    let Some(request) = read_request(&mut reader).await? else {
-        return Ok(());
+    // The read deadline is the slowloris bound: a client that sends a partial
+    // head and stops holds this connection (and its byte budget) for at most
+    // this long.
+    let request = match tokio::time::timeout(
+        context.timing.read_deadline,
+        read_request(&mut reader, &context.body_budget),
+    )
+    .await
+    {
+        Err(_) => return Ok(()),
+        Ok(Ok(ReadOutcome::Closed)) => return Ok(()),
+        Ok(Ok(ReadOutcome::Rejected {
+            status,
+            reason,
+            message,
+        })) => return respond(reader, status, reason, &[], message.as_bytes()).await,
+        Ok(Ok(ReadOutcome::Request(request))) => *request,
+        Ok(Err(error)) => return Err(error),
     };
 
     // Open mode has no auth behind it, so the only thing keeping a web page
@@ -302,7 +319,7 @@ async fn handle_connection(
     // Tenant scope (opt-in, `MEMNOTH_MCP_TENANTS`): a verified principal gets
     // its own vault *and* its own coordination room. Owned locally so the
     // borrow is for this request only, and opened per request so tenants never
-    // contend for the shared store's lock.
+    // contend for the shared engine's queue.
     //
     // A token carrying `mcp:team-vault` routes to the shared team vault
     // instead of the per-sub one: with an explicit `team_id` claim that is
@@ -312,28 +329,10 @@ async fn handle_connection(
     let scoped = tenants
         .team_key_for(principal.as_deref(), &scopes, team_id.as_deref())
         .or_else(|| tenants.key_for(principal.as_deref()));
-    let mut tenant = match scoped.as_deref() {
+    let tenant = match scoped.as_deref() {
         Some(key) => Some(tenants.open(key)?),
         None => None,
     };
-    // Tenant mode opens a store per request, so it takes no lock. The shared
-    // store is a single `Connection`: the lock is taken here — after the
-    // request has been read — and dropped when `dispatch` returns.
-    // `&mut`, not `&`: a shared reference to a `!Sync` store is not `Send`, and
-    // these futures are spawned. `&mut T` only needs `T: Send`, which the
-    // engine is (its `RefCell` is what removes `Sync`).
-    let mut shared;
-    let (req_engine, req_coord, req_vault): (&mut MemoryEngine, &mut Coord, Option<&Path>) =
-        match &mut tenant {
-            Some((t_engine, t_coord, t_path)) => (t_engine, t_coord, Some(t_path.as_path())),
-            None => {
-                shared = store.lock().await;
-                // One `DerefMut`, then the two fields are split from it — two
-                // separate `&mut shared.N` borrows would be rejected.
-                let (engine, coord) = &mut *shared;
-                (engine, coord, vault)
-            }
-        };
 
     // Open loopback and a static bearer have no OAuth boundary, so no scope can
     // be required of them; a user JWT carries exactly what its token granted.
@@ -343,35 +342,27 @@ async fn handle_connection(
         Some(scopes.as_slice())
     };
     dispatch(
-        req_engine,
-        req_coord,
-        profile,
-        req_vault,
+        context,
         reader,
         &request,
-        agent,
+        tenant,
         principal.as_deref(),
         granted,
         project_id.as_deref(),
         team_id.as_deref(),
-        legacy_sessions,
     )
     .await
 }
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
-    engine: &mut MemoryEngine,
-    coord: &mut Coord,
-    profile: Profile,
-    vault: Option<&Path>,
+    context: &ServerContext,
     reader: BufReader<TcpStream>,
     request: &HttpRequest,
-    agent: Option<&crate::AgentBridge>,
+    tenant: Option<(MemoryEngine, Coord, PathBuf)>,
     principal: Option<&str>,
     scopes: Option<&[String]>,
     project_id: Option<&str>,
     team_id: Option<&str>,
-    legacy_sessions: &LegacySessions,
 ) -> Result<()> {
     let require_csrf = std::env::var("MEMNOTH_MCP_REQUIRE_CSRF").is_ok_and(|v| v == "1");
     if request.method == "POST" && !csrf_ok(require_csrf, request.csrf.as_deref()) {
@@ -387,18 +378,7 @@ async fn dispatch(
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/mcp") => {
             handle_post(
-                engine,
-                coord,
-                profile,
-                vault,
-                reader,
-                request,
-                agent,
-                principal,
-                scopes,
-                project_id,
-                team_id,
-                legacy_sessions,
+                context, reader, request, tenant, principal, scopes, project_id, team_id,
             )
             .await
         }
@@ -423,7 +403,7 @@ async fn dispatch(
             if request
                 .session_id
                 .as_deref()
-                .is_some_and(|id| legacy_sessions.remove(id))
+                .is_some_and(|id| context.legacy_sessions.remove(id))
             {
                 respond(reader, 204, "No Content", &[], b"").await
             } else {
@@ -443,23 +423,17 @@ async fn dispatch(
 /// One request's dispatch: the shared state plus the request's own facts. All of it is borrowed
 /// for the call, so a struct would be a temporary built only to be destructured again.
 #[allow(clippy::too_many_arguments)]
-async fn handle_post<W>(
-    engine: &mut MemoryEngine,
-    coord: &mut Coord,
-    profile: Profile,
-    vault: Option<&Path>,
-    writer: W,
+async fn handle_post(
+    context: &ServerContext,
+    writer: BufReader<TcpStream>,
     request: &HttpRequest,
-    agent: Option<&crate::AgentBridge>,
+    tenant: Option<(MemoryEngine, Coord, PathBuf)>,
     principal: Option<&str>,
     scopes: Option<&[String]>,
     project_id: Option<&str>,
     team_id: Option<&str>,
-    legacy_sessions: &LegacySessions,
-) -> Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
+) -> Result<()> {
+    let legacy_sessions = &context.legacy_sessions;
     let message: Value = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
         Err(_) => {
@@ -809,40 +783,45 @@ where
         report_authenticated_call(request, principal, scopes, project_id, team_id);
     }
 
-    // Agent tools are async and answered before the synchronous dispatcher.
-    if let Some(reply) = crate::maybe_agent_response(profile, agent, &message).await {
-        let reply = if legacy_session {
-            crate::legacy_response(reply)
-        } else {
-            reply
-        };
-        return respond(writer, 200, "OK", &[], reply.to_string().as_bytes()).await;
+    // A notification POST. This revision defines no client-to-server
+    // notifications over Streamable HTTP: `notifications/cancelled` is the
+    // stdio signal, and on this transport closing the response stream is the
+    // cancellation signal. Accepting one here would tell the client its signal
+    // was received when it was not, so a modern notification is refused
+    // outright. A legacy session predates the rule and its clients do send
+    // `notifications/initialized`, so those keep the 202.
+    if !is_request {
+        if legacy_session {
+            return respond(writer, 202, "Accepted", &[], b"").await;
+        }
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": "this revision defines no client-to-server notifications over Streamable HTTP: close the request's response stream to cancel it",
+            },
+        });
+        return respond(writer, 400, "Bad Request", &[], body.to_string().as_bytes()).await;
     }
 
-    let reply = match handle_message_for_profile(engine, coord, profile, message, principal, vault)
-    {
-        Some(reply) => reply,
-        None => return respond(writer, 202, "Accepted", &[], b"").await,
-    };
-    let reply = if legacy_session {
-        crate::legacy_response(reply)
-    } else {
-        reply
+    // The response shape is decided before any work is admitted: a client that
+    // cannot read the shape we would send is refused now, not after the engine
+    // has done its work.
+    let mode = match response_mode(request, &message, legacy_session) {
+        Ok(mode) => mode,
+        Err(reason) => {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "error": {"code": -32600, "message": reason},
+            });
+            return respond(writer, 406, "Not Acceptable", &[], body.to_string().as_bytes()).await;
+        }
     };
 
-    // Safety net for the unknown-method pre-check: if the dispatcher ever
-    // reports `-32601` for a method this transport let through, it still
-    // travels as a 404, never as a 200 that looks like transport success.
-    let unknown_method = reply
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(Value::as_i64)
-        == Some(-32601);
-    if unknown_method {
-        return respond(writer, 404, "Not Found", &[], reply.to_string().as_bytes()).await;
-    }
-
-    respond(writer, 200, "OK", &[], reply.to_string().as_bytes()).await
+    let scope = request_scope(principal, request.session_id.as_deref(), legacy_session);
+    run_request(context, writer, message, mode, scope, tenant, legacy_session).await
 }
 /// One `mcp_tool_call` report event: attribution ids only when the verified
 /// token carried them, never tool arguments, content, or credentials.

@@ -466,22 +466,22 @@ const MAX_PENDING_NOTIFICATIONS: usize = 64;
 /// change signals.
 ///
 /// **Why a queue instead of a direct write.** `handle_message_for_profile` is deliberately
-/// synchronous and transport-agnostic — stdio, the HTTP handler and every test call it — and only
-/// stdio has a live outbound stream. A tool that wrote a notification itself would couple every tool
-/// to the transport. So tools *enqueue*, and each transport drains what applies to it: stdio writes
-/// them out after the response they belong to, and HTTP — which serves no stream at all by design
-/// (see the header of `http.rs`) — lets them go.
+/// synchronous and transport-agnostic — stdio, the HTTP engine thread and every test call it — and a
+/// tool that wrote a notification itself would couple every tool to the transport. So tools
+/// *enqueue*, and each transport drains what applies to it: stdio writes them out after the response
+/// they belong to.
 ///
-/// That asymmetry is why this buffer is **bounded and drops the oldest**. On stdio it never fills,
-/// because every response drains it. On HTTP nothing ever drains it, and an unbounded queue would
-/// quietly turn "progress is unsupported on this transport" into a memory leak on a long-lived
-/// server. Dropping the oldest entry is the right end to lose: a superseded progress update has no
-/// value once a newer one exists.
+/// HTTP does **not** use this queue. A modern HTTP request has its own response stream, so each
+/// request owns a `ProgressSink` instead (see `with_progress_sink` in `core_1.rs`): the sink is
+/// installed for the call, and the `kg_index`/`mem_ingest` reporters capture it when they are armed,
+/// so a callback on another thread still reaches the right stream. A request that owns a sink never
+/// reaches this queue, which is what keeps one client's progress off another client's stream.
 ///
-/// A process-global rather than a per-session handle, which is correct for the transports that
-/// exist: a stdio server *is* one session, and the HTTP handler drops its notifications anyway, so
-/// there is nothing to cross-talk. If a future transport both multiplexes sessions and pushes, this
-/// must become session-scoped — the comment is here so that change is a decision, not an accident.
+/// This buffer is therefore the **stdio** path, and it is bounded and drops the oldest because a
+/// session that stops draining it (a stuck host) must not grow without bound. A process-global rather
+/// than a per-session handle, which is correct for the transport that uses it: a stdio server *is*
+/// one session. Tests that drive `serve` serialize on a lock for exactly that reason; HTTP tests do
+/// not touch this queue.
 static PENDING_NOTIFICATIONS: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 /// How often a `kg_index` run may report. The engine's callback fires per file —
 /// thousands of times on a real repository — and the client renders each one, so
@@ -491,16 +491,20 @@ const KG_INDEX_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::fro
 struct KgIndexSink {
     token: Value,
     last: Instant,
+    /// The request this report belongs to. Captured when the sink is armed, so
+    /// a callback that fires on another thread still reaches the right stream.
+    sink: Option<ProgressSink>,
 }
 impl KgIndexSink {
     fn new(token: Value) -> Self {
+        let sink = current_progress_sink();
         // Backdated so the first snapshot is emitted immediately: the point of
         // the feature is the first honest sign of life, and holding it back for
         // an interval makes the start look identical to the silence it replaces.
         let last = Instant::now()
             .checked_sub(KG_INDEX_PROGRESS_INTERVAL)
             .unwrap_or_else(Instant::now);
-        Self { token, last }
+        Self { token, last, sink }
     }
 
     fn report(&mut self, progress: &IndexProgress) {
@@ -530,7 +534,7 @@ impl KgIndexSink {
             return;
         }
         self.last = Instant::now();
-        enqueue_notification(progress_notification(
+        send_progress(self.sink.as_ref(), progress_notification(
             &self.token,
             fraction,
             &kg_index_progress_message(progress, fraction),
@@ -550,13 +554,16 @@ const MEM_INGEST_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::f
 struct MemIngestSink {
     token: Value,
     last: Instant,
+    /// The request this report belongs to; see [`KgIndexSink::sink`].
+    sink: Option<ProgressSink>,
 }
 impl MemIngestSink {
     fn new(token: Value) -> Self {
+        let sink = current_progress_sink();
         let last = Instant::now()
             .checked_sub(MEM_INGEST_PROGRESS_INTERVAL)
             .unwrap_or_else(Instant::now);
-        Self { token, last }
+        Self { token, last, sink }
     }
 
     /// `seen` is a **count**, not a fraction: the walk discovers files as it
@@ -568,7 +575,7 @@ impl MemIngestSink {
             return;
         }
         self.last = Instant::now();
-        enqueue_notification(json!({
+        send_progress(self.sink.as_ref(), json!({
             "jsonrpc": "2.0",
             "method": "notifications/progress",
             "params": {
@@ -580,7 +587,7 @@ impl MemIngestSink {
     }
 
     fn finish(&mut self, report: &memnoth_ingest::IngestReport) {
-        enqueue_notification(json!({
+        send_progress(self.sink.as_ref(), json!({
             "jsonrpc": "2.0",
             "method": "notifications/progress",
             "params": {

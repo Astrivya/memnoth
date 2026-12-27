@@ -98,8 +98,14 @@ struct EntryState {
 
 /// One in-flight request: its identity, its cancellation token, and its
 /// terminal state.
-pub(crate) struct RequestEntry {
-    id: RequestId,
+///
+/// Generic over the key because the two transports key differently: a stdio
+/// session is alone on its pipe, so the JSON-RPC id is the whole key, while
+/// HTTP serves many clients at once and needs the principal or legacy session in
+/// front of the id. The token, the state machine and the commitment point are
+/// the same on both.
+pub(crate) struct RequestEntry<K = RequestId> {
+    id: K,
     cancel: tasks::CancelToken,
     state: Mutex<EntryState>,
     /// Wakes an **async** waiter when this request is cancelled.
@@ -113,8 +119,8 @@ pub(crate) struct RequestEntry {
     cancelled: tokio::sync::Notify,
 }
 
-impl RequestEntry {
-    fn new(id: RequestId) -> Self {
+impl<K> RequestEntry<K> {
+    fn new(id: K) -> Self {
         Self {
             id,
             cancel: tasks::CancelToken::new(),
@@ -132,7 +138,7 @@ impl RequestEntry {
         &self.cancel
     }
 
-    pub(crate) fn id(&self) -> &RequestId {
+    pub(crate) fn id(&self) -> &K {
         &self.id
     }
 
@@ -222,9 +228,9 @@ fn truncate_reason(reason: &str) -> String {
 }
 
 /// What a registration attempt produced.
-pub(crate) enum Registered {
+pub(crate) enum Registered<K = RequestId> {
     /// The request owns the entry; running it is what makes the entry live.
-    Entry(Arc<RequestEntry>),
+    Entry(Arc<RequestEntry<K>>),
     /// Another request with this exact id is still in flight. JSON-RPC ids must
     /// be unique per connection while a call is outstanding, so this is refused
     /// rather than merged with the running one — cancelling "the" id would
@@ -234,28 +240,38 @@ pub(crate) enum Registered {
     Full,
 }
 
-/// The registry for one `serve` session. Per-session, not global: a second
-/// server in the same process (tests, an embedder) must not see this one's
-/// in-flight ids.
-pub(crate) struct RequestRegistry {
-    entries: Mutex<std::collections::HashMap<RequestId, Arc<RequestEntry>>>,
+/// The registry for one server. Per-server, not global: a second server in the
+/// same process (tests, an embedder) must not see this one's in-flight ids.
+pub(crate) struct RequestRegistry<K: std::hash::Hash + Eq = RequestId> {
+    entries: Mutex<std::collections::HashMap<K, Arc<RequestEntry<K>>>>,
+    /// How many requests may be in flight at once. A field because the two
+    /// transports admit different numbers: a stdio session has one queue of
+    /// eight in front of one reader, while HTTP admits one per connection.
+    capacity: usize,
     /// Requests this session has cancelled. Reported in the shutdown log so a
     /// reader can tell "the client stopped asking" from "the server stopped
     /// listening".
     cancelled: AtomicU64,
 }
 
-impl RequestRegistry {
+impl RequestRegistry<RequestId> {
     pub(crate) fn new() -> Self {
+        Self::with_capacity(MAX_IN_FLIGHT_REQUESTS)
+    }
+}
+
+impl<K: std::hash::Hash + Eq> RequestRegistry<K> {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Mutex::new(std::collections::HashMap::new()),
+            capacity,
             cancelled: AtomicU64::new(0),
         }
     }
 
     fn entries(
         &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<RequestId, Arc<RequestEntry>>> {
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<K, Arc<RequestEntry<K>>>> {
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -263,12 +279,15 @@ impl RequestRegistry {
     /// **reader** before the job is enqueued, which is what removes the need for
     /// an early-cancellation map: by the time another line can be read, the
     /// entry exists.
-    pub(crate) fn register(&self, id: RequestId) -> Registered {
+    pub(crate) fn register(&self, id: K) -> Registered<K>
+    where
+        K: Clone,
+    {
         let mut entries = self.entries();
         if entries.contains_key(&id) {
             return Registered::Duplicate;
         }
-        if entries.len() >= MAX_IN_FLIGHT_REQUESTS {
+        if entries.len() >= self.capacity {
             return Registered::Full;
         }
         let entry = Arc::new(RequestEntry::new(id.clone()));
@@ -276,16 +295,27 @@ impl RequestRegistry {
         Registered::Entry(entry)
     }
 
-    pub(crate) fn unregister(&self, id: &RequestId) {
+    pub(crate) fn unregister(&self, id: &K) {
         self.entries().remove(id);
     }
 
     /// Look up a live entry. Unknown ids are the normal case for a late or
     /// bogus cancellation, not an error.
-    fn get(&self, id: &RequestId) -> Option<Arc<RequestEntry>> {
+    fn get(&self, id: &K) -> Option<Arc<RequestEntry<K>>> {
         self.entries().get(id).cloned()
     }
 
+    pub(crate) fn cancelled_count(&self) -> u64 {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries().len()
+    }
+}
+
+impl RequestRegistry<RequestId> {
     /// Cancel the request named by `requestId` in a `notifications/cancelled`
     /// payload. Returns the entry that was cancelled, so the caller can log its
     /// optional reason.
@@ -303,15 +333,6 @@ impl RequestRegistry {
             None
         }
     }
-
-    pub(crate) fn cancelled_count(&self) -> u64 {
-        self.cancelled.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries().len()
-    }
 }
 
 /// Removes the entry when the request leaves the dispatcher, on **every** path:
@@ -319,18 +340,18 @@ impl RequestRegistry {
 /// unwinding too). Without this a crashed or cancelled request would keep its id
 /// held forever and the next request with that id would be refused as a
 /// duplicate.
-pub(crate) struct EntryGuard {
-    registry: Arc<RequestRegistry>,
-    id: RequestId,
+pub(crate) struct EntryGuard<K: std::hash::Hash + Eq = RequestId> {
+    registry: Arc<RequestRegistry<K>>,
+    id: K,
 }
 
-impl EntryGuard {
-    pub(crate) fn new(registry: Arc<RequestRegistry>, id: RequestId) -> Self {
+impl<K: std::hash::Hash + Eq> EntryGuard<K> {
+    pub(crate) fn new(registry: Arc<RequestRegistry<K>>, id: K) -> Self {
         Self { registry, id }
     }
 }
 
-impl Drop for EntryGuard {
+impl<K: std::hash::Hash + Eq> Drop for EntryGuard<K> {
     fn drop(&mut self) {
         self.registry.unregister(&self.id);
     }

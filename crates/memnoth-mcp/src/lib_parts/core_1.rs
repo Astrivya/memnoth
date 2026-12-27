@@ -782,8 +782,9 @@ fn is_agent_request(profile: Profile, msg: &Value) -> bool {
 
 /// Run one agent tool and record what it cost.
 ///
-/// Shared by the HTTP transport, which runs it inline on its own connection, and
-/// by the stdio agent task, so both count and journal a call the same way.
+/// Shared by the HTTP transport, which runs it on the request's own task (never
+/// inside the engine queue), and by the stdio agent task, so both count and
+/// journal a call the same way.
 async fn agent_execute(
     tool: &str,
     args: Option<&Value>,
@@ -822,25 +823,6 @@ fn agent_answer(id: &Value, result: Result<Value>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": response})
 }
 
-/// Intercept `agent_*` tools/call requests for the HTTP transport, which has no
-/// request registry and runs them inline on its own connection.
-async fn maybe_agent_response(
-    profile: Profile,
-    agent: Option<&AgentBridge>,
-    msg: &Value,
-) -> Option<Value> {
-    if !is_agent_request(profile, msg) {
-        return None;
-    }
-    let id = msg.get("id")?.clone();
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    let tool = params["name"]
-        .as_str()
-        .unwrap_or("agent_unknown")
-        .to_string();
-    let args = params.get("arguments").cloned();
-    Some(agent_answer(&id, agent_execute(&tool, args.as_ref(), agent).await))
-}
 /// The identity carried on a stateless `server/discover` probe, when present.
 /// A missing or blank field names itself as `unknown` rather than inventing an
 /// identity; the ledger needs a label, not a guess.
@@ -916,7 +898,81 @@ fn cacheable(mut result: Value, ttl_ms: i64) -> Value {
     result["cacheScope"] = json!("private");
     result
 }
+/// A request-scoped destination for progress updates.
+///
+/// One HTTP request owns one of these; a stdio session has none, so its
+/// notifications keep the process-wide queue below. The channel is bounded and
+/// delivery never blocks: a slow client costs a dropped intermediate update,
+/// not a stalled tool.
+#[derive(Clone)]
+pub(crate) struct ProgressSink(tokio::sync::mpsc::Sender<Value>);
+
+impl ProgressSink {
+    pub(crate) fn new(channel: tokio::sync::mpsc::Sender<Value>) -> Self {
+        Self(channel)
+    }
+
+    /// Queue one notification. `Full` means the client is not keeping up, so
+    /// the newest intermediate update is dropped; the final answer never
+    /// travels through this channel.
+    fn send(&self, notification: Value) {
+        let _ = self.0.try_send(notification);
+    }
+}
+
+thread_local! {
+    /// The progress sink of the request running on **this** thread.
+    ///
+    /// Thread-scoped for the same reason [`current_request_token`] is: the tool
+    /// body and the engine callbacks it installs run on one thread, and each
+    /// request installs its own sink there.
+    static CURRENT_PROGRESS_SINK: std::cell::RefCell<Option<ProgressSink>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `work` with `sink` installed as this thread's progress sink, restoring
+/// the previous value afterwards (including on panic, via `Drop`).
+pub(crate) fn with_progress_sink<T>(sink: Option<&ProgressSink>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ProgressSink>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CURRENT_PROGRESS_SINK.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+
+    let previous = CURRENT_PROGRESS_SINK
+        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), sink.cloned()));
+    let _restore = Restore(previous);
+    work()
+}
+
+/// This thread's progress sink, if it is running a request that has one.
+pub(crate) fn current_progress_sink() -> Option<ProgressSink> {
+    CURRENT_PROGRESS_SINK.with(|slot| slot.borrow().clone())
+}
+
+/// Send one notification to `sink` when there is one, else to the process-wide
+/// queue.
+///
+/// The explicit `sink` is what a callback that **may run on another thread**
+/// keeps (the `kg_index` and `mem_ingest` reporters do); the thread-local is the
+/// fallback for code that runs where the request runs.
+pub(crate) fn send_progress(sink: Option<&ProgressSink>, notification: Value) {
+    match sink {
+        Some(sink) => sink.send(notification),
+        None => enqueue_notification(notification),
+    }
+}
+
 fn enqueue_notification(notification: Value) {
+    // A request that owns a sink must never reach the shared queue: that queue
+    // is drained by a stdio session, so a concurrent HTTP request's progress
+    // would surface on the wrong transport (or leak into another test).
+    if let Some(sink) = current_progress_sink() {
+        sink.send(notification);
+        return;
+    }
     if let Ok(mut queue) = PENDING_NOTIFICATIONS.lock() {
         if queue.len() >= MAX_PENDING_NOTIFICATIONS {
             queue.remove(0);
