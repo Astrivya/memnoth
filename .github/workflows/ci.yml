@@ -1,9 +1,12 @@
 name: CI
 
-# Push CI is the correctness gate, not the evaluation lab. It builds one archive
-# per OS, then runs execute-only slices against it. Each test job needs only its
-# own OS archive, so the Linux and Windows slices are not held behind a slow
-# macOS runner; a test job without that edge can start before its artifact exists.
+# Pull request CI is the correctness gate, not the evaluation lab. Push CI runs
+# on main after merge; feature branches run once via pull_request instead of
+# triggering duplicate push + PR runs (which doubled macOS runner demand).
+# It builds one archive per OS, then runs execute-only slices against it. Each
+# test job needs only its own OS archive, so the Linux and Windows slices are
+# not held behind a slow macOS runner; a test job without that edge can start
+# before its artifact exists.
 #
 # Expensive, non-deterministic work (release-size budget, recall benchmark,
 # model-free benchmarks, pinned-model evaluation) lives in evaluation.yml on a
@@ -11,7 +14,7 @@ name: CI
 # push. Static coverage is still proved by scripts/checks/check-ci-coverage.py.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     # Documentation-only changes cannot affect this workspace's binary.
     paths-ignore:
       - "**/*.md"

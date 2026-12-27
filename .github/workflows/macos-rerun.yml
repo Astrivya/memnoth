@@ -1,0 +1,91 @@
+name: Retry abandoned macOS CI
+
+# GitHub-hosted macOS runners are capacity-constrained. When a recent PR run
+# loses only its `test (macos)` job to "waiting for a runner" cancellation,
+# rerun the failed jobs a bounded number of times instead of waiting for a
+# human. A real macOS test failure is never retried, and old runs are ignored.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-rerun-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  rerun-abandoned-macos:
+    name: Rerun abandoned macOS job
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Rerun failed jobs when only macOS was cancelled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+
+
+          runs = json.loads(
+              gh(
+                  "api",
+                  f"repos/{repo}/actions/runs?event=pull_request&status=failure&per_page=100",
+              )
+          )["workflow_runs"]
+
+          for run in runs:
+              attempt = run.get("run_attempt", 1)
+              if attempt >= 4:
+                  continue
+              updated = datetime.datetime.fromisoformat(
+                  run["updated_at"].replace("Z", "+00:00")
+              )
+              if updated < cutoff:
+                  continue
+              jobs = json.loads(
+                  gh(
+                      "api",
+                      f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100",
+                  )
+              )["jobs"]
+              mac = [j for j in jobs if j["name"] == "test (macos)"]
+              if not mac or mac[0].get("conclusion") != "cancelled":
+                  continue
+              other_bad = [
+                  j["name"]
+                  for j in jobs
+                  if j["name"] not in ("test (macos)", "ci-required")
+                  and j.get("conclusion") not in ("success", "skipped")
+              ]
+              if other_bad:
+                  continue
+              subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "POST",
+                      f"repos/{repo}/actions/runs/{run['id']}/rerun-failed-jobs",
+                  ],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              print(f"reran failed jobs for run {run['id']} (attempt {attempt})", flush=True)
+          PY
