@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-27
-
 ### Added
 
 - **`memnoth vault affected <name>` finds work done under an old belief.** For each superseded version it lists the commits on the current branch and the chats that mention the belief while that version was current. `--term` adds other words to search for. A mention is a lead to review, not proof that the work relied on the belief. Read-only.
