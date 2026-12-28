@@ -23,7 +23,7 @@ struct EngineJob {
     /// Where this request's progress goes. Installed as the dispatcher thread's
     /// sink for the duration of the call, so nothing it reports can reach
     /// another request's stream.
-    progress: ProgressSink,
+    progress: Box<ProgressSink>,
     /// The answer, or a dropped sender when the request was cancelled first.
     answer: tokio::sync::oneshot::Sender<Value>,
     registry: Arc<HttpRegistry>,
@@ -99,7 +99,7 @@ fn run_engine_job(
         .tracked
         .as_ref()
         .map(|(_, entry)| entry.token().clone());
-    let sink = job.progress.clone();
+    let sink = *job.progress.clone();
 
     // Test-only barrier: lets a test hold this request inside the engine thread
     // so a stream can close while the work is still running. Compiled out of
