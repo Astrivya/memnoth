@@ -342,13 +342,29 @@ fn mcp_registry() -> Registry {
                 .first()
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("entity not found: {entity}"))?;
-            let mut edges = surface.engine().expand_frontier(&[found.id], now)?;
-            for _ in 1..hops {
-                let frontier: Vec<i64> = edges.iter().map(|r| r.target_id).collect();
-                if frontier.is_empty() {
+            // Breadth-first, both ways along an edge. An entity is expanded once
+            // and an edge is listed once, so a cycle neither repeats edges nor
+            // widens the walk.
+            let mut edges = Vec::new();
+            let mut seen_edges: HashSet<i64> = HashSet::new();
+            let mut visited: HashSet<i64> = HashSet::from([found.id]);
+            let mut frontier = vec![found.id];
+            for _ in 0..hops.max(1) {
+                let mut next = Vec::new();
+                for edge in surface.engine().touching_relations(&frontier, now)? {
+                    for id in [edge.source_id, edge.target_id] {
+                        if visited.insert(id) {
+                            next.push(id);
+                        }
+                    }
+                    if seen_edges.insert(edge.id) {
+                        edges.push(edge);
+                    }
+                }
+                if next.is_empty() {
                     break;
                 }
-                edges.extend(surface.engine().expand_frontier(&frontier, now)?);
+                frontier = next;
             }
             let items: Vec<Value> = edges
                 .iter()
