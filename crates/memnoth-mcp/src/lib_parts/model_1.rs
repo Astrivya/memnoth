@@ -462,26 +462,15 @@ impl DoctorReport {
 /// Upper bound on queued notifications. See [`enqueue_notification`] for why a bound is required
 /// rather than merely prudent.
 const MAX_PENDING_NOTIFICATIONS: usize = 64;
-/// Notifications the server sends on its **own** initiative: progress, and the resource/tool-list
-/// change signals.
+/// Notifications raised by a call that has no [`ProgressSink`].
 ///
-/// **Why a queue instead of a direct write.** `handle_message_for_profile` is deliberately
-/// synchronous and transport-agnostic — stdio, the HTTP engine thread and every test call it — and a
-/// tool that wrote a notification itself would couple every tool to the transport. So tools
-/// *enqueue*, and each transport drains what applies to it: stdio writes them out after the response
-/// they belong to.
+/// Both transports install a sink for each call (see `with_progress_sink` in `core_1.rs`), and
+/// their updates never reach this queue: HTTP gives each request its own, and stdio shares one for
+/// the session. What is left is code that calls the dispatcher with no transport at all, such as
+/// the evaluation harness and tests.
 ///
-/// HTTP does **not** use this queue. A modern HTTP request has its own response stream, so each
-/// request owns a `ProgressSink` instead (see `with_progress_sink` in `core_1.rs`): the sink is
-/// installed for the call, and the `kg_index`/`mem_ingest` reporters capture it when they are armed,
-/// so a callback on another thread still reaches the right stream. A request that owns a sink never
-/// reaches this queue, which is what keeps one client's progress off another client's stream.
-///
-/// This buffer is therefore the **stdio** path, and it is bounded and drops the oldest because a
-/// session that stops draining it (a stuck host) must not grow without bound. A process-global rather
-/// than a per-session handle, which is correct for the transport that uses it: a stdio server *is*
-/// one session. Tests that drive `serve` serialize on a lock for exactly that reason; HTTP tests do
-/// not touch this queue.
+/// It is bounded and drops the oldest, because such a caller may never drain it. It is
+/// process-global, so tests that enqueue or drain it serialize on a lock.
 static PENDING_NOTIFICATIONS: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 /// How often a `kg_index` run may report. The engine's callback fires per file —
 /// thousands of times on a real repository — and the client renders each one, so

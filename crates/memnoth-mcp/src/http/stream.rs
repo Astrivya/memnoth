@@ -405,7 +405,7 @@ async fn run_request(
         let job = EngineJob {
             message,
             tracked: key.clone().zip(entry.clone()),
-            progress: sink.clone(),
+            progress: Box::new(sink.clone()),
             answer: answer_tx,
             registry: std::sync::Arc::clone(&context.registry),
         };

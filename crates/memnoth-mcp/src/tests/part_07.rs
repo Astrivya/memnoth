@@ -856,6 +856,74 @@ async fn two_requests_are_answered_and_only_the_cancelled_one_is_dropped() {
     );
 }
 
+/// A `now` call that asks for progress, plus any test gates.
+fn call_with_progress(id: u64, mut meta: Value) -> Value {
+    meta["progressToken"] = json!(format!("p7-token-{id}"));
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "now", "arguments": {}, "_meta": meta},
+    })
+}
+
+/// Progress is for a client that is still waiting. This request is held after
+/// its work and before its answer, so updates that arrive now were not sent
+/// along with that answer.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn progress_is_written_while_the_request_is_still_unanswered() {
+    let _queue = hold_notification_queue();
+    let g = gate::arm("p7_live_progress");
+    let mut server = Server::start();
+    server
+        .send(call_with_progress(
+            1,
+            json!({"testGateAfter": "p7_live_progress"}),
+        ))
+        .await;
+    for message in ["started", "finished"] {
+        let update = server.next_line().await;
+        assert_eq!(update["method"], "notifications/progress", "{update}");
+        assert_eq!(update["params"]["progressToken"], "p7-token-1", "{update}");
+        assert_eq!(update["params"]["message"], message, "{update}");
+    }
+    g.release();
+    assert_eq!(server.next_line().await["id"], json!(1));
+    gate::disarm("p7_live_progress");
+    assert!(
+        server.finish().await.is_empty(),
+        "nothing may follow the answer"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_cancelled_request_reports_no_more_progress() {
+    let _queue = hold_notification_queue();
+    let g = gate::arm("p7_cancelled_progress");
+    let mut server = Server::start();
+    server
+        .send(call_with_progress(
+            1,
+            json!({"testGate": "p7_cancelled_progress"}),
+        ))
+        .await;
+    entered(std::sync::Arc::clone(&g)).await;
+    server.cancel(json!(1), None).await;
+    server.reader_caught_up(json!(1)).await;
+    g.release();
+    gate::disarm("p7_cancelled_progress");
+    server.send(call_with_progress(2, json!({}))).await;
+    let lines = server.finish().await;
+    assert_eq!(answered(&lines), vec![json!(2)], "{lines:?}");
+    let tokens: Vec<&Value> = lines
+        .iter()
+        .filter_map(|line| line.pointer("/params/progressToken"))
+        .collect();
+    assert_eq!(tokens, vec!["p7-token-2", "p7-token-2"], "{lines:?}");
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_malformed_cancellation_is_ignored() {

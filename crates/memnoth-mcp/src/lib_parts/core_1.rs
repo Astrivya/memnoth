@@ -279,10 +279,15 @@ where
 
     let registry = std::sync::Arc::new(RequestRegistry::new());
     // Answers from the dispatcher. Unbounded on purpose and bounded in
-    // practice: at most `MAX_IN_FLIGHT_REQUESTS` answers can be outstanding,
-    // and progress notifications on the same channel pass through the already
-    // bounded global queue.
+    // practice: at most `MAX_IN_FLIGHT_REQUESTS` answers can be outstanding.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    // Progress has its own bounded channel, so an update is written while its
+    // tool is still running and a host that stops reading costs a dropped
+    // update rather than memory. A tool sends its updates before its answer, so
+    // emptying this channel before each answer keeps them in order.
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::channel::<Value>(MAX_PENDING_NOTIFICATIONS);
+    let progress = ProgressSink::new(progress_tx);
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job>(MAX_IN_FLIGHT_REQUESTS);
     // The reader keeps a sender for the agent tasks it spawns; the dispatcher
     // gets its own clone. The channel closes only when both are gone.
@@ -294,7 +299,16 @@ where
         std::thread::Builder::new()
             .name("memnoth-mcp-dispatch".to_string())
             .spawn(move || {
-                dispatch_loop(job_rx, engine, coord, profile, worker_vault, registry, worker_out)
+                dispatch_loop(
+                    job_rx,
+                    engine,
+                    coord,
+                    profile,
+                    worker_vault,
+                    registry,
+                    worker_out,
+                    progress,
+                )
             })
             .map_err(|error| anyhow::anyhow!("starting the request dispatcher: {error}"))?
     };
@@ -314,9 +328,13 @@ where
             // read: a response that waited for more input would look like a
             // hang to the host.
             biased;
+            Some(update) = progress_rx.recv() => {
+                write_line(&mut stdout, &update).await?;
+            }
             answer = out_rx.recv() => {
                 match answer {
                     Some(answer) => {
+                        write_progress(&mut stdout, &mut progress_rx).await?;
                         let answer = if legacy { legacy_response(answer) } else { answer };
                         write_line(&mut stdout, &answer).await?;
                     }
@@ -455,21 +473,45 @@ where
         handle.abort();
         let _ = handle.await;
     }
-    // Closing the queue lets the dispatcher finish the request it is on;
-    // joining before the last drain is what keeps that request's answer from
-    // being lost with the process.
+    // Closing the queue lets the dispatcher finish the requests it holds. Its
+    // answer channel closes when it is done, so writing until then keeps those
+    // answers, and their progress, from being lost with the process.
     drop(job_tx);
     drop(out_tx);
+    loop {
+        tokio::select! {
+            biased;
+            answer = out_rx.recv() => {
+                let Some(answer) = answer else { break };
+                write_progress(&mut stdout, &mut progress_rx).await?;
+                let answer = if legacy { legacy_response(answer) } else { answer };
+                write_line(&mut stdout, &answer).await?;
+            }
+            Some(update) = progress_rx.recv() => {
+                write_line(&mut stdout, &update).await?;
+            }
+        }
+    }
     if dispatcher.join().is_err() {
         eprintln!("memnoth-mcp: request dispatcher stopped unexpectedly");
-    }
-    while let Some(answer) = out_rx.recv().await {
-        let answer = if legacy { legacy_response(answer) } else { answer };
-        write_line(&mut stdout, &answer).await?;
     }
     let cancelled = registry.cancelled_count();
     if cancelled > 0 {
         eprintln!("memnoth-mcp: {cancelled} request(s) cancelled by the client");
+    }
+    Ok(())
+}
+
+/// Write every progress update that is waiting, without waiting for more.
+async fn write_progress<W>(
+    stdout: &mut W,
+    progress: &mut tokio::sync::mpsc::Receiver<Value>,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while let Ok(update) = progress.try_recv() {
+        write_line(stdout, &update).await?;
     }
     Ok(())
 }
@@ -514,6 +556,7 @@ struct Job {
 
 /// The dispatcher thread: take one job at a time until the reader closes the
 /// queue.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_loop(
     jobs: std::sync::mpsc::Receiver<Job>,
     engine: MemoryEngine,
@@ -522,6 +565,7 @@ fn dispatch_loop(
     vault: Option<PathBuf>,
     registry: std::sync::Arc<RequestRegistry>,
     out: tokio::sync::mpsc::UnboundedSender<Value>,
+    progress: ProgressSink,
 ) {
     for job in jobs {
         run_job(
@@ -531,6 +575,7 @@ fn dispatch_loop(
             vault.as_deref(),
             &registry,
             &out,
+            &progress,
             job,
         );
     }
@@ -540,6 +585,7 @@ fn dispatch_loop(
 ///
 /// Every path leaves the registry clean, including a panic inside a tool: the
 /// guard removes the entry while unwinding.
+#[allow(clippy::too_many_arguments)]
 fn run_job(
     engine: &MemoryEngine,
     coord: &Coord,
@@ -547,6 +593,7 @@ fn run_job(
     vault: Option<&Path>,
     registry: &std::sync::Arc<RequestRegistry>,
     out: &tokio::sync::mpsc::UnboundedSender<Value>,
+    progress: &ProgressSink,
     job: Job,
 ) {
     // Cleanup on success, error, cancellation and panic alike.
@@ -567,6 +614,7 @@ fn run_job(
 
     let id_value = job.msg.get("id").cloned().unwrap_or(Value::Null);
     let token = job.tracked.as_ref().map(|(_, entry)| entry.token().clone());
+    let progress = progress.for_request(token.as_ref());
     // The token becomes this thread's request context, which is how a tool body
     // that already takes a `CancelToken` reaches it (see `request_cancel`). A
     // panic is caught so one bad tool cannot take the server down or leave its
@@ -577,9 +625,19 @@ fn run_job(
         // out of production builds.
         #[cfg(test)]
         crate::tests::part_07::gate::maybe_block(&job.msg);
-        with_request_token(token.as_ref(), || {
-            handle_message_for_profile(engine, coord, profile, job.msg, None, vault)
-        })
+        #[cfg(test)]
+        let held_after = job.msg.pointer("/params/_meta/testGateAfter").cloned();
+        let answer = with_progress_sink(Some(&progress), || {
+            with_request_token(token.as_ref(), || {
+                handle_message_for_profile(engine, coord, profile, job.msg, None, vault)
+            })
+        });
+        // The same barrier after the work and before the answer.
+        #[cfg(test)]
+        crate::tests::part_07::gate::maybe_block(
+            &json!({"params": {"_meta": {"testGate": held_after}}}),
+        );
+        answer
     }));
 
     let answer = match outcome {
@@ -602,9 +660,6 @@ fn run_job(
         .is_none_or(|(_, entry)| entry.commit() == Commit::Write);
     if committed {
         let _ = out.send(answer);
-    }
-    for notification in drain_notifications() {
-        let _ = out.send(notification);
     }
 }
 
@@ -681,8 +736,8 @@ async fn run_agent_job(
     if committed {
         let _ = out.send(answer);
     }
-    // Response first, then the progress it caused, exactly as the synchronous
-    // path does.
+    // Whatever is on the process-wide queue. No `agent_*` tool reports progress
+    // of its own, so nothing here belongs to the answer above.
     for notification in drain_notifications() {
         let _ = out.send(notification);
     }
@@ -900,23 +955,44 @@ fn cacheable(mut result: Value, ttl_ms: i64) -> Value {
 }
 /// A request-scoped destination for progress updates.
 ///
-/// One HTTP request owns one of these; a stdio session has none, so its
-/// notifications keep the process-wide queue below. The channel is bounded and
-/// delivery never blocks: a slow client costs a dropped intermediate update,
-/// not a stalled tool.
+/// One HTTP request owns one of these, and a stdio session shares one, because
+/// it has a single output. The channel is bounded and delivery never blocks: a
+/// slow client costs a dropped intermediate update, not a stalled tool.
 #[derive(Clone)]
-pub(crate) struct ProgressSink(tokio::sync::mpsc::Sender<Value>);
+pub(crate) struct ProgressSink {
+    channel: tokio::sync::mpsc::Sender<Value>,
+    /// Set for a request the client can cancel. Its updates stop with it.
+    cancel: Option<tasks::CancelToken>,
+}
 
 impl ProgressSink {
     pub(crate) fn new(channel: tokio::sync::mpsc::Sender<Value>) -> Self {
-        Self(channel)
+        Self {
+            channel,
+            cancel: None,
+        }
+    }
+
+    /// The same destination for one request, silent once `cancel` is set.
+    fn for_request(&self, cancel: Option<&tasks::CancelToken>) -> Self {
+        Self {
+            channel: self.channel.clone(),
+            cancel: cancel.cloned(),
+        }
     }
 
     /// Queue one notification. `Full` means the client is not keeping up, so
     /// the newest intermediate update is dropped; the final answer never
     /// travels through this channel.
     fn send(&self, notification: Value) {
-        let _ = self.0.try_send(notification);
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(tasks::CancelToken::is_cancelled)
+        {
+            return;
+        }
+        let _ = self.channel.try_send(notification);
     }
 }
 
@@ -1183,9 +1259,13 @@ where
     // same way the synchronous path envelopes it, or `tasks/get` would hand back
     // a payload shaped differently from the identical inline call.
     let structured = declares_output_schema(name);
+    // The sink is per thread, so the worker has to be handed the request's own.
+    let sink = current_progress_sink();
     std::thread::spawn(move || {
-        run_task_worker(&worker_id, &cancel, structured, |cancel| {
-            work(&owned, cancel)
+        with_progress_sink(sink.as_ref(), || {
+            run_task_worker(&worker_id, &cancel, structured, |cancel| {
+                work(&owned, cancel)
+            })
         })
     });
     task.to_create_result()
