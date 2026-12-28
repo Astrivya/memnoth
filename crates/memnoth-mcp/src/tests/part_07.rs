@@ -858,6 +858,32 @@ async fn two_requests_are_answered_and_only_the_cancelled_one_is_dropped() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn a_line_that_is_not_utf8_is_a_parse_error_and_the_server_stays_live() {
+    use tokio::io::AsyncWriteExt;
+
+    let _queue = hold_notification_queue();
+    let mut server = Server::start();
+    server
+        .to_server
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"\xff\"}\n")
+        .await
+        .unwrap();
+    let refused = server.next_line().await;
+    assert_eq!(refused["error"]["code"], json!(-32700), "{refused}");
+    assert_eq!(refused["id"], Value::Null, "{refused}");
+
+    // CRLF line endings and valid non-ASCII text still parse.
+    server
+        .to_server
+        .write_all("{\"jsonrpc\":\"2.0\",\"id\":\"é\",\"method\":\"ping\"}\r\n".as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(server.next_answer().await["id"], json!("é"));
+    let _ = server.finish().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_malformed_cancellation_is_ignored() {
     let _queue = hold_notification_queue();
     let mut server = Server::start();

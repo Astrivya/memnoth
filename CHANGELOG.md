@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
+- One message with invalid UTF-8 no longer shuts down the stdio MCP server. It gets a `-32700` parse error, like any other malformed line, and the session continues.
 
 ### Added
 

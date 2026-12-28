@@ -302,7 +302,9 @@ where
     // `MAX_IN_FLIGHT_REQUESTS` of them at once, so this list is bounded too.
     let mut agent_jobs: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    let mut lines = BufReader::new(stdin).lines();
+    // Split on bytes, not `lines()`: that one fails on invalid UTF-8, and the
+    // error would end the session over a single bad message.
+    let mut lines = BufReader::new(stdin).split(b'\n');
     // A stdio process is a single connection. `initialize` selects the
     // legacy response envelope for the rest of this process; modern clients
     // can still start directly with `server/discover` or another RPC.
@@ -325,12 +327,12 @@ where
                     None => break,
                 }
             }
-            incoming = lines.next_line() => {
+            incoming = lines.next_segment() => {
                 let Some(line) = incoming? else { break };
-                if line.trim().is_empty() {
+                if line.trim_ascii().is_empty() {
                     continue;
                 }
-                let msg: Value = match serde_json::from_str(&line) {
+                let msg: Value = match serde_json::from_slice(&line) {
                     Ok(v) => v,
                     Err(error) => {
                         // A malformed line is a JSON-RPC parse error, not silence:
