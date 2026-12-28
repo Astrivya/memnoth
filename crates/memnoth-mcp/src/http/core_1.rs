@@ -144,19 +144,27 @@ pub(crate) async fn serve_http(
         // that opens a socket and stalls no longer blocks everyone behind it.
         // Errors are logged from the task because there is no caller left to
         // return them to. The permit is held for the whole connection.
+        // The hard cap on one connection is the request budget **plus** the
+        // whole read and the one terminal write, so the request's own deadline
+        // always fires first and can still send its error answer. A backstop
+        // that preempted the deadline would make the deadline invisible to the
+        // client, which is the defect this budget used to hide.
+        let connection_cap = tokio::time::Instant::now()
+            + context.timing.read_deadline
+            + context.timing.request_budget
+            + context.timing.write_budget;
         tokio::spawn(async move {
             let _permit = permit;
-            let served = tokio::time::timeout(
-                CONNECTION_BUDGET,
-                handle_connection(&context, stream),
-            )
-            .await;
+            let served = tokio::time::timeout_at(connection_cap, handle_connection(&context, stream))
+                .await;
             match served {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => eprintln!("memnoth-mcp: HTTP connection error: {e:#}"),
                 Err(_) => eprintln!(
-                    "memnoth-mcp: HTTP connection exceeded the {}s budget and was dropped",
-                    CONNECTION_BUDGET.as_secs()
+                    "memnoth-mcp: HTTP connection exceeded its backstop budget ({} ms read + {} ms request + {} ms write) and was dropped",
+                    context.timing.read_deadline.as_millis(),
+                    context.timing.request_budget.as_millis(),
+                    context.timing.write_budget.as_millis(),
                 ),
             }
         });

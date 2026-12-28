@@ -1,14 +1,15 @@
 const DEFAULT_BIND: &str = "127.0.0.1:7842";
-/// Wall-clock budget for a single HTTP connection.
+/// Wall-clock budget for one HTTP request, counted from admission.
 ///
 /// Each connection is served by its own task, so a stalled peer does not block
 /// another. What it can still do is hold one task, one connection slot and one
-/// byte reservation for ever, which is what this budget stops. For a streamed
-/// request the same budget is the request's own deadline: the SSE loop cancels it
-/// when the budget expires instead of leaving the engine working for nobody. Ten
-/// minutes is longer than any legitimate tool call except a cold repo-wide index,
-/// which is why long-running work is documented to go through the Tasks
-/// extension.
+/// byte reservation for ever, which is what this budget stops. It is the SSE
+/// loop's deadline and the plain-JSON answer's timeout: when it expires the
+/// request is cancelled and the client is told, instead of the engine working
+/// for nobody. Ten minutes is longer than any legitimate tool call except a cold
+/// repo-wide index, which is why long-running work is documented to go through
+/// the Tasks extension. The whole-connection backstop in `serve_http` is this
+/// budget plus the read and write budgets, so it can never preempt it.
 const CONNECTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 /// Opt-in per-tenant vault isolation for the HTTP transport.
 ///
@@ -315,6 +316,16 @@ const REQUEST_READ_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// Time allowed for one write to a streaming client. A reader that stops
 /// draining its socket is cancelled after this, not left to pin a task.
 const STREAM_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// The error code of a request whose own deadline expired on the server.
+///
+/// The 2026-07-28 revision partitions the JSON-RPC server-error range: new
+/// implementations must not allocate in `-32000..-32019`, must not emit an
+/// undefined code from `-32020..-32099`, and should put codes for purposes the
+/// specification does not define outside `-32768..-32000`. `-31000` is the last
+/// case, so no client can read it as a protocol error defined elsewhere. The
+/// `message` names the budget and `data.deadlineMs` repeats it as a number, so a
+/// host can show a retry hint without parsing prose.
+const ERR_REQUEST_DEADLINE: i64 = -31000;
 /// Most progress events buffered for one stream. Small on purpose: a client that
 /// cannot keep up loses intermediate progress updates, never the final answer,
 /// which travels on its own one-shot channel.
@@ -335,6 +346,13 @@ pub(crate) struct HttpTiming {
     keepalive: std::time::Duration,
     /// How long a client has to send its whole request.
     read_deadline: std::time::Duration,
+    /// How long one SSE frame write may take before the peer is treated as
+    /// gone. Also the budget of the one terminal frame a deadline may send.
+    write_budget: std::time::Duration,
+    /// The whole-request deadline, counted from admission. It bounds queued
+    /// work, engine work and every write that follows, so a request can never
+    /// hold a connection past this.
+    request_budget: std::time::Duration,
 }
 
 /// Streams cancelled because the client closed them. Test-only: it is how a test
@@ -353,6 +371,8 @@ impl Default for HttpTiming {
         Self {
             keepalive: DEFAULT_STREAM_KEEPALIVE,
             read_deadline: REQUEST_READ_DEADLINE,
+            write_budget: STREAM_WRITE_BUDGET,
+            request_budget: CONNECTION_BUDGET,
         }
     }
 }

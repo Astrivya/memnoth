@@ -84,6 +84,32 @@ The embedded HTML page never writes config or tokens. Buttons send the exact CLI
 | `COMPANION_LOG_LIMIT_BYTES` | bounded |
 | `SERVER_NAME` | `"memnoth"` |
 
+### HTTP transport budgets
+
+The Streamable HTTP transport bounds each resource separately. Every number
+below is an admission limit, not a measure of process memory.
+
+| Limit | Value |
+|-------|-------|
+| Accepted connections | 64 |
+| Request head, per connection | 1 MiB |
+| Request bodies in flight, all clients | 32 MiB |
+| One request body | 8 MiB |
+| Requests queued in front of the shared vault | 32 |
+| One stream write | 30 s |
+| One request, from admission | 600 s |
+
+The "96 MiB" figure often quoted for this transport is the **pre-parse
+envelope** only: 64 connections × 1 MiB of request head plus 32 MiB of body
+bytes. It is not the memory the server may use. The parsed JSON of every call
+in flight or queued is a second copy that the body budget does not charge, and
+the queue can hold 32 parsed messages at once. On top of that sit the vault
+connection, the SQLite cache and the code graph, which this transport does not
+account for at all.
+
+Read the table as "what admission refuses", never as "how much memory the
+process needs".
+
 ## Test Counts
 
 139 test attributes across 5 files.
