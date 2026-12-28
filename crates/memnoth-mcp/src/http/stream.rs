@@ -17,16 +17,46 @@
 // a failed write, never a read-side EOF, and the keep-alive comment is what
 // makes the detector fire while a long tool runs with no progress to report.
 
-/// The open response stream of one request.
-struct SseStream {
-    stream: TcpStream,
+/// Why a stream write did not complete.
+///
+/// The two cases are different answers, not two wordings of one: an expired
+/// deadline is the server's own decision and may still send one terminal error,
+/// while a peer that is gone or has stopped reading can receive nothing.
+enum WriteFailure {
+    /// The peer is gone or has not drained its socket for a whole write budget.
+    Gone(anyhow::Error),
+    /// The request's own deadline arrived while the write was in progress.
+    OutOfTime,
 }
 
-impl SseStream {
+/// The open response stream of one request.
+///
+/// Generic over the writer so a test can hand it one that stops accepting bytes
+/// at a known point: a peer that stopped reading is the case the deadline clamp
+/// exists for, and a loopback socket buffer cannot be filled reliably.
+struct SseStream<S = TcpStream> {
+    stream: S,
+    /// How long one frame write may take before the peer counts as gone.
+    write_budget: std::time::Duration,
+    /// The request's own deadline. A frame write is never allowed to run past
+    /// it, so a peer that reads slowly cannot turn the deadline into a longer
+    /// wait; only the one terminal frame may use the full write budget.
+    deadline: tokio::time::Instant,
+    /// False once a write did not complete. A write that was cut short may have
+    /// left half a frame on the wire, and a half frame must never be followed by
+    /// another frame — so the terminal error is written only while this is true.
+    intact: bool,
+}
+
+impl<S: AsyncWrite + Unpin> SseStream<S> {
     /// Write the stream head. `Connection: close` plus no `Content-Length` makes
     /// the body run to end-of-connection, which is how the client learns the
     /// stream is over.
-    async fn begin(mut stream: TcpStream) -> Result<Self> {
+    async fn begin(
+        mut stream: S,
+        write_budget: std::time::Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
         const HEAD: &str = concat!(
             "HTTP/1.1 200 OK\r\n",
             "Content-Type: text/event-stream\r\n",
@@ -39,7 +69,7 @@ impl SseStream {
         // is already a liveness check: a client that vanished before the head is
         // a client this request must not work for.
         let stream = {
-            tokio::time::timeout(STREAM_WRITE_BUDGET, async {
+            tokio::time::timeout(write_budget, async {
                 stream.write_all(HEAD.as_bytes()).await?;
                 stream.flush().await
             })
@@ -47,15 +77,16 @@ impl SseStream {
             .map_err(|_| anyhow::anyhow!("the SSE head write exceeded its budget"))??;
             stream
         };
-        // Windows turns `write_all` on a reset socket into an error only after
-        // the peer has acknowledged the reset, so a zero-length flush is not
-        // enough on its own; the keep-alive below covers the rest.
-        let _ = stream.set_nodelay(true);
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            write_budget,
+            deadline,
+            intact: true,
+        })
     }
 
-    /// One `data:` frame, flushed. A failed write means the peer is gone.
-    async fn event(&mut self, value: &Value) -> Result<()> {
+    /// One `data:` frame, flushed. A failed write means the frame did not land.
+    async fn event(&mut self, value: &Value) -> std::result::Result<(), WriteFailure> {
         let mut frame = String::with_capacity(96);
         frame.push_str("data: ");
         frame.push_str(&value.to_string());
@@ -66,29 +97,77 @@ impl SseStream {
     /// An SSE comment. It carries no event data — the format defines a line
     /// starting with `:` as a comment — and its job here is to be a write that
     /// fails once the client is gone.
-    async fn keepalive(&mut self) -> Result<()> {
+    async fn keepalive(&mut self) -> std::result::Result<(), WriteFailure> {
         self.write(b":\n\n").await
     }
 
-    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+    /// Write one frame, bounded by the write budget **and** by what is left of
+    /// the request's deadline, whichever is shorter.
+    async fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), WriteFailure> {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let budget = self.write_budget.min(remaining);
+        if budget.is_zero() {
+            // No time is left to start a frame: the deadline path decides what,
+            // if anything, is still worth saying.
+            return Err(WriteFailure::OutOfTime);
+        }
+        self.write_bounded(bytes, budget).await
+    }
+
+    /// Write the one terminal error frame a deadline may send.
+    ///
+    /// Not clamped by the deadline, because the deadline has already passed and
+    /// this is the last thing the server may say. Still bounded by the write
+    /// budget, so a peer that stopped reading costs one budget, not a new
+    /// request's worth of time. `false` means nothing reached the peer.
+    async fn terminal(&mut self, value: &Value) -> bool {
+        if !self.intact {
+            return false;
+        }
+        let mut frame = String::with_capacity(128);
+        frame.push_str("data: ");
+        frame.push_str(&value.to_string());
+        frame.push_str("\n\n");
+        let budget = self.write_budget;
+        self.write_bounded(frame.as_bytes(), budget).await.is_ok()
+    }
+
+    async fn write_bounded(
+        &mut self,
+        bytes: &[u8],
+        budget: std::time::Duration,
+    ) -> std::result::Result<(), WriteFailure> {
         let stream = &mut self.stream;
-        tokio::time::timeout(STREAM_WRITE_BUDGET, async {
+        let written = tokio::time::timeout(budget, async {
             stream.write_all(bytes).await?;
             stream.flush().await
         })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "an SSE write exceeded its {}s budget",
-                STREAM_WRITE_BUDGET.as_secs()
-            )
-        })??;
-        Ok(())
+        .await;
+        match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.intact = false;
+                Err(WriteFailure::Gone(error.into()))
+            }
+            Err(_elapsed) => {
+                self.intact = false;
+                if tokio::time::Instant::now() >= self.deadline {
+                    Err(WriteFailure::OutOfTime)
+                } else {
+                    Err(WriteFailure::Gone(anyhow::anyhow!(
+                        "an SSE write exceeded its {} ms budget",
+                        self.write_budget.as_millis()
+                    )))
+                }
+            }
+        }
     }
 
     /// End the stream. The final response has already been written; this is the
     /// end-of-body signal.
-    async fn finish(mut self) {
+    async fn finish(&mut self) {
         let _ = self.stream.shutdown().await;
     }
 }
@@ -172,18 +251,29 @@ fn response_mode(
 /// Answer one request as a request-scoped SSE stream.
 ///
 /// The loop is the contract: progress for this request, then its final response,
-/// then the stream ends. A failed write or an elapsed budget cancels the request
-/// — which sets its G3/G2 token, so queued work never starts and cooperative work
-/// stops — and the loop then sends nothing further.
-async fn answer_sse(
-    sse: SseStream,
+/// then the stream ends. Three things end it early, and they are not one event:
+///
+/// * **the peer is gone** — a write failed, so the request is cancelled and
+///   nothing further is sent, because nothing can be;
+/// * **the deadline expired** — the server's own budget ran out, so the request
+///   is cancelled and, while the stream is still writable, one terminal error
+///   frame reports it before the stream ends;
+/// * **the request was cancelled first** — no answer will ever be committed, so
+///   the loop ends without writing anything.
+async fn answer_sse<S: AsyncWrite + Unpin>(
+    sse: SseStream<S>,
     work: AnswerFuture,
     progress: tokio::sync::mpsc::Receiver<Value>,
     entry: Option<Arc<RequestEntry<HttpKey>>>,
-    deadline: tokio::time::Instant,
     period: std::time::Duration,
+    deadline_error: Value,
 ) -> Result<()> {
-    let mut sse = sse;
+    let mut stream = Streamer {
+        sse,
+        entry,
+        deadline_error,
+    };
+    let deadline = stream.sse.deadline;
     let mut work = work;
     let mut progress = progress;
     let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -194,35 +284,39 @@ async fn answer_sse(
 
     loop {
         tokio::select! {
-            // The answer wins over a keep-alive tick, so a finished request is
-            // never delayed by the keep-alive timer.
+            // The deadline is the first arm, not the last: with `biased` polling
+            // it is checked on every pass, so a stream that keeps producing
+            // progress cannot push its own deadline back for ever. An answer
+            // still wins over a keep-alive tick, because it is polled next.
             biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                stream.expire().await;
+                return Ok(());
+            }
             answer = &mut work => {
                 if let Some(value) = answer {
                     // Progress this request caused goes out before the response
                     // it belongs to, never after it.
                     while let Ok(update) = progress.try_recv() {
-                        if sse.event(&update).await.is_err() {
-                            cancel_stream(&entry);
+                        if stream.event(&update).await.is_err() {
                             return Ok(());
                         }
                     }
-                    if sse.event(&value).await.is_err() {
-                        cancel_stream(&entry);
-                        return Ok(());
+                    if stream.event(&value).await.is_ok() {
+                        stream.sse.finish().await;
                     }
-                    sse.finish().await;
                 } else {
-                    // No answer will come: the request was cancelled first.
-                    cancel_stream(&entry);
+                    // No answer will come: the request was cancelled first. That
+                    // is an explicit cancellation, not a server failure, and the
+                    // caller that caused it is not waiting for a frame.
+                    stream.cancelled();
                 }
                 return Ok(());
             }
             update = progress.recv(), if progress_open => {
                 match update {
                     Some(update) => {
-                        if sse.event(&update).await.is_err() {
-                            cancel_stream(&entry);
+                        if stream.event(&update).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -230,35 +324,124 @@ async fn answer_sse(
                 }
             }
             _ = keepalive.tick() => {
-                if sse.keepalive().await.is_err() {
-                    cancel_stream(&entry);
+                if stream.keepalive().await.is_err() {
                     return Ok(());
                 }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                // The request's own budget ran out. Same path as a close: mark
-                // it cancelled so the engine stops waiting on it, then stop.
-                cancel_stream(&entry);
-                return Ok(());
             }
         }
     }
 }
 
-/// Mark a request cancelled because its stream can no longer be written to.
+/// The stream, the request it belongs to, and the frame that reports an expired
+/// deadline. Every failed write has to do one of two things — cancel the
+/// request, or turn the failure into the deadline path — so both live here once
+/// instead of at each write site.
+struct Streamer<S> {
+    sse: SseStream<S>,
+    entry: Option<Arc<RequestEntry<HttpKey>>>,
+    deadline_error: Value,
+}
+
+impl<S: AsyncWrite + Unpin> Streamer<S> {
+    /// One `data:` frame. `Err(())` means the loop must stop, and everything
+    /// that stopping requires has already been done.
+    async fn event(&mut self, value: &Value) -> std::result::Result<(), ()> {
+        let outcome = self.sse.event(value).await;
+        self.settle(outcome).await
+    }
+
+    async fn keepalive(&mut self) -> std::result::Result<(), ()> {
+        let outcome = self.sse.keepalive().await;
+        self.settle(outcome).await
+    }
+
+    async fn settle(
+        &mut self,
+        result: std::result::Result<(), WriteFailure>,
+    ) -> std::result::Result<(), ()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(WriteFailure::OutOfTime) => {
+                self.expire().await;
+                Err(())
+            }
+            Err(WriteFailure::Gone(error)) => {
+                self.gone(&error);
+                Err(())
+            }
+        }
+    }
+
+    /// The peer closed the stream or stopped reading it. That is a cancellation
+    /// and not the server's deadline: no frame is sent, because none can be, and
+    /// none is promised.
+    fn gone(&mut self, error: &anyhow::Error) {
+        cancel_request(&self.entry, CancelReason::ClientClosed);
+        eprintln!("memnoth-mcp: the response stream is no longer writable: {error}");
+    }
+
+    /// The request's own budget ran out. The work is cancelled first, so the
+    /// engine stops, and then one terminal error frame reports the deadline
+    /// while the stream can still carry it.
+    async fn expire(&mut self) {
+        cancel_request(&self.entry, CancelReason::DeadlineExpired);
+        if !self.sse.terminal(&self.deadline_error).await {
+            eprintln!(
+                "memnoth-mcp: the request deadline expired and the stream could not carry the error response"
+            );
+        }
+        self.sse.finish().await;
+    }
+
+    /// The answer will never be committed, because the request was cancelled.
+    fn cancelled(&mut self) {
+        cancel_request(&self.entry, CancelReason::Cancelled);
+    }
+}
+
+/// Why one request was cancelled.
+///
+/// The reason reaches the log line and nothing else: a client sees either a
+/// terminal error frame (deadline) or the end of the stream (close), which is
+/// exactly how the two are told apart on the wire.
+#[derive(Clone, Copy)]
+enum CancelReason {
+    /// A write failed or timed out: the client closed the stream or stopped
+    /// reading it. This is the transport's only cancellation signal.
+    ClientClosed,
+    /// The server's own request budget expired while the work was still running.
+    DeadlineExpired,
+    /// The request was cancelled before it could commit an answer.
+    Cancelled,
+}
+
+impl CancelReason {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::ClientClosed => "the client closed the response stream",
+            Self::DeadlineExpired => "the server request deadline expired",
+            Self::Cancelled => "an explicit cancellation arrived before the answer",
+        }
+    }
+}
+
+/// Mark one request cancelled, with the reason it was cancelled for.
 ///
 /// Logged once, without the principal: the id is what a client can correlate,
 /// and the scope key is not something to copy into a log line.
-fn cancel_stream(entry: &Option<Arc<RequestEntry<HttpKey>>>) {
+fn cancel_request(entry: &Option<Arc<RequestEntry<HttpKey>>>, reason: CancelReason) {
     let Some(entry) = entry else {
         return;
     };
     if entry.cancel(None) {
         #[cfg(test)]
-        CANCELLED_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if matches!(reason, CancelReason::ClientClosed) {
+            CANCELLED_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         eprintln!(
-            "memnoth-mcp: HTTP request {:?} cancelled: the client closed the response stream",
-            entry.id().id
+            "memnoth-mcp: HTTP request {:?} cancelled: {}",
+            entry.id().id,
+            reason.describe()
         );
     }
 }
@@ -334,7 +517,7 @@ async fn run_request(
 
     let (progress_tx, progress_rx) = tokio::sync::mpsc::channel::<Value>(STREAM_PROGRESS_BUFFER);
     let sink = ProgressSink::new(progress_tx);
-    let deadline = tokio::time::Instant::now() + CONNECTION_BUDGET;
+    let deadline = tokio::time::Instant::now() + context.timing.request_budget;
 
     let work: AnswerFuture = if crate::is_agent_request(context.profile, &message) {
         // An agent call waits on the harness, so it must never sit in the engine
@@ -434,12 +617,42 @@ async fn run_request(
         Box::pin(async move { answer_rx.await.ok() })
     };
 
+    // The one terminal answer a deadline may send: an error frame on a stream,
+    // or a gateway-timeout body on a plain JSON request. It is built once, from
+    // the id and the budget this request was admitted with.
+    let deadline_ms = context.timing.request_budget.as_millis() as u64;
+    let deadline_error = json!({
+        "jsonrpc": "2.0",
+        "id": id_value,
+        "error": {
+            "code": ERR_REQUEST_DEADLINE,
+            "message": format!(
+                "request deadline exceeded: the server stopped work after {deadline_ms} ms"
+            ),
+            "data": { "deadlineMs": deadline_ms },
+        },
+    });
+
     match mode {
         ResponseMode::Json => {
-            // No stream was promised, so there is nothing to cancel with: the
-            // request runs to its answer or to its budget.
-            let Some(reply) = work.await else {
-                return Ok(());
+            // No stream was promised, so the deadline is the only way this
+            // request can end without an answer. The client learns about it
+            // from the HTTP status, not from an SSE frame it never asked for.
+            let reply = match tokio::time::timeout_at(deadline, work).await {
+                Ok(Some(reply)) => reply,
+                // Cancelled before it could commit an answer: nothing to say.
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    cancel_request(&entry, CancelReason::DeadlineExpired);
+                    return respond(
+                        writer,
+                        504,
+                        "Gateway Timeout",
+                        &[],
+                        deadline_error.to_string().as_bytes(),
+                    )
+                    .await;
+                }
             };
             let reply = if legacy_session {
                 crate::legacy_response(reply)
@@ -460,12 +673,19 @@ async fn run_request(
             respond(writer, 200, "OK", &[], reply.to_string().as_bytes()).await
         }
         ResponseMode::Sse => {
-            let sse = match SseStream::begin(writer.into_inner()).await {
+            let socket = writer.into_inner();
+            // Windows turns `write_all` on a reset socket into an error only
+            // after the peer has acknowledged the reset, so the keep-alive is
+            // what notices a close while a tool reports nothing.
+            let _ = socket.set_nodelay(true);
+            let sse = match SseStream::begin(socket, context.timing.write_budget, deadline)
+            .await
+            {
                 Ok(sse) => sse,
                 // The client vanished before the head: the request is cancelled
                 // rather than run for an answer nobody will read.
                 Err(_) => {
-                    cancel_stream(&entry);
+                    cancel_request(&entry, CancelReason::ClientClosed);
                     return Ok(());
                 }
             };
@@ -474,8 +694,8 @@ async fn run_request(
                 work,
                 progress_rx,
                 entry,
-                deadline,
                 context.timing.keepalive,
+                deadline_error,
             )
             .await
         }
