@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
+- The MCP client enforces `idle_timeout` (5 minutes by default). The next request after that long without a reply checks the server with a `ping` first, and reconnects if it no longer answers. A server that answers keeps its connection and state. (#154)
 
 ### Added
 
