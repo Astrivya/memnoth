@@ -13,11 +13,16 @@
 //! whole tail, or anchoring the head somewhere the editor cannot reach,
 //! needs signatures and checkpoints, which are later slices.
 //!
-//! Rotation is planned, not yet performed on files: [`plan_rotation`]
-//! decides how much of the tail stays beside the genesis anchor, and
-//! [`verify_tail_after_rotation`] checks that anchored shape. A rotated
+//! Rotation is performed on files: when the active log exceeds the
+//! configured line cap, [`append_call`] archives the prefix between the
+//! genesis anchor and the kept tail to a numbered sibling file and
+//! rewrites the active file as anchor plus tail, under the same lock that
+//! serialises appends. [`plan_rotation`] decides that split and
+//! [`verify_tail_after_rotation`] checks the anchored shape; [`verify_path`]
+//! additionally verifies the junction against the archive files. A rotated
 //! kept file is not a plain chain [`verify_receipts`] accepts — the gap
 //! after the anchor is expected there, and is a break everywhere else.
+//! Signatures and checkpoints for the head anchor remain a later slice.
 //!
 //! Storage follows the existing evidence-receipt layout: a `receipts`
 //! directory beside the vault (`<vault parent>/receipts/`), holding
@@ -47,6 +52,13 @@ pub const GENESIS_HASH: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 /// Environment variable naming the receipt file explicitly.
 pub const RECEIPT_PATH_ENV: &str = "MEMNOTH_MCP_CALL_RECEIPT_PATH";
+/// Environment variable setting the active log's line cap for rotation.
+pub const MAX_LINES_ENV: &str = "MEMNOTH_MCP_CALL_RECEIPT_MAX_LINES";
+/// Environment variable overriding the archive file prefix. Defaults to
+/// the active file's stem (e.g. `mcp-call-receipts-0001.jsonl`).
+pub const ARCHIVE_PREFIX_ENV: &str = "MEMNOTH_MCP_CALL_RECEIPT_ARCHIVE_PREFIX";
+/// Default active-log line cap when [`MAX_LINES_ENV`] is unset or invalid.
+pub const DEFAULT_MAX_LINES: usize = 10_000;
 /// Directory under the vault's parent holding the chain file.
 const RECEIPTS_DIR: &str = "receipts";
 /// The chain file inside the receipts directory.
@@ -55,6 +67,43 @@ const RECEIPT_FILE: &str = "mcp-call-receipts.jsonl";
 /// Serialises appends within this process, so the read-tail-then-append
 /// sequence cannot interleave two receipts with the same predecessor.
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
+
+/// Process-local line count of the chain file last appended to, keyed by
+/// path so several files in one process cannot share a stale count. The
+/// count is read from disk once per path (on first append), incremented
+/// per append, and reset by rotation — so checking the cap on every call
+/// never costs a full-file read. Guarded only ever while [`APPEND_LOCK`]
+/// is held by the caller.
+static LINE_COUNT: Mutex<Option<(PathBuf, usize)>> = Mutex::new(None);
+
+/// Lines currently in the file at `path`, from the process-local cache
+/// when it names this path, else counted from disk (0 when absent) and
+/// cached. The caller must hold [`APPEND_LOCK`].
+fn counted_lines(path: &Path) -> Result<usize> {
+    let mut guard = LINE_COUNT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((cached_path, count)) = &*guard
+        && *cached_path == path
+    {
+        return Ok(*count);
+    }
+    let count = match std::fs::read_to_string(path) {
+        Ok(text) => text.lines().filter(|line| !line.trim().is_empty()).count(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("reading call receipt log {}", path.display()));
+        }
+    };
+    *guard = Some((path.to_path_buf(), count));
+    Ok(count)
+}
+
+/// Record `count` as the cached line count for `path`. The caller must
+/// hold [`APPEND_LOCK`].
+fn store_line_count(path: &Path, count: usize) {
+    let mut guard = LINE_COUNT.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some((path.to_path_buf(), count));
+}
 
 /// Tool definitions, built once per process: the catalogue, the
 /// agent-utility family and the agent-session family in one list, so a
@@ -257,7 +306,45 @@ pub fn append_call(
     duration_ms: u64,
     recorded_at_ms: i64,
 ) -> Result<CallReceipt> {
+    append_call_with_policy(
+        path,
+        tool_name,
+        definition_hash,
+        args,
+        result,
+        principal,
+        session_id,
+        client,
+        ok,
+        duration_ms,
+        recorded_at_ms,
+        &RotationPolicy::from_env(),
+    )
+}
+
+/// [`append_call`] under an explicit rotation [`RotationPolicy`]. The
+/// append itself is unchanged; afterwards, when the active log exceeds
+/// `policy.max_lines`, the log is rotated on disk (see [`rotate_at_cap`])
+/// while the append lock is still held. A rotation failure is logged and
+/// swallowed: the receipt is already durably appended, and observability
+/// must never turn a recorded call into a failed one.
+#[allow(clippy::too_many_arguments)]
+fn append_call_with_policy(
+    path: &Path,
+    tool_name: &str,
+    definition_hash: &str,
+    args: &Value,
+    result: &Value,
+    principal: Option<&str>,
+    session_id: Option<&str>,
+    client: Option<&str>,
+    ok: bool,
+    duration_ms: u64,
+    recorded_at_ms: i64,
+    policy: &RotationPolicy,
+) -> Result<CallReceipt> {
     let _guard = APPEND_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let lines_before = counted_lines(path)?;
     let (seq, prev_hash) = match last_receipt(path)? {
         Some(head) => (head.origin_seq + 1, head.receipt_hash),
         None => (1, GENESIS_HASH.to_string()),
@@ -294,6 +381,16 @@ pub fn append_call(
         .with_context(|| format!("appending to call receipt log {}", path.display()))?;
     file.flush()
         .with_context(|| format!("flushing call receipt log {}", path.display()))?;
+    let lines_now = lines_before + 1;
+    store_line_count(path, lines_now);
+    if lines_now > policy.max_lines
+        && let Err(error) = rotate_at_cap_locked(path, policy)
+    {
+        eprintln!(
+            "memnoth-mcp: call receipt rotation failed for {}: {error:#}",
+            path.display()
+        );
+    }
     Ok(receipt)
 }
 
@@ -391,6 +488,13 @@ pub fn read_receipts(path: &Path) -> Result<Vec<CallReceipt>> {
 /// Verify the chain file at `path`: schema, sequence, predecessor links and
 /// every receipt hash, naming the first bad `origin_seq` on failure.
 /// A missing file fails with the reason stated, never as an empty success.
+///
+/// A rotated active file (genesis anchor, then a tail after an archived
+/// gap) verifies through [`verify_tail_after_rotation`], and the junction
+/// the tail verifier cannot check is proven here against the archive
+/// files beside `path`: anchor + every archive in numbered order + tail
+/// must verify as one plain chain, so a missing or tampered archive fails
+/// verification instead of silently passing on the tail's word.
 pub fn verify_path(path: &Path) -> Result<VerifyReport> {
     if !path.is_file() {
         bail!(
@@ -398,7 +502,84 @@ pub fn verify_path(path: &Path) -> Result<VerifyReport> {
             path.display()
         );
     }
-    verify_receipts(&read_receipts(path)?)
+    let receipts = read_receipts(path)?;
+    let report = verify_tail_after_rotation(&receipts)?;
+    if receipts.len() > 1 && receipts[1].origin_seq > 2 {
+        let archived = archived_receipts_for(path)?;
+        if archived.is_empty() {
+            bail!(
+                "chain break at origin_seq {}: rotated tail in {} is missing its archive file beside it",
+                receipts[1].origin_seq,
+                path.display()
+            );
+        }
+        let mut full = Vec::with_capacity(archived.len() + receipts.len());
+        full.push(receipts[0].clone());
+        full.extend(archived);
+        full.extend(receipts[1..].iter().cloned());
+        verify_receipts(&full).with_context(|| {
+            format!(
+                "rotated call receipt chain at {} does not verify against its archive",
+                path.display()
+            )
+        })?;
+    }
+    Ok(report)
+}
+
+/// Every archived receipt beside the active file at `path`, in archive
+/// order: sibling files named `<prefix>-<NNNN>.jsonl` (the prefix
+/// [`RotationPolicy::from_env`] resolves for this path, defaulting to the
+/// active file's stem), parsed in numbered order. Archive numbers are
+/// unique and increasing, so concatenation restores the archived prefix
+/// in chain order.
+fn archived_receipts_for(path: &Path) -> Result<Vec<CallReceipt>> {
+    let mut archived = Vec::new();
+    for archive_path in archive_paths_for(path)? {
+        archived.extend(read_receipts(&archive_path)?);
+    }
+    Ok(archived)
+}
+
+/// The archive files belonging to the active file at `path`, sorted by
+/// their numeric suffix. See [`archived_receipts_for`].
+fn archive_paths_for(path: &Path) -> Result<Vec<PathBuf>> {
+    let prefix = archive_prefix_for(path);
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("listing {}", parent.display()));
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(rest) = name
+            .strip_prefix(&format!("{prefix}-"))
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            && let Ok(number) = rest.parse::<u32>()
+        {
+            numbered.push((number, entry.path()));
+        }
+    }
+    numbered.sort_by_key(|(number, _)| *number);
+    Ok(numbered.into_iter().map(|(_, path)| path).collect())
+}
+
+/// The archive prefix for the active file at `path`: the configured
+/// override when present, else the file's own stem.
+fn archive_prefix_for(path: &Path) -> String {
+    if let Some(prefix) = RotationPolicy::from_env().archive_prefix {
+        return prefix;
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("mcp-call-receipts")
+        .to_string()
 }
 
 /// Verify a chain already in memory, in stored order. The first receipt
@@ -497,6 +678,193 @@ pub struct RotationPlan {
     /// anchor and the kept tail, or `None` when no rotation is needed
     /// (`receipts_count <= max_lines`).
     pub archive: Option<String>,
+}
+
+/// How on-disk rotation is configured: the active file's line cap and
+/// the archive file prefix. Resolved from the environment by
+/// [`RotationPolicy::from_env`]; an unset or invalid cap falls back to
+/// [`DEFAULT_MAX_LINES`], and a cap below 2 is treated as unset because a
+/// live rotation must keep at least one tail receipt to chain from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationPolicy {
+    /// Maximum lines kept in the active file (anchor plus tail).
+    pub max_lines: usize,
+    /// Archive file prefix, or `None` to derive it from the active
+    /// file's stem at rotation time.
+    pub archive_prefix: Option<String>,
+}
+
+impl RotationPolicy {
+    /// The policy from the environment: [`MAX_LINES_ENV`] and
+    /// [`ARCHIVE_PREFIX_ENV`] when set and valid, defaults otherwise.
+    /// Never fails: a malformed value is a configuration wart to log
+    /// around, not a reason a tool call cannot record its receipt.
+    pub fn from_env() -> Self {
+        let max_lines = std::env::var(MAX_LINES_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|count| *count >= 2)
+            .unwrap_or(DEFAULT_MAX_LINES);
+        let archive_prefix = std::env::var(ARCHIVE_PREFIX_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && !value.contains('/') && !value.contains('\\'));
+        Self {
+            max_lines,
+            archive_prefix,
+        }
+    }
+}
+
+/// Rotate the chain file at `path` on disk when [`RotationPolicy`]
+/// says it is over its cap, returning the [`RotationPlan`] applied, or
+/// `None` when the log is at or under the cap (or absent/empty).
+///
+/// The split follows [`plan_rotation`]: the prefix between the genesis
+/// anchor and the kept tail is written to a new numbered archive file
+/// beside `path` (created, never overwritten), then the active file is
+/// rewritten as anchor plus kept tail via a same-directory temp file
+/// renamed over it. The archive is written first, so a crash between
+/// the two leaves the unrotated chain intact and rotation safely
+/// re-runnable. The chain is verified in its current shape (plain or
+/// already anchored) before anything moves, and appending afterwards
+/// chains from the kept tail's head as usual. Serialised against
+/// appends by the same process-wide lock.
+pub fn rotate_at_cap(path: &Path, policy: &RotationPolicy) -> Result<Option<RotationPlan>> {
+    let _guard = APPEND_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    rotate_at_cap_locked(path, policy)
+}
+
+/// [`rotate_at_cap`] for a caller already holding [`APPEND_LOCK`].
+fn rotate_at_cap_locked(path: &Path, policy: &RotationPolicy) -> Result<Option<RotationPlan>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading call receipt log {}", path.display()))?;
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    let receipts = read_receipts(path)?;
+    if receipts.len() != lines.len() {
+        bail!(
+            "call receipt log {} line count does not match its parsed receipts",
+            path.display()
+        );
+    }
+    if receipts.is_empty() {
+        return Ok(None);
+    }
+    verify_tail_after_rotation(&receipts)
+        .with_context(|| format!("refusing to rotate an invalid chain in {}", path.display()))?;
+    let archive_name = next_archive_name(path, policy.archive_prefix.as_deref())?;
+    let plan = plan_rotation(receipts.len(), policy.max_lines, &archive_name);
+    let Some(archive_name) = plan.archive.clone() else {
+        return Ok(None);
+    };
+    let keep_tail = plan.keep_tail.min(receipts.len().saturating_sub(1));
+    let tail_start = receipts.len() - keep_tail;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Archive first, created new: an existing numbered archive is never
+    // overwritten, and until the rewrite below lands the active file is
+    // still the complete chain.
+    let archive_path = parent.join(&archive_name);
+    {
+        let mut archive = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&archive_path)
+            .with_context(|| format!("creating call receipt archive {}", archive_path.display()))?;
+        for line in &lines[1..tail_start] {
+            writeln!(archive, "{line}").with_context(|| {
+                format!("writing call receipt archive {}", archive_path.display())
+            })?;
+        }
+        archive
+            .flush()
+            .with_context(|| format!("flushing call receipt archive {}", archive_path.display()))?;
+        let _ = archive.sync_all();
+    }
+
+    // Then rewrite the active file as anchor plus kept tail, via a temp
+    // file in the same directory renamed over it, so the active log is
+    // never observed truncated or half-written.
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("mcp-call-receipts.jsonl");
+    let temp_path = parent.join(format!(".{file_name}.rotate-tmp"));
+    {
+        let mut temp = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+            .with_context(|| {
+                format!("creating rotated call receipt log {}", temp_path.display())
+            })?;
+        writeln!(temp, "{}", lines[0])
+            .with_context(|| format!("writing rotated call receipt log {}", temp_path.display()))?;
+        for line in &lines[tail_start..] {
+            writeln!(temp, "{line}").with_context(|| {
+                format!("writing rotated call receipt log {}", temp_path.display())
+            })?;
+        }
+        temp.flush().with_context(|| {
+            format!("flushing rotated call receipt log {}", temp_path.display())
+        })?;
+        let _ = temp.sync_all();
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error).with_context(|| {
+            format!(
+                "replacing call receipt log {} after rotation",
+                path.display()
+            )
+        });
+    }
+    store_line_count(path, 1 + keep_tail);
+    Ok(Some(plan))
+}
+
+/// The next unused archive file name for `path`: `<prefix>-<NNNN>.jsonl`
+/// with the smallest number above every existing numbered sibling.
+fn next_archive_name(path: &Path, prefix: Option<&str>) -> Result<String> {
+    let stem = match prefix {
+        Some(prefix) if !prefix.trim().is_empty() => prefix.to_string(),
+        _ => path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("mcp-call-receipts")
+            .to_string(),
+    };
+    let mut next = 1u32;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let entries =
+            std::fs::read_dir(parent).with_context(|| format!("listing {}", parent.display()))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name
+                .strip_prefix(&format!("{stem}-"))
+                .and_then(|rest| rest.strip_suffix(".jsonl"))
+                && let Ok(number) = rest.parse::<u32>()
+            {
+                next = next.max(number + 1);
+            }
+        }
+    }
+    Ok(format!("{stem}-{next:04}.jsonl"))
 }
 
 /// Plan a rotation for a chain of `receipts_count` receipts capped at
@@ -675,6 +1043,36 @@ mod tests {
             at_ms,
         )
         .expect("appending a call receipt")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_sample_with_policy(
+        path: &Path,
+        policy: &RotationPolicy,
+        tool: &str,
+        args: &Value,
+        result: &Value,
+        at_ms: i64,
+    ) -> CallReceipt {
+        append_call_with_policy(
+            path,
+            tool,
+            &definition_hash_for_tool(tool),
+            args,
+            result,
+            Some("alice"),
+            Some("session-1"),
+            Some("test-host"),
+            true,
+            3,
+            at_ms,
+            policy,
+        )
+        .expect("appending a call receipt")
+    }
+
+    fn seqs(receipts: &[CallReceipt]) -> Vec<u64> {
+        receipts.iter().map(|receipt| receipt.origin_seq).collect()
     }
 
     #[test]
@@ -998,6 +1396,179 @@ mod tests {
             verify_tail_after_rotation(&kept).expect_err("a tampered anchor must not verify");
         let message = format!("{error:#}");
         assert!(message.contains("origin_seq 1"), "{message}");
+        assert!(message.contains("receipt_hash mismatch"), "{message}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotation_on_disk_crossing_the_cap_archives_each_prefix() {
+        let (dir, path) = tmp_chain("rotate-disk");
+        let policy = RotationPolicy {
+            max_lines: 3,
+            archive_prefix: None,
+        };
+        for index in 1..=6 {
+            append_sample_with_policy(
+                &path,
+                &policy,
+                "now",
+                &json!({}),
+                &json!({"now_ms": index}),
+                index * 1_000,
+            );
+        }
+
+        // Each append past the cap of 3 archived one prefix receipt, so
+        // the active file is the anchor plus the last two receipts.
+        let active = read_receipts(&path).unwrap();
+        assert_eq!(seqs(&active), vec![1, 5, 6]);
+        assert_eq!(active.len(), 3);
+
+        let parent = path.parent().unwrap();
+        let mut archived_seqs = Vec::new();
+        for number in 1..=3 {
+            let archive = parent.join(format!("mcp-call-receipts-{number:04}.jsonl"));
+            let archived = read_receipts(&archive).unwrap();
+            assert_eq!(archived.len(), 1, "archive {number}");
+            archived_seqs.extend(seqs(&archived));
+        }
+        assert_eq!(archived_seqs, vec![2, 3, 4]);
+
+        // verify_path proves the junction: archive head chains from the
+        // anchor and the kept tail chains from the last archived receipt.
+        let report = verify_path(&path).expect("a rotated chain verifies against its archives");
+        assert_eq!(report.count, 3);
+        assert_eq!(report.head_seq, 6);
+        assert_eq!(report.head_hash, active[2].receipt_hash);
+
+        // Appending after rotation chains from the kept tail's head and
+        // rotates again, archiving seq 5.
+        let seventh = append_sample_with_policy(
+            &path,
+            &policy,
+            "now",
+            &json!({}),
+            &json!({"now_ms": 7}),
+            7_000,
+        );
+        assert_eq!(seventh.origin_seq, 7);
+        assert_eq!(seventh.prev_hash, active[2].receipt_hash);
+        let active = read_receipts(&path).unwrap();
+        assert_eq!(seqs(&active), vec![1, 6, 7]);
+        let report = verify_path(&path).expect("the twice-rotated chain verifies");
+        assert_eq!(report.head_seq, 7);
+        assert_eq!(report.head_hash, seventh.receipt_hash);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotation_under_the_cap_creates_no_archive() {
+        let (dir, path) = tmp_chain("rotate-under-cap");
+        let policy = RotationPolicy {
+            max_lines: 10,
+            archive_prefix: None,
+        };
+        for index in 1..=3 {
+            append_sample_with_policy(
+                &path,
+                &policy,
+                "now",
+                &json!({}),
+                &json!({"now_ms": index}),
+                index * 1_000,
+            );
+        }
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![RECEIPT_FILE.to_string()]);
+        assert!(rotate_at_cap(&path, &policy).unwrap().is_none());
+        assert_eq!(verify_path(&path).unwrap().count, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotate_at_cap_performs_the_planned_split_on_disk() {
+        let (dir, path) = tmp_chain("rotate-at-cap");
+        let roomy = RotationPolicy {
+            max_lines: 100,
+            archive_prefix: None,
+        };
+        for index in 1..=6 {
+            append_sample_with_policy(
+                &path,
+                &roomy,
+                "now",
+                &json!({}),
+                &json!({"now_ms": index}),
+                index * 1_000,
+            );
+        }
+        let tight = RotationPolicy {
+            max_lines: 3,
+            archive_prefix: None,
+        };
+        let plan = rotate_at_cap(&path, &tight)
+            .unwrap()
+            .expect("six receipts over a cap of three rotate");
+        assert_eq!(plan.keep_tail, 2);
+        assert_eq!(
+            plan.archive.as_deref(),
+            Some("mcp-call-receipts-0001.jsonl")
+        );
+        let active = read_receipts(&path).unwrap();
+        assert_eq!(seqs(&active), vec![1, 5, 6]);
+        let archive = path.parent().unwrap().join("mcp-call-receipts-0001.jsonl");
+        assert_eq!(seqs(&read_receipts(&archive).unwrap()), vec![2, 3, 4]);
+        assert_eq!(verify_path(&path).unwrap().head_seq, 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verify_path_rejects_a_rotation_whose_archive_is_missing_or_tampered() {
+        let (dir, path) = tmp_chain("rotate-junction");
+        let roomy = RotationPolicy {
+            max_lines: 100,
+            archive_prefix: None,
+        };
+        for index in 1..=6 {
+            append_sample_with_policy(
+                &path,
+                &roomy,
+                "now",
+                &json!({}),
+                &json!({"now_ms": index}),
+                index * 1_000,
+            );
+        }
+        let tight = RotationPolicy {
+            max_lines: 3,
+            archive_prefix: None,
+        };
+        rotate_at_cap(&path, &tight)
+            .unwrap()
+            .expect("rotation applies");
+        let archive = path.parent().unwrap().join("mcp-call-receipts-0001.jsonl");
+        assert!(verify_path(&path).is_ok());
+
+        // Without its archive the tail's junction has no proof.
+        let saved = std::fs::read_to_string(&archive).unwrap();
+        std::fs::remove_file(&archive).unwrap();
+        let error = verify_path(&path).expect_err("a missing archive must not verify");
+        assert!(
+            format!("{error:#}").contains("missing its archive"),
+            "{error:#}"
+        );
+
+        // A tampered archive breaks the reconstructed chain at its seq.
+        std::fs::write(
+            &archive,
+            saved.replace("\"tool_name\":\"now\"", "\"tool_name\":\"now_tampered\""),
+        )
+        .unwrap();
+        let error = verify_path(&path).expect_err("a tampered archive must not verify");
+        let message = format!("{error:#}");
         assert!(message.contains("receipt_hash mismatch"), "{message}");
         let _ = std::fs::remove_dir_all(dir);
     }
