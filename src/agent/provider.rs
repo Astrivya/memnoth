@@ -2607,10 +2607,14 @@ impl<'a> Toolbox<'a> {
         use std::collections::btree_map::Entry;
         let fingerprint = mcp_fingerprint(server);
         let connect = || {
+            let config = server.clone();
             memnoth_mcp_client::Client::connect(
                 server.transport_scrubbed()?,
                 Duration::from_secs(20),
             )
+            // Pooled for the whole session, so a server can die between two
+            // turns; the client then restarts it from the same entry.
+            .map(|client| client.with_reconnect(move || config.transport_scrubbed()))
             .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
         };
         let mut pool = self

@@ -455,16 +455,42 @@ fn stable_seed(message: &Value) -> u64 {
     fnv1a_64(&bytes)
 }
 
+/// Opens a new transport to the server a [`Client`] was connected to.
+type Reconnect = Box<dyn FnMut() -> Result<Box<dyn Transport>> + Send>;
+
+/// Stands in for a transport that was closed because its server stopped
+/// answering. It keeps the address for diagnostics and refuses everything
+/// else, so a failed reconnect is tried again by the next operation.
+struct ClosedTransport {
+    label: String,
+}
+
+impl Transport for ClosedTransport {
+    fn round_trip(&mut self, _message: &Value, _timeout: Duration) -> Result<Value> {
+        bail!("the connection to `{}` is closed", self.label)
+    }
+
+    fn describe(&self) -> String {
+        self.label.clone()
+    }
+}
+
 pub struct Client {
     transport: Box<dyn Transport>,
+    /// How to open a replacement transport. `None` for a client built from
+    /// a bare transport: it can report a dead connection, not replace it.
+    reconnect: Option<Reconnect>,
+    /// When the server last answered a request, by `now_fn`. The idle check
+    /// in [`Self::ensure_live`] measures from here.
+    last_reply_at: Instant,
     next_id: u64,
     info: ServerInfo,
     tools: Option<Vec<ToolInfo>>,
     /// Split deadlines for this connection: requests made while
     /// connecting (discovery, the standard handshake and its verifying
     /// list fetch) use `connect_timeout`; every later request uses
-    /// `call_timeout`. `idle_timeout` is stored and exposed here only —
-    /// no idle timer runs on it yet.
+    /// `call_timeout`. `idle_timeout` is checked on access, before a
+    /// request is sent (see [`Self::ensure_live`]).
     policy: RecoveryPolicy,
     /// The revision to declare on every request. Initially the stateless
     /// revision; replaced by the server's answer to `initialize` on a legacy
@@ -556,6 +582,8 @@ impl Client {
     ) -> Result<Self> {
         let mut client = Self {
             transport,
+            reconnect: None,
+            last_reply_at: Instant::now(),
             next_id: 1,
             info: ServerInfo::default(),
             tools: None,
@@ -654,6 +682,83 @@ impl Client {
         // deadline, not the per-call one.
         let (tools, list_ttl_ms) = self.fetch_tools_with(self.policy.connect_timeout)?;
         self.store_tools(tools, list_ttl_ms);
+        Ok(())
+    }
+
+    /// Give this client a way to open a new transport to the same server.
+    /// It is used when the connection has been idle for
+    /// `policy.idle_timeout` and the server no longer answers.
+    pub fn with_reconnect(
+        mut self,
+        reconnect: impl FnMut() -> Result<Box<dyn Transport>> + Send + 'static,
+    ) -> Self {
+        self.reconnect = Some(Box::new(reconnect));
+        self
+    }
+
+    /// Check a connection that has been idle for `policy.idle_timeout`
+    /// before it is used, and replace it if the server is gone.
+    ///
+    /// Idle alone does not close a connection: a stdio server may hold
+    /// state (an open browser, a login) that a restart would throw away.
+    /// One `ping`, bounded by `connect_timeout`, decides instead. This runs
+    /// before the caller's request is sent, so recovering here can never
+    /// apply a mutating call twice.
+    fn ensure_live(&mut self) -> Result<()> {
+        let idle = self
+            .now()
+            .checked_duration_since(self.last_reply_at)
+            .unwrap_or(Duration::ZERO);
+        if idle < self.policy.idle_timeout {
+            return Ok(());
+        }
+        let id = self.next_id();
+        let ping = protocol::ping_version(id, &self.protocol_version);
+        let Err(error) = self.request_with_timeout(ping, "ping", self.policy.connect_timeout)
+        else {
+            return Ok(());
+        };
+        let error = error.context(format!(
+            "`{}` was idle for {}s and no longer answers",
+            self.address(),
+            idle.as_secs()
+        ));
+        let Some(mut reconnect) = self.reconnect.take() else {
+            return Err(error);
+        };
+        let outcome = self.replace_connection(&mut reconnect);
+        self.reconnect = Some(reconnect);
+        outcome.with_context(|| format!("{error:#}; reconnecting failed"))
+    }
+
+    /// Close the current transport, open a new one and repeat the
+    /// handshake. Everything learned from the old connection is dropped,
+    /// the tool list included. What belongs to the client is kept: its
+    /// policy, clocks, counters and claimed idempotency keys.
+    fn replace_connection(&mut self, reconnect: &mut Reconnect) -> Result<()> {
+        // Close first: two copies of a server can fight over a port or a
+        // database lock.
+        self.transport = Box::new(ClosedTransport {
+            label: self.address(),
+        });
+        let fresh = Self::connect_with_policy(reconnect()?, self.policy)?;
+        let now = self.now();
+        self.transport = fresh.transport;
+        self.next_id = fresh.next_id;
+        self.info = fresh.info;
+        self.protocol_version = fresh.protocol_version;
+        self.tools_fetched_at = fresh.tools.as_ref().map(|_| now);
+        self.tools = fresh.tools;
+        self.tools_stale = fresh.tools_stale;
+        self.tools_generation = self.tools_generation.wrapping_add(1);
+        self.progress_notifications_seen = self
+            .progress_notifications_seen
+            .saturating_add(fresh.progress_notifications_seen);
+        self.discover_ttl_ms = fresh.discover_ttl_ms;
+        self.tools_cache_ttl_ms = fresh.tools_cache_ttl_ms;
+        self.tools_list_changed_advertised = fresh.tools_list_changed_advertised;
+        self.listen_state = fresh.listen_state;
+        self.last_reply_at = now;
         Ok(())
     }
 
@@ -781,6 +886,7 @@ impl Client {
             .transport
             .round_trip(&message, timeout)
             .with_context(|| format!("{what} failed"))?;
+        self.last_reply_at = self.now();
         // Whatever rode beside the reply — a `progress` for this very call,
         // a tools-change announcement — is classified now, so the stale
         // flag and the progress count are current before the caller acts
@@ -827,6 +933,7 @@ impl Client {
                 .with_context(|| format!("{what} failed"));
             match attempt {
                 Ok(reply) => {
+                    self.last_reply_at = self.now();
                     self.drain_pending_notifications();
                     return Ok(reply);
                 }
@@ -938,9 +1045,7 @@ impl Client {
         self.discover_ttl_ms
     }
 
-    /// The recovery policy stored on this client. `idle_timeout` is
-    /// exposed here only in this slice: it is stored, but no idle
-    /// check runs on it yet.
+    /// The recovery policy stored on this client.
     pub fn policy(&self) -> RecoveryPolicy {
         self.policy
     }
@@ -983,7 +1088,12 @@ impl Client {
         // Frames that arrived while idle (stdio needs no request in flight
         // to deliver them) must be classified before the cache is consulted.
         self.drain_pending_notifications();
-        if self.tools.is_none() || self.tools_stale || self.tools_cache_expired() {
+        if self.tools_need_fetch() {
+            // May reconnect, and a standard handshake fetches the list
+            // itself, so ask again before fetching.
+            self.ensure_live()?;
+        }
+        if self.tools_need_fetch() {
             let generation = self.tools_generation;
             let (tools, list_ttl_ms) = self.fetch_tools()?;
             self.store_tools(tools, list_ttl_ms);
@@ -1001,11 +1111,16 @@ impl Client {
         }
     }
 
+    fn tools_need_fetch(&self) -> bool {
+        self.tools.is_none() || self.tools_stale || self.tools_cache_expired()
+    }
+
     /// Re-read the list, discarding the cache. The re-read is stamped
     /// with a fresh fetch time and the expiry it carries, like any
     /// other fetch.
     pub fn refresh_tools(&mut self) -> Result<&[ToolInfo]> {
         self.drain_pending_notifications();
+        self.ensure_live()?;
         let generation = self.tools_generation;
         let (tools, list_ttl_ms) = self.fetch_tools()?;
         self.store_tools(tools, list_ttl_ms);
@@ -1118,6 +1233,7 @@ impl Client {
         arguments: Value,
         logical: &LogicalCall,
     ) -> Result<CallOutcome> {
+        self.ensure_live()?;
         let id = self.next_id();
         let mut message = protocol::tools_call_version(id, tool, arguments, &self.protocol_version);
         if let LogicalCall::MutatingWithIdempotencyKey(key) = logical
@@ -1703,7 +1819,7 @@ mod tests {
     fn policy_timeouts_are_applied_to_connect_and_call_requests() {
         // Default policy through the compatibility constructor: the
         // connect-phase discovery runs under the default connect
-        // deadline, and the idle bound is stored and exposed only.
+        // deadline.
         let transport = Scripted::probe_only(renaming(None, None, false));
         let deadlines = Arc::clone(&transport.deadlines);
         let mut client = Client::connect(Box::new(transport), Duration::from_millis(500)).unwrap();
@@ -1736,11 +1852,6 @@ mod tests {
         };
         let mut client = Client::connect_with_policy(Box::new(transport), policy).unwrap();
         assert_eq!(client.policy(), policy);
-        assert_eq!(
-            client.policy().idle_timeout,
-            Duration::from_secs(44),
-            "idle_timeout is stored and exposed, not yet run"
-        );
         assert_eq!(
             deadline_for(&deadlines, "server/discover"),
             Some(Duration::from_secs(3))
@@ -2071,5 +2182,181 @@ mod tests {
             "retrying with the same credentials only repeats the refusal"
         );
         assert!(delays.lock().unwrap().is_empty());
+    }
+
+    /// What a scripted server does with a `ping`.
+    #[derive(Clone, Copy)]
+    enum Ping {
+        Answers,
+        Refuses,
+        Stalls,
+    }
+
+    /// A server whose only tool, and whose reply to a call, is `name`.
+    /// Once it stalls it answers nothing, as a hung process would.
+    fn server_named(name: &'static str, ping: Ping) -> Scripted {
+        let mut stalled = false;
+        Scripted::probe_only(Box::new(move |message| {
+            if stalled {
+                bail!("timed out after 5s waiting for the reply");
+            }
+            let id = message["id"].clone();
+            match (message["method"].as_str(), ping) {
+                (Some("server/discover"), _) => Ok(discover_with(message, None, false)),
+                (Some("tools/list"), _) => Ok(list_page(message, json!([tool(name)]), None)),
+                (Some("ping"), Ping::Refuses) => Ok(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32601, "message": "method not found: ping" }
+                })),
+                (Some("ping"), Ping::Stalls) => {
+                    stalled = true;
+                    bail!("timed out after 5s waiting for the reply")
+                }
+                (Some("tools/call"), _) => Ok(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "content": [{ "type": "text", "text": name }] }
+                })),
+                _ => Ok(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+            }
+        }))
+    }
+
+    /// Give `client` replacement servers, handed out in order; when they run
+    /// out the reconnect fails. Returns how many reconnects were attempted.
+    fn reconnect_to(client: Client, servers: Vec<Scripted>) -> (Client, Arc<Mutex<usize>>) {
+        let attempts = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&attempts);
+        let mut servers = VecDeque::from(servers);
+        let client = client.with_reconnect(move || {
+            *counter.lock().unwrap() += 1;
+            match servers.pop_front() {
+                Some(server) => Ok(Box::new(server) as Box<dyn Transport>),
+                None => bail!("cannot start `scripted`"),
+            }
+        });
+        (client, attempts)
+    }
+
+    #[test]
+    fn a_stalled_idle_connection_is_replaced_before_the_call_is_sent() {
+        let (client, old, _) = connect_fast(server_named("old", Ping::Stalls), fast_policy());
+        let replacement = server_named("new", Ping::Answers);
+        let new = Arc::clone(&replacement.seen);
+        let (mut client, attempts) = reconnect_to(client, vec![replacement]);
+        let clock = install_fake_clock(&mut client);
+        client.last_reply_at = *clock.lock().unwrap();
+        assert_eq!(tool_names(&mut client), ["old"]);
+        client.call_keyed("old", json!({})).unwrap();
+
+        // Just inside the limit: no check, no reconnect.
+        advance(
+            &clock,
+            fast_policy().idle_timeout - Duration::from_millis(1),
+        );
+        assert_eq!(client.call("old", json!({})).unwrap().text(), "old");
+        assert_eq!(method_count(&old, "ping"), 0);
+
+        // At the limit the check runs, fails, and the call goes to the new
+        // server only, although an unkeyed write is never retried.
+        advance(&clock, fast_policy().idle_timeout);
+        assert_eq!(client.call("new", json!({})).unwrap().text(), "new");
+        assert_eq!(method_count(&old, "ping"), 1);
+        assert_eq!(
+            method_count(&old, "tools/call"),
+            2,
+            "the stalled server never saw the third call"
+        );
+        assert_eq!(method_count(&new, "tools/call"), 1);
+        assert_eq!(*attempts.lock().unwrap(), 1);
+
+        // The old server's tool list went with it; the claimed key did not.
+        assert_eq!(tool_names(&mut client), ["new"]);
+        assert_eq!(client.idempotency_guard().len(), 1);
+        client.call("new", json!({})).unwrap();
+        assert_eq!(method_count(&new, "ping"), 0, "the idle clock restarted");
+    }
+
+    #[test]
+    fn an_idle_server_that_still_answers_is_kept() {
+        // A refusal is an answer too: not every server implements `ping`.
+        for ping in [Ping::Answers, Ping::Refuses] {
+            let (client, seen, _) = connect_fast(server_named("old", ping), fast_policy());
+            let (mut client, attempts) = reconnect_to(client, Vec::new());
+            let clock = install_fake_clock(&mut client);
+
+            advance(&clock, fast_policy().idle_timeout * 2);
+            assert_eq!(client.call("old", json!({})).unwrap().text(), "old");
+            assert_eq!(method_count(&seen, "ping"), 1);
+            assert_eq!(*attempts.lock().unwrap(), 0, "its state must survive");
+        }
+    }
+
+    #[test]
+    fn listing_tools_also_recovers_and_a_cached_list_needs_no_check() {
+        let (client, old, _) = connect_fast(server_named("old", Ping::Stalls), fast_policy());
+        let (mut client, attempts) = reconnect_to(client, vec![server_named("new", Ping::Answers)]);
+        let clock = install_fake_clock(&mut client);
+        assert_eq!(tool_names(&mut client), ["old"]);
+
+        advance(&clock, fast_policy().idle_timeout * 2);
+        assert_eq!(tool_names(&mut client), ["old"]);
+        assert_eq!(method_count(&old, "ping"), 0, "nothing was sent");
+
+        assert_eq!(client.refresh_tools().unwrap()[0].name, "new");
+        assert_eq!(*attempts.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_failed_reconnect_is_reported_and_tried_again() {
+        let (client, _, _) = connect_fast(server_named("old", Ping::Stalls), fast_policy());
+        // The first replacement is refused by its own handshake.
+        let broken = Scripted::probe_only(Box::new(|_| bail!("cannot reach `scripted`")));
+        let (mut client, attempts) =
+            reconnect_to(client, vec![broken, server_named("new", Ping::Answers)]);
+        let clock = install_fake_clock(&mut client);
+
+        advance(&clock, fast_policy().idle_timeout);
+        let error = format!("{:#}", client.call("old", json!({})).unwrap_err());
+        assert!(error.contains("no longer answers"), "{error}");
+        assert!(error.contains("cannot reach"), "{error}");
+
+        assert_eq!(client.call("new", json!({})).unwrap().text(), "new");
+        assert_eq!(*attempts.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn without_a_reconnect_a_stalled_idle_connection_is_an_error() {
+        let (mut client, seen, _) = connect_fast(server_named("old", Ping::Stalls), fast_policy());
+        let clock = install_fake_clock(&mut client);
+        advance(&clock, fast_policy().idle_timeout);
+
+        let error = format!("{:#}", client.call("old", json!({})).unwrap_err());
+        assert!(error.contains("no longer answers"), "{error}");
+        assert_eq!(method_count(&seen, "tools/call"), 0);
+    }
+
+    /// The same recovery over a real process: the first server exits after
+    /// the handshake, the second one answers the call.
+    #[cfg(unix)]
+    #[test]
+    fn a_stdio_server_that_died_while_idle_is_restarted() {
+        let spawn = |script: &str| -> Result<Box<dyn Transport>> {
+            Ok(Box::new(crate::StdioTransport::spawn(
+                "sh",
+                &["-c".to_string(), script.to_string()],
+                &std::collections::BTreeMap::new(),
+            )?))
+        };
+        // Ids are per connection: discovery is always 2, the call after it 3.
+        const DISCOVER: &str = r#"read -r _; echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersions":["2026-07-28"]}}'"#;
+        const CALL: &str = r#"read -r _; echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"restarted"}]}}'; read -r _"#;
+        let policy = RecoveryPolicy {
+            idle_timeout: Duration::ZERO,
+            ..RecoveryPolicy::default()
+        };
+        let mut client = Client::connect_with_policy(spawn(DISCOVER).unwrap(), policy)
+            .unwrap()
+            .with_reconnect(move || spawn(&format!("{DISCOVER}; {CALL}")));
+        assert_eq!(client.call("any", json!({})).unwrap().text(), "restarted");
     }
 }

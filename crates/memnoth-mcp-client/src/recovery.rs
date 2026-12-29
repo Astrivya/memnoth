@@ -34,7 +34,7 @@
 //! | Field | Proposed default | Rationale |
 //! |---|---|---|
 //! | `connect_timeout` | 8 s | Matches the existing launch bound used elsewhere in this workspace; a server that cannot start within it is treated as down. |
-//! | `idle_timeout` | 300 s (5 min) | The shorter idle bound discussed in the report; conservative for both transports. Stdio deployments may raise it. |
+//! | `idle_timeout` | 300 s (5 min) | The shorter idle bound discussed in the report; conservative for both transports. Only a server that no longer answers is reconnected, so a quiet one keeps its state. |
 //! | `call_timeout` | 120 s | Well above the current single 20 s deadline, so legitimately long tools are not cut off by a startup-sized budget. |
 //! | `max_retries` | 5 | Five retries after the first attempt, then the failure is surfaced. |
 //! | `backoff_base` | 1 s | First retry waits about a second (plus deterministic jitter). |
@@ -66,9 +66,10 @@ pub struct RecoveryPolicy {
     /// How long one connect/startup attempt may take before it is
     /// abandoned and (subject to [`retry_decision`]) retried.
     pub connect_timeout: Duration,
-    /// How long a connection may sit idle before it is considered
-    /// stale. Checked by the caller on access; this module starts no
-    /// timers.
+    /// How long a connection may go without a reply before the next
+    /// request checks it with a `ping`. A server that answers is kept; one
+    /// that does not is reconnected (see `Client::with_reconnect`). Checked
+    /// by the client on access; nothing runs in the background.
     pub idle_timeout: Duration,
     /// How long one call may run before it is abandoned. Separate from
     /// `connect_timeout` so a long tool is not held to a startup budget.
