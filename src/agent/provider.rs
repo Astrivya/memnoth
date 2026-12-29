@@ -6647,6 +6647,28 @@ fn history_from_selection(selection: &Selection) -> Vec<Exchange> {
         .collect()
 }
 
+/// Vault that stores compaction pins for this turn, when it exists.
+///
+/// Mirrors the CLI resolution: explicit `MEMNOTH_VAULT`, an opted-in
+/// project-local vault, else the per-user vault. A missing vault means no
+/// pins yet; opening the turn must not create one as a side effect.
+fn compaction_pin_vault_path(root: &Path) -> Option<PathBuf> {
+    let path = if let Some(explicit) = std::env::var_os("MEMNOTH_VAULT") {
+        PathBuf::from(explicit)
+    } else if crate::context::project_local_vault_enabled(root) {
+        crate::context::project_local_vault_path(root, memnoth_engine::DEFAULT_NAMESPACE).ok()?
+    } else {
+        let state = crate::context::memnoth_home().ok()?;
+        memnoth_engine::vault_path(&state, memnoth_engine::DEFAULT_NAMESPACE).ok()?
+    };
+    path.is_file().then_some(path)
+}
+
+fn open_compaction_pin_vault(root: &Path) -> Option<memnoth_engine::MemoryEngine> {
+    let path = compaction_pin_vault_path(root)?;
+    memnoth_engine::open_vault(&path).ok()
+}
+
 /// Wire compaction into the turn's history: exact facts survive verbatim,
 /// narrative may be summarised, and retention is asserted so an exact fact
 /// is never silently paraphrased or dropped.
@@ -6655,13 +6677,31 @@ fn history_from_selection(selection: &Selection) -> Vec<Exchange> {
 /// summarised away is recorded (never silently dropped), unless nothing was
 /// lost or `dry_run` is set — a dry run records nothing (F101 slice 1; see
 /// [`crate::compaction_loss`]).
+#[cfg(test)]
 fn compact_history(
     history: &[Exchange],
     budget_tokens: usize,
     session_id: &str,
     dry_run: bool,
 ) -> Result<(Vec<Exchange>, Option<CompactionLossRecord>)> {
-    let facts: Vec<Fact> = history.iter().enumerate().map(exchange_to_fact).collect();
+    compact_history_with_pins(history, budget_tokens, session_id, dry_run, None)
+}
+
+/// [`compact_history`] with vault pins applied to matching facts. Pins are
+/// keyed by content hash, so a fact pinned in an earlier session stays
+/// verbatim in this one.
+fn compact_history_with_pins(
+    history: &[Exchange],
+    budget_tokens: usize,
+    session_id: &str,
+    dry_run: bool,
+    pin_vault: Option<&memnoth_engine::MemoryEngine>,
+) -> Result<(Vec<Exchange>, Option<CompactionLossRecord>)> {
+    let at_ms = u64::try_from(session_now_ms()).unwrap_or(0);
+    let mut facts: Vec<Fact> = history.iter().enumerate().map(exchange_to_fact).collect();
+    if let Some(engine) = pin_vault {
+        crate::compaction_loss::apply_vault_pins(engine, &mut facts, at_ms)?;
+    }
     let selection = select(&facts, budget_tokens);
     retention_ok(&facts, &selection).map_err(|failures| {
         anyhow::anyhow!("compaction lost exact facts: {}", failures.join(", "))
@@ -6678,7 +6718,7 @@ fn compact_history(
         budget_tokens,
         kept_history.len(),
         selection.tokens,
-        u64::try_from(session_now_ms()).unwrap_or(0),
+        at_ms,
         dry_run,
     );
     Ok((kept_history, loss))
@@ -6987,8 +7027,14 @@ pub(crate) fn run_turn_attached_activatable(
     // selection summarised away is captured as a loss record and carried
     // on the turn's `Answer`.
     let before_compaction = history.len();
-    let (history, turn_loss) =
-        compact_history(history, settings.prompt_budget(), session_id, false)?;
+    let pin_vault = open_compaction_pin_vault(root);
+    let (history, turn_loss) = compact_history_with_pins(
+        history,
+        settings.prompt_budget(),
+        session_id,
+        false,
+        pin_vault.as_ref(),
+    )?;
     let turn_losses: Vec<CompactionLossRecord> = turn_loss.into_iter().collect();
     if history.len() < before_compaction {
         emit(ApiEvent::Compacted);
@@ -9540,6 +9586,31 @@ mod tests {
         let (kept, loss) = compact_history(&history, 10, "sess-test", true).unwrap();
         assert!(kept.len() < history.len(), "compaction itself still runs");
         assert!(loss.is_none(), "a dry run records nothing");
+    }
+
+    #[test]
+    fn compact_history_honours_a_vault_pin_from_an_earlier_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.db");
+        let engine = memnoth_engine::open_vault(&vault_path).unwrap();
+        let history = fabricated_history();
+        let pinned_text = history[1].text.clone();
+        let hash = crate::compaction_loss::content_hash(&pinned_text);
+        let now = u64::try_from(memnoth_session::now_ms()).unwrap_or(0);
+        crate::compaction_loss::persist_vault_pin(&engine, &hash, None, now).unwrap();
+
+        let (kept, loss) =
+            compact_history_with_pins(&history, 10, "sess-test", false, Some(&engine)).unwrap();
+        assert!(
+            kept.iter().any(|exchange| exchange.text == pinned_text),
+            "the pinned narrative survives compaction"
+        );
+        let loss = loss.expect("the unpinned narrative is still summarised");
+        assert_eq!(
+            loss.counts.kept_verbatim, 2,
+            "decision and pinned narrative"
+        );
+        assert_eq!(loss.counts.dropped, 1);
     }
 
     #[test]

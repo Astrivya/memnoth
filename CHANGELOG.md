@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Exiting the TUI restores the shell screen even when a terminal mode is unsupported and prints a resume command for the saved session.
 - **HTTP MCP requests report deadlines instead of closing silently.** An SSE request that reaches its deadline cancels its work and emits one terminal JSON-RPC error (`-31000`, `data.deadlineMs`); a plain JSON request past its deadline returns HTTP 504 with the same error body. Writes are clamped to the remaining budget, cancellation reasons are logged distinctly, and `HttpTiming` exposes `write_budget` (30 s) and `request_budget` (600 s). Deadline tests use an injectable per-server clock so host load cannot fail healthy requests.
+- **Compaction pins persist in the vault across sessions.** Pinning an entry in a compaction-loss record writes a `fact` observation keyed by the entry's content hash. Context selection honours a live pin in later sessions by keeping the matching fact verbatim. Unpinning revokes the pin entity, and an expiry deadline stops the pin from being honoured at or after that instant.
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
 - The MCP client enforces `idle_timeout` (5 minutes by default). The next request after that long without a reply checks the server with a `ping` first, and reconnects if it no longer answers. A server that answers keeps its connection and state. (#154)
 
