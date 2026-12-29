@@ -3542,11 +3542,33 @@ impl<'a> Toolbox<'a> {
         // long after `cmd` is gone).
         self.check_cancelled()?;
 
-        let mut command_process =
-            std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        // On Windows, `cmd.exe` mangles an inline script passed with
+        // `-c`/`-e` when it contains nested quotes, parentheses or other cmd
+        // syntax. Run that one shape from a temporary script file instead, and
+        // keep every other command in the platform shell. `_inline_script`
+        // owns the temporary file and removes it when this call returns.
+        let inline_script = {
+            #[cfg(windows)]
+            {
+                rewrite_inline_script(&command)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        };
+        let mut command_process = if let Some(script) = inline_script.as_ref() {
+            let mut process = std::process::Command::new(&script.program);
+            process.args(&script.args);
+            process
+        } else {
+            let mut process = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+            process
+                .arg(if cfg!(windows) { "/C" } else { "-c" })
+                .arg(&command);
+            process
+        };
         command_process
-            .arg(if cfg!(windows) { "/C" } else { "-c" })
-            .arg(&command)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -3580,7 +3602,9 @@ impl<'a> Toolbox<'a> {
         // binary that breaks the next build.
         let pid = child.id();
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watching = finished.clone();
+        let timeout_watch = timed_out.clone();
         // The watchdog also carries the turn's cancellation token: a cancel
         // requested while a check runs kills its process tree at the next
         // poll instead of waiting out the timeout.
@@ -3601,6 +3625,10 @@ impl<'a> Toolbox<'a> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            if watching.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            timeout_watch.store(true, std::sync::atomic::Ordering::Relaxed);
             kill_tree(pid);
         });
         let output = child
@@ -3614,27 +3642,26 @@ impl<'a> Toolbox<'a> {
             bail!("cancelled; the command was killed and its output was discarded");
         }
 
-        let code = output.status.code().unwrap_or(-1);
+        let timed_out = timed_out.load(std::sync::atomic::Ordering::Relaxed);
+        let mut code = output.status.code().unwrap_or(-1);
+        if timed_out && code == 0 {
+            // A killed command did not succeed, even if the shell reported 0.
+            code = -1;
+        }
         if code != 0 {
             // The only evidence Debug mode has. Recorded here because this is
             // the one place a failure is observed.
             self.debug_reproduced = true;
         }
-        let mut text = format!("$ {command}\nexit {code}\n");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stdout.trim().is_empty() {
-            text.push_str(&format!("--stdout--\n{}\n", clip(&stdout, 8000)));
-        }
-        if !stderr.trim().is_empty() {
-            text.push_str(&format!("--stderr--\n{}\n", clip(&stderr, 4000)));
-        }
-        if let Some(hint) = cmd_failure_hint(&stderr) {
-            text.push_str(hint);
-        }
-        if stdout.trim().is_empty() && stderr.trim().is_empty() {
-            text.push_str("(no output)\n");
-        }
+        let text = format_command_output(
+            &command,
+            code,
+            &output.stdout,
+            &output.stderr,
+            timed_out.then_some(timeout_ms),
+        );
+        // Drop the temporary inline script after the command has finished with it.
+        drop(inline_script);
         Ok(text)
     }
 
@@ -5645,7 +5672,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "run_command",
-            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Exit 0 confirms success; a non-zero exit means the command failed, so report it as attempted and failed, not completed. If a command exits non-zero, diagnose the error and try at most one compatible alternative; if it still fails, stop and report what you could not verify instead of retrying variants. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
+            "Run a shell command starting in the workspace and return its exit code, stdout and stderr (not confined: the shell can change directory). On Windows it runs through `cmd.exe` (`cmd /C`); elsewhere through `sh -c`. On Windows, simple inline scripts such as `python -c \"...\"` and `node -e \"...\"` are run from a temporary script file so nested quotes do not break in cmd.exe. Use commands for that shell (on Windows: `dir`, `type`, `findstr`, `where`, `more`; not `ls`, `cat`, `head`, `grep`, or `pwd`). If a command fails because of the shell, explain it and retry once with a compatible command. Exit 0 confirms success; a non-zero exit means the command failed, so report it as attempted and failed, not completed. If a command exits non-zero, diagnose the error and try at most one compatible alternative; if it still fails, stop and report what you could not verify instead of retrying variants. Both stdout and stderr are captured with the exit code, and a failure keeps stderr visible even after long stdout. Do not start servers or long-running processes with `run_command`; use `start_run` instead, and verify an app boots with a non-blocking import or compile check. If a command times out, the process tree is killed and the partial output so far is returned with a timeout note; pass a short `timeout_ms` for probes that may block. Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
             json!({
                 "type": "object",
                 "properties": {
@@ -5772,6 +5799,257 @@ fn cmd_failure_hint(stderr: &str) -> Option<&'static str> {
         )
 }
 
+/// Format one `run_command` result inside `TOOL_RESULT_CHARS`.
+///
+/// The header, both streams and the timeout note share one character budget.
+/// On a failure stderr gets the larger share so a traceback survives a long
+/// stdout. The total is already bounded here, so the outer tool-result clip
+/// never cuts a later section (such as stderr) off entirely.
+fn format_command_output(
+    command: &str,
+    code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+    timed_out_ms: Option<u64>,
+) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut header = format!("$ {command}\nexit {code}\n");
+    if let Some(ms) = timed_out_ms {
+        header.push_str(&format!(
+            "(timed out after {ms}ms; process tree killed; partial output below. \
+             For a server use start_run; to verify an app boots, run a non-blocking \
+             import or compile check.)\n"
+        ));
+    }
+    if let Some(hint) = cmd_failure_hint(&stderr) {
+        header.push_str(hint);
+    }
+    let limit = TOOL_RESULT_CHARS;
+    let header_len = header.chars().count();
+    if header_len >= limit {
+        return clip(&header, limit);
+    }
+    let stdout = stdout.trim_end();
+    let stderr = stderr.trim_end();
+    let stdout_block = !stdout.trim().is_empty();
+    let stderr_block = !stderr.trim().is_empty();
+    if !stdout_block && !stderr_block {
+        header.push_str("(no output)\n");
+        return clip(&header, limit);
+    }
+    // Marker line plus the trailing newline of each present stream section.
+    let sections = stdout_block as usize + stderr_block as usize;
+    let section_overhead = sections * ("--stdout--\n".len() + 1);
+    let content_budget = limit
+        .saturating_sub(header_len)
+        .saturating_sub(section_overhead);
+    let stdout_len = stdout.chars().count();
+    let failure = code != 0 || timed_out_ms.is_some();
+    let (stdout_allow, stderr_allow) = if stdout_block && stderr_block {
+        // Give the stream that matters more for this result a 60% floor, then
+        // let the other stream use any space the first one does not need.
+        let preferred = content_budget * 3 / 5;
+        if failure {
+            let stdout_allow = stdout_len.min(content_budget.saturating_sub(preferred));
+            (stdout_allow, content_budget.saturating_sub(stdout_allow))
+        } else {
+            let stdout_allow = stdout_len.min(preferred);
+            (stdout_allow, content_budget.saturating_sub(stdout_allow))
+        }
+    } else if stdout_block {
+        (content_budget, 0)
+    } else {
+        (0, content_budget)
+    };
+    let mut text = header;
+    if stdout_block {
+        text.push_str("--stdout--\n");
+        text.push_str(&clip(stdout, stdout_allow.max(1)));
+        text.push('\n');
+    }
+    if stderr_block {
+        text.push_str("--stderr--\n");
+        text.push_str(&clip(stderr, stderr_allow.max(1)));
+        text.push('\n');
+    }
+    text
+}
+
+/// An inline interpreter script moved to a temporary file on Windows.
+#[cfg(windows)]
+struct InlineScript {
+    program: String,
+    args: Vec<String>,
+    /// Removes the temporary script when the command finishes.
+    _file: TempScript,
+}
+
+#[cfg(windows)]
+struct TempScript {
+    path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Rewrite `python -c "..."` / `node -e "..."` into a direct interpreter
+/// invocation on a temporary script file on Windows.
+///
+/// `cmd.exe` splits and re-parses quoted inline scripts, so nested quotes and
+/// cmd syntax in the payload break the program. Only a simple single invocation
+/// is rewritten; a compound command keeps its cmd semantics. A write failure
+/// falls back to the normal shell path.
+#[cfg(windows)]
+fn rewrite_inline_script(command: &str) -> Option<InlineScript> {
+    let tokens = split_windows_command(command)?;
+    if tokens.len() < 3 {
+        return None;
+    }
+    let program = tokens[0].clone();
+    let stem = Path::new(&program)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(&program)
+        .to_ascii_lowercase();
+    let is_python = matches!(stem.as_str(), "python" | "python3" | "py");
+    let is_node = matches!(stem.as_str(), "node" | "nodejs");
+    let mut prefix_opts = Vec::new();
+    let flag_at = if is_python {
+        let mut index = 1;
+        while index < tokens.len() {
+            let token = &tokens[index];
+            if token == "-c" {
+                break;
+            }
+            // Common harmless interpreter flags such as -u, -B or `py -3`.
+            let python_flag = token.starts_with('-')
+                && token != "-m"
+                && token != "-"
+                && token != "--"
+                && token.len() <= 5
+                && token[1..]
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
+            if !python_flag {
+                return None;
+            }
+            prefix_opts.push(token.clone());
+            index += 1;
+        }
+        if tokens.get(index).map(String::as_str) != Some("-c") {
+            return None;
+        }
+        index
+    } else if is_node {
+        if !matches!(tokens[1].as_str(), "-e" | "--eval") {
+            return None;
+        }
+        1
+    } else {
+        return None;
+    };
+    let code = tokens.get(flag_at + 1)?;
+    if code.trim().is_empty() {
+        return None;
+    }
+    let ext = if is_python { "py" } else { "js" };
+    static SCRIPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "memnoth-inline-{}-{}-{}.{ext}",
+        std::process::id(),
+        stamp,
+        SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, code).ok()?;
+    let mut args = prefix_opts;
+    args.push(path.display().to_string());
+    args.extend(tokens[flag_at + 2..].iter().cloned());
+    Some(InlineScript {
+        program,
+        args,
+        _file: TempScript { path },
+    })
+}
+
+/// Split one Windows command line into argv the way the Microsoft C runtime
+/// does, and refuse lines that contain unquoted cmd operators (those must stay
+/// in `cmd.exe`).
+#[cfg(windows)]
+fn split_windows_command(command: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quoted = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            let mut slashes = 0;
+            while index < chars.len() && chars[index] == '\\' {
+                slashes += 1;
+                index += 1;
+            }
+            if index < chars.len() && chars[index] == '"' {
+                current.extend(std::iter::repeat_n('\\', slashes / 2));
+                if slashes % 2 == 1 {
+                    current.push('"');
+                } else {
+                    quoted = !quoted;
+                }
+                in_token = true;
+                index += 1;
+            } else {
+                current.extend(std::iter::repeat_n('\\', slashes));
+                in_token = in_token || slashes > 0;
+            }
+            continue;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            in_token = true;
+            index += 1;
+            continue;
+        }
+        if !quoted {
+            if ch.is_whitespace() {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+                index += 1;
+                continue;
+            }
+            if matches!(ch, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '\n' | '\r') {
+                return None;
+            }
+        }
+        current.push(ch);
+        in_token = true;
+        index += 1;
+    }
+    if quoted {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
 /// Obvious shell detach idioms that belong to `start_run` for long-lived work.
 /// Returns the reason so callers can give one actionable error. A quoted `&`
 /// (for example `rg "a & b"`) is content, not a detach operator.
@@ -5820,16 +6098,24 @@ fn shell_guidance() -> &'static str {
     if cfg!(windows) {
         "Shell: `run_command` runs through Windows `cmd.exe` (`cmd /C`). Use cmd-compatible \
          commands (`dir`, `type`, `findstr`, `where`, `more`); do not use Unix commands such as \
-         `ls`, `cat`, `head`, `grep`, or `pwd` unless a POSIX shell is confirmed. All paths and \
-         `cwd` are relative to the workspace root shown above; never guess an absolute Desktop \
-         or user-profile path, and never wrap commands in `cd /d ... &&` (pass `cwd` instead). \
-         If a command fails because of the shell, explain the failure briefly and retry once \
-         with a cmd-compatible alternative."
+         `ls`, `cat`, `head`, `grep`, or `pwd` unless a POSIX shell is confirmed. Simple inline \
+         scripts (`python -c \"...\"`, `node -e \"...\"`) run from a temporary script file so \
+         nested quotes work. All paths and `cwd` are relative to the workspace root shown above; \
+         never guess an absolute Desktop or user-profile path, and never wrap commands in \
+         `cd /d ... &&` (pass `cwd` instead). For a long-running application or server use \
+         `start_run`, not `run_command`; verify an app boots with a non-blocking import or \
+         compile check instead of starting a foreground server. Both stdout and stderr and the \
+         exit code come back; a time out kills the process tree and returns the partial output \
+         with a clear note. If a command fails because of the shell, explain the failure briefly \
+         and retry once with a cmd-compatible alternative."
     } else {
         "Shell: `run_command` runs through `sh -c`. Use POSIX shell commands; paths and `cwd` \
          are relative to the workspace root shown above; never guess an absolute path or use \
          `cd` inside the command (pass `cwd` instead). For a long-running application or server \
-         use `start_run`, not `run_command`, `&` or `nohup`. If a command fails, briefly explain \
+         use `start_run`, not `run_command`, `&` or `nohup`; verify an app boots with a \
+         non-blocking import or compile check instead of starting a foreground server. Both \
+         stdout and stderr and the exit code come back; a time out kills the process tree and \
+         returns the partial output with a clear note. If a command fails, briefly explain \
          and retry at most once with a compatible alternative."
     }
 }
@@ -10391,6 +10677,121 @@ mod tests {
             !missing.contains("exit 0"),
             "a failure is reported: {missing}"
         );
+    }
+
+    #[test]
+    fn run_command_keeps_stderr_visible_after_long_stdout() {
+        let stdout = "out-line\n".repeat(1200);
+        let stderr = "Traceback (most recent call last):\nValueError: boom\n";
+        let out = format_command_output(
+            "python app.py",
+            1,
+            stdout.as_bytes(),
+            stderr.as_bytes(),
+            None,
+        );
+        assert!(out.chars().count() <= TOOL_RESULT_CHARS, "{}", out.len());
+        assert!(out.contains("exit 1"), "{out}");
+        assert!(out.contains("--stdout--"), "{out}");
+        assert!(out.contains("--stderr--"), "{out}");
+        assert!(out.contains("ValueError: boom"), "{out}");
+
+        // A timeout note and partial output share the same budget.
+        let timeout =
+            format_command_output("python app.py", -1, b"starting server\n", b"", Some(30_000));
+        assert!(timeout.chars().count() <= TOOL_RESULT_CHARS);
+        assert!(timeout.contains("timed out after 30000ms"), "{timeout}");
+        assert!(timeout.contains("start_run"), "{timeout}");
+        assert!(timeout.contains("starting server"), "{timeout}");
+    }
+
+    #[test]
+    fn run_command_timeout_returns_partial_output_and_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let command = if cfg!(windows) {
+            "echo partial-timeout-marker & ping -n 30 127.0.0.1"
+        } else {
+            "echo partial-timeout-marker; sleep 30"
+        };
+        let out = tools
+            .call(
+                "run_command",
+                &json!({ "command": command, "timeout_ms": 2000 }),
+            )
+            .unwrap();
+        assert!(out.contains("partial-timeout-marker"), "{out}");
+        assert!(out.contains("timed out after 2000ms"), "{out}");
+        assert!(out.contains("exit "), "{out}");
+        assert!(!out.contains("exit 0"), "{out}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_inline_scripts_run_from_a_temporary_file() {
+        let script =
+            rewrite_inline_script("python -c \"from app import create_app; app=create_app()\"")
+                .expect("inline python is rewritten");
+        assert_eq!(script.program, "python");
+        assert_eq!(script.args.len(), 1);
+        assert!(script.args[0].ends_with(".py"), "{:?}", script.args);
+        let path = script.args[0].clone();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from app import create_app; app=create_app()"
+        );
+        drop(script);
+        assert!(!Path::new(&path).exists(), "the temp script is removed");
+
+        let nested = rewrite_inline_script("python -c \"print(\\\"hi\\\")\" arg1")
+            .expect("nested quotes survive tokenization");
+        assert_eq!(
+            std::fs::read_to_string(&nested.args[0]).unwrap(),
+            "print(\"hi\")"
+        );
+        assert_eq!(nested.args[1], "arg1");
+
+        assert!(rewrite_inline_script("python app.py").is_none());
+        assert!(rewrite_inline_script("echo hi & python -c \"print(1)\"").is_none());
+        assert!(rewrite_inline_script("python -c \"print(1) > out.txt\"").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_command_runs_inline_python_with_nested_quotes_on_windows() {
+        let available = std::process::Command::new("python")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !available {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let out = tools
+            .call(
+                "run_command",
+                &json!({ "command": "python -c \"print(\\\"quoted ok\\\")\"" }),
+            )
+            .unwrap();
+        assert!(out.contains("exit 0"), "{out}");
+        assert!(out.contains("quoted ok"), "{out}");
     }
 
     #[test]

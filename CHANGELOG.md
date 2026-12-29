@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`run_command` on Windows keeps inline scripts, stderr and timeout output.** Inline `python -c` / `node -e` commands run from a temporary script file instead of a quoted `cmd.exe` line, stderr stays visible after long stdout within the tool-result budget, and a timed-out command returns its partial output with a clear timeout note and `start_run` guidance.
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
 
 ### Added
