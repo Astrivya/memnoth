@@ -457,4 +457,19 @@ mod tests {
         assert!(decode_frame(b"{}").unwrap().is_none());
         assert!(decode_frame(b"X-Test: yes\r\n\r\n{}").is_err());
     }
+
+    #[test]
+    fn frame_decode_waits_for_split_headers_and_rejects_malformed_headers() {
+        assert_eq!(decode_frame(b"Content-Len").unwrap(), None);
+        assert_eq!(decode_frame(b"Content-Length: 2\r\n\r").unwrap(), None);
+        let frame = b"Content-Length: 2\r\n\r\n{}";
+        assert_eq!(
+            decode_frame(frame).unwrap(),
+            Some(("{}".to_string(), frame.len()))
+        );
+
+        assert!(decode_frame(b"Content-Length: nope\r\n\r\n").is_err());
+        assert!(decode_frame(b"Content-Length: 2\r\nBroken\r\n\r\n{}").is_err());
+        assert!(decode_frame(b"X-Test: yes\r\n\r\n{}").is_err());
+    }
 }
