@@ -84,7 +84,7 @@ mn delegate <name> <task>
     │   ├─ SubagentEvent::{Started, Progress, Returned, Failed}
     │   └─ DelegateOutcome
     │
-    ├─ Refuses: isolation: worktree
+    ├─ isolation: worktree: creates a per-child worktree, captures its diff, and cleans up
     └─ Fails closed on writes needing approval (headless has no approver)
 ```
 
