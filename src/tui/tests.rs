@@ -1,6 +1,25 @@
 use super::*;
 use crate::context::Config;
 
+#[test]
+fn exit_and_quit_share_the_saved_session_resume_hint() {
+    for alias in ["/exit", "/quit"] {
+        assert!(matches!(parse_line(alias), Parsed::Quit));
+    }
+    assert_eq!(resume_command("chat-3"), "memnoth --resume chat-3");
+    assert_eq!(resume_command("-draft"), "memnoth '--resume=-draft'");
+    #[cfg(windows)]
+    assert_eq!(
+        resume_command("Dev's-$work"),
+        "memnoth '--resume=Dev''s-$work'"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        resume_command("Dev's-$work"),
+        "memnoth '--resume=Dev'\\''s-$work'"
+    );
+}
+
 /// The same decision drives launch and `/cd`: a graph that is absent,
 /// behind, or describes another root must be rebuilt before its answers
 /// are trusted. A fresh graph must not be reindexed on every retarget.
