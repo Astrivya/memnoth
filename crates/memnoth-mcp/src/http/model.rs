@@ -334,13 +334,130 @@ const STREAM_PROGRESS_BUFFER: usize = 8;
 /// delay before a closed stream is noticed while a tool reports nothing.
 const DEFAULT_STREAM_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The clock that drives request deadlines.
+///
+/// Production always reads wall-clock time. A test can inject a manual clock
+/// whose time only moves when the test advances it, so a request's deadline
+/// expires when the test chooses and a healthy request cannot lose its budget
+/// to host load or unrelated tests.
+#[derive(Clone)]
+pub(crate) struct HttpClock {
+    #[cfg(test)]
+    manual: Option<Arc<ManualClock>>,
+}
+
+impl std::fmt::Debug for HttpClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClock").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+struct ManualClock {
+    base: tokio::time::Instant,
+    elapsed_ms: std::sync::atomic::AtomicU64,
+    updates: tokio::sync::watch::Sender<u64>,
+}
+
+/// Test handle for advancing the manual clock shared with one server.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ManualClockHandle(Arc<ManualClock>);
+
+#[cfg(test)]
+impl ManualClockHandle {
+    pub(crate) fn advance(&self, by: std::time::Duration) {
+        let delta = by.as_millis() as u64;
+        let previous = self
+            .0
+            .elapsed_ms
+            .fetch_add(delta, std::sync::atomic::Ordering::AcqRel);
+        self.0.updates.send_replace(previous + delta);
+    }
+}
+
+impl HttpClock {
+    pub(crate) fn real() -> Self {
+        Self {
+            #[cfg(test)]
+            manual: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manual() -> (Self, ManualClockHandle) {
+        let (updates, _) = tokio::sync::watch::channel(0u64);
+        let manual = Arc::new(ManualClock {
+            base: tokio::time::Instant::now(),
+            elapsed_ms: std::sync::atomic::AtomicU64::new(0),
+            updates,
+        });
+        (
+            Self {
+                manual: Some(Arc::clone(&manual)),
+            },
+            ManualClockHandle(manual),
+        )
+    }
+
+    fn now(&self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            return manual.base
+                + std::time::Duration::from_millis(
+                    manual
+                        .elapsed_ms
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+        }
+        tokio::time::Instant::now()
+    }
+
+    async fn sleep_until(&self, deadline: tokio::time::Instant) {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            let mut updates = manual.updates.subscribe();
+            while self.now() < deadline {
+                if updates.changed().await.is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+        tokio::time::sleep_until(deadline).await;
+    }
+
+    /// Run `future` until `deadline`, returning `Err(())` when the clock reaches
+    /// it first.
+    async fn timeout_at<F: std::future::Future>(
+        &self,
+        deadline: tokio::time::Instant,
+        future: F,
+    ) -> std::result::Result<F::Output, ()> {
+        #[cfg(test)]
+        if self.manual.is_some() {
+            tokio::pin!(future);
+            // Same preference as `tokio::time::timeout_at`: an answer that is
+            // ready when the clock reaches the deadline still wins.
+            return tokio::select! {
+                biased;
+                output = &mut future => Ok(output),
+                _ = self.sleep_until(deadline) => Err(()),
+            };
+        }
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| ())
+    }
+}
+
 /// The two clocks an operator may want to tune, and a test has to be able to
 /// shorten without touching another server's.
 ///
 /// Per server rather than process-wide: a test that needs a 400 ms read deadline
 /// must not impose it on a server another test is using, and a global would make
 /// these tests depend on each other's ordering.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct HttpTiming {
     /// How often an open stream writes its keep-alive comment.
     keepalive: std::time::Duration,
@@ -353,6 +470,9 @@ pub(crate) struct HttpTiming {
     /// work, engine work and every write that follows, so a request can never
     /// hold a connection past this.
     request_budget: std::time::Duration,
+    /// The clock request deadlines are measured on. Production uses wall-clock
+    /// time; tests may inject a manual clock.
+    clock: HttpClock,
 }
 
 /// Streams cancelled because the client closed them. Test-only: it is how a test
@@ -373,6 +493,7 @@ impl Default for HttpTiming {
             read_deadline: REQUEST_READ_DEADLINE,
             write_budget: STREAM_WRITE_BUDGET,
             request_budget: CONNECTION_BUDGET,
+            clock: HttpClock::real(),
         }
     }
 }

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP MCP requests report deadlines instead of closing silently.** An SSE request that reaches its deadline cancels its work and emits one terminal JSON-RPC error (`-31000`, `data.deadlineMs`); a plain JSON request past its deadline returns HTTP 504 with the same error body. Writes are clamped to the remaining budget, cancellation reasons are logged distinctly, and `HttpTiming` exposes `write_budget` (30 s) and `request_budget` (600 s). Deadline tests use an injectable per-server clock so host load cannot fail healthy requests.
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
 
 ### Added

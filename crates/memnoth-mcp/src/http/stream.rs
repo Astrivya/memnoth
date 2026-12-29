@@ -42,6 +42,8 @@ struct SseStream<S = TcpStream> {
     /// it, so a peer that reads slowly cannot turn the deadline into a longer
     /// wait; only the one terminal frame may use the full write budget.
     deadline: tokio::time::Instant,
+    /// The clock `deadline` and every remaining-time calculation use.
+    clock: HttpClock,
     /// False once a write did not complete. A write that was cut short may have
     /// left half a frame on the wire, and a half frame must never be followed by
     /// another frame — so the terminal error is written only while this is true.
@@ -55,6 +57,7 @@ impl<S: AsyncWrite + Unpin> SseStream<S> {
     async fn begin(
         mut stream: S,
         write_budget: std::time::Duration,
+        clock: HttpClock,
         deadline: tokio::time::Instant,
     ) -> Result<Self> {
         const HEAD: &str = concat!(
@@ -81,6 +84,7 @@ impl<S: AsyncWrite + Unpin> SseStream<S> {
             stream,
             write_budget,
             deadline,
+            clock,
             intact: true,
         })
     }
@@ -104,9 +108,7 @@ impl<S: AsyncWrite + Unpin> SseStream<S> {
     /// Write one frame, bounded by the write budget **and** by what is left of
     /// the request's deadline, whichever is shorter.
     async fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), WriteFailure> {
-        let remaining = self
-            .deadline
-            .saturating_duration_since(tokio::time::Instant::now());
+        let remaining = self.deadline.saturating_duration_since(self.clock.now());
         let budget = self.write_budget.min(remaining);
         if budget.is_zero() {
             // No time is left to start a frame: the deadline path decides what,
@@ -153,7 +155,7 @@ impl<S: AsyncWrite + Unpin> SseStream<S> {
             }
             Err(_elapsed) => {
                 self.intact = false;
-                if tokio::time::Instant::now() >= self.deadline {
+                if self.clock.now() >= self.deadline {
                     Err(WriteFailure::OutOfTime)
                 } else {
                     Err(WriteFailure::Gone(anyhow::anyhow!(
@@ -274,6 +276,7 @@ async fn answer_sse<S: AsyncWrite + Unpin>(
         deadline_error,
     };
     let deadline = stream.sse.deadline;
+    let clock = stream.sse.clock.clone();
     let mut work = work;
     let mut progress = progress;
     let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -289,7 +292,7 @@ async fn answer_sse<S: AsyncWrite + Unpin>(
             // progress cannot push its own deadline back for ever. An answer
             // still wins over a keep-alive tick, because it is polled next.
             biased;
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = clock.sleep_until(deadline) => {
                 stream.expire().await;
                 return Ok(());
             }
@@ -517,7 +520,8 @@ async fn run_request(
 
     let (progress_tx, progress_rx) = tokio::sync::mpsc::channel::<Value>(STREAM_PROGRESS_BUFFER);
     let sink = ProgressSink::new(progress_tx);
-    let deadline = tokio::time::Instant::now() + context.timing.request_budget;
+    let clock = context.timing.clock.clone();
+    let deadline = clock.now() + context.timing.request_budget;
 
     let work: AnswerFuture = if crate::is_agent_request(context.profile, &message) {
         // An agent call waits on the harness, so it must never sit in the engine
@@ -638,11 +642,11 @@ async fn run_request(
             // No stream was promised, so the deadline is the only way this
             // request can end without an answer. The client learns about it
             // from the HTTP status, not from an SSE frame it never asked for.
-            let reply = match tokio::time::timeout_at(deadline, work).await {
+            let reply = match clock.timeout_at(deadline, work).await {
                 Ok(Some(reply)) => reply,
                 // Cancelled before it could commit an answer: nothing to say.
                 Ok(None) => return Ok(()),
-                Err(_) => {
+                Err(()) => {
                     cancel_request(&entry, CancelReason::DeadlineExpired);
                     return respond(
                         writer,
@@ -678,7 +682,12 @@ async fn run_request(
             // after the peer has acknowledged the reset, so the keep-alive is
             // what notices a close while a tool reports nothing.
             let _ = socket.set_nodelay(true);
-            let sse = match SseStream::begin(socket, context.timing.write_budget, deadline)
+            let sse = match SseStream::begin(
+                socket,
+                context.timing.write_budget,
+                clock,
+                deadline,
+            )
             .await
             {
                 Ok(sse) => sse,
