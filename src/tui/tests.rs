@@ -3423,3 +3423,59 @@ fn compact_is_offered_in_the_command_palette() {
         Parsed::Run(crate::cli::Verb::Compact(_))
     ));
 }
+
+#[test]
+fn session_smoke_palette_help_and_preferences() {
+    use crate::tui::overlays::OverlayKind;
+    use ratatui::backend::TestBackend;
+
+    let _guard = crate::tui::theme::palette_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let store = SessionStore::new(ctx.sessions_dir.clone());
+    let (mut session, _) = store.load_or_create("smoke").unwrap();
+    let mut app = App::new("smoke", false);
+    app.config_path = ctx.config_path.clone();
+    app.config = ctx.config.clone();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    let mut enter = |app: &mut App, text: &str| {
+        for ch in text.chars() {
+            press(app, KeyCode::Char(ch));
+        }
+        press(app, KeyCode::Enter);
+        assert!(std::mem::take(&mut app.pending_submit), "submit {text}");
+        assert!(submit(app, &ctx, &store, &mut session).is_none());
+    };
+
+    enter(&mut app, "/palette");
+    assert_eq!(app.input, "/");
+    assert!(app.slash.is_open());
+    let first = app.slash.selected_index();
+    press(&mut app, KeyCode::Down);
+    assert_ne!(app.slash.selected_index(), first);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.slash.selected_index(), first);
+
+    // The palette leaves the opening slash in the composer.
+    enter(&mut app, "help");
+    assert!(app.overlay_stack.top_is(OverlayKind::Help));
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let help_is_visible = terminal.backend().buffer().content.chunks(100).any(|row| {
+        row.iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("previous/next input")
+    });
+    assert!(help_is_visible, "the help overlay must draw its bindings");
+    key_through_overlay_dispatch(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.overlay_stack.has_overlay());
+
+    enter(&mut app, "/theme high-contrast");
+    enter(&mut app, "/screen-reader plain");
+    assert_eq!(app.theme, crate::tui::app::Theme::HighContrast);
+    assert_eq!(app.screen_reader, crate::tui::app::ScreenReaderMode::Plain);
+    let saved = Config::load(&ctx.config_path).unwrap().ui.unwrap();
+    assert_eq!(saved.theme.as_deref(), Some("high-contrast"));
+    assert_eq!(saved.screen_reader.as_deref(), Some("plain"));
+}
