@@ -19,10 +19,12 @@
 //! record's id over its stamped sequence and previous-hash fields.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, Result, anyhow, bail};
 use memnoth_context::compact::{Fact, FactKind, Selection};
 use memnoth_context::{StableHasher, estimate_tokens, hex};
+use memnoth_engine::{EntityKind, MemoryEngine};
 use memnoth_session::{Message, Role};
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +107,8 @@ impl LossAction {
 pub enum FollowUpKind {
     /// Mark the entry must-survive for future compactions.
     Pin,
+    /// Remove an earlier pin so the entry may be summarised again.
+    Unpin,
     /// Acknowledge the loss and let it stand.
     Accept,
 }
@@ -575,10 +579,144 @@ pub fn role_name(role: Role) -> &'static str {
     }
 }
 
-fn content_hash(text: &str) -> String {
+/// FNV-1a hex of a fact's text. This is the key a vault pin is stored under,
+/// so the same fact in a later session finds the same pin.
+pub fn content_hash(text: &str) -> String {
     let mut hasher = StableHasher::new();
     hasher.write(text);
     hex(hasher.finish())
+}
+
+/// Entity-name prefix for a vault pin. The rest of the name is the fact's
+/// [`content_hash`].
+pub const PIN_ENTITY_PREFIX: &str = "compaction-pin:";
+
+/// Observation kind and confidence used for the pin row itself.
+const PIN_OBSERVATION_KIND: &str = "fact";
+const PIN_CONFIDENCE: f64 = 1.0;
+
+/// The vault entity name that stores the pin for a fact content hash.
+pub fn pin_entity_name(content_hash: &str) -> String {
+    format!("{PIN_ENTITY_PREFIX}{content_hash}")
+}
+
+fn pin_observation_content(content_hash: &str) -> String {
+    format!("compaction pin for {content_hash}")
+}
+
+fn engine_ms(at_ms: u64) -> i64 {
+    i64::try_from(at_ms).unwrap_or(i64::MAX)
+}
+
+fn open_pin_vault(path: &Path) -> Result<MemoryEngine> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    memnoth_engine::open_vault(path)
+        .with_context(|| format!("cannot open the vault at {}", path.display()))
+}
+
+/// Write a pin for one fact content hash to the vault as an observation.
+///
+/// The pin is its own entity (`compaction-pin:<hash>`) carrying one `fact`
+/// observation. Writing is idempotent: an existing live pin is reused. When
+/// `expires_at` is given, the pin entity is expiry-staged at that instant so
+/// selection stops honouring it then without deleting its history.
+///
+/// `at_ms` is the instant the pin becomes valid (milliseconds since epoch).
+pub fn persist_vault_pin(
+    engine: &MemoryEngine,
+    content_hash: &str,
+    expires_at: Option<u64>,
+    at_ms: u64,
+) -> Result<i64> {
+    let now = engine_ms(at_ms);
+    let expiry = match expires_at {
+        Some(ms) => Some(
+            i64::try_from(ms)
+                .map_err(|_| anyhow!("compaction pin expiry {ms} does not fit in a timestamp"))?,
+        ),
+        None => None,
+    };
+    if expiry.is_some_and(|ms| ms <= now) {
+        bail!("compaction pin expiry must be after the pin instant");
+    }
+    let name = pin_entity_name(content_hash);
+    let entity_id = match engine.find_entities_by_name(&name, now)?.into_iter().next() {
+        Some(entity) => entity.id,
+        None => engine.add_entity(EntityKind::Other, &name, PIN_CONFIDENCE, now)?,
+    };
+    engine.ingest_observation_idempotent(
+        entity_id,
+        &pin_observation_content(content_hash),
+        PIN_OBSERVATION_KIND,
+        PIN_CONFIDENCE,
+        now,
+    )?;
+    if let Some(expiry) = expiry {
+        engine.stage_expiry_entity(entity_id, expiry, "compaction pin expired", now)?;
+    }
+    Ok(entity_id)
+}
+
+/// Unpin a fact content hash in the vault. Returns `false` when no live pin
+/// exists. Revocation closes the pin entity so selection stops honouring it.
+pub fn remove_vault_pin(engine: &MemoryEngine, content_hash: &str, at_ms: u64) -> Result<bool> {
+    let now = engine_ms(at_ms);
+    let name = pin_entity_name(content_hash);
+    let Some(entity) = engine.find_entities_by_name(&name, now)?.into_iter().next() else {
+        return Ok(false);
+    };
+    engine.revoke_entity(entity.id, "compaction pin removed", now)?;
+    Ok(true)
+}
+
+/// Whether a live pin observation for `content_hash` exists at `at_ms`.
+///
+/// Both unpinning (revoked entity) and expiry (`invalid_at`) remove the pin
+/// from `find_entities_by_name` at or after that instant, so this follows the
+/// vault's normal as-of rules.
+pub fn vault_pin_active(engine: &MemoryEngine, content_hash: &str, at_ms: u64) -> Result<bool> {
+    let now = engine_ms(at_ms);
+    let name = pin_entity_name(content_hash);
+    let Some(entity) = engine.find_entities_by_name(&name, now)?.into_iter().next() else {
+        return Ok(false);
+    };
+    let expected = pin_observation_content(content_hash);
+    let observations = engine.observations_for(entity.id, now)?;
+    Ok(observations.iter().any(|observation| {
+        observation.kind == PIN_OBSERVATION_KIND && observation.content == expected
+    }))
+}
+
+/// Honour persisted vault pins on `facts` at `at_ms`.
+///
+/// A fact is marked pinned when its content hash has a live pin observation
+/// in the vault. Returns how many facts were newly marked pinned.
+pub fn apply_vault_pins(engine: &MemoryEngine, facts: &mut [Fact], at_ms: u64) -> Result<usize> {
+    let mut marked = 0;
+    for fact in facts.iter_mut().filter(|fact| !fact.pinned) {
+        let hash = content_hash(&fact.text);
+        if vault_pin_active(engine, &hash, at_ms)? {
+            fact.pinned = true;
+            marked += 1;
+        }
+    }
+    Ok(marked)
+}
+
+/// [`apply_vault_pins`] against a vault path. A missing vault has no pins.
+pub fn apply_vault_pins_at_path(
+    vault_path: &Path,
+    facts: &mut [Fact],
+    at_ms: u64,
+) -> Result<usize> {
+    if !vault_path.is_file() {
+        return Ok(0);
+    }
+    let engine = open_pin_vault(vault_path)?;
+    apply_vault_pins(&engine, facts, at_ms)
 }
 
 /// Assemble a record from already-partitioned entries and stamp its id.
@@ -774,15 +912,32 @@ pub fn record_from_manual(
 pub struct CompactionLossLog {
     session_id: String,
     records: Vec<CompactionLossRecord>,
+    vault_path: Option<PathBuf>,
 }
 
 impl CompactionLossLog {
-    /// An empty log for one session.
+    /// An empty log for one session, without a vault for pin persistence.
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
             records: Vec::new(),
+            vault_path: None,
         }
+    }
+
+    /// An empty log whose pins are persisted in the vault at `vault_path`.
+    pub fn new_in_vault(session_id: impl Into<String>, vault_path: impl Into<PathBuf>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            records: Vec::new(),
+            vault_path: Some(vault_path.into()),
+        }
+    }
+
+    /// Attach the vault that pins are persisted in.
+    pub fn with_vault(mut self, vault_path: impl Into<PathBuf>) -> Self {
+        self.vault_path = Some(vault_path.into());
+        self
     }
 
     /// The session this log belongs to.
@@ -804,23 +959,85 @@ impl CompactionLossLog {
         &self.records
     }
 
-    /// Pin one entry: mark it must-survive for future compactions.
+    /// Pin one entry: write it to the vault as an observation and mark it
+    /// must-survive for future compactions, in this session and later ones.
     ///
-    /// Slice-1 stub: the action is appended to the record in memory.
-    /// Persisting the pin (vault observation + honouring it in selection
-    /// across sessions) is the follow-up. TODO(F101-sql/pin): vault pin.
+    /// The entry's content hash keys the pin, so a reopened session finds it
+    /// again. The log must carry a vault (see [`Self::new_in_vault`]).
     ///
     /// Returns `false` when the record or entry does not exist.
-    pub fn pin(&mut self, record_id: &str, src_index: usize) -> bool {
-        self.follow_up(FollowUpKind::Pin, record_id, src_index)
+    pub fn pin(&mut self, record_id: &str, src_index: usize) -> Result<bool> {
+        self.pin_until(record_id, src_index, None)
+    }
+
+    /// Pin one entry until `expires_at` (milliseconds since epoch). When
+    /// `expires_at` is `None`, the pin stays until [`Self::unpin`].
+    ///
+    /// Returns `false` when the record or entry does not exist.
+    pub fn pin_until(
+        &mut self,
+        record_id: &str,
+        src_index: usize,
+        expires_at: Option<u64>,
+    ) -> Result<bool> {
+        let Some(content_hash) = self.entry_content_hash(record_id, src_index) else {
+            return Ok(false);
+        };
+        let vault_path = self.pin_vault_path()?;
+        let now = u64::try_from(memnoth_session::now_ms()).unwrap_or(0);
+        let engine = open_pin_vault(vault_path)?;
+        persist_vault_pin(&engine, &content_hash, expires_at, now)?;
+        self.follow_up(FollowUpKind::Pin, record_id, src_index);
+        Ok(true)
+    }
+
+    /// Remove a pin written for one entry so later selection no longer keeps
+    /// it verbatim. Returns `false` when the record, entry, or live pin does
+    /// not exist.
+    pub fn unpin(&mut self, record_id: &str, src_index: usize) -> Result<bool> {
+        let Some(content_hash) = self.entry_content_hash(record_id, src_index) else {
+            return Ok(false);
+        };
+        let vault_path = self.pin_vault_path()?;
+        if !vault_path.is_file() {
+            return Ok(false);
+        }
+        let now = u64::try_from(memnoth_session::now_ms()).unwrap_or(0);
+        let engine = open_pin_vault(vault_path)?;
+        if !remove_vault_pin(&engine, &content_hash, now)? {
+            return Ok(false);
+        }
+        self.follow_up(FollowUpKind::Unpin, record_id, src_index);
+        Ok(true)
     }
 
     /// Accept one entry's loss: record that a person saw it and let it
-    /// stand. Slice-1 stub: appended in memory only (see [`Self::pin`]).
+    /// stand. Appended in memory only.
     ///
     /// Returns `false` when the record or entry does not exist.
     pub fn accept(&mut self, record_id: &str, src_index: usize) -> bool {
         self.follow_up(FollowUpKind::Accept, record_id, src_index)
+    }
+
+    fn pin_vault_path(&self) -> Result<&Path> {
+        self.vault_path.as_deref().ok_or_else(|| {
+            anyhow!(
+                "compaction pin needs a vault; construct the log with CompactionLossLog::new_in_vault"
+            )
+        })
+    }
+
+    fn entry_content_hash(&self, record_id: &str, src_index: usize) -> Option<String> {
+        self.records
+            .iter()
+            .find(|record| record.record_id == record_id)
+            .and_then(|record| {
+                record
+                    .entries
+                    .iter()
+                    .find(|entry| entry.src_index == src_index)
+            })
+            .map(|entry| entry.content_hash.clone())
     }
 
     fn follow_up(&mut self, kind: FollowUpKind, record_id: &str, src_index: usize) -> bool {
@@ -1116,7 +1333,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut log = CompactionLossLog::new("sess-1");
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.db");
+        let mut log = CompactionLossLog::new_in_vault("sess-1", vault_path);
         log.record(first);
         let second_id = log.record(second).record_id.clone();
 
@@ -1132,9 +1351,12 @@ mod tests {
         assert_ne!(losses[0].record_id, second_id);
 
         let first_id = losses[0].record_id.clone();
-        assert!(log.pin(&first_id, 2), "pinning a lost entry appends");
+        assert!(
+            log.pin(&first_id, 2).unwrap(),
+            "pinning a lost entry appends and persists"
+        );
         assert!(log.accept(&second_id, 0), "accepting an entry appends");
-        assert!(!log.pin(&first_id, 99), "unknown entry is refused");
+        assert!(!log.pin(&first_id, 99).unwrap(), "unknown entry is refused");
         assert!(
             !log.accept("no-such-record", 0),
             "unknown record is refused"
@@ -2109,5 +2331,117 @@ mod tests {
         for (name, counts, expected) in cases {
             assert_eq!(label_state(counts), *expected, "case: {name}");
         }
+    }
+
+    #[test]
+    fn a_pin_persists_to_the_vault_and_a_reopened_session_still_prefers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.db");
+        let facts = fabricated_facts();
+        let hash = content_hash(&facts[2].text);
+        let mut log = CompactionLossLog::new_in_vault("sess-1", vault_path.clone());
+        let record = selection_record("sess-1", 1_700_000_000_000);
+        let record_id = log.record(record).record_id.clone();
+
+        assert!(log.pin(&record_id, 2).unwrap());
+
+        // The pin is a vault observation under its content-hash entity.
+        let engine = memnoth_engine::open_vault(&vault_path).unwrap();
+        let at = memnoth_engine::now_ms();
+        let pins = engine
+            .find_entities_by_name(&pin_entity_name(&hash), at)
+            .unwrap();
+        assert_eq!(pins.len(), 1, "the pin entity is live in the vault");
+        let observations = engine.observations_for(pins[0].id, at).unwrap();
+        assert!(
+            observations.iter().any(|observation| {
+                observation.kind == "fact" && observation.content == pin_observation_content(&hash)
+            }),
+            "the pin is stored as a fact observation"
+        );
+
+        // Save and reopen the session: the follow-up is part of the record.
+        let mut session = memnoth_session::Session::new("m");
+        session.id = "sess-1".to_string();
+        let stored = log.compaction_losses().to_vec();
+        append_records_to_session(&mut session, &stored).unwrap();
+        let path = session.save(dir.path()).unwrap();
+        let reopened = memnoth_session::Session::load(&path).unwrap();
+        let replayed = records_from_session(&reopened).unwrap();
+        assert_eq!(replayed[0].follow_ups[0].kind, FollowUpKind::Pin);
+
+        // Fresh facts from the reopened session honour the same vault pin.
+        let mut fresh = fabricated_facts();
+        let now = u64::try_from(memnoth_session::now_ms()).unwrap_or(0);
+        assert_eq!(apply_vault_pins(&engine, &mut fresh, now).unwrap(), 1);
+        assert!(
+            fresh[2].pinned,
+            "the pinned narrative is marked must-survive"
+        );
+        let selection = select(&fresh, 10);
+        let kept: Vec<&str> = selection.kept.iter().map(|fact| fact.id.as_str()).collect();
+        assert!(kept.contains(&"h-2"), "the pinned narrative survives");
+        assert!(selection.summarised.iter().any(|fact| fact.id == "h-3"));
+    }
+
+    #[test]
+    fn unpinning_and_expiry_stop_a_pin_from_holding_a_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.db");
+        let facts = fabricated_facts();
+        let mut log = CompactionLossLog::new_in_vault("sess-1", vault_path.clone());
+        let record = selection_record("sess-1", 1_700_000_000_000);
+        let record_id = log.record(record).record_id.clone();
+
+        assert!(log.pin(&record_id, 2).unwrap());
+        let engine = memnoth_engine::open_vault(&vault_path).unwrap();
+        let pinned_at = u64::try_from(memnoth_session::now_ms()).unwrap_or(0) + 1_000;
+        let mut during_pin = facts.clone();
+        assert_eq!(
+            apply_vault_pins(&engine, &mut during_pin, pinned_at).unwrap(),
+            1
+        );
+        assert!(during_pin[2].pinned);
+
+        assert!(log.unpin(&record_id, 2).unwrap());
+        assert!(!log.unpin(&record_id, 2).unwrap(), "nothing left to unpin");
+        let after_unpin = u64::try_from(memnoth_session::now_ms()).unwrap_or(0) + 1_000;
+        let mut unpinned = facts.clone();
+        assert_eq!(
+            apply_vault_pins(&engine, &mut unpinned, after_unpin).unwrap(),
+            0
+        );
+        assert!(!unpinned[2].pinned);
+        assert!(
+            !select(&unpinned, 10)
+                .kept
+                .iter()
+                .any(|fact| fact.id == "h-2")
+        );
+
+        let expires_at = u64::try_from(memnoth_session::now_ms()).unwrap_or(0) + 60_000;
+        assert!(log.pin_until(&record_id, 2, Some(expires_at)).unwrap());
+        let mut before_expiry = facts.clone();
+        assert_eq!(
+            apply_vault_pins(&engine, &mut before_expiry, expires_at - 1_000).unwrap(),
+            1
+        );
+        assert!(before_expiry[2].pinned);
+        let mut after_expiry = facts.clone();
+        assert_eq!(
+            apply_vault_pins(&engine, &mut after_expiry, expires_at + 1).unwrap(),
+            0
+        );
+        assert!(!after_expiry[2].pinned);
+        assert!(
+            !select(&after_expiry, 10)
+                .kept
+                .iter()
+                .any(|fact| fact.id == "h-2")
+        );
+        assert!(
+            log.pin_until(&record_id, 2, Some(0)).is_err(),
+            "an expiry in the past is refused"
+        );
     }
 }

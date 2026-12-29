@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Compaction pins persist in the vault across sessions.** Pinning an entry in a compaction-loss record writes a `fact` observation keyed by the entry's content hash. Context selection honours a live pin in later sessions by keeping the matching fact verbatim. Unpinning revokes the pin entity, and an expiry deadline stops the pin from being honoured at or after that instant.
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
 
 ### Added
