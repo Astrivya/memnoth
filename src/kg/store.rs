@@ -1,7 +1,8 @@
 //! SQLite persistence for the v1 code graph.
 //!
-//! Five tables, no foreign keys, no triggers: `files` (what was walked),
-//! `symbols` (what was declared), `refs` (who mentions a name), `meta`
+//! Six tables, no foreign keys, no triggers: `files` (what was walked),
+//! `symbols` (what was declared), `refs` (who mentions a name), `calls`
+//! (resolved call sites), `meta`
 //! (when it was built and from which root), and `shard_generations` (which
 //! shard was published at which generation, and when). The graph is a derived
 //! artifact — deleting the file is always safe — so the schema favours cheap
@@ -29,10 +30,8 @@ use super::shards::{CoverageEnvelope, PrecisionTier, ShardGeneration, ShardId};
 /// 3: `symbols.exported`, which is what makes `dead-code` and `unused-exports`
 /// mean anything outside Rust.
 ///
-/// `shard_generations` does not bump this: it is a new table, which
-/// `CREATE TABLE IF NOT EXISTS` can add to a v3 file in place, so an existing
-/// graph keeps its rows and gains the table on its next writable open.
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+/// 4: resolved call sites, rebuilt from declarations and mentions.
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 
 /// The columns the incremental diff needs from a file row.
 ///
@@ -57,6 +56,8 @@ pub(crate) struct Counts {
     pub symbols: usize,
     /// Mention rows.
     pub references: usize,
+    /// Resolved call sites.
+    pub calls: usize,
 }
 
 /// One symbol row.
@@ -88,6 +89,18 @@ pub(crate) struct RefRow {
     pub line: usize,
     /// Enclosing declaration at that line, when known.
     pub container: Option<String>,
+}
+
+/// A call site whose caller and callee both resolve to declarations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallEdge {
+    pub caller: String,
+    pub caller_path: String,
+    pub callee: String,
+    pub callee_path: String,
+    pub path: String,
+    pub line: usize,
+    pub resolution: String,
 }
 
 /// A ranked-name match from `search`.
@@ -201,6 +214,18 @@ impl Graph {
              );
              CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
              CREATE INDEX IF NOT EXISTS refs_path ON refs(path);
+             CREATE TABLE IF NOT EXISTS calls (
+                 caller      TEXT NOT NULL,
+                 caller_path TEXT NOT NULL,
+                 callee      TEXT NOT NULL,
+                 callee_path TEXT NOT NULL,
+                 path        TEXT NOT NULL,
+                 line        INTEGER NOT NULL,
+                 resolution  TEXT NOT NULL,
+                 PRIMARY KEY (caller_path, caller, callee_path, callee, path, line)
+             );
+             CREATE INDEX IF NOT EXISTS calls_callee ON calls(callee, callee_path);
+             CREATE INDEX IF NOT EXISTS calls_caller ON calls(caller, caller_path);
              CREATE TABLE IF NOT EXISTS shard_generations (
                  shard_id   TEXT NOT NULL,
                  generation INTEGER NOT NULL,
@@ -268,6 +293,7 @@ impl Graph {
     pub fn clear(&self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM refs;
+             DELETE FROM calls;
              DELETE FROM symbols;
              DELETE FROM files;
              DELETE FROM shard_generations;
@@ -308,6 +334,10 @@ impl Graph {
 
     /// Delete a file and everything derived from it.
     pub fn delete_file(&self, path: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM calls WHERE path = ?1 OR caller_path = ?1 OR callee_path = ?1",
+            params![path],
+        )?;
         self.conn
             .execute("DELETE FROM refs WHERE path = ?1", params![path])?;
         self.conn
@@ -374,6 +404,83 @@ impl Graph {
         Ok(())
     }
 
+    pub fn symbols_all(&self) -> Result<Vec<SymbolRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT name, kind, path, line, end_line, container, exported
+             FROM symbols ORDER BY path, line, name",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SymbolRow {
+                name: row.get(0)?,
+                kind: row.get(1)?,
+                path: row.get(2)?,
+                line: row.get::<_, i64>(3)?.max(0) as usize,
+                end_line: row.get::<_, i64>(4)?.max(0) as usize,
+                container: row.get(5)?,
+                exported: row.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn refs_all(&self) -> Result<Vec<RefRow>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT name, path, line, container FROM refs ORDER BY path, line, name")?;
+        let rows = statement.query_map([], |row| {
+            Ok(RefRow {
+                name: row.get(0)?,
+                path: row.get(1)?,
+                line: row.get::<_, i64>(2)?.max(0) as usize,
+                container: row.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn replace_calls(&self, calls: &[CallEdge]) -> Result<()> {
+        self.conn.execute("DELETE FROM calls", [])?;
+        let mut statement = self.conn.prepare(
+            "INSERT OR IGNORE INTO calls
+             (caller, caller_path, callee, callee_path, path, line, resolution)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for call in calls {
+            statement.execute(params![
+                call.caller,
+                call.caller_path,
+                call.callee,
+                call.callee_path,
+                call.path,
+                call.line as i64,
+                call.resolution,
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub fn calls_all(&self) -> Result<Vec<CallEdge>> {
+        let mut statement = self.conn.prepare(
+            "SELECT caller, caller_path, callee, callee_path, path, line, resolution
+             FROM calls ORDER BY path, line, caller, callee",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(CallEdge {
+                caller: row.get(0)?,
+                caller_path: row.get(1)?,
+                callee: row.get(2)?,
+                callee_path: row.get(3)?,
+                path: row.get(4)?,
+                line: row.get::<_, i64>(5)?.max(0) as usize,
+                resolution: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     /// Whole-graph counters.
     pub fn counts(&self) -> Result<Counts> {
         let count = |sql: &str| -> Result<usize> {
@@ -384,6 +491,7 @@ impl Graph {
             files: count("SELECT COUNT(*) FROM files")?,
             symbols: count("SELECT COUNT(*) FROM symbols")?,
             references: count("SELECT COUNT(*) FROM refs")?,
+            calls: count("SELECT COUNT(*) FROM calls")?,
         })
     }
 

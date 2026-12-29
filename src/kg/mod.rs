@@ -4,17 +4,16 @@
 //! call edges, communities, semantic search) is not published in this repository.
 //! This module is the substitute the CLI can actually build today: a
 //! deterministic line scanner over the working tree, stored in SQLite beside the
-//! workspace (`.memnoth/graph.db`), answering the two questions that need no
-//! resolution — *where is this declared* and *who mentions it*.
+//! workspace (`.memnoth/graph.db`), answering declarations and mentions while
+//! materializing conservative call edges where a call site resolves cleanly.
 //!
 //! What that buys:
 //!
 //! * `kg index` is incremental by file (size + mtime), so a re-run after a pull
 //!   re-reads only what changed, and a re-run with nothing changed does nothing.
-//! * `kg impact` answers `definition` and `reference` rows, with a second hop
-//!   available. References are textual: a name that is shadowed by a local
-//!   variable is still counted. It is a blast-radius *hint*, not a resolved call
-//!   graph, and the output says so.
+//! * `kg impact` retains textual mentions, while the `calls` table records
+//!   call-shaped sites whose caller and callee resolve by lexical scope, same
+//!   file, or a unique declaration name. Ambiguous mentions remain mentions.
 //! * `kg search` is lexical by construction. There is no embedder in this build,
 //!   so a query matches names, never meaning — reported rather than hidden.
 //!
@@ -146,6 +145,8 @@ pub struct IndexReport {
     pub symbols: usize,
     /// Stored mentions after the run.
     pub references: usize,
+    /// Resolved call sites after the run.
+    pub call_edges: usize,
     /// Per-language totals.
     pub languages: Vec<LanguageCount>,
     /// Wall-clock time for this run.
@@ -725,6 +726,7 @@ fn index_at(
             files: counts.files,
             symbols: counts.symbols,
             references: counts.references,
+            call_edges: counts.calls,
             languages: graph.language_counts()?,
             elapsed_ms: started.elapsed().as_millis() as u64,
             full: false,
@@ -868,6 +870,9 @@ fn index_at(
             graph.insert_refs(&file.relative, &refs)?;
         }
 
+        let call_edges = resolve_call_edges(graph, root)?;
+        graph.replace_calls(&call_edges)?;
+
         graph.set_meta("root", &root_label)?;
         graph.set_meta("built_at_ms", &now.to_string())?;
         graph.set_meta("refs_truncated", if truncated { "1" } else { "0" })?;
@@ -884,12 +889,105 @@ fn index_at(
         files: counts.files,
         symbols: counts.symbols,
         references: counts.references,
+        call_edges: counts.calls,
         languages: graph.language_counts()?,
         elapsed_ms: started.elapsed().as_millis() as u64,
         full: rebuild,
         embedded: false,
         built_at_ms: now,
     })
+}
+
+/// Build resolved call edges from stored declarations and identifier mentions.
+///
+/// The CLI scanner does not have enough syntax information to bind every
+/// receiver or imported alias. It therefore records an edge only when the
+/// target is unambiguous in the caller's scope, file, or whole graph. The
+/// original mention remains in `refs` for every other case.
+fn resolve_call_edges(graph: &Graph, root: &Path) -> Result<Vec<store::CallEdge>> {
+    let symbols = graph.symbols_all()?;
+    let refs = graph.refs_all()?;
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        by_name.entry(&symbol.name).or_default().push(index);
+    }
+
+    let mut cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut edges = Vec::new();
+    for reference in refs {
+        let Some(container) = reference.container.as_deref() else {
+            continue;
+        };
+        let source_lines = cache.entry(reference.path.clone()).or_insert_with(|| {
+            std::fs::read_to_string(root.join(&reference.path))
+                .map(|text| text.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        });
+        let Some(source) = reference
+            .line
+            .checked_sub(1)
+            .and_then(|line| source_lines.get(line))
+        else {
+            continue;
+        };
+        if !is_call_shaped(source, &reference.name) {
+            continue;
+        }
+
+        let Some(caller_idx) = symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
+                symbol.path == reference.path
+                    && symbol.name == container
+                    && symbol.line <= reference.line
+                    && reference.line <= symbol.end_line.max(symbol.line)
+            })
+            .min_by_key(|(_, symbol)| symbol.end_line.saturating_sub(symbol.line))
+            .map(|(index, _)| index)
+        else {
+            continue;
+        };
+        let Some(candidates) = by_name.get(reference.name.as_str()) else {
+            continue;
+        };
+        let caller = &symbols[caller_idx];
+
+        let scoped: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let candidate = &symbols[index];
+                candidate.path == reference.path
+                    && candidate.container.as_deref() == caller.container.as_deref()
+            })
+            .collect();
+        let same_file: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&index| symbols[index].path == reference.path)
+            .collect();
+        let (callee_idx, resolution) = if scoped.len() == 1 {
+            (scoped[0], "scope")
+        } else if same_file.len() == 1 {
+            (same_file[0], "same_file")
+        } else if candidates.len() == 1 {
+            (candidates[0], "unique_name")
+        } else {
+            continue;
+        };
+        let callee = &symbols[callee_idx];
+        edges.push(store::CallEdge {
+            caller: caller.name.clone(),
+            caller_path: caller.path.clone(),
+            callee: callee.name.clone(),
+            callee_path: callee.path.clone(),
+            path: reference.path,
+            line: reference.line,
+            resolution: resolution.to_string(),
+        });
+    }
+    Ok(edges)
 }
 
 /// `memnoth kg semdiff <base> <head>` — structural diff of two git revisions.
@@ -3862,6 +3960,36 @@ mod tests {
                 .any(|hit| hit.path == "src/other.rs"),
             "{:?}",
             caller.references
+        );
+    }
+
+    #[test]
+    fn index_materializes_only_resolved_call_shaped_edges() {
+        let (_dir, ctx) = fixture();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let graph = Graph::open_readonly(&ctx.graph_path).unwrap();
+        let calls = graph.calls_all().unwrap();
+        assert!(
+            calls.iter().any(|call| {
+                call.caller == "caller"
+                    && call.callee == "callee"
+                    && call.path == "src/lib.rs"
+                    && call.resolution == "scope"
+            }),
+            "the same-file call is resolved: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| {
+                call.caller == "other"
+                    && call.callee == "caller"
+                    && call.path == "src/other.rs"
+                    && call.resolution == "unique_name"
+            }),
+            "the uniquely named cross-file call is resolved: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| call.line > 0),
+            "every edge keeps its call site"
         );
     }
 

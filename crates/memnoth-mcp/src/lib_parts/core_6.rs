@@ -395,6 +395,7 @@ fn kg_index_schema() -> Value {
             "symbols": {"type": "integer"},
             "symbols_extracted": {"type": "integer"},
             "references": {"type": "integer"},
+            "call_edges": {"type": "integer"},
             "relations_created": {"type": "integer"},
             "stale_files": {"type": "integer"},
             "precision": {"type": "string"},

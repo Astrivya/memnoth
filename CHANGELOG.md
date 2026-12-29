@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`memnoth kg` publishes resolved call edges for MCP graph queries.** The index records conservative caller/callee edges when a call site resolves unambiguously, enabling call-path, impact, risk-reachability, communities, and unresolved-call reports while retaining mention-based references as a fallback for older graphs.
 - **`memnoth vault affected <name>` finds work done under an old belief.** For each superseded version it lists the commits on the current branch and the chats that mention the belief while that version was current. `--term` adds other words to search for. A mention is a lead to review, not proof that the work relied on the belief. Read-only.
 - **`memnoth vault init --local` keeps a workspace's vault in `<workspace>/.memnoth`.** The choice is recorded by `.memnoth/local-vault`, excluded from git by `.memnoth/.gitignore`, and shown in `mn vault status` and `mn doctor`; deleting the marker returns to the per-user `~/.memnoth/vault.db` without moving either database. Existing vaults are not migrated automatically.
 - **Tool-call reliability for common model mistakes.** `/delegate` resolves role aliases and close spellings (`explorer`, `scout`, `reviewer`, `tester`, separator/case variants, unique truncated names), `delegate` accepts `agent`/`prompt` input aliases, `read_file` lists a directory instead of failing when pointed at a folder, and `search_text`/`read_file` accept common argument aliases and numeric-string bounds.

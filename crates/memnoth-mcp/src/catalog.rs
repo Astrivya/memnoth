@@ -462,7 +462,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         typed_tool(
             "kg_impact",
-            "Blast radius: direct and transitive callers of a symbol in the code graph. Use BEFORE a refactor or risky change to see what your edit would break.",
+            "Blast radius: direct and transitive callers from resolved call edges in schema v4+ graphs. Older mention-only graphs return supported=false while retaining their textual mentions in the answer; use kg_refs for that fallback.",
             &[
                 opt(
                     "workspace",
@@ -651,7 +651,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "kg_communities",
-            "Architecture map: the code graph's communities (deterministic label propagation over live CALLS edges), each with size, cohesion and representative symbols, plus the count of symbols outside any community. Use to answer \"what are the main subsystems and how internally coherent are they\" — a stable, index-derived view that does not change with directory layout. Same index, same clusters. Nothing is sent to a model to build it. From a `memnoth kg` graph this answers supported=false: that graph has mentions, not call edges, so it could not partition what this report partitions.",
+            "Architecture map: deterministic label propagation over resolved CALLS edges, with size, cohesion, representative symbols and the count of symbols outside any community. A `memnoth kg` graph with schema v4 or newer supplies conservative resolved call edges; older mention-only graphs answer supported=false.",
             &[
                 opt(
                     "workspace",
@@ -686,7 +686,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "kg_unresolved",
-            "Resolution residue. From a `memnoth kg` graph this answers supported=false: the graph records where a name appears, not what it binds to, so an unresolved mention is indistinguishable from one never seen. `kg_impact` lists each mention with its source line.",
+            "Resolution residue: call-shaped mentions whose target did not resolve unambiguously. A `memnoth kg` graph with schema v4 or newer reports these separately from resolved calls; older mention-only graphs answer supported=false and keep textual mentions available through kg_refs.",
             &[
                 opt(
                     "workspace",
@@ -757,7 +757,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "kg_risk",
-            "Taint reach: NOT AVAILABLE in this build — it needs resolved call edges, and this index holds textual mentions that would over-count every same-named symbol. Answers supported=false rather than a fabricated map; kg_impact with depth=2 is the nearest real answer.",
+            "Check whether a source can reach a sink over resolved call edges. Both endpoints are required; older mention-only graphs answer supported=false and preserve their mentions through kg_refs.",
             &[
                 opt(
                     "workspace",
@@ -765,12 +765,22 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "Workspace root (default: server cwd)",
                 ),
                 opt("depth", "integer", "Call-edge traversal depth (default 6)"),
+                opt(
+                    "source",
+                    "string",
+                    "Source symbol to trace (required for a reachability check)",
+                ),
+                opt(
+                    "sink",
+                    "string",
+                    "Sink symbol to trace (required for a reachability check)",
+                ),
             ],
             READ_ONLY,
         ),
         tool(
             "kg_why",
-            "Call path between two symbols. From a `memnoth kg` graph this answers supported=false: a path needs directed call edges, and that graph knows which files mention which names, not who calls whom. Kg_impact on each end is the real evidence.",
+            "Shortest call path between two symbols over resolved call edges. A `memnoth kg` graph with schema v4 or newer supports this query; older mention-only graphs answer supported=false and keep textual mentions available through kg_refs.",
             &[
                 opt(
                     "workspace",

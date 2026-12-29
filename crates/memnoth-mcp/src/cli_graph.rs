@@ -15,7 +15,7 @@
 //! Nothing here writes: the connection is opened `READ_ONLY`, and a missing or
 //! unreadable graph is `None` rather than an error, so a caller can fall back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -55,6 +55,19 @@ pub(crate) struct CliGraph {
     /// Whether `exported` is recorded. Without it a dead-code report would list
     /// function-locals as dead exports, so that report refuses instead.
     has_exported: bool,
+    /// Whether the CLI writer published conservative resolved call sites.
+    has_calls: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedCall {
+    caller: String,
+    caller_path: String,
+    callee: String,
+    callee_path: String,
+    path: String,
+    line: i64,
+    resolution: String,
 }
 
 impl CliGraph {
@@ -84,12 +97,20 @@ impl CliGraph {
         let has_container = column_exists(&conn, "symbols", "container");
         let has_end_line = column_exists(&conn, "symbols", "end_line");
         let has_exported = column_exists(&conn, "symbols", "exported");
+        let has_calls = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
         Some(Self {
             conn,
             root: root.to_path_buf(),
             has_container,
             has_end_line,
             has_exported,
+            has_calls,
         })
     }
 
@@ -377,82 +398,370 @@ impl CliGraph {
             .collect())
     }
 
+    fn symbol_keys(&self, names: &[String]) -> Result<HashSet<(String, String)>> {
+        if names.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let sql = format!(
+            "SELECT DISTINCT name, path FROM symbols WHERE name IN ({}) ORDER BY path, name",
+            Self::placeholders(names.len())
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(names.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(Into::into)
+    }
+
     fn placeholders(count: usize) -> String {
         vec!["?"; count].join(",")
     }
 
-    /// Shortest call path between two symbols (`kg_why`): BFS over the
-    /// container-scoped mention graph, the same lexical relation `callpath`
-    /// uses in the CLI. Names not declared in the graph resolve to nothing.
+    fn call_edges(&self) -> Result<Vec<ResolvedCall>> {
+        if !self.has_calls {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT caller, caller_path, callee, callee_path, path, line, resolution
+             FROM calls ORDER BY path, line, caller, callee",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ResolvedCall {
+                caller: row.get(0)?,
+                caller_path: row.get(1)?,
+                callee: row.get(2)?,
+                callee_path: row.get(3)?,
+                path: row.get(4)?,
+                line: row.get(5)?,
+                resolution: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn callees(&self, symbol: &str, limit: usize) -> Result<Value> {
+        if !self.has_calls {
+            return Ok(json!({
+                "supported": false,
+                "tool": "kg_callees",
+                "reason": "this graph predates resolved call edges",
+                "instead": "kg_refs for textual mentions; run `memnoth kg index --full` to rebuild with call edges",
+                "symbol": symbol,
+                "resolved": false,
+                "callees": [],
+            }));
+        }
+        let names = self.names(symbol)?;
+        let caller_keys = self.symbol_keys(&names)?;
+        let edges = self.call_edges()?;
+        let mut cache: HashMap<String, Vec<String>> = HashMap::new();
+        let mut callees = Vec::new();
+        for edge in edges
+            .iter()
+            .filter(|edge| caller_keys.contains(&(edge.caller.clone(), edge.caller_path.clone())))
+        {
+            let lines = cache.entry(edge.path.clone()).or_insert_with(|| {
+                std::fs::read_to_string(self.root.join(&edge.path))
+                    .map(|text| text.lines().map(|line| line.trim().to_string()).collect())
+                    .unwrap_or_default()
+            });
+            callees.push(json!({
+                "name": edge.callee,
+                "path": edge.path,
+                "line": edge.line,
+                "context": lines.get(edge.line.saturating_sub(1) as usize).cloned().unwrap_or_default(),
+                "kind": "callee",
+                "call_shaped": true,
+                "caller": edge.caller,
+                "caller_path": edge.caller_path,
+                "callee_path": edge.callee_path,
+                "resolution": edge.resolution,
+            }));
+            if callees.len() >= limit.max(1) {
+                break;
+            }
+        }
+        Ok(json!({
+            "supported": true,
+            "graph": "memnoth kg",
+            "symbol": symbol,
+            "resolved": !names.is_empty(),
+            "callees": callees,
+            "truncated": false,
+            "precision": "resolved-call-edges",
+            "indexed": self.provenance(),
+        }))
+    }
+
+    pub(crate) fn communities(&self, limit: usize) -> Result<Value> {
+        use std::collections::BTreeMap;
+
+        if !self.has_calls {
+            return Ok(json!({
+                "supported": false,
+                "tool": "kg_communities",
+                "reason": "this graph predates resolved call edges",
+                "instead": "kg_coverage for indexed graph counts; run `memnoth kg index --full` to rebuild with call edges",
+            }));
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT DISTINCT name, path FROM symbols ORDER BY path, name")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let symbols: Vec<(String, String)> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let positions: HashMap<(String, String), usize> = symbols
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, key)| (key, index))
+            .collect();
+        let mut adjacency = vec![HashSet::<usize>::new(); symbols.len()];
+        for edge in self.call_edges()? {
+            let from = (edge.caller, edge.caller_path);
+            let to = (edge.callee, edge.callee_path);
+            if let (Some(&from), Some(&to)) = (positions.get(&from), positions.get(&to))
+                && from != to
+            {
+                adjacency[from].insert(to);
+                adjacency[to].insert(from);
+            }
+        }
+        let mut labels: Vec<usize> = (0..symbols.len()).collect();
+        for _ in 0..32 {
+            let mut changed = false;
+            for node in 0..symbols.len() {
+                if adjacency[node].is_empty() {
+                    continue;
+                }
+                let mut counts = BTreeMap::<usize, usize>::new();
+                for neighbour in &adjacency[node] {
+                    *counts.entry(labels[*neighbour]).or_default() += 1;
+                }
+                let best = counts
+                    .into_iter()
+                    .max_by_key(|(label, count)| (*count, std::cmp::Reverse(*label)))
+                    .map(|(label, _)| label)
+                    .unwrap_or(labels[node]);
+                if best != labels[node] {
+                    labels[node] = best;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+        let mut outside = 0usize;
+        for (node, label) in labels.iter().enumerate() {
+            if adjacency[node].is_empty() {
+                outside += 1;
+            } else {
+                groups.entry(*label).or_default().push(node);
+            }
+        }
+        let mut communities = Vec::new();
+        for members in groups.into_values() {
+            let member_set: HashSet<usize> = members.iter().copied().collect();
+            let internal = members
+                .iter()
+                .map(|node| {
+                    adjacency[*node]
+                        .iter()
+                        .filter(|next| member_set.contains(next))
+                        .count()
+                })
+                .sum::<usize>()
+                / 2;
+            let size = members.len();
+            let possible = size.saturating_mul(size.saturating_sub(1)) / 2;
+            let mut ranked = members;
+            ranked.sort_by_key(|node| (std::cmp::Reverse(adjacency[*node].len()), *node));
+            communities.push(json!({
+                "size": size,
+                "cohesion": if possible == 0 { 1.0 } else { (internal as f64 / possible as f64).min(1.0) },
+                "top_symbols": ranked.into_iter().take(5).map(|node| symbols[node].0.clone()).collect::<Vec<_>>(),
+            }));
+        }
+        communities.sort_by(|a, b| {
+            b["size"].as_u64().cmp(&a["size"].as_u64()).then(
+                a["top_symbols"][0]
+                    .as_str()
+                    .cmp(&b["top_symbols"][0].as_str()),
+            )
+        });
+        let truncated = communities.len() > limit.clamp(1, 200);
+        communities.truncate(limit.clamp(1, 200));
+        Ok(json!({
+            "supported": true,
+            "graph": "memnoth kg",
+            "communities": communities,
+            "outside": outside,
+            "truncated": truncated,
+            "precision": "resolved-call-edges",
+            "indexed": self.provenance(),
+        }))
+    }
+
+    pub(crate) fn unresolved_calls(&self, status: Option<&str>) -> Result<Value> {
+        if !self.has_calls {
+            return Ok(json!({
+                "supported": false,
+                "tool": "kg_unresolved",
+                "reason": "this graph predates resolved call edges and does not distinguish ambiguous calls from other mentions",
+                "instead": "kg_refs for textual mentions; run `memnoth kg index --full` to rebuild with call edges",
+            }));
+        }
+        let resolved: HashSet<(String, String, i64)> = self
+            .call_edges()?
+            .into_iter()
+            .map(|edge| (edge.callee, edge.path, edge.line))
+            .collect();
+        let mut cache: HashMap<String, Vec<String>> = HashMap::new();
+        let mut unresolved = Vec::new();
+        let mut refs = self.conn.prepare(&format!(
+            "SELECT name, path, line, {} FROM refs ORDER BY path, line, name",
+            self.container()
+        ))?;
+        let rows = refs.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (name, path, line, container) = row?;
+            if container.is_empty() || resolved.contains(&(name.clone(), path.clone(), line)) {
+                continue;
+            }
+            let lines = cache.entry(path.clone()).or_insert_with(|| {
+                std::fs::read_to_string(self.root.join(&path))
+                    .map(|text| text.lines().map(str::to_string).collect())
+                    .unwrap_or_default()
+            });
+            let Some(context) = line
+                .checked_sub(1)
+                .and_then(|index| lines.get(index as usize))
+            else {
+                continue;
+            };
+            if !memnoth_codegraph::is_call_shaped(context, &name) {
+                continue;
+            }
+            unresolved.push(json!({
+                "name": name,
+                "path": path,
+                "line": line,
+                "container": container,
+                "status": "pending",
+                "reason": "call-shaped mention did not resolve to one declaration",
+                "context": context,
+            }));
+        }
+        if status == Some("failed") {
+            unresolved.clear();
+        }
+        let count = unresolved.len();
+        Ok(json!({
+            "supported": true,
+            "unresolved": unresolved,
+            "listed": count,
+            "count": count,
+            "by_status": [{"status": "pending", "count": count}],
+            "guidance": "these are call-shaped mentions whose declaration target could not be resolved unambiguously",
+            "precision": "resolved-call-edges",
+            "indexed": self.provenance(),
+        }))
+    }
+
+    /// Shortest path over resolved call edges (`kg_why`). Older CLI graph
+    /// snapshots keep their mention behavior through `kg_refs`, but cannot
+    /// claim to answer a call-path query.
     pub(crate) fn callpath(&self, from: &str, to: &str) -> Result<Value> {
         use std::collections::{HashSet, VecDeque};
 
+        if !self.has_calls {
+            return Ok(json!({
+                "supported": false,
+                "tool": "kg_why",
+                "reason": "this graph predates resolved call edges",
+                "instead": "kg_refs for textual mentions; run `memnoth kg index --full` to rebuild with call edges",
+                "from": from,
+                "to": to,
+                "resolved": false,
+                "path": [],
+                "hops": 0,
+            }));
+        }
+
         let from_names = self.names(from)?;
         let to_names = self.names(to)?;
-        let mut path: Vec<String> = Vec::new();
-        if !from_names.is_empty() && !to_names.is_empty() {
-            let to_set: HashSet<String> = to_names.iter().cloned().collect();
-            let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
-            let mut visited: HashSet<String> = HashSet::new();
-            for name in &from_names {
-                if visited.insert(name.clone()) {
-                    queue.push_back((name.clone(), vec![name.clone()]));
-                }
-            }
-            let mut statement = self.conn.prepare(
-                "SELECT DISTINCT r.name FROM refs r
-                   JOIN symbols s ON s.name = r.name
-                  WHERE r.container = ?1 ORDER BY r.name",
-            )?;
-            while let Some((current, current_path)) = queue.pop_front() {
-                if to_set.contains(&current) {
-                    path = current_path;
-                    break;
-                }
-                let callees: Vec<String> = statement
-                    .query_map([&current], |row| row.get::<_, String>(0))?
-                    .flatten()
-                    .collect();
-                for callee in callees {
-                    if visited.insert(callee.clone()) {
-                        let mut next = current_path.clone();
-                        next.push(callee.clone());
-                        queue.push_back((callee, next));
-                    }
-                }
-                if queue.len() > 1000 {
-                    break;
-                }
+        let from_keys = self.symbol_keys(&from_names)?;
+        let to_keys = self.symbol_keys(&to_names)?;
+        let edges = self.call_edges()?;
+        let mut queue: VecDeque<((String, String), Vec<ResolvedCall>)> = VecDeque::new();
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        for key in &from_keys {
+            if visited.insert(key.clone()) {
+                queue.push_back((key.clone(), Vec::new()));
             }
         }
-        let mut nodes = Vec::new();
-        for name in &path {
-            let def: Option<(String, String, i64)> = self
-                .conn
-                .query_row(
-                    "SELECT kind, path, line FROM symbols WHERE name = ?1
-                      ORDER BY path, line LIMIT 1",
-                    params![name],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .ok();
-            let (kind, file, line) = def.unwrap_or_default();
+        let mut path = Vec::new();
+        while let Some((current, current_path)) = queue.pop_front() {
+            if to_keys.contains(&current) {
+                path = current_path;
+                break;
+            }
+            for edge in edges
+                .iter()
+                .filter(|edge| edge.caller == current.0 && edge.caller_path == current.1)
+            {
+                let callee = (edge.callee.clone(), edge.callee_path.clone());
+                if visited.insert(callee.clone()) {
+                    let mut next = current_path.clone();
+                    next.push(edge.clone());
+                    queue.push_back((callee, next));
+                }
+            }
+            if queue.len() > 1000 {
+                break;
+            }
+        }
+        let start = path
+            .first()
+            .map(|edge| edge.caller.as_str())
+            .or_else(|| from_names.first().map(String::as_str))
+            .unwrap_or_default();
+        let same_symbol = from_keys.iter().any(|key| to_keys.contains(key));
+        let mut nodes = if !path.is_empty() || same_symbol {
+            vec![json!({ "symbol": start })]
+        } else {
+            Vec::new()
+        };
+        for edge in &path {
             nodes.push(json!({
-                "symbol": name,
-                "kind": kind,
-                "file": file,
-                "line": line,
+                "symbol": edge.callee,
+                "file": edge.callee_path,
+                "callsite": {"file": edge.path, "line": edge.line},
+                "resolution": edge.resolution,
             }));
         }
         Ok(json!({
+            "supported": true,
             "graph": "memnoth kg",
             "from": from,
             "to": to,
-            "resolved": !path.is_empty(),
+            "resolved": !path.is_empty() || same_symbol,
             "path": nodes,
-            "hops": path.len().saturating_sub(1),
-            "precision": "lexical",
-            "note": "path follows declaration-scoped mentions, not a resolved type/binding graph",
+            "hops": path.len(),
+            "precision": "resolved-call-edges",
+            "note": "edges are emitted only for unambiguous call-shaped references",
             "indexed": self.provenance(),
         }))
     }
@@ -493,6 +802,10 @@ impl CliGraph {
             })?
             .flatten()
             .collect();
+
+        if self.has_calls {
+            return self.resolved_impact(symbol, &names, definitions, depth);
+        }
 
         let mut statement = self.conn.prepare(&format!(
             "SELECT name, path, line, {} FROM refs
@@ -628,6 +941,108 @@ impl CliGraph {
             // Same caveat the CLI prints: a mention is a name in a file, not a
             // resolved call edge.
             "note": "references are textual; a shadowed local with the same name is counted",
+            "indexed": self.provenance(),
+        }))
+    }
+
+    fn resolved_impact(
+        &self,
+        symbol: &str,
+        names: &[String],
+        definitions: Vec<Value>,
+        depth: u32,
+    ) -> Result<Value> {
+        use std::collections::{HashSet, VecDeque};
+
+        let edges = self.call_edges()?;
+        let mut frontier: HashSet<(String, String)> = definitions
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["name"].as_str()?.to_string(),
+                    row["path"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        let mut visited = frontier.clone();
+        let mut references = Vec::new();
+        let mut direct = 0usize;
+        let mut truncated = false;
+        let mut cache: HashMap<String, Vec<String>> = HashMap::new();
+        let max_depth = depth.max(1).min(8);
+        for hop in 1..=max_depth {
+            let mut next = HashSet::new();
+            for edge in edges
+                .iter()
+                .filter(|edge| frontier.contains(&(edge.callee.clone(), edge.callee_path.clone())))
+            {
+                if references.len() >= MAX_REFERENCES + MAX_TRANSITIVE {
+                    truncated = true;
+                    break;
+                }
+                if hop == 1 {
+                    direct += 1;
+                }
+                let lines = cache.entry(edge.path.clone()).or_insert_with(|| {
+                    std::fs::read_to_string(self.root.join(&edge.path))
+                        .map(|text| text.lines().map(|line| line.trim().to_string()).collect())
+                        .unwrap_or_default()
+                });
+                references.push(json!({
+                    "name": edge.callee,
+                    "path": edge.path,
+                    "line": edge.line,
+                    "container": edge.caller,
+                    "caller": edge.caller,
+                    "caller_path": edge.caller_path,
+                    "callee_path": edge.callee_path,
+                    "resolution": edge.resolution,
+                    "reference_kind": if hop == 1 { "direct_call" } else { "transitive_call" },
+                    "context": lines.get(edge.line.saturating_sub(1) as usize).cloned().unwrap_or_default(),
+                }));
+                let caller = (edge.caller.clone(), edge.caller_path.clone());
+                if visited.insert(caller.clone()) {
+                    next.insert(caller);
+                }
+            }
+            if truncated || depth <= 1 || next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        references.sort_by(|a, b| {
+            a["path"]
+                .as_str()
+                .cmp(&b["path"].as_str())
+                .then(a["line"].as_i64().cmp(&b["line"].as_i64()))
+        });
+        let mut files = Vec::new();
+        for row in definitions.iter().chain(references.iter()) {
+            if let Some(path) = row["path"].as_str()
+                && !files.iter().any(|known: &String| known == path)
+            {
+                files.push(path.to_string());
+            }
+        }
+        let tests: Vec<String> = files
+            .iter()
+            .filter(|path| looks_like_test(path))
+            .cloned()
+            .collect();
+        Ok(json!({
+            "supported": true,
+            "graph": "memnoth kg",
+            "symbol": symbol,
+            "resolved": true,
+            "definitions": definitions,
+            "references": references,
+            "references_direct": direct,
+            "references_transitive": references.len().saturating_sub(direct),
+            "files": files.len(),
+            "tests": tests,
+            "truncated": truncated,
+            "precision": "resolved-call-edges",
+            "note": "only call-shaped references with an unambiguous declaration target are included",
             "indexed": self.provenance(),
         }))
     }
@@ -1175,7 +1590,11 @@ pub(crate) fn write_test_graph(root: &Path) {
                                exported INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE refs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                             path TEXT NOT NULL, line INTEGER NOT NULL, container TEXT);
-         INSERT INTO meta VALUES ('schema', '3');
+         CREATE TABLE calls (caller TEXT NOT NULL, caller_path TEXT NOT NULL,
+                             callee TEXT NOT NULL, callee_path TEXT NOT NULL,
+                             path TEXT NOT NULL, line INTEGER NOT NULL,
+                             resolution TEXT NOT NULL);
+         INSERT INTO meta VALUES ('schema', '4');
          INSERT INTO meta VALUES ('built_at_ms', '1700000000000');",
     )
     .unwrap();

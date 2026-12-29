@@ -28,6 +28,10 @@ pub fn render_index(report: &IndexReport) -> String {
         human_count(report.references)
     ));
     out.push_str(&format!(
+        "  call edges  {}\n",
+        human_count(report.call_edges)
+    ));
+    out.push_str(&format!(
         "  elapsed     {} ms · {}\n",
         report.elapsed_ms,
         if report.full {

@@ -38,7 +38,11 @@ fn create_current(root: &Path) -> Connection {
                                exported INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE refs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                             path TEXT NOT NULL, line INTEGER NOT NULL, container TEXT);
-         INSERT INTO meta VALUES ('schema', '3');
+         CREATE TABLE calls (caller TEXT NOT NULL, caller_path TEXT NOT NULL,
+                             callee TEXT NOT NULL, callee_path TEXT NOT NULL,
+                             path TEXT NOT NULL, line INTEGER NOT NULL,
+                             resolution TEXT NOT NULL);
+         INSERT INTO meta VALUES ('schema', '4');
          INSERT INTO meta VALUES ('built_at_ms', '1700000000000');",
     )
     .unwrap();
@@ -90,7 +94,7 @@ fn a_database_that_is_not_a_graph_has_no_graph() {
 }
 
 #[test]
-fn callpath_follows_container_scoped_mentions_between_declarations() {
+fn callpath_follows_resolved_call_edges_between_declarations() {
     let root = scratch("callpath");
     let conn = create_current(&root);
     conn.execute_batch(
@@ -100,13 +104,17 @@ fn callpath_follows_container_scoped_mentions_between_declarations() {
                      ('src/lib.rs', 'callee', 'function', 10, 12, NULL, 1);
          INSERT INTO refs (name, path, line, container)
               VALUES ('caller', 'src/lib.rs', 2, 'other'),
-                     ('callee', 'src/lib.rs', 6, 'caller');",
+                     ('callee', 'src/lib.rs', 6, 'caller');
+         INSERT INTO calls (caller, caller_path, callee, callee_path, path, line, resolution)
+              VALUES ('other', 'src/lib.rs', 'caller', 'src/lib.rs', 'src/lib.rs', 2, 'same_file'),
+                     ('caller', 'src/lib.rs', 'callee', 'src/lib.rs', 'src/lib.rs', 6, 'same_file');",
     )
     .unwrap();
     drop(conn);
 
     let graph = CliGraph::open(&root).expect("the graph opens");
     let path = graph.callpath("other", "callee").unwrap();
+    assert_eq!(path["supported"], true, "{path}");
     assert_eq!(path["resolved"], true, "{path}");
     assert_eq!(path["hops"], 2, "{path}");
     let symbols: Vec<&str> = path["path"]
@@ -121,6 +129,63 @@ fn callpath_follows_container_scoped_mentions_between_declarations() {
     assert_eq!(missing["resolved"], false, "{missing}");
     assert_eq!(missing["path"], json!([]));
     assert_eq!(missing["hops"], 0);
+}
+
+#[test]
+fn mention_only_graphs_refuse_callpaths_but_keep_reference_queries() {
+    let root = scratch("mention-only-callpath");
+    let conn = create_legacy(&root);
+    conn.execute_batch(
+        "INSERT INTO symbols (path, name, kind, line)
+              VALUES ('src/lib.rs', 'caller', 'function', 1),
+                     ('src/lib.rs', 'callee', 'function', 5);
+         INSERT INTO refs (name, path, line)
+              VALUES ('callee', 'src/lib.rs', 2);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let graph = CliGraph::open(&root).expect("legacy graph stays readable");
+    let path = graph.callpath("caller", "callee").unwrap();
+    assert_eq!(path["supported"], false, "{path}");
+    assert_eq!(path["tool"], "kg_why");
+    let impact = graph.impact("callee", 1).unwrap();
+    assert_eq!(impact["references"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn resolved_edges_feed_communities_and_leave_ambiguous_calls_unresolved() {
+    let root = scratch("resolved-communities");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "fn caller() {\n    helper();\n    duplicate();\n}\n",
+    )
+    .unwrap();
+    let conn = create_current(&root);
+    conn.execute_batch(
+        "INSERT INTO symbols (path, name, kind, line, end_line, container, exported)
+              VALUES ('src/lib.rs', 'caller', 'function', 1, 4, NULL, 0),
+                     ('src/lib.rs', 'helper', 'function', 6, 8, NULL, 0),
+                     ('src/a.rs', 'duplicate', 'function', 1, 3, NULL, 0),
+                     ('src/b.rs', 'duplicate', 'function', 1, 3, NULL, 0);
+         INSERT INTO refs (name, path, line, container)
+              VALUES ('helper', 'src/lib.rs', 2, 'caller'),
+                     ('duplicate', 'src/lib.rs', 3, 'caller');
+         INSERT INTO calls (caller, caller_path, callee, callee_path, path, line, resolution)
+              VALUES ('caller', 'src/lib.rs', 'helper', 'src/lib.rs', 'src/lib.rs', 2, 'unique_name');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let graph = CliGraph::open(&root).unwrap();
+    let communities = graph.communities(12).unwrap();
+    assert_eq!(communities["supported"], true, "{communities}");
+    assert_eq!(communities["communities"].as_array().unwrap().len(), 1);
+    let unresolved = graph.unresolved_calls(None).unwrap();
+    assert_eq!(unresolved["supported"], true, "{unresolved}");
+    assert_eq!(unresolved["count"], 1, "{unresolved}");
+    assert_eq!(unresolved["unresolved"][0]["name"], "duplicate");
 }
 
 #[test]

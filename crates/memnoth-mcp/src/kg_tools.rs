@@ -543,6 +543,7 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             // rows the person sees.
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
                 let impact = graph.impact(&symbol, depth)?;
+                let supported = impact["precision"] == json!("resolved-call-edges");
                 let mut impacted = impact["references"].as_array().cloned().unwrap_or_default();
                 // `include_tests` is not decorative: a caller asking for
                 // production call sites does not want a test file listed
@@ -551,15 +552,31 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                     impacted
                         .retain(|row| !looks_like_test(row["path"].as_str().unwrap_or_default()));
                 }
-                let direct = impacted.len();
-                return Ok(json!({
+                let direct = if supported {
+                    impacted
+                        .iter()
+                        .filter(|row| row["reference_kind"] == json!("direct_call"))
+                        .count()
+                } else {
+                    impacted.len()
+                };
+                let mut answer = json!({
+                    "supported": supported,
                     "target": symbol,
-                    "precision": graph_precision(),
-                    "counts": {"exact": 0, "likely": 0, "direct": direct, "transitive": 0},
+                    "precision": impact["precision"].as_str().unwrap_or(graph_precision()),
+                    "counts": {"exact": 0, "likely": 0, "direct": direct, "transitive": impacted.len().saturating_sub(direct)},
                     "impacted": impacted,
                     "truncated": impact["truncated"].clone(),
                     "include_tests": include_tests,
-                }));
+                });
+                if !supported {
+                    answer["tool"] = json!("kg_impact");
+                    answer["reason"] = json!("this graph has mentions but no resolved call edges");
+                    answer["instead"] = json!(
+                        "kg_refs for textual mentions; run `memnoth kg index --full` to rebuild with resolved call edges"
+                    );
+                }
+                return Ok(answer);
             }
             match legacy_store(root) {
                 Ok(store) => {
@@ -652,7 +669,20 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                         "indexed": subject["indexed"].clone(),
                     }));
                 }
-                return callees_from_cli_graph(root, &symbol, limit, subject["indexed"].clone());
+                if subject["precision"] == json!("resolved-call-edges") {
+                    return graph.callees(&symbol, limit);
+                }
+                let mentions =
+                    callees_from_cli_graph(root, &symbol, limit, subject["indexed"].clone())?;
+                return Ok(json!({
+                    "supported": false,
+                    "tool": "kg_callees",
+                    "reason": "this graph has call-shaped mentions but no resolved call edges",
+                    "instead": "kg_refs for textual mentions; run `memnoth kg index --full` to rebuild with resolved call edges",
+                    "symbol": symbol,
+                    "resolved": true,
+                    "mentions": mentions["callees"],
+                }));
             }
             // With no graph at all, the answer is not "this graph cannot say
             // what it calls" — there is no graph. Name the missing index.
@@ -1088,19 +1118,10 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let limit = arg_usize(args, "limit", memnoth_codegraph::DEFAULT_MAX_COMMUNITIES);
             let root = std::path::Path::new(&workspace);
             // Communities are components of live CALLS edges. The CLI graph has
-            // no edges — it records where a name appears, not who calls whom —
-            // so a partition of it would be a partition of something else
-            // wearing this report's name. `kg_index` builds the CLI graph
-            // whenever it can, which makes this the common path, so the refusal
-            // has to be useful rather than an error a caller has to decode.
-            if crate::cli_graph::CliGraph::open(root).is_some() {
-                return Ok(unsupported(
-                    "kg_communities",
-                    "communities are clusters of call edges; this graph records name mentions, so any partition it produced would be a different metric under this report's name",
-                    Some(
-                        "kg_hotspots ranks files by churn and declaration count, and kg_coverage reports what the graph actually holds",
-                    ),
-                ));
+            // resolved call edges from schema v4 onward. Older graph files keep
+            // the explicit unsupported response from the graph adapter.
+            if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
+                return graph.communities(limit);
             }
             let store = legacy_store(root)?;
             let report = load_communities(&store, limit)?;
@@ -1123,14 +1144,8 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let workspace = workspace_arg(args)?;
             let status = args.get("status").and_then(|v| v.as_str());
             let root = std::path::Path::new(&workspace);
-            if crate::cli_graph::CliGraph::open(root).is_some() {
-                return Ok(unsupported(
-                    "kg_unresolved",
-                    "the graph records where a name appears, not what it binds to, so a name it never resolved is indistinguishable from one it never saw",
-                    Some(
-                        "kg_impact lists every mention with its source line, which is what a resolution answer was standing in for",
-                    ),
-                ));
+            if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
+                return graph.unresolved_calls(status);
             }
             let store = legacy_store(root)?;
             let refs = memnoth_codegraph::unresolved_refs(&store, status.unwrap_or("missed"))?;
@@ -1247,11 +1262,51 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 Some("kg_search finds a service's entry points by name"),
             ))
         }
-        "kg_risk" => Ok(unsupported(
-            "kg_risk",
-            "taint reach needs resolved call edges; this index holds textual mentions, which would over-count every same-named symbol",
-            Some("kg_impact with depth=2 follows mentions two hops out"),
-        )),
+        "kg_risk" => {
+            let workspace = workspace_arg(args)?;
+            let source = args.get("source").and_then(Value::as_str);
+            let sink = args.get("sink").and_then(Value::as_str);
+            let (Some(source), Some(sink)) = (source, sink) else {
+                return Ok(unsupported(
+                    "kg_risk",
+                    "a source and sink symbol are required for a call-reachability check",
+                    Some("pass source and sink; kg_refs remains available for textual mentions"),
+                ));
+            };
+            let depth = arg_usize(args, "depth", 6).max(1) as u64;
+            let root = std::path::Path::new(&workspace);
+            let Some(graph) = crate::cli_graph::CliGraph::open(root) else {
+                return Ok(unsupported(
+                    "kg_risk",
+                    "no CLI graph is available for resolved call reachability",
+                    Some("run kg_index, then pass source and sink"),
+                ));
+            };
+            let path = graph.callpath(source, sink)?;
+            if path["supported"] == json!(false) {
+                return Ok(unsupported(
+                    "kg_risk",
+                    "this graph predates resolved call edges",
+                    Some(
+                        "kg_refs for textual mentions; run `memnoth kg index --full` to rebuild with call edges",
+                    ),
+                ));
+            }
+            let hops = path["hops"].as_u64().unwrap_or(0);
+            let within_depth = hops <= depth;
+            Ok(json!({
+                "supported": true,
+                "source": source,
+                "sink": sink,
+                "reachable": path["resolved"] == json!(true) && within_depth,
+                "within_depth": within_depth,
+                "depth": depth,
+                "hops": hops,
+                "path": path["path"],
+                "precision": "resolved-call-edges",
+                "indexed": path["indexed"],
+            }))
+        }
         "kg_why" => {
             let workspace = workspace_arg(args)?;
             let from = arg_str(args, "from")?;
