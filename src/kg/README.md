@@ -122,17 +122,18 @@ Several modules enforce `offered + skipped == total` by construction:
 
 ## Storage Schema
 
-Five tables in `.memnoth/graph.db`, no foreign keys, no triggers:
+Six tables in `.memnoth/graph.db`, no foreign keys, no triggers:
 
 | Table | Contents |
 |-------|----------|
 | `files` | Path, language, mtime, hash |
 | `symbols` | Name, kind, line, container, exported |
 | `refs` | Source symbol → target name, line |
+| `calls` | Caller/callee symbols and paths, call-site path/line, resolution tier |
 | `meta` | Schema version, index time, coverage |
 | `shard_generations` | Per-shard index generation |
 
-`SCHEMA_VERSION = 3` forces a full rebuild on mismatch.
+`SCHEMA_VERSION = 4` adds conservative resolved call sites. The index records a call only when lexical scope, same-file, or unique-name matching selects one declaration; ambiguous mentions remain in `refs`. Older graphs remain readable but need a full rebuild to publish call edges.
 
 ---
 

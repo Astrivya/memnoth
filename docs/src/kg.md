@@ -21,15 +21,18 @@ graph LR
 
 ## SQLite Schema
 
-Five tables, no foreign keys, no triggers. `SCHEMA_VERSION = 3`.
+Six tables, no foreign keys, no triggers. `SCHEMA_VERSION = 4`.
 
 | Table | Columns |
 |-------|---------|
 | `files` | path, language, mtime, hash |
 | `symbols` | name, kind, line, end_line, container, exported |
 | `refs` | source_symbol, target_name, line |
+| `calls` | caller/callee symbols and paths, call-site path/line, resolution tier |
 | `meta` | key, value (schema version, index time, coverage) |
 | `shard_generations` | shard_id, generation |
+
+The line scanner records a resolved call only when lexical scope, same-file, or unique-name matching identifies one declaration. Ambiguous and non-call-shaped references remain available in `refs`. Older graph files remain readable; rebuild with `memnoth kg index --full` to materialize call edges.
 
 ## Precision Model
 
