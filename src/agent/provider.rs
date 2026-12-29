@@ -49,6 +49,8 @@ use memnoth_engine::hooks::{HookCommand, run_hooks_with_detail, scrubbed_env};
 use memnoth_engine::workflow::HookPoint;
 use memnoth_harness_api::ApiEvent;
 use memnoth_session::{Role, WriteReceipt, now_ms as session_now_ms};
+use memnoth_worktree::create_worktree;
+use memnoth_worktree::hygiene::remove_worktree_and_branch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1957,6 +1959,8 @@ pub(crate) struct DelegateOutcome {
     pub log_path: PathBuf,
     pub model: String,
     pub provider: String,
+    /// Changes the child made in its own worktree, captured before cleanup.
+    pub worktree_diff: Option<String>,
 }
 
 /// One child event sent to the host so the Deck and the transcript can show
@@ -2059,6 +2063,7 @@ fn is_parallel_read_only_tool(name: &str) -> bool {
 /// needs to cross a thread boundary (and never needs to be `Sync`).
 struct ParallelConfig<'a> {
     ctx: &'a crate::context::AppContext,
+    root_override: Option<PathBuf>,
     hooks: Vec<HookCommand>,
     hooks_error: Option<String>,
     activatable: bool,
@@ -2075,6 +2080,9 @@ struct ParallelConfig<'a> {
 /// The vault, the code graph and the workspace, as the model sees them.
 pub struct Toolbox<'a> {
     ctx: &'a crate::context::AppContext,
+    /// Workspace root this runner acts in when it differs from `ctx.root`,
+    /// such as a delegated child with `isolation: worktree`.
+    root_override: Option<PathBuf>,
     approver: Option<Box<dyn Approver + 'a>>,
     /// Write receipts collected during this turn.
     writes: Vec<WriteReceipt>,
@@ -2152,6 +2160,7 @@ impl<'a> Toolbox<'a> {
         };
         Self {
             ctx,
+            root_override: None,
             approver: None,
             writes: Vec::new(),
             approvals: Vec::new(),
@@ -2173,6 +2182,26 @@ impl<'a> Toolbox<'a> {
         }
     }
 
+    /// The workspace root this runner acts in. A worktree child gets its own
+    /// checkout; every other run uses the session root.
+    fn workspace_root(&self) -> &Path {
+        self.root_override.as_deref().unwrap_or(&self.ctx.root)
+    }
+
+    /// A context view rooted at the worktree, when this runner is scoped. The
+    /// vault, home, sessions and config stay shared; only workspace paths and
+    /// the derived graph move with the child.
+    fn workspace_ctx(&self) -> Option<crate::context::AppContext> {
+        self.root_override.as_ref().map(|root| {
+            let mut ctx = self.ctx.clone();
+            ctx.root = root.clone();
+            ctx.previous_root = None;
+            ctx.added_roots.clear();
+            ctx.graph_path = root.join(".memnoth").join("graph.db");
+            ctx
+        })
+    }
+
     /// Share the session's run registry with this turn.
     pub fn with_jobs(mut self, jobs: crate::tui::jobs::JobsHandle) -> Self {
         self.jobs = jobs;
@@ -2184,6 +2213,7 @@ impl<'a> Toolbox<'a> {
     fn parallel_config(&self) -> ParallelConfig<'a> {
         ParallelConfig {
             ctx: self.ctx,
+            root_override: self.root_override.clone(),
             hooks: self.hooks.clone(),
             hooks_error: self.hooks_error.clone(),
             activatable: self.activatable,
@@ -2202,6 +2232,7 @@ impl<'a> Toolbox<'a> {
     /// or questioner because only calls that cannot ask have been admitted.
     fn from_parallel(cfg: &ParallelConfig<'a>) -> Self {
         let mut runner = Self::new(cfg.ctx);
+        runner.root_override = cfg.root_override.clone();
         runner.hooks = cfg.hooks.clone();
         runner.hooks_error = cfg.hooks_error.clone();
         runner.activatable = cfg.activatable;
@@ -2239,10 +2270,7 @@ impl<'a> Toolbox<'a> {
                         .and_then(Value::as_str)
                         .is_some_and(|task| !task.trim().is_empty())
                 });
-            if spec.isolation != memnoth_agent::Isolation::Readonly
-                || isolation_refusal(&spec).is_some()
-                || !has_task
-            {
+            if spec.isolation != memnoth_agent::Isolation::Readonly || !has_task {
                 return false;
             }
             let (allowed, mcp, _, _) = Self::delegate_tools(Some(&spec));
@@ -2867,15 +2895,21 @@ impl<'a> Toolbox<'a> {
             .map_err(|message| anyhow::anyhow!(message))?;
         let outcome = self.run_delegate_prepared(&spec, &task, None)?;
         let estimated = if outcome.usage.estimated { "~" } else { "" };
+        let worktree = outcome
+            .worktree_diff
+            .as_deref()
+            .map(|diff| format!("\n\nworktree changes (not applied to this checkout):\n{diff}"))
+            .unwrap_or_default();
         Ok(format!(
-            "child {} ({}) returned:\n\n{}\n\nusage: {}{} tokens · {} tool call(s) · log {}",
+            "child {} ({}) returned:\n\n{}\n\nusage: {}{} tokens · {} tool call(s) · log {}{}",
             outcome.run_id,
             outcome.name,
             outcome.text.trim(),
             estimated,
             outcome.usage.tokens,
             outcome.tool_calls,
-            outcome.log_path.display()
+            outcome.log_path.display(),
+            worktree
         ))
     }
 
@@ -2978,14 +3012,51 @@ impl<'a> Toolbox<'a> {
     ) -> Result<DelegateOutcome> {
         let name = spec.name.clone();
         let task = task.to_string();
-        if let Some(refusal) = isolation_refusal(spec) {
-            bail!("{refusal}");
+        if spec.isolation == memnoth_agent::Isolation::Worktree {
+            if let Err(error) = spec.check_isolation(is_git_work_tree(&self.ctx.root)) {
+                bail!("{error}");
+            }
+            if !git_has_head(&self.ctx.root) {
+                bail!(
+                    "agent `{}` asks for worktree isolation, but this repository has no commit yet; \
+                     make an initial commit so a worktree can start from HEAD",
+                    name
+                );
+            }
         }
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
         let run_id = child.agent_id.clone();
         let log_path = child.log.clone();
+        let worktree = if spec.isolation == memnoth_agent::Isolation::Worktree {
+            match create_worktree(&self.ctx.root, &run_id, None, None) {
+                Ok(info) => {
+                    let _ = delegator.set_worktree(&run_id, info.path.display().to_string());
+                    Some(WorktreeGuard::new(
+                        self.ctx.root.clone(),
+                        run_id.clone(),
+                        info.path,
+                    ))
+                }
+                Err(error) => {
+                    let detail =
+                        format!("could not create an isolated worktree for `{name}`: {error:#}");
+                    self.observe_subagent(SubagentEvent {
+                        run_id: run_id.clone(),
+                        name: name.clone(),
+                        task: task.clone(),
+                        kind: SubagentKind::Failed,
+                        detail: detail.clone(),
+                        usage: None,
+                        at_ms: memnoth_engine::now_ms(),
+                    });
+                    bail!("{detail}");
+                }
+            }
+        } else {
+            None
+        };
         let started = memnoth_engine::now_ms();
         self.observe_subagent(SubagentEvent {
             run_id: run_id.clone(),
@@ -3074,8 +3145,14 @@ impl<'a> Toolbox<'a> {
         let activatable = self.activatable;
         let cancel = self.cancel.clone();
         let max_calls = spec.max_tool_calls;
-        let root = self.ctx.root.clone();
+        let root = worktree
+            .as_ref()
+            .map(|guard| guard.path.clone())
+            .unwrap_or_else(|| self.ctx.root.clone());
         let wire_tools = allowed.clone();
+        let previous_root_override = worktree
+            .as_ref()
+            .map(|guard| self.root_override.replace(guard.path.clone()));
         let mut child_tools = ChildTools {
             inner: self,
             run_id: run_id.clone(),
@@ -3126,6 +3203,15 @@ impl<'a> Toolbox<'a> {
         );
         let tool_calls = child_tools.calls;
         drop(child_tools);
+        if let Some(previous) = previous_root_override {
+            self.root_override = previous;
+        }
+        let worktree_diff = worktree
+            .as_ref()
+            .filter(|_| result.is_ok())
+            .and_then(|guard| worktree_change_diff(&guard.path).ok())
+            .filter(|diff| !diff.trim().is_empty())
+            .map(|diff| clip(&diff, 20_000));
         {
             use std::io::Write as _;
             if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -3200,6 +3286,7 @@ impl<'a> Toolbox<'a> {
                     log_path,
                     model: settings.model,
                     provider: settings.kind.name().to_string(),
+                    worktree_diff,
                 })
             }
             Err(error) => {
@@ -3395,7 +3482,9 @@ impl<'a> Toolbox<'a> {
         let full = input["full"].as_bool().unwrap_or(false);
         let no_embed = input["no_embed"].as_bool().unwrap_or(false);
         let mut quiet = |_: &str| {};
-        let report = crate::kg::index(self.ctx, full, no_embed, &mut quiet)?;
+        let scoped_ctx = self.workspace_ctx();
+        let ctx = scoped_ctx.as_ref().unwrap_or(self.ctx);
+        let report = crate::kg::index(ctx, full, no_embed, &mut quiet)?;
         Ok(crate::kg::render_index(&report))
     }
 
@@ -3421,7 +3510,7 @@ impl<'a> Toolbox<'a> {
             // The scope is a path the agent supplied, so it passes the same
             // confinement as every other file path. `search_text` must not be
             // the tool that reads the one directory everyone forgot about.
-            crate::edit::resolve(&self.ctx.root, scope)?;
+            crate::edit::resolve(self.workspace_root(), scope)?;
         }
         let limit = opt_usize_arg(input, &["limit", "max_results", "max", "count"])
             .unwrap_or(60)
@@ -3451,7 +3540,7 @@ impl<'a> Toolbox<'a> {
             path: scope.map(str::to_string),
             glob,
         };
-        let result = memnoth_search::search::run_grep(&self.ctx.root, &args)
+        let result = memnoth_search::search::run_grep(self.workspace_root(), &args)
             .map_err(|error| anyhow::anyhow!(error))?;
         Ok(memnoth_search::render::render_grep_output(
             &result,
@@ -3485,12 +3574,11 @@ impl<'a> Toolbox<'a> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(relative) => crate::edit::resolve_dir(&self.ctx.root, relative)?,
+            Some(relative) => crate::edit::resolve_dir(self.workspace_root(), relative)?,
             None => self
-                .ctx
-                .root
+                .workspace_root()
                 .canonicalize()
-                .unwrap_or_else(|_| self.ctx.root.clone()),
+                .unwrap_or_else(|_| self.workspace_root().to_path_buf()),
         };
 
         let rules_path = self.ctx.home.join("rules.txt");
@@ -3511,7 +3599,7 @@ impl<'a> Toolbox<'a> {
                         title: format!("run {}", clip(&command, 80)),
                         body: format!(
                             "Command:\n{command}\n\nRun this in {}?",
-                            self.ctx.root.display()
+                            self.workspace_root().display()
                         ),
                         classification: ApprovalClassification::Allow,
                     })?;
@@ -3533,7 +3621,7 @@ impl<'a> Toolbox<'a> {
                     title: format!("run {}", clip(&command, 80)),
                     body: format!(
                         "{reason}\n\nCommand:\n{command}\n\nRun this in {}?",
-                        self.ctx.root.display()
+                        self.workspace_root().display()
                     ),
                     classification: ApprovalClassification::Ask,
                 })?;
@@ -3667,7 +3755,7 @@ impl<'a> Toolbox<'a> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(".");
-        let cwd = crate::edit::resolve_dir(&self.ctx.root, relative_cwd)?;
+        let cwd = crate::edit::resolve_dir(self.workspace_root(), relative_cwd)?;
         let wait_ms = input["wait_ms"].as_u64().unwrap_or(1200).clamp(0, 30_000);
         let ready_port = input["ready_port"]
             .as_u64()
@@ -3937,7 +4025,7 @@ impl<'a> Toolbox<'a> {
     /// approval.
     fn check_write_allowed(&self, path: &str) -> Result<()> {
         let canonical_plan_doc =
-            crate::edit::resolved_is_plan_doc(&self.ctx.root, path).unwrap_or(false);
+            crate::edit::resolved_is_plan_doc(self.workspace_root(), path).unwrap_or(false);
         if self.mode == crate::mode::Mode::Plan && !canonical_plan_doc {
             bail!(
                 "Plan mode writes only plan documents under plans/*.md or .memnoth/plans/*.md; \
@@ -3982,7 +4070,7 @@ impl<'a> Toolbox<'a> {
         // The mode's refusal comes before the preview: there is no point
         // computing a change that this turn is not allowed to make.
         self.check_write_allowed(&path)?;
-        let preview = crate::edit::preview_edit(&self.ctx.root, &path, old, new)?;
+        let preview = crate::edit::preview_edit(self.workspace_root(), &path, old, new)?;
         let request = ApprovalRequest {
             tool: "edit_file",
             title: format!(
@@ -3999,7 +4087,7 @@ impl<'a> Toolbox<'a> {
         // write already happened, and a server that cannot answer leaves the
         // answer exactly as it was.
         if let Some(summary) = crate::lsp_diag::after_write(
-            &self.ctx.root,
+            self.workspace_root(),
             Path::new(&preview.display),
             &preview.after,
         ) {
@@ -4032,7 +4120,7 @@ impl<'a> Toolbox<'a> {
             .as_str()
             .with_context(|| "write_file needs a `content` string".to_string())?;
         self.check_write_allowed(&path)?;
-        let preview = crate::edit::preview_write(&self.ctx.root, &path, content)?;
+        let preview = crate::edit::preview_write(self.workspace_root(), &path, content)?;
         let request = ApprovalRequest {
             tool: "write_file",
             title: format!(
@@ -4046,7 +4134,7 @@ impl<'a> Toolbox<'a> {
         self.confirm(&request)?;
         let mut result = crate::edit::apply(&preview)?;
         if let Some(summary) = crate::lsp_diag::after_write(
-            &self.ctx.root,
+            self.workspace_root(),
             Path::new(&preview.display),
             &preview.after,
         ) {
@@ -4070,14 +4158,14 @@ impl<'a> Toolbox<'a> {
     /// structured JSON report. Read-only, so no approval card is needed.
     fn get_diagnostics(&self, input: &Value) -> Result<String> {
         let path = text_arg("get_diagnostics", input, "path")?;
-        let resolved = crate::edit::resolve(&self.ctx.root, &path)?;
+        let resolved = crate::edit::resolve(self.workspace_root(), &path)?;
         if !resolved.is_file() {
             bail!(
                 "{} is not a file; get_diagnostics diagnoses one file",
                 path.trim()
             );
         }
-        let report = crate::lsp_diag::diagnose(&self.ctx.root, &resolved, path.trim())?;
+        let report = crate::lsp_diag::diagnose(self.workspace_root(), &resolved, path.trim())?;
         serde_json::to_string_pretty(&report).context("cannot format diagnostics")
     }
 }
@@ -4185,11 +4273,11 @@ impl<'a> Toolbox<'a> {
                 let path = first_text_arg(name, input, &["path", "file", "file_path", "filename"])?;
                 let start = opt_usize_arg(input, &["start", "start_line", "line"]);
                 let end = opt_usize_arg(input, &["end", "end_line"]);
-                let resolved = crate::edit::resolve(&self.ctx.root, &path)?;
+                let resolved = crate::edit::resolve(self.workspace_root(), &path)?;
                 if resolved.is_dir() {
-                    return crate::edit::list_directory(&self.ctx.root, &path, 200);
+                    return crate::edit::list_directory(self.workspace_root(), &path, 200);
                 }
-                return crate::edit::read(&self.ctx.root, &path, start, end);
+                return crate::edit::read(self.workspace_root(), &path, start, end);
             }
             "search_text" => return self.search_text(input),
             "web_search" => {
@@ -4236,7 +4324,7 @@ impl<'a> Toolbox<'a> {
                     );
                 }
                 self.confirm(&approval_for(name, input))?;
-                return crate::edit::create_dir(&self.ctx.root, &path);
+                return crate::edit::create_dir(self.workspace_root(), &path);
             }
             "delegate" => return self.delegate_tool(input),
             // `kg_index` is dispatched here rather than through its verb for one
@@ -4256,19 +4344,20 @@ impl<'a> Toolbox<'a> {
         // path to count staleness, and paying that on every graph call to learn
         // "there is no graph" would be the wrong trade. A graph that exists but
         // cannot be read fails in the tool itself, and `kg_status` names it.
+        let tool_ctx = self.workspace_ctx().unwrap_or_else(|| self.ctx.clone());
         let auto_indexed = name.starts_with("kg_")
             && !matches!(name, "kg_status" | "kg_index")
-            && !self.ctx.graph_path.is_file();
+            && !tool_ctx.graph_path.is_file();
         if auto_indexed {
             let mut quiet = |_: &str| {};
-            crate::kg::index(self.ctx, false, false, &mut quiet)?;
+            crate::kg::index(&tool_ctx, false, false, &mut quiet)?;
         }
 
         let verb = verb_for(name, input)?;
         if requires_approval(name) {
             self.confirm(&approval_for(name, input))?;
         }
-        let outcome = crate::commands::execute(self.ctx, &verb)?;
+        let outcome = crate::commands::execute(&tool_ctx, &verb)?;
         // CLI render text tells a person to run a shell command; the model
         // has the tool itself, so translate the instruction before it lands.
         let outcome = if name.starts_with("kg_") {
@@ -4398,21 +4487,69 @@ fn scoped_pattern_allows(
     }
 }
 
-/// Why a spec cannot be delegated in this runtime, if it cannot.
-///
-/// `isolation: worktree` promises the child its own git worktree. No runner
-/// creates one for a delegated child, so it would edit the person's own
-/// checkout while its spec said otherwise. Refusing is the honest answer until
-/// a worktree runner exists.
-pub(crate) fn isolation_refusal(spec: &memnoth_agent::AgentSpec) -> Option<String> {
-    (spec.isolation == memnoth_agent::Isolation::Worktree).then(|| {
-        format!(
-            "subagent `{}` asks for `isolation: worktree`, but delegated subagents run in this \
-             checkout and no worktree runner exists yet, so it was not started. Set \
-             `isolation: shared` in its spec to run it here, or `readonly` to keep it from writing.",
-            spec.name
-        )
-    })
+/// Owns a delegated child's worktree and removes it on every exit path.
+struct WorktreeGuard {
+    repo_root: PathBuf,
+    run_id: String,
+    path: PathBuf,
+}
+
+impl WorktreeGuard {
+    fn new(repo_root: PathBuf, run_id: String, path: PathBuf) -> Self {
+        Self {
+            repo_root,
+            run_id,
+            path,
+        }
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        // Best effort: the worktree is bounded state under .memnoth/worktrees.
+        // The normal path also captures its diff before this runs.
+        let _ = remove_worktree_and_branch(&self.repo_root, &self.run_id);
+    }
+}
+
+/// Whether `root` is inside a git working tree.
+fn is_git_work_tree(root: &Path) -> bool {
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+        })
+}
+
+/// Whether the repository has a commit for a new worktree to start from.
+fn git_has_head(root: &Path) -> bool {
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Capture a child worktree's changes, including newly created files.
+fn worktree_change_diff(worktree: &Path) -> Result<String> {
+    let _ = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["add", "-N", "--", "."])
+        .output();
+    let output = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["diff", "HEAD", "--no-ext-diff", "--no-color"])
+        .output()
+        .context("failed to read the worktree diff")?;
+    if !output.status.success() {
+        bail!(
+            "git diff failed in the worktree: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// Whether one of a spec's tool grants fits its `isolation` and `memory`.
@@ -4631,7 +4768,7 @@ impl Tools for Toolbox<'_> {
             HookPoint::PreToolUse,
             name,
             Some(&pre_detail),
-            &self.ctx.root,
+            self.workspace_root(),
         )
         .with_context(|| format!("a pre_tool_use hook refused `{name}`"))?;
         let result = self.call_tool(name, input);
@@ -4649,7 +4786,7 @@ impl Tools for Toolbox<'_> {
                     HookPoint::PostToolUse,
                     name,
                     Some(&post_detail),
-                    &self.ctx.root,
+                    self.workspace_root(),
                 ) {
                     output.push_str(&format!(
                         "\n[post_tool_use hook failed after `{name}`: {error:#}; the tool \
@@ -4665,7 +4802,7 @@ impl Tools for Toolbox<'_> {
                     HookPoint::PostToolUse,
                     name,
                     Some(&post_detail),
-                    &self.ctx.root,
+                    self.workspace_root(),
                 );
                 Err(error)
             }
@@ -11054,7 +11191,6 @@ mod tests {
     #[test]
     fn every_builtin_spec_keeps_the_promise_its_isolation_makes() {
         for spec in memnoth_agent::builtin_specs() {
-            assert_eq!(isolation_refusal(&spec), None, "{} is refused", spec.name);
             let dropped: Vec<String> = spec
                 .tools
                 .iter()
@@ -11089,16 +11225,128 @@ mod tests {
         ));
     }
 
+    fn init_delegate_git_repo(repo: &Path) {
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@test.com"],
+            vec!["config", "user.name", "Test User"],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git failed: {output:?}");
+        }
+        std::fs::write(repo.join("app.txt"), "before\n").unwrap();
+        for args in [vec!["add", "app.txt"], vec!["commit", "-m", "Initial"]] {
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git failed: {output:?}");
+        }
+    }
+
     #[test]
-    fn a_worktree_spec_is_refused_instead_of_editing_this_checkout() {
+    fn a_worktree_spec_edits_its_own_checkout_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_delegate_git_repo(repo);
+        let mock = RepeatMock::start(vec![
+            scripted_tool_call(
+                "edit-1",
+                "edit_file",
+                json!({ "path": "app.txt", "old": "before", "new": "after" }),
+            ),
+            scripted_stop_reply("Edited app.txt"),
+        ]);
+        let ctx = test_context(repo);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Ask);
         let spec = memnoth_agent::AgentSpec::from_markdown(
             None,
             "---\nname: porter\ndescription: Port things\nisolation: worktree\ntools: [edit_file]\n---\nPort.\n",
         )
         .expect("spec parses");
-        let refusal = isolation_refusal(&spec).expect("worktree is refused");
-        assert!(refusal.contains("porter"), "{refusal}");
-        assert!(refusal.contains("isolation: shared"), "{refusal}");
+        let outcome = tools
+            .run_delegate_prepared(&spec, "change app.txt", Some(settings))
+            .expect("the child turn completes");
+        assert_eq!(outcome.tool_calls, 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+            "before\n",
+            "the main checkout must stay untouched"
+        );
+        let diff = outcome.worktree_diff.as_deref().expect("worktree diff");
+        assert!(diff.contains("-before"), "{diff}");
+        assert!(diff.contains("+after"), "{diff}");
+        let worktree = repo
+            .join(".memnoth")
+            .join("worktrees")
+            .join(&outcome.run_id);
+        assert!(!worktree.exists(), "the worktree must be cleaned up");
+    }
+
+    #[test]
+    fn a_worktree_spec_in_a_non_git_folder_is_refused_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let spec = memnoth_agent::AgentSpec::from_markdown(
+            None,
+            "---\nname: porter\ndescription: Port things\nisolation: worktree\ntools: [edit_file]\n---\nPort.\n",
+        )
+        .expect("spec parses");
+        let error = tools
+            .run_delegate_prepared(
+                &spec,
+                "change app.txt",
+                Some(super::tests::settings(Kind::OpenAi)),
+            )
+            .expect_err("a non-git workspace cannot host a worktree")
+            .to_string();
+        assert!(error.contains("not a git work tree"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_worktree_child_still_cleans_up_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_delegate_git_repo(repo);
+        let ctx = test_context(repo);
+        let mut tools = Toolbox::new(&ctx);
+        let spec = memnoth_agent::AgentSpec::from_markdown(
+            None,
+            "---\nname: porter\ndescription: Port things\nisolation: worktree\ntools: [edit_file]\n---\nPort.\n",
+        )
+        .expect("spec parses");
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.api_key = None;
+        settings.keyless = false;
+        let error = tools
+            .run_delegate_prepared(&spec, "change app.txt", Some(settings))
+            .expect_err("a child without provider credentials fails")
+            .to_string();
+        assert!(error.contains("no model is configured"), "{error}");
+        let worktrees = repo.join(".memnoth").join("worktrees");
+        let leftovers = std::fs::read_dir(&worktrees)
+            .map(|entries| entries.filter_map(std::result::Result::ok).count())
+            .unwrap_or(0);
+        assert_eq!(
+            leftovers, 0,
+            "the worktree must be cleaned up after failure"
+        );
     }
 
     #[test]
