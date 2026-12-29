@@ -3404,3 +3404,211 @@ fn compact_is_offered_in_the_command_palette() {
         Parsed::Run(crate::cli::Verb::Compact(_))
     ));
 }
+
+/// Offered commands that only read, but not in a way a test may repeat.
+const READS_NOT_RUN: &[(&str, &str)] = &[
+    ("/login", "opens a browser"),
+    ("/kg viz", "opens a browser"),
+    ("/open", "opens a browser"),
+    ("/mcp doctor", "starts MCP servers"),
+    ("/mcp test", "starts MCP servers"),
+    ("/doctor", "starts MCP servers"),
+    ("/ask", "calls a model"),
+    ("/btw", "calls a model"),
+    ("/delegate", "calls a model"),
+    ("/compact", "calls a model"),
+    ("/recap", "calls a model"),
+    ("/import supermemory", "calls another service"),
+    ("/connect", "looks up saved provider keys"),
+    ("/model", "looks up saved provider keys"),
+    ("/models", "looks up saved provider keys"),
+    ("/onboarding", "looks up saved provider keys"),
+    ("/sandbox test", "runs a program"),
+    ("/quit", "ends the session"),
+    ("/schema", "quotes every command's description"),
+    ("/docs", "quotes every command's description"),
+    ("@file", "a prompt, not a command"),
+];
+
+/// Offered commands that write only inside the test's own folder.
+const WRITES_RUN: &[&str] = &[
+    "/vault init",
+    "/vault remember",
+    "/kg index",
+    "/mcp apply",
+    "/mcp watch",
+    "/mcp restart",
+    "/config set",
+    "/audit export",
+    "/receipt write",
+    "/worktree create",
+    "/skills add",
+    "/skills run",
+    "/cd",
+    "/rewind",
+    "/mcps",
+    "/memory",
+    "/init",
+    "/theme",
+];
+
+/// Offered commands that write somewhere a test must not.
+const WRITES_NOT_RUN: &[(&str, &str)] = &[
+    ("/mcp remove", "edits the MCP hosts' own config"),
+    ("/mcp refresh", "edits the MCP hosts' own config"),
+    ("/connect", "looks up saved provider keys"),
+    ("/completion install", "edits the shell setup"),
+    ("/update", "replaces the installed program"),
+    ("/install", "replaces the installed program"),
+    ("/setup", "edits the MCP hosts' own config"),
+    ("/batch", "calls a model"),
+    ("/parallel", "runs a program"),
+    ("/sync pause", "changes the cloud sync state"),
+    ("/telemetry", "changes a saved consent"),
+    ("/privacy", "changes a saved consent"),
+    ("/set-theme", "changes the process-wide theme"),
+    ("/set-screen-reader", "changes the process-wide display"),
+    ("/screen-reader", "changes the process-wide display"),
+    ("/worktree finish", "merges a branch"),
+    ("/skills edit", "opens an editor"),
+    ("/automation", "installs git hooks and workflows"),
+    ("/commit-msg", "rewrites a commit message file"),
+    ("/demo", "builds a demo vault"),
+    ("/projects use", "changes the active project"),
+    ("/glossary", "writes the team glossary"),
+];
+
+/// Whether `command` is `head`, or `head` followed by more words.
+fn starts_with_words(command: &str, head: &str) -> bool {
+    command
+        .strip_prefix(head)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Submit `line` in a fresh session and return everything it answered.
+fn answer_to(line: &str) -> (App, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    std::fs::create_dir_all(&ctx.home).unwrap();
+    let store = SessionStore::new(ctx.sessions_dir.clone());
+    let (mut session, _) = store.load_or_create("s").unwrap();
+    let mut app = App::new("s", false);
+    app.config = ctx.config.clone();
+    app.config_path = ctx.config_path.clone();
+    app.input = line.into();
+    app.cursor = app.input.chars().count();
+    let _ = submit(&mut app, &ctx, &store, &mut session);
+    let mut answer: String = app
+        .entries
+        .iter()
+        .map(|entry| format!("{}\n", entry.text))
+        .collect();
+    if app.running_verb.is_some() {
+        answer.push_str(&match wait_for_verb(&mut app).result {
+            Ok(outcome) => outcome.text,
+            Err(error) => error,
+        });
+    }
+    (app, answer)
+}
+
+/// The words a command uses when nothing stands behind it.
+fn admits_no_handler(answer: &str) -> bool {
+    let answer = answer.to_lowercase();
+    [
+        "not implemented",
+        "not yet implemented",
+        "status: not wired",
+    ]
+    .iter()
+    .any(|phrase| answer.contains(phrase))
+}
+
+/// The palette is a promise about the answer, not only about the parse: a row
+/// can parse, dispatch, and still answer "not implemented". So each offered
+/// command is submitted the way a person would, and its answer read.
+///
+/// Commands that need the network or an account, or that delete, are not run.
+/// Neither are the ones listed above with a reason. For those the description
+/// is all there is to check.
+#[test]
+fn no_offered_command_answers_that_it_is_not_implemented() {
+    let rows = crate::tui::overlays::command_rows::rows();
+    let mut broken = Vec::new();
+    let mut unclassified = Vec::new();
+    let mut ran = 0;
+    for row in &rows {
+        if admits_no_handler(&row.description) {
+            broken.push(format!("{}: {}", row.command, row.description));
+            continue;
+        }
+        let listed = |list: &[(&str, &str)]| {
+            list.iter()
+                .any(|(head, _)| starts_with_words(&row.command, head))
+        };
+        let run = match row.risk {
+            _ if row.availability == "needs auth" => false,
+            "read-only" => !listed(READS_NOT_RUN),
+            "writes" => {
+                let safe = WRITES_RUN.contains(
+                    &crate::tui::overlays::command_rows::insertable(&row.command).as_str(),
+                );
+                if safe == listed(WRITES_NOT_RUN) {
+                    unclassified.push(row.command.as_str());
+                }
+                safe
+            }
+            _ => false,
+        };
+        if !run {
+            continue;
+        }
+        // `<name>` gets a value and `[--flag X]` is left out, as a person
+        // filling in the usage would do.
+        let line = row
+            .command
+            .split('[')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|word| {
+                if word.starts_with('<') {
+                    "sample"
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (_, answer) = answer_to(&line);
+        ran += 1;
+        if admits_no_handler(&answer) {
+            broken.push(format!("{line}: {answer}"));
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "the palette offers commands with no handler; implement them or add \
+         them to `NOT_IMPLEMENTED` in command_rows.rs: {broken:#?}"
+    );
+    assert!(
+        unclassified.is_empty(),
+        "add each to exactly one of WRITES_RUN and WRITES_NOT_RUN: {unclassified:?}"
+    );
+    assert!(ran > 90, "only {ran} of {} rows were run", rows.len());
+}
+
+/// `/memory` once answered "not yet implemented" while the palette listed it.
+#[test]
+fn memory_is_offered_and_answers_from_the_vault() {
+    assert!(
+        crate::tui::overlays::command_rows::rows()
+            .iter()
+            .any(|row| row.command == "/memory"),
+        "/memory must stay in the palette"
+    );
+    let (app, _) = answer_to("/memory");
+    assert!(app.overlay_stack.has_overlay(), "/memory opens its screen");
+    let (_, answer) = answer_to("/memory status");
+    assert!(answer.contains("vault.db"), "{answer}");
+}

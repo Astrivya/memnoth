@@ -146,6 +146,24 @@ fn skipped_rows_account_for_every_candidate() {
     );
 }
 
+/// A command whose handler only refuses is recorded as skipped, not offered.
+/// An id that names nothing would hide nothing, so that fails too.
+#[test]
+fn unimplemented_commands_are_skipped_with_a_reason() {
+    let skipped: Vec<String> = skipped_rows()
+        .into_iter()
+        .filter(|row| row.reason == REASON_NOT_IMPLEMENTED)
+        .map(|row| row.command)
+        .collect();
+    assert_eq!(skipped, ["/agents run <task>"]);
+    assert_eq!(skipped.len(), NOT_IMPLEMENTED.len());
+    assert!(
+        !rows()
+            .iter()
+            .any(|row| row.command.starts_with("/agents run"))
+    );
+}
+
 /// The raw-JSON hidden kernels were removed from the registry entirely.
 #[test]
 fn no_hidden_raw_json_kernels_remain() {

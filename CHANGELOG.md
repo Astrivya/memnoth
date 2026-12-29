@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The command palette no longer offers `/agents run`.** That command only answers that it is not implemented. Typing it still names `mn delegate` as the way to run a task now. A new test submits the offered commands and fails if one answers that it is not implemented.
 - **Work deck rows no longer count placeholder actions as runs or commands.** Empty work reports zero, and service commands started by the agent appear in `Commands` under their command line rather than the bare tool name. `start_run` is gated by the same read-only mode refusal as `run_command`.
 - **Failed or disconnected turns finish their streamed rows** instead of leaving `Turn · working` spinners behind.
 - **Unbudgeted provider requests no longer stringify their whole body for a token estimate.**

@@ -213,6 +213,14 @@ fn cached() -> &'static Projection {
     PROJECTION.get_or_init(build_projection)
 }
 
+/// The command exists, but all it can answer is that it does not work yet.
+const REASON_NOT_IMPLEMENTED: &str = "not implemented in this build";
+
+/// Registry ids whose handler only refuses. Typing one still gives its refusal
+/// and the command to use instead; the palette just does not promise it.
+/// Remove an id when its handler lands.
+const NOT_IMPLEMENTED: &[&str] = &["agents.run"];
+
 /// Registry ids the palette deliberately does not offer: the P0 evidence
 /// checkers. They stay reachable by typing the verb with its argument, the
 /// same way `help --all` documents a hidden verb without listing it.
@@ -250,6 +258,13 @@ fn build_projection() -> Projection {
             skipped.push(SkippedRow {
                 command,
                 reason: REASON_EVIDENCE_CHECKER,
+            });
+            continue;
+        }
+        if NOT_IMPLEMENTED.contains(&id.as_str()) {
+            skipped.push(SkippedRow {
+                command,
+                reason: REASON_NOT_IMPLEMENTED,
             });
             continue;
         }
