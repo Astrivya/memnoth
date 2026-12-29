@@ -318,29 +318,54 @@ pub fn encode_frame(body: &str) -> Vec<u8> {
 
 /// Read one framed body from `buffer`.
 ///
-/// Returns the body and the number of bytes consumed, or `None` when the buffer
-/// does not yet hold a whole frame. A malformed header is also `None`: a reader
-/// that cannot trust the length must not guess one.
-pub fn decode_frame(buffer: &[u8]) -> Option<(String, usize)> {
-    let header_end = buffer.windows(4).position(|window| window == b"\r\n\r\n")?;
-    let header = std::str::from_utf8(&buffer[..header_end]).ok()?;
+/// Returns `Ok(None)` when the buffer does not yet hold a whole frame, and an
+/// error when the header or body is malformed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameDecodeError(String);
+
+impl std::fmt::Display for FrameDecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FrameDecodeError {}
+
+pub fn decode_frame(buffer: &[u8]) -> Result<Option<(String, usize)>, FrameDecodeError> {
+    let Some(header_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let header = std::str::from_utf8(&buffer[..header_end])
+        .map_err(|_| FrameDecodeError("LSP header is not valid UTF-8".into()))?;
     let mut length: Option<usize> = None;
     for line in header.split("\r\n") {
         let Some((name, value)) = line.split_once(':') else {
-            continue;
+            return Err(FrameDecodeError("LSP header line is malformed".into()));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse::<usize>().ok();
+            if length.is_some() {
+                return Err(FrameDecodeError(
+                    "LSP header contains duplicate Content-Length".into(),
+                ));
+            }
+            length = Some(value.trim().parse::<usize>().map_err(|_| {
+                FrameDecodeError("LSP Content-Length is not a valid integer".into())
+            })?);
         }
     }
-    let length = length?;
+    let length =
+        length.ok_or_else(|| FrameDecodeError("LSP header is missing Content-Length".into()))?;
     let start = header_end + 4;
-    let end = start.checked_add(length)?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| FrameDecodeError("LSP frame length overflows".into()))?;
     if buffer.len() < end {
-        return None;
+        return Ok(None);
     }
-    let body = std::str::from_utf8(&buffer[start..end]).ok()?.to_string();
-    Some((body, end))
+    let body = std::str::from_utf8(&buffer[start..end])
+        .map_err(|_| FrameDecodeError("LSP frame body is not valid UTF-8".into()))?
+        .to_string();
+    Ok(Some((body, end)))
 }
 
 #[cfg(test)]
@@ -421,12 +446,15 @@ mod tests {
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
         let frame = encode_frame(body);
         assert!(frame.starts_with(b"Content-Length: "));
-        let (decoded, consumed) = decode_frame(&frame).expect("a whole frame decodes");
+        let (decoded, consumed) = decode_frame(&frame)
+            .unwrap()
+            .expect("a whole frame decodes");
         assert_eq!(decoded, body);
         assert_eq!(consumed, frame.len());
         // A partial frame is not a frame.
-        assert!(decode_frame(&frame[..frame.len() - 1]).is_none());
-        assert!(decode_frame(b"Content-Length: nope\r\n\r\n{}").is_none());
-        assert!(decode_frame(b"{}").is_none());
+        assert_eq!(decode_frame(&frame[..frame.len() - 1]).unwrap(), None);
+        assert!(decode_frame(b"Content-Length: nope\r\n\r\n{}").is_err());
+        assert!(decode_frame(b"{}").unwrap().is_none());
+        assert!(decode_frame(b"X-Test: yes\r\n\r\n{}").is_err());
     }
 }

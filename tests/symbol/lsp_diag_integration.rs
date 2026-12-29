@@ -44,7 +44,7 @@ fn fake_lsp_server_loop() {
             Ok(n) => n,
         };
         buffer.extend_from_slice(&chunk[..read]);
-        while let Some((body, consumed)) = decode_frame(&buffer) {
+        while let Ok(Some((body, consumed))) = decode_frame(&buffer) {
             if let Ok(msg) = serde_json::from_str::<Value>(&body) {
                 match msg["method"].as_str() {
                     // The client performs an initialize handshake before any

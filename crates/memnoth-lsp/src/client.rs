@@ -363,12 +363,16 @@ fn pump_messages(client: Arc<LspClient>, mut reader: Box<dyn Read + Send>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if let Some((body, consumed)) = decode_frame(&buf) {
-            buf.drain(..consumed);
-            if let Ok(msg) = serde_json::from_str::<Value>(&body) {
-                client.handle_incoming(msg);
+        match decode_frame(&buf) {
+            Ok(Some((body, consumed))) => {
+                buf.drain(..consumed);
+                if let Ok(msg) = serde_json::from_str::<Value>(&body) {
+                    client.handle_incoming(msg);
+                }
+                continue;
             }
-            continue;
+            Ok(None) => {}
+            Err(_) => break,
         }
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,

@@ -76,15 +76,19 @@ impl LspServer {
         let mut pending: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            if let Some((body, consumed)) = decode_frame(&pending) {
-                pending.drain(..consumed);
-                let msg: RpcMessage = serde_json::from_str(&body)?;
-                if let Some(reply) = self.handle(&msg) {
-                    let body = serde_json::to_string(&reply)?;
-                    write.write_all(&encode_frame(&body))?;
-                    write.flush()?;
+            match decode_frame(&pending) {
+                Ok(Some((body, consumed))) => {
+                    pending.drain(..consumed);
+                    let msg: RpcMessage = serde_json::from_str(&body)?;
+                    if let Some(reply) = self.handle(&msg) {
+                        let body = serde_json::to_string(&reply)?;
+                        write.write_all(&encode_frame(&body))?;
+                        write.flush()?;
+                    }
+                    continue;
                 }
-                continue;
+                Ok(None) => {}
+                Err(error) => return Err(error.into()),
             }
             let n = read.read(&mut chunk)?;
             if n == 0 {
