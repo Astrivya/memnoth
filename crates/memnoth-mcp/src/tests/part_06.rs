@@ -201,3 +201,66 @@ fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// `mem_related` walks edges both ways and lists each one once, cycles included.
+#[test]
+fn mem_related_finds_incoming_edges_and_never_repeats_one() {
+    let (engine, coord) = setup();
+    let now = memnoth_engine::now_ms();
+    let add = |name: &str| {
+        engine
+            .add_entity(EntityKind::Other, name, 1.0, now)
+            .unwrap()
+    };
+    let (web, api, auth, db, cache) =
+        (add("Web"), add("Api"), add("Auth"), add("Db"), add("Cache"));
+    for (source, target) in [(web, api), (api, web), (api, auth), (auth, db), (cache, db)] {
+        engine
+            .add_relation(source, target, "uses", 1.0, now)
+            .unwrap();
+    }
+    let related = |entity: &str, hops: u64| -> Vec<(i64, i64)> {
+        let reply = handle_message(
+            &engine,
+            &coord,
+            rpc(
+                1,
+                "tools/call",
+                json!({"name": "mem_related", "arguments": {"entity": entity, "hops": hops}}),
+            ),
+        )
+        .unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert!(out.get("inferred").is_none(), "{out}");
+        let mut edges: Vec<(i64, i64)> = out["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| {
+                (
+                    edge["source"].as_i64().unwrap(),
+                    edge["target"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        edges.sort_unstable();
+        edges
+    };
+    let sorted = |mut edges: Vec<(i64, i64)>| {
+        edges.sort_unstable();
+        edges
+    };
+
+    // Nothing leaves `Db`; two entities point at it.
+    assert_eq!(related("Db", 1), sorted(vec![(auth, db), (cache, db)]));
+    // `Web` and `Api` point at each other, which used to repeat their edges.
+    assert_eq!(
+        related("Web", 2),
+        sorted(vec![(web, api), (api, web), (api, auth)])
+    );
+    assert_eq!(
+        related("Web", 3),
+        sorted(vec![(web, api), (api, web), (api, auth), (auth, db)])
+    );
+}

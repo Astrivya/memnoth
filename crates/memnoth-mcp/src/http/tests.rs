@@ -559,6 +559,19 @@ fn start_server_with(
     token: Option<String>,
     read_deadline: std::time::Duration,
 ) -> std::net::SocketAddr {
+    start_server_timed(
+        token,
+        HttpTiming {
+            keepalive: std::time::Duration::from_millis(40),
+            read_deadline,
+            ..HttpTiming::default()
+        },
+    )
+}
+
+/// A server with every clock a test needs to shorten, including the two
+/// budgets that bound a streamed request.
+fn start_server_timed(token: Option<String>, timing: HttpTiming) -> std::net::SocketAddr {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -580,10 +593,7 @@ fn start_server_with(
                 auth,
                 open,
                 None,
-                HttpTiming {
-                    keepalive: std::time::Duration::from_millis(40),
-                    read_deadline,
-                },
+                timing,
             )
             .await
             .unwrap();
@@ -1071,6 +1081,7 @@ fn start_agent_server(
                 HttpTiming {
                     keepalive: std::time::Duration::from_millis(40),
                     read_deadline: std::time::Duration::from_secs(10),
+                    ..HttpTiming::default()
                 },
             )
             .await
@@ -2298,4 +2309,426 @@ async fn the_body_budget_refuses_the_request_that_would_exceed_it() {
         read_request(&mut fourth, &budget).await.expect("read"),
         ReadOutcome::Request(_)
     ));
+}
+/// The production numbers, asserted once so a shortened test budget can never
+/// become the default by accident.
+#[test]
+fn default_timing_preserves_the_production_budgets() {
+    let timing = HttpTiming::default();
+    assert_eq!(timing.keepalive, std::time::Duration::from_secs(15));
+    assert_eq!(timing.read_deadline, std::time::Duration::from_secs(10));
+    assert_eq!(timing.write_budget, std::time::Duration::from_secs(30));
+    assert_eq!(timing.request_budget, std::time::Duration::from_secs(600));
+}
+
+/// A deadline is measured on the server's injected clock, never on wall-clock
+/// time directly: a healthy request that outlives its tiny budget in real time
+/// must still be answered while that clock has not reached the deadline.
+#[tokio::test]
+async fn a_healthy_request_is_not_expired_by_wall_clock_time() {
+    let (clock, _manual) = HttpClock::manual();
+    let addr = start_server_timed(
+        Some("tok123".into()),
+        HttpTiming {
+            keepalive: std::time::Duration::from_millis(40),
+            read_deadline: std::time::Duration::from_secs(10),
+            write_budget: std::time::Duration::from_secs(2),
+            request_budget: std::time::Duration::from_millis(50),
+            clock,
+        },
+    );
+    let gate = crate::tests::part_07::gate::arm("t7-not-wall-clock");
+    let body = modern_tool_body(
+        71,
+        "mem_search",
+        json!({"query": "slow"}),
+        json!({"testGate": "t7-not-wall-clock"}),
+    );
+    let request = modern_request(&body, "application/json");
+    let caller = tokio::spawn(async move { exchange(addr, &request).await });
+
+    gate_entered(std::sync::Arc::clone(&gate)).await;
+    // Several times the 50 ms request budget in real time; the manual clock
+    // stays where it is, so the request is still within its deadline.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    gate.release();
+
+    let reply = caller.await.expect("request task");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    crate::tests::part_07::gate::disarm("t7-not-wall-clock");
+}
+
+/// A request whose deadline expires must say so, once, instead of closing the
+/// stream in silence — and it must still stop its work and release its id.
+#[tokio::test]
+async fn an_expired_request_deadline_sends_one_terminal_error_and_frees_the_id() {
+    // Request deadlines run on a manual clock so expiry is decided by the test
+    // rather than by host load. The marker and id-reuse requests below share the
+    // same 3 s budget but are admitted after the clock has moved; with the clock
+    // frozen they cannot lose that budget to a busy scheduler or debug build.
+    let (clock, manual) = HttpClock::manual();
+    let addr = start_server_timed(
+        Some("tok123".into()),
+        HttpTiming {
+            keepalive: std::time::Duration::from_millis(40),
+            read_deadline: std::time::Duration::from_secs(10),
+            write_budget: std::time::Duration::from_secs(2),
+            request_budget: std::time::Duration::from_millis(3000),
+            clock,
+        },
+    );
+    let running = crate::tests::part_07::gate::arm("t7-running");
+    let queued = crate::tests::part_07::gate::arm("t7-queued");
+
+    // One request holds the engine thread, so the next one is provably still in
+    // the queue when its own deadline expires. Both have the same budget, so the
+    // holder expires first and its stream must also end with one error frame.
+    let holder = modern_tool_body(
+        51,
+        "mem_search",
+        json!({"query": "hold"}),
+        json!({"progressToken": "hold", "testGate": "t7-running"}),
+    );
+    let mut held = ReplyStream::open(addr, &modern_request(&holder, "text/event-stream")).await;
+    gate_entered(std::sync::Arc::clone(&running)).await;
+
+    let victim = modern_tool_body(
+        52,
+        "mem_search",
+        json!({"query": "expire"}),
+        json!({"progressToken": "expire", "testGate": "t7-queued"}),
+    );
+    let mut expiring = ReplyStream::open(addr, &modern_request(&victim, "text/event-stream")).await;
+    assert!(
+        expiring.head.starts_with("HTTP/1.1 200"),
+        "{}",
+        expiring.head
+    );
+
+    // Both requests were admitted at clock 0 with the 3 s budget; move the
+    // clock to their deadline while the victim is still waiting in the queue.
+    manual.advance(std::time::Duration::from_millis(3000));
+
+    let events = expiring.drain_to_end().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "one terminal frame and nothing else: {events:?}"
+    );
+    assert_eq!(events[0]["id"], 52, "{events:?}");
+    assert_eq!(
+        events[0]["error"]["code"], ERR_REQUEST_DEADLINE,
+        "{events:?}"
+    );
+    assert_eq!(events[0]["error"]["data"]["deadlineMs"], 3000, "{events:?}");
+
+    let held_events = held.drain_to_end().await;
+    assert_eq!(
+        held_events.len(),
+        1,
+        "the holder also gets exactly one terminal frame: {held_events:?}"
+    );
+    assert_eq!(held_events[0]["id"], 51, "{held_events:?}");
+    assert_eq!(
+        held_events[0]["error"]["code"], ERR_REQUEST_DEADLINE,
+        "{held_events:?}"
+    );
+
+    // Let the holder finish, and prove the queue drained behind it.
+    running.release();
+    let marker = modern_tool_body(53, "mem_search", json!({"query": "marker"}), json!({}));
+    let reply = exchange(addr, &modern_request(&marker, "application/json")).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+    assert!(
+        !queued.has_entered(),
+        "the expired request's work must never start"
+    );
+
+    // The expired id is free again, and no answer can arrive twice.
+    let reuse = modern_tool_body(52, "mem_search", json!({"query": "again"}), json!({}));
+    let reply = exchange(addr, &modern_request(&reuse, "application/json")).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "id 52 was not released: {reply}"
+    );
+    crate::tests::part_07::gate::disarm("t7-running");
+    crate::tests::part_07::gate::disarm("t7-queued");
+}
+
+/// A stream that keeps producing progress must still end on its deadline: the
+/// deadline is polled first on every pass, so a busy tool cannot push it back.
+/// The clock is manual and only advances once a progress frame has actually
+/// crossed the socket, so a slow scheduler cannot preempt the deadline check.
+#[tokio::test]
+async fn continuous_progress_cannot_starve_the_request_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let (server_side, _) = listener.accept().await.unwrap();
+
+    let registry = std::sync::Arc::new(RequestRegistry::with_capacity(4));
+    let entry = match registry.register(HttpKey {
+        scope: "test".into(),
+        id: RequestId::parse(&json!(7)).unwrap(),
+    }) {
+        Registered::Entry(entry) => entry,
+        _ => panic!("a fresh id must be admitted"),
+    };
+    let (clock, manual) = HttpClock::manual();
+    let deadline = clock.now() + std::time::Duration::from_millis(200);
+    let sse = SseStream::begin(
+        server_side,
+        std::time::Duration::from_secs(2),
+        clock,
+        deadline,
+    )
+    .await
+    .unwrap();
+
+    let (progress_tx, progress_rx) = tokio::sync::mpsc::channel::<Value>(8);
+    for seq in 0..4u64 {
+        progress_tx
+            .try_send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": "p", "progress": seq + 1},
+            }))
+            .unwrap();
+    }
+    let feeder = tokio::spawn(async move {
+        let mut seq = 4u64;
+        loop {
+            seq += 1;
+            let update = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": "p", "progress": seq},
+            });
+            if progress_tx.send(update).await.is_err() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let terminal = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {"code": ERR_REQUEST_DEADLINE, "message": "deadline"},
+    });
+    let server = tokio::spawn({
+        let entry = std::sync::Arc::clone(&entry);
+        async move {
+            answer_sse(
+                sse,
+                Box::pin(std::future::pending::<Option<Value>>()),
+                progress_rx,
+                Some(entry),
+                std::time::Duration::from_secs(60),
+                terminal,
+            )
+            .await
+        }
+    });
+
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // Progress has to be on the wire before the clock is advanced, so the
+    // deadline is observed even while progress is continuously available.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let read = client.read(&mut chunk).await.expect("read");
+            assert!(read > 0, "stream closed before any progress frame");
+            seen.extend_from_slice(&chunk[..read]);
+            if String::from_utf8_lossy(&seen).contains("notifications/progress") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("progress must flow before the deadline is advanced");
+
+    manual.advance(std::time::Duration::from_millis(200));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let read = client.read(&mut chunk).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            seen.extend_from_slice(&chunk[..read]);
+        }
+    })
+    .await
+    .expect("progress starved the deadline");
+    let task = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the server task did not end after the deadline");
+    task.unwrap().unwrap();
+    feeder.abort();
+
+    assert!(entry.is_cancelled(), "the deadline must cancel the request");
+    let text = String::from_utf8_lossy(&seen).to_string();
+    let frames: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("data: "))
+        .collect();
+    assert!(
+        frames.len() >= 2,
+        "progress must flow before the deadline: {frames:?}"
+    );
+    let errors = frames
+        .iter()
+        .filter(|frame| frame.contains(&ERR_REQUEST_DEADLINE.to_string()))
+        .count();
+    assert_eq!(errors, 1, "exactly one terminal error: {text}");
+    assert!(
+        frames
+            .last()
+            .unwrap()
+            .contains(&ERR_REQUEST_DEADLINE.to_string()),
+        "the terminal error is the last frame: {text}"
+    );
+}
+
+/// A writer that takes a fixed number of bytes and then never progresses: one
+/// shape of a peer that stopped reading, made deterministic instead of hoping a
+/// loopback socket buffer fills.
+struct StalledWriter {
+    accepted: usize,
+    limit: usize,
+}
+
+impl tokio::io::AsyncWrite for StalledWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.accepted >= self.limit {
+            return std::task::Poll::Pending;
+        }
+        let take = (self.limit - self.accepted).min(buf.len());
+        self.accepted += take;
+        std::task::Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A write that stalls must not extend the deadline. The write budget here is
+/// long on purpose: the clamp to what is left of the request budget is the only
+/// thing that can end a write the peer never accepts.
+#[tokio::test]
+async fn a_stalled_write_cannot_extend_the_request_deadline() {
+    let registry = std::sync::Arc::new(RequestRegistry::with_capacity(4));
+    let entry = match registry.register(HttpKey {
+        scope: "test".into(),
+        id: RequestId::parse(&json!(8)).unwrap(),
+    }) {
+        Registered::Entry(entry) => entry,
+        _ => panic!("a fresh id must be admitted"),
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+    // The head fits; the progress frames after it do not, so a write is
+    // provably in progress when the deadline arrives.
+    let sse = SseStream::begin(
+        StalledWriter {
+            accepted: 0,
+            limit: 4096,
+        },
+        std::time::Duration::from_secs(10),
+        HttpClock::real(),
+        deadline,
+    )
+    .await
+    .unwrap();
+
+    let (progress_tx, progress_rx) = tokio::sync::mpsc::channel::<Value>(1);
+    let feeder = tokio::spawn(async move {
+        let mut seq = 0u64;
+        loop {
+            seq += 1;
+            let update = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": "p", "progress": seq},
+            });
+            if progress_tx.send(update).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let terminal = json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "error": {"code": ERR_REQUEST_DEADLINE, "message": "deadline"},
+    });
+    let started = std::time::Instant::now();
+    answer_sse(
+        sse,
+        Box::pin(std::future::pending::<Option<Value>>()),
+        progress_rx,
+        Some(std::sync::Arc::clone(&entry)),
+        std::time::Duration::from_secs(60),
+        terminal,
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    feeder.abort();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "a stalled write extended the deadline: {elapsed:?}"
+    );
+    assert!(entry.is_cancelled(), "the deadline must cancel the request");
+}
+
+/// A plain JSON request has no stream to carry an error on, so its deadline
+/// travels as an HTTP status and a JSON-RPC error body.
+#[tokio::test]
+async fn a_plain_json_request_past_its_deadline_gets_a_gateway_timeout() {
+    let addr = start_server_timed(
+        Some("tok123".into()),
+        HttpTiming {
+            keepalive: std::time::Duration::from_millis(40),
+            read_deadline: std::time::Duration::from_secs(10),
+            write_budget: std::time::Duration::from_secs(2),
+            request_budget: std::time::Duration::from_millis(250),
+            ..HttpTiming::default()
+        },
+    );
+    let gate = crate::tests::part_07::gate::arm("t7-json");
+    let body = modern_tool_body(
+        61,
+        "mem_search",
+        json!({"query": "slow"}),
+        json!({"testGate": "t7-json"}),
+    );
+    let started = std::time::Instant::now();
+    let reply = exchange(addr, &modern_request(&body, "application/json")).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the deadline did not fire: {:?}",
+        started.elapsed()
+    );
+    assert!(reply.starts_with("HTTP/1.1 504"), "{reply}");
+    assert!(reply.contains(&ERR_REQUEST_DEADLINE.to_string()), "{reply}");
+    gate.release();
+    crate::tests::part_07::gate::disarm("t7-json");
 }

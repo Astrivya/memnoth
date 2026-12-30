@@ -1,14 +1,15 @@
 const DEFAULT_BIND: &str = "127.0.0.1:7842";
-/// Wall-clock budget for a single HTTP connection.
+/// Wall-clock budget for one HTTP request, counted from admission.
 ///
 /// Each connection is served by its own task, so a stalled peer does not block
 /// another. What it can still do is hold one task, one connection slot and one
-/// byte reservation for ever, which is what this budget stops. For a streamed
-/// request the same budget is the request's own deadline: the SSE loop cancels it
-/// when the budget expires instead of leaving the engine working for nobody. Ten
-/// minutes is longer than any legitimate tool call except a cold repo-wide index,
-/// which is why long-running work is documented to go through the Tasks
-/// extension.
+/// byte reservation for ever, which is what this budget stops. It is the SSE
+/// loop's deadline and the plain-JSON answer's timeout: when it expires the
+/// request is cancelled and the client is told, instead of the engine working
+/// for nobody. Ten minutes is longer than any legitimate tool call except a cold
+/// repo-wide index, which is why long-running work is documented to go through
+/// the Tasks extension. The whole-connection backstop in `serve_http` is this
+/// budget plus the read and write budgets, so it can never preempt it.
 const CONNECTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 /// Opt-in per-tenant vault isolation for the HTTP transport.
 ///
@@ -315,6 +316,16 @@ const REQUEST_READ_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// Time allowed for one write to a streaming client. A reader that stops
 /// draining its socket is cancelled after this, not left to pin a task.
 const STREAM_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// The error code of a request whose own deadline expired on the server.
+///
+/// The 2026-07-28 revision partitions the JSON-RPC server-error range: new
+/// implementations must not allocate in `-32000..-32019`, must not emit an
+/// undefined code from `-32020..-32099`, and should put codes for purposes the
+/// specification does not define outside `-32768..-32000`. `-31000` is the last
+/// case, so no client can read it as a protocol error defined elsewhere. The
+/// `message` names the budget and `data.deadlineMs` repeats it as a number, so a
+/// host can show a retry hint without parsing prose.
+const ERR_REQUEST_DEADLINE: i64 = -31000;
 /// Most progress events buffered for one stream. Small on purpose: a client that
 /// cannot keep up loses intermediate progress updates, never the final answer,
 /// which travels on its own one-shot channel.
@@ -323,18 +334,145 @@ const STREAM_PROGRESS_BUFFER: usize = 8;
 /// delay before a closed stream is noticed while a tool reports nothing.
 const DEFAULT_STREAM_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The clock that drives request deadlines.
+///
+/// Production always reads wall-clock time. A test can inject a manual clock
+/// whose time only moves when the test advances it, so a request's deadline
+/// expires when the test chooses and a healthy request cannot lose its budget
+/// to host load or unrelated tests.
+#[derive(Clone)]
+pub(crate) struct HttpClock {
+    #[cfg(test)]
+    manual: Option<Arc<ManualClock>>,
+}
+
+impl std::fmt::Debug for HttpClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClock").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+struct ManualClock {
+    base: tokio::time::Instant,
+    elapsed_ms: std::sync::atomic::AtomicU64,
+    updates: tokio::sync::watch::Sender<u64>,
+}
+
+/// Test handle for advancing the manual clock shared with one server.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ManualClockHandle(Arc<ManualClock>);
+
+#[cfg(test)]
+impl ManualClockHandle {
+    pub(crate) fn advance(&self, by: std::time::Duration) {
+        let delta = by.as_millis() as u64;
+        let previous = self
+            .0
+            .elapsed_ms
+            .fetch_add(delta, std::sync::atomic::Ordering::AcqRel);
+        self.0.updates.send_replace(previous + delta);
+    }
+}
+
+impl HttpClock {
+    pub(crate) fn real() -> Self {
+        Self {
+            #[cfg(test)]
+            manual: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manual() -> (Self, ManualClockHandle) {
+        let (updates, _) = tokio::sync::watch::channel(0u64);
+        let manual = Arc::new(ManualClock {
+            base: tokio::time::Instant::now(),
+            elapsed_ms: std::sync::atomic::AtomicU64::new(0),
+            updates,
+        });
+        (
+            Self {
+                manual: Some(Arc::clone(&manual)),
+            },
+            ManualClockHandle(manual),
+        )
+    }
+
+    fn now(&self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            return manual.base
+                + std::time::Duration::from_millis(
+                    manual
+                        .elapsed_ms
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+        }
+        tokio::time::Instant::now()
+    }
+
+    async fn sleep_until(&self, deadline: tokio::time::Instant) {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            let mut updates = manual.updates.subscribe();
+            while self.now() < deadline {
+                if updates.changed().await.is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+        tokio::time::sleep_until(deadline).await;
+    }
+
+    /// Run `future` until `deadline`, returning `Err(())` when the clock reaches
+    /// it first.
+    async fn timeout_at<F: std::future::Future>(
+        &self,
+        deadline: tokio::time::Instant,
+        future: F,
+    ) -> std::result::Result<F::Output, ()> {
+        #[cfg(test)]
+        if self.manual.is_some() {
+            tokio::pin!(future);
+            // Same preference as `tokio::time::timeout_at`: an answer that is
+            // ready when the clock reaches the deadline still wins.
+            return tokio::select! {
+                biased;
+                output = &mut future => Ok(output),
+                _ = self.sleep_until(deadline) => Err(()),
+            };
+        }
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| ())
+    }
+}
+
 /// The two clocks an operator may want to tune, and a test has to be able to
 /// shorten without touching another server's.
 ///
 /// Per server rather than process-wide: a test that needs a 400 ms read deadline
 /// must not impose it on a server another test is using, and a global would make
 /// these tests depend on each other's ordering.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct HttpTiming {
     /// How often an open stream writes its keep-alive comment.
     keepalive: std::time::Duration,
     /// How long a client has to send its whole request.
     read_deadline: std::time::Duration,
+    /// How long one SSE frame write may take before the peer is treated as
+    /// gone. Also the budget of the one terminal frame a deadline may send.
+    write_budget: std::time::Duration,
+    /// The whole-request deadline, counted from admission. It bounds queued
+    /// work, engine work and every write that follows, so a request can never
+    /// hold a connection past this.
+    request_budget: std::time::Duration,
+    /// The clock request deadlines are measured on. Production uses wall-clock
+    /// time; tests may inject a manual clock.
+    clock: HttpClock,
 }
 
 /// Streams cancelled because the client closed them. Test-only: it is how a test
@@ -353,6 +491,9 @@ impl Default for HttpTiming {
         Self {
             keepalive: DEFAULT_STREAM_KEEPALIVE,
             read_deadline: REQUEST_READ_DEADLINE,
+            write_budget: STREAM_WRITE_BUDGET,
+            request_budget: CONNECTION_BUDGET,
+            clock: HttpClock::real(),
         }
     }
 }

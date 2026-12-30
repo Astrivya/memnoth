@@ -188,6 +188,35 @@ impl MemoryEngine {
         Ok(rows)
     }
 
+    /// Edges into or out of any of `ids` believed at `as_of`, each one once.
+    /// Half-open + expiry.
+    ///
+    /// Retrieval uses [`Self::expand_frontier`], which follows outgoing edges
+    /// only. This one answers "what is connected to this?", where an edge
+    /// pointing at the entity counts as much as one leaving it.
+    pub fn touching_relations(&self, ids: &[i64], as_of: i64) -> Result<Vec<Relation>> {
+        let as_of = normalize_instant(as_of);
+        let mut found = std::collections::BTreeMap::new();
+        for column in ["source_id", "target_id"] {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT id, source_id, target_id, kind, confidence, valid_from, valid_to, revoked_at, metadata
+                 FROM relations
+                 WHERE {column} = ?1
+                   AND valid_from <= ?2
+                   AND (valid_to IS NULL OR valid_to > ?2)
+                   AND (revoked_at IS NULL OR revoked_at > ?2)
+                   AND (invalid_at IS NULL OR invalid_at > ?2)"
+            ))?;
+            for id in ids {
+                for relation in stmt.query_map(params![id, as_of], Self::row_to_relation)? {
+                    let relation = relation?;
+                    found.insert(relation.id, relation);
+                }
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+
     /// One-hop neighborhood expansion used by retrieval's graph stage:
     /// edges out of `ids` believed at `as_of`.
     pub fn expand_frontier(&self, ids: &[i64], as_of: i64) -> Result<Vec<Relation>> {

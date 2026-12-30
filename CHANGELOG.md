@@ -9,10 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Exiting the TUI restores the shell screen even when a terminal mode is unsupported and prints a resume command for the saved session.
+- **HTTP MCP requests report deadlines instead of closing silently.** An SSE request that reaches its deadline cancels its work and emits one terminal JSON-RPC error (`-31000`, `data.deadlineMs`); a plain JSON request past its deadline returns HTTP 504 with the same error body. Writes are clamped to the remaining budget, cancellation reasons are logged distinctly, and `HttpTiming` exposes `write_budget` (30 s) and `request_budget` (600 s). Deadline tests use an injectable per-server clock so host load cannot fail healthy requests.
+- **Compaction pins persist in the vault across sessions.** Pinning an entry in a compaction-loss record writes a `fact` observation keyed by the entry's content hash. Context selection honours a live pin in later sessions by keeping the matching fact verbatim. Unpinning revokes the pin entity, and an expiry deadline stops the pin from being honoured at or after that instant.
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
+- The MCP client enforces `idle_timeout` (5 minutes by default). The next request after that long without a reply checks the server with a `ping` first, and reconnects if it no longer answers. A server that answers keeps its connection and state. (#154)
 
 ### Added
 
+- **Delegated subagents can use `isolation: worktree`.** A child that asks for a worktree runs its file, search, shell and graph tools in a per-child git worktree created from `HEAD`, while the main checkout stays untouched. The worktree is removed on success, failure and cancellation; any changes are returned as a diff in the delegate result before cleanup.
 - **`memnoth vault affected <name>` finds work done under an old belief.** For each superseded version it lists the commits on the current branch and the chats that mention the belief while that version was current. `--term` adds other words to search for. A mention is a lead to review, not proof that the work relied on the belief. Read-only.
 - **`memnoth vault init --local` keeps a workspace's vault in `<workspace>/.memnoth`.** The choice is recorded by `.memnoth/local-vault`, excluded from git by `.memnoth/.gitignore`, and shown in `mn vault status` and `mn doctor`; deleting the marker returns to the per-user `~/.memnoth/vault.db` without moving either database. Existing vaults are not migrated automatically.
 - **Tool-call reliability for common model mistakes.** `/delegate` resolves role aliases and close spellings (`explorer`, `scout`, `reviewer`, `tester`, separator/case variants, unique truncated names), `delegate` accepts `agent`/`prompt` input aliases, `read_file` lists a directory instead of failing when pointed at a folder, and `search_text`/`read_file` accept common argument aliases and numeric-string bounds.
@@ -38,7 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The command palette no longer offers `/agents run`.** That command only answers that it is not implemented. Typing it still names `mn delegate` as the way to run a task now. A new test submits the offered commands and fails if one answers that it is not implemented.
 - **Work deck rows no longer count placeholder actions as runs or commands.** Empty work reports zero, and service commands started by the agent appear in `Commands` under their command line rather than the bare tool name. `start_run` is gated by the same read-only mode refusal as `run_command`.
+- **MCP `mem_related` shows every connection once.** It followed outgoing relations only, so an entity that others point at looked unconnected, and with `hops` above 1 a cycle repeated the same relations. It now walks both directions and lists each relation once.
 - **Failed or disconnected turns finish their streamed rows** instead of leaving `Turn · working` spinners behind.
+- **MCP progress over stdio arrives while the tool runs.** Updates were held until the answer had been sent, so a long `kg_index` or `mem_ingest` looked frozen. They are now written as they happen and always before the answer, and a cancelled request stops reporting.
 - **Unbudgeted provider requests no longer stringify their whole body for a token estimate.**
 - Incremental `kg index` preserves references in unchanged files when another file introduces a new symbol. (#111)
 - `kg search` ranks exact names and prefixes before applying its 5,000-row cutoff, so common fragments can no longer hide an exact match. (#114)

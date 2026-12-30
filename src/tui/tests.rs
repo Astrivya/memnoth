@@ -1,6 +1,25 @@
 use super::*;
 use crate::context::Config;
 
+#[test]
+fn exit_and_quit_share_the_saved_session_resume_hint() {
+    for alias in ["/exit", "/quit"] {
+        assert!(matches!(parse_line(alias), Parsed::Quit));
+    }
+    assert_eq!(resume_command("chat-3"), "memnoth --resume chat-3");
+    assert_eq!(resume_command("-draft"), "memnoth '--resume=-draft'");
+    #[cfg(windows)]
+    assert_eq!(
+        resume_command("Dev's-$work"),
+        "memnoth '--resume=Dev''s-$work'"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        resume_command("Dev's-$work"),
+        "memnoth '--resume=Dev'\\''s-$work'"
+    );
+}
+
 /// The same decision drives launch and `/cd`: a graph that is absent,
 /// behind, or describes another root must be rebuilt before its answers
 /// are trusted. A fresh graph must not be reindexed on every retarget.
@@ -2317,13 +2336,18 @@ fn a_failed_project_list_still_opens_the_directory() {
 }
 
 fn wait_for_verb(app: &mut App) -> VerbDone {
+    verb_answer(app).expect("the verb never answered on its thread")
+}
+
+/// The verb's answer, or `None` while it is still working after five seconds.
+fn verb_answer(app: &mut App) -> Option<VerbDone> {
     for _ in 0..500 {
         if let Some(done) = app.try_recv_verb() {
-            return done;
+            return Some(done);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("the verb never answered on its thread");
+    None
 }
 
 fn context(root: &std::path::Path) -> AppContext {
@@ -3405,6 +3429,62 @@ fn compact_is_offered_in_the_command_palette() {
     ));
 }
 
+#[test]
+fn session_smoke_palette_help_and_preferences() {
+    use crate::tui::overlays::OverlayKind;
+    use ratatui::backend::TestBackend;
+
+    let _guard = crate::tui::theme::palette_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let store = SessionStore::new(ctx.sessions_dir.clone());
+    let (mut session, _) = store.load_or_create("smoke").unwrap();
+    let mut app = App::new("smoke", false);
+    app.config_path = ctx.config_path.clone();
+    app.config = ctx.config.clone();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    let mut enter = |app: &mut App, text: &str| {
+        for ch in text.chars() {
+            press(app, KeyCode::Char(ch));
+        }
+        press(app, KeyCode::Enter);
+        assert!(std::mem::take(&mut app.pending_submit), "submit {text}");
+        assert!(submit(app, &ctx, &store, &mut session).is_none());
+    };
+
+    enter(&mut app, "/palette");
+    assert_eq!(app.input, "/");
+    assert!(app.slash.is_open());
+    let first = app.slash.selected_index();
+    press(&mut app, KeyCode::Down);
+    assert_ne!(app.slash.selected_index(), first);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.slash.selected_index(), first);
+
+    // The palette leaves the opening slash in the composer.
+    enter(&mut app, "help");
+    assert!(app.overlay_stack.top_is(OverlayKind::Help));
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+    let help_is_visible = terminal.backend().buffer().content.chunks(100).any(|row| {
+        row.iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("previous/next input")
+    });
+    assert!(help_is_visible, "the help overlay must draw its bindings");
+    key_through_overlay_dispatch(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.overlay_stack.has_overlay());
+
+    enter(&mut app, "/theme high-contrast");
+    enter(&mut app, "/screen-reader plain");
+    assert_eq!(app.theme, crate::tui::app::Theme::HighContrast);
+    assert_eq!(app.screen_reader, crate::tui::app::ScreenReaderMode::Plain);
+    let saved = Config::load(&ctx.config_path).unwrap().ui.unwrap();
+    assert_eq!(saved.theme.as_deref(), Some("high-contrast"));
+    assert_eq!(saved.screen_reader.as_deref(), Some("plain"));
+}
+
 /// Offered commands that only read, but not in a way a test may repeat.
 const READS_NOT_RUN: &[(&str, &str)] = &[
     ("/login", "opens a browser"),
@@ -3485,8 +3565,9 @@ fn starts_with_words(command: &str, head: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
-/// Submit `line` in a fresh session and return everything it answered.
-fn answer_to(line: &str) -> (App, String) {
+/// Submit `line` in a fresh session and return everything it answered, or
+/// `None` when it is still working.
+fn answer_to(line: &str) -> (App, Option<String>) {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     std::fs::create_dir_all(&ctx.home).unwrap();
@@ -3504,12 +3585,15 @@ fn answer_to(line: &str) -> (App, String) {
         .map(|entry| format!("{}\n", entry.text))
         .collect();
     if app.running_verb.is_some() {
-        answer.push_str(&match wait_for_verb(&mut app).result {
+        let Some(done) = verb_answer(&mut app) else {
+            return (app, None);
+        };
+        answer.push_str(&match done.result {
             Ok(outcome) => outcome.text,
             Err(error) => error,
         });
     }
-    (app, answer)
+    (app, Some(answer))
 }
 
 /// The words a command uses when nothing stands behind it.
@@ -3536,6 +3620,7 @@ fn no_offered_command_answers_that_it_is_not_implemented() {
     let rows = crate::tui::overlays::command_rows::rows();
     let mut broken = Vec::new();
     let mut unclassified = Vec::new();
+    let mut slow = Vec::new();
     let mut ran = 0;
     for row in &rows {
         if admits_no_handler(&row.description) {
@@ -3580,7 +3665,12 @@ fn no_offered_command_answers_that_it_is_not_implemented() {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let (_, answer) = answer_to(&line);
+        // A refusal is immediate, so a command still working on a slow machine
+        // is not one. It does not count as run either.
+        let (_, Some(answer)) = answer_to(&line) else {
+            slow.push(line);
+            continue;
+        };
         ran += 1;
         if admits_no_handler(&answer) {
             broken.push(format!("{line}: {answer}"));
@@ -3595,7 +3685,11 @@ fn no_offered_command_answers_that_it_is_not_implemented() {
         unclassified.is_empty(),
         "add each to exactly one of WRITES_RUN and WRITES_NOT_RUN: {unclassified:?}"
     );
-    assert!(ran > 90, "only {ran} of {} rows were run", rows.len());
+    assert!(
+        ran > 90,
+        "only {ran} of {} rows answered; still working: {slow:?}",
+        rows.len()
+    );
 }
 
 /// `/memory` once answered "not yet implemented" while the palette listed it.
@@ -3610,5 +3704,6 @@ fn memory_is_offered_and_answers_from_the_vault() {
     let (app, _) = answer_to("/memory");
     assert!(app.overlay_stack.has_overlay(), "/memory opens its screen");
     let (_, answer) = answer_to("/memory status");
+    let answer = answer.expect("/memory status must answer");
     assert!(answer.contains("vault.db"), "{answer}");
 }

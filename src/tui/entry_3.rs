@@ -27,18 +27,41 @@ impl Drop for RestoreTerminal {
         let _ = disable_raw_mode();
         let mut out = io::stdout();
         set_terminal_title("memnoth");
-        let _ = execute!(
-            out,
-            PopKeyboardEnhancementFlags,
-            DisableFocusChange,
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            LeaveAlternateScreen,
-            Show
-        );
+        // Optional modes can be unsupported on Windows. A failure resetting
+        // one must never skip returning to the shell screen or cursor.
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+        let _ = execute!(out, DisableFocusChange);
+        let _ = execute!(out, DisableMouseCapture);
+        let _ = execute!(out, DisableBracketedPaste);
+        let _ = execute!(out, LeaveAlternateScreen);
+        let _ = execute!(out, Show);
         let _ = out.flush();
         restore_console_output_code_page(self.output_code_page);
     }
+}
+fn resume_command(name: &str) -> String {
+    if !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return format!("memnoth --resume {name}");
+    }
+    // Quote the complete option so even names starting with '-' are values.
+    #[cfg(windows)]
+    let escaped = {
+        let mut quoted = String::new();
+        for ch in name.chars() {
+            if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                quoted.push('\'');
+            }
+            quoted.push(ch);
+        }
+        quoted
+    };
+    #[cfg(not(windows))]
+    let escaped = name.replace('\'', "'\\''");
+    format!("memnoth '--resume={escaped}'")
 }
 /// One command, ready to spawn, with the boundary that will (or will not) hold it.
 struct Launch {

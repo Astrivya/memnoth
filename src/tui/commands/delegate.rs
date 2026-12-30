@@ -36,17 +36,17 @@ pub fn run(ctx: &AppContext, name: &str, task: &str) -> Result<Outcome, ErrorOut
         ErrorOutcome::usage(message)
             .with_fix("use a built-in agent, or add a spec under .memnoth/agents")
     })?;
-    if let Some(refusal) = provider::isolation_refusal(&spec) {
-        return Err(ErrorOutcome::unsupported(refusal)
-            .with_fix("set `isolation: shared` or `isolation: readonly` in that agent spec"));
-    }
-
     let outcome = toolbox
         .run_delegate_prepared(&spec, task, Some(settings))
         .map_err(|error| crate::ask::provider_failure(&error, "mn delegate"))?;
     let estimated = if outcome.usage.estimated { "~" } else { "" };
+    let worktree = outcome
+        .worktree_diff
+        .as_deref()
+        .map(|diff| format!("\n\nworktree changes (not applied to this checkout):\n{diff}"))
+        .unwrap_or_default();
     let text = format!(
-        "{}\n\nagent: {} ({})\nmodel: {} · {}\nusage: {}{} tokens · {} tool call(s)\nlog: {}",
+        "{}\n\nagent: {} ({})\nmodel: {} · {}\nusage: {}{} tokens · {} tool call(s)\nlog: {}{}",
         outcome.text,
         outcome.name,
         outcome.run_id,
@@ -55,7 +55,8 @@ pub fn run(ctx: &AppContext, name: &str, task: &str) -> Result<Outcome, ErrorOut
         estimated,
         outcome.usage.tokens,
         outcome.tool_calls,
-        outcome.log_path.display()
+        outcome.log_path.display(),
+        worktree
     );
     let data = json!({
         "agent": outcome.name,
@@ -72,6 +73,7 @@ pub fn run(ctx: &AppContext, name: &str, task: &str) -> Result<Outcome, ErrorOut
             "estimated": outcome.usage.estimated,
         },
         "log": outcome.log_path.display().to_string(),
+        "worktree_diff": outcome.worktree_diff,
     });
     Ok(Outcome::new("delegate", text, data))
 }

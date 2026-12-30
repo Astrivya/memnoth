@@ -74,6 +74,12 @@ pub fn initialized() -> Value {
     notification("notifications/initialized", json!({}))
 }
 
+/// A `ping`: does the server still answer? Any reply counts, including a
+/// method-not-found error, because either one proves somebody is reading.
+pub fn ping_version(id: u64, version: &str) -> Value {
+    request(id, "ping", json!({ "_meta": meta(version) }))
+}
+
 /// `tools/list` declaring a specific protocol version. `version` is the value
 /// the server returned from `initialize` on a legacy connection.
 pub fn tools_list_version(id: u64, cursor: Option<&str>, version: &str) -> Value {

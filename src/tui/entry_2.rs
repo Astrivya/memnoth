@@ -1167,5 +1167,11 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
 
     drop(terminal);
     drop(guard);
+    if let Ok(path) = store.path(&app.name)
+        && path.is_file()
+        && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+    {
+        println!("Resume this session with:\n{}", resume_command(name));
+    }
     Ok(())
 }

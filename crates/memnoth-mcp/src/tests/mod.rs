@@ -2,10 +2,10 @@ use super::*;
 
 /// Serialises the tests that share the process-global notification queue.
 ///
-/// `PENDING_NOTIFICATIONS` is **one queue for the whole process**, and `serve` drains it into
-/// whatever transport it is driving (the two `drain_notifications` calls in the loop). That is
-/// correct for the product — a stdio server is a single session, and the comment above the static
-/// says so — but `cargo test` runs tests on parallel threads *within one process*, so a `serve`
+/// `PENDING_NOTIFICATIONS` is **one queue for the whole process**, and an agent call made through
+/// `serve` drains it into that server's output. The product does not use the queue for progress —
+/// each transport installs a `ProgressSink` — but tests that call the dispatcher directly do, and
+/// `cargo test` runs tests on parallel threads *within one process*, so a `serve`
 /// loop running in one test **steals the notifications another test just enqueued** and writes them
 /// down its own pipe.
 ///
