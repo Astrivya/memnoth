@@ -562,20 +562,56 @@ pub(crate) fn git_status() -> Result<Value> {
     Ok(json!({ "status": lines }))
 }
 
+fn git_diff_args(staged: bool, path: Option<&str>) -> Vec<String> {
+    let mut cmd: Vec<String> = vec!["diff".into(), "--no-ext-diff".into(), "--unified=3".into()];
+    if staged {
+        cmd.push("--cached".into());
+    } else {
+        cmd.push("HEAD".into());
+    }
+    if let Some(p) = path {
+        cmd.push(p.into());
+    }
+    cmd
+}
+
 pub(crate) fn git_diff(args: &Value) -> Result<Value> {
     let path = args.get("path").and_then(|v| v.as_str());
     let staged = args
         .get("staged")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut cmd: Vec<&str> = vec!["diff", "--no-ext-diff", "--unified=3"];
-    if staged {
-        cmd.push("--cached");
-    }
-    if let Some(p) = path {
-        cmd.push(p);
-    }
-    let out = git(&cmd)?;
+    let run = |args: &[String]| -> Result<String> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        git(&refs)
+    };
+    let out = if staged {
+        run(&git_diff_args(true, path))?
+    } else {
+        match run(&git_diff_args(false, path)) {
+            Ok(out) => out,
+            Err(_) => {
+                // Unborn HEAD (a new repository with no commits): show the
+                // staged changes against the empty tree plus any unstaged
+                // changes against the index.
+                let cached = run(&git_diff_args(true, path))?;
+                let mut unstaged = vec![
+                    "diff".to_string(),
+                    "--no-ext-diff".to_string(),
+                    "--unified=3".to_string(),
+                ];
+                if let Some(p) = path {
+                    unstaged.push(p.to_string());
+                }
+                let worktree = run(&unstaged).unwrap_or_default();
+                if cached.is_empty() || worktree.is_empty() || cached.ends_with('\n') {
+                    format!("{cached}{worktree}")
+                } else {
+                    format!("{cached}\n{worktree}")
+                }
+            }
+        }
+    };
     let lines: Vec<&str> = out.lines().take(8000).collect();
     Ok(json!({
         "diff": lines.join("\n"),
@@ -1804,5 +1840,16 @@ mod tests {
                 .unwrap()
                 .contains("mn-receipt/1")
         );
+    }
+
+    #[test]
+    fn git_diff_default_compares_head_and_staged_uses_cache() {
+        let default = git_diff_args(false, None).join(" ");
+        assert!(default.ends_with(" HEAD"), "{default}");
+        assert!(!default.contains("--cached"), "{default}");
+        let staged = git_diff_args(true, Some("a.py")).join(" ");
+        assert!(staged.contains("--cached"), "{staged}");
+        assert!(!staged.contains("HEAD"), "{staged}");
+        assert!(staged.ends_with(" a.py"), "{staged}");
     }
 }
