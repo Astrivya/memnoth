@@ -3398,137 +3398,138 @@ fn write_codex_backup(
     dry_run: bool,
     backup_once: bool,
 ) -> Result<()> {
-    let mut root = match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => {
-            toml::from_str::<toml::Value>(&text).with_context(|| {
-                format!(
-                    "{} is not valid TOML; refusing to rewrite it",
-                    path.display()
-                )
-            })?
-        }
-        Ok(_) => toml::Value::Table(Default::default()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            toml::Value::Table(Default::default())
-        }
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => String::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
             return Err(error).with_context(|| format!("cannot read {}", path.display()));
         }
     };
+    let had_bom = raw.starts_with('\u{feff}');
+    let had_crlf = raw.contains("\r\n");
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut doc = if body.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        body.parse::<toml_edit::DocumentMut>().with_context(|| {
+            format!(
+                "{} is not valid TOML; refusing to rewrite it",
+                path.display()
+            )
+        })?
+    };
 
-    let root = root
-        .as_table_mut()
-        .with_context(|| format!("{} does not hold a TOML table", path.display()))?;
+    let root = doc.as_table_mut();
+    if !root.contains_key("mcp_servers") {
+        root.insert(
+            "mcp_servers",
+            toml_edit::Item::Table(toml_edit::Table::new()),
+        );
+    }
     let servers = root
-        .entry("mcp_servers".to_string())
-        .or_insert_with(|| toml::Value::Table(Default::default()))
-        .as_table_mut()
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_mut)
         .with_context(|| format!("`mcp_servers` in {} is not a table", path.display()))?;
     let key = servers
-        .keys()
+        .iter()
+        .map(|(key, _)| key.to_string())
         .find(|key| key.eq_ignore_ascii_case(name))
-        .cloned()
         .unwrap_or_else(|| name.to_string());
+    if !servers.contains_key(&key) {
+        servers.insert(&key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
     let server = servers
-        .entry(key)
-        .or_insert_with(|| toml::Value::Table(Default::default()))
-        .as_table_mut()
+        .get_mut(&key)
+        .and_then(toml_edit::Item::as_table_mut)
         .with_context(|| format!("`mcp_servers.{name}` in {} is not a table", path.display()))?;
+
+    fn put_str(table: &mut toml_edit::Table, key: &str, value: &str) {
+        table.insert(key, toml_edit::Item::Value(toml_edit::Value::from(value)));
+    }
+    fn put_int(table: &mut toml_edit::Table, key: &str, value: i64) {
+        table.insert(key, toml_edit::Item::Value(toml_edit::Value::from(value)));
+    }
+    fn put_strings(table: &mut toml_edit::Table, key: &str, values: &[String]) {
+        let mut array = toml_edit::Array::new();
+        for value in values {
+            array.push(value.as_str());
+        }
+        table.insert(key, toml_edit::Item::Value(toml_edit::Value::Array(array)));
+    }
+
     if let Some(command) = &entry.command {
-        server.insert("command".to_string(), toml::Value::String(command.clone()));
-        server.insert(
-            "args".to_string(),
-            toml::Value::Array(
-                entry
-                    .args
-                    .iter()
-                    .cloned()
-                    .map(toml::Value::String)
-                    .collect(),
-            ),
-        );
+        put_str(server, "command", command);
+        put_strings(server, "args", &entry.args);
         if !entry.env.is_empty() {
-            let mut env = toml::map::Map::new();
+            let mut env = toml_edit::Table::new();
             for (key, value) in &entry.env {
-                env.insert(key.clone(), toml::Value::String(value.clone()));
+                put_str(&mut env, key, value);
             }
-            server.insert("env".to_string(), toml::Value::Table(env));
+            server.insert("env", toml_edit::Item::Table(env));
         }
         server.remove("url");
         server.remove("http_headers");
         server.remove("bearer_token_env_var");
     } else {
-        server.insert("url".to_string(), toml::Value::String(entry.url.clone()));
+        put_str(server, "url", &entry.url);
         server.remove("command");
         server.remove("args");
         server.remove("env");
         server.remove("bearer_token_env_var");
         if let Some(name) = entry.token_env.as_deref() {
-            server.insert(
-                "bearer_token_env_var".to_string(),
-                toml::Value::String(name.to_string()),
-            );
+            put_str(server, "bearer_token_env_var", name);
             server.remove("http_headers");
         } else if let Some(authorization) = entry.authorization() {
+            if !server.contains_key("http_headers") {
+                server.insert(
+                    "http_headers",
+                    toml_edit::Item::Table(toml_edit::Table::new()),
+                );
+            }
             let headers = server
-                .entry("http_headers".to_string())
-                .or_insert_with(|| toml::Value::Table(Default::default()))
-                .as_table_mut()
+                .get_mut("http_headers")
+                .and_then(toml_edit::Item::as_table_mut)
                 .with_context(|| {
                     format!(
                         "`mcp_servers.{name}.http_headers` in {} is not a table",
                         path.display()
                     )
                 })?;
-            headers.insert(
-                "Authorization".to_string(),
-                toml::Value::String(authorization),
-            );
+            put_str(headers, "Authorization", &authorization);
         }
     }
 
     if name.eq_ignore_ascii_case(SERVER_NAME) {
-        // The host's own budgets are hostile to this server: a short startup
-        // budget can leave the first turn with no tools at all, and a short
-        // per-call budget cuts long-running calls. Write roomier defaults,
-        // and restrict prompts to the tools that change state. A value the
-        // person hand-set in this table wins over every default here.
-        server
-            .entry("startup_timeout_sec".to_string())
-            .or_insert_with(|| toml::Value::Integer(30));
-        server
-            .entry("tool_timeout_sec".to_string())
-            .or_insert_with(|| toml::Value::Integer(300));
-        server
-            .entry("default_tools_approval_mode".to_string())
-            .or_insert_with(|| toml::Value::String("writes".to_string()));
+        if !server.contains_key("startup_timeout_sec") {
+            put_int(server, "startup_timeout_sec", 30);
+        }
+        if !server.contains_key("tool_timeout_sec") {
+            put_int(server, "tool_timeout_sec", 300);
+        }
+        if !server.contains_key("default_tools_approval_mode") {
+            put_str(server, "default_tools_approval_mode", "writes");
+        }
         if entry.disabled_tools.is_empty() {
             server.remove("disabled_tools");
         } else {
-            server.insert(
-                "disabled_tools".to_string(),
-                toml::Value::Array(
-                    entry
-                        .disabled_tools
-                        .iter()
-                        .cloned()
-                        .map(toml::Value::String)
-                        .collect(),
-                ),
-            );
+            put_strings(server, "disabled_tools", &entry.disabled_tools);
         }
     }
-
-    // An install is the on state for a host whose switch lives in its table.
     server.remove("enabled");
 
     if dry_run {
         return Ok(());
     }
-    let text = toml::to_string_pretty(&*root).context("cannot serialize the Codex config")?;
+    let mut text = doc.to_string();
+    if had_crlf && !text.contains("\r\n") {
+        text = text.replace('\n', "\r\n");
+    }
+    if had_bom {
+        text.insert(0, '\u{feff}');
+    }
     atomic_write(path, &text, backup_once)
 }
-
 /// Whether this host's own config file or config directory exists.
 ///
 /// The home directory itself is not a host's config directory. Claude's config
@@ -5115,6 +5116,38 @@ mod tests {
             "https://other.example/mcp"
         );
         assert!(root["mcpServers"].get("memnoth").is_none());
+    }
+
+    #[test]
+    fn codex_add_preserves_comments_and_unrelated_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "# my codex settings\nmodel = \"my-model\"\n\n[mcp_servers.other]\ncommand = \"other-server\"\n",
+        )
+        .unwrap();
+        write_codex_backup(
+            &path,
+            SERVER_NAME,
+            &Entry::http("https://example.test/mcp", Some("tok".to_string())),
+            false,
+            false,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my codex settings"), "{text}");
+        assert!(text.contains("model = \"my-model\""), "{text}");
+        assert!(text.contains("[mcp_servers.other]"), "{text}");
+        assert!(text.contains("[mcp_servers.memnoth]"), "{text}");
+        assert!(text.contains("https://example.test/mcp"), "{text}");
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(parsed["model"], toml::Value::String("my-model".into()));
+        assert_eq!(
+            parsed["mcp_servers"]["other"]["command"],
+            toml::Value::String("other-server".into())
+        );
     }
 
     #[test]
