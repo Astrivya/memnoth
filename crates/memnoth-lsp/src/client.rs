@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use memnoth_codegraph::lsp::{
-    AutoStartPolicy, PositionEncoding, ServerSpec, StartDecision, decode_frame,
+    AutoStartPolicy, Frame, PositionEncoding, ServerSpec, StartDecision, decode_frame,
 };
 use serde_json::{Value, json};
 
@@ -363,12 +363,19 @@ fn pump_messages(client: Arc<LspClient>, mut reader: Box<dyn Read + Send>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if let Some((body, consumed)) = decode_frame(&buf) {
-            buf.drain(..consumed);
-            if let Ok(msg) = serde_json::from_str::<Value>(&body) {
-                client.handle_incoming(msg);
+        match decode_frame(&buf) {
+            Frame::Complete { body, consumed } => {
+                buf.drain(..consumed);
+                if let Ok(msg) = serde_json::from_str::<Value>(&body) {
+                    client.handle_incoming(msg);
+                }
+                continue;
             }
-            continue;
+            Frame::Malformed(reason) => {
+                eprintln!("memnoth-lsp: dropping malformed frame: {reason}");
+                buf.clear();
+            }
+            Frame::NeedMore => {}
         }
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
