@@ -174,6 +174,7 @@ fn run_mem_ingest(
         "files_seen": report.files_seen,
         "files_ingested": report.files_ingested,
         "files_unchanged": report.files_unchanged,
+        "files_skipped": report.files_skipped,
         "entities_created": report.entities_created,
         "relations_created": report.relations_created,
         "observations_created": report.observations_created,
