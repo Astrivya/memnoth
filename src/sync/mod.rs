@@ -402,6 +402,23 @@ fn collect_session_data(ctx: &AppContext, mode: SyncPrivacyMode) -> Result<Vec<S
     Ok(items)
 }
 
+/// Keep only the session reports that differ from the last watch pass, keyed
+/// by session id. After the server accepts a report, an unchanged session is
+/// not uploaded again until its report changes.
+fn changed_sessions(
+    known: &mut std::collections::HashMap<String, String>,
+    items: Vec<SessionReport>,
+) -> Vec<SessionReport> {
+    items
+        .into_iter()
+        .filter(|item| {
+            let fingerprint = serde_json::to_string(item).unwrap_or_default();
+            let previous = known.insert(item.id.clone(), fingerprint.clone());
+            previous.as_deref() != Some(fingerprint.as_str())
+        })
+        .collect()
+}
+
 /// Whether an upload error is worth retrying inline. Network failures are
 /// treated like 5xx: a fresh connection on the next attempt may succeed.
 fn is_retryable_sync_error(error: &CloudError) -> bool {
@@ -1055,11 +1072,14 @@ fn run_watch_mode(
 
     let mut last_heartbeat = Instant::now();
     let mut last_queue_check = Instant::now();
+    let mut known_sessions: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
 
     loop {
         // Check for new sessions every 10 seconds
         if last_queue_check.elapsed() >= Duration::from_secs(10) {
-            let new_items = collect_session_data(ctx, mode)?;
+            let collected = collect_session_data(ctx, mode)?;
+            let new_items = changed_sessions(&mut known_sessions, collected);
             if !new_items.is_empty() {
                 let queued_count = new_items.len();
                 let mut queue = SyncQueue::load(queue_path)?;
@@ -1084,8 +1104,9 @@ fn run_watch_mode(
             }
         }
 
-        // Send heartbeat every 30 seconds while telemetry is enabled
-        if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
+        // Send heartbeat every 30 seconds while telemetry is enabled; a dry
+        // run must not touch the server at all.
+        if !dry_run && last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
             if ctx.config().telemetry_enabled()
                 && let Err(e) = send_heartbeat(ctx, &client)
             {
@@ -2051,6 +2072,29 @@ mod tests {
             .expect("a damaged file must not abort the whole sync");
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].id, "session");
+    }
+
+    #[test]
+    fn watch_only_queues_sessions_whose_report_changed() {
+        let mut known = std::collections::HashMap::new();
+        let report = SessionReport {
+            id: "rev".into(),
+            model: "one".into(),
+            tokens: 10,
+            ..SessionReport::default()
+        };
+        let first = changed_sessions(&mut known, vec![report.clone()]);
+        assert_eq!(first.len(), 1);
+        assert!(changed_sessions(&mut known, vec![report.clone()]).is_empty());
+
+        let changed = SessionReport {
+            model: "two".into(),
+            tokens: 20,
+            ..report
+        };
+        let next = changed_sessions(&mut known, vec![changed]);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].model, "two");
     }
 
     #[test]
