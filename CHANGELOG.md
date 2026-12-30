@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mn serve` returns JSON 400 for invalid requests instead of plain text or 500.** Missing/invalid query fields and bad path parameters are converted to the `{ok:false,error}` JSON envelope, and empty queries/invalid dates map to 400 while real faults stay 500. (#236)
 - **MCP `evidence_receipt_verify` resolves the served workspace and full commit id.** It now reads `.memnoth/receipts/<full-sha>.json` from the project root for `HEAD`, short IDs and full commit IDs. (#224)
 - **`/checkpoint` + `/undo` now restores the newest checkpoint first, and `/redo` moves forward again.** Cursor semantics changed so the first undo after a checkpoint restores that checkpoint; messages also say only the commit id is recorded and that files are not snapshotted/restored. (#220)
 - **Read-only MCP registrations keep `kg_index` usable.** It is removed from the host deny list and allowed through `mcp test --tool`/expected-denial probes, matching the server's read-only exemption. (#227)

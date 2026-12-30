@@ -161,7 +161,8 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
     }
     protected = protected
         .layer(DefaultBodyLimit::max(MAX_PROMPT_BODY))
-        .route_layer(middleware::from_fn_with_state(guard, authorize));
+        .route_layer(middleware::from_fn_with_state(guard, authorize))
+        .layer(middleware::from_fn(json_rejections));
 
     // CORS is not the boundary — the bearer token is — so an open origin list
     // only decides which pages may *send* a token the caller already has.
@@ -935,6 +936,46 @@ fn reject(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "ok": false, "error": message }))).into_response()
 }
 
+/// Convert axum's extractor rejections (missing/invalid query fields, bad path
+/// parameters, malformed JSON) from plain text into the API's JSON envelope.
+async fn json_rejections(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() != StatusCode::BAD_REQUEST {
+        return response;
+    }
+    let is_plain_text = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !is_plain_text {
+        return response;
+    }
+    let (_parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let message = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message = if message.is_empty() {
+        "bad request".to_string()
+    } else {
+        message
+    };
+    reject(StatusCode::BAD_REQUEST, &message)
+}
+
+/// Map an input-validation error message onto 400 and leave infrastructure
+/// faults as 500.
+fn tool_error(message: String) -> Response {
+    let trimmed = message.trim();
+    let status = if trimmed.starts_with("invalid --") || trimmed == "the search query is empty" {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    api_error(status, message)
+}
+
 /// The bearer token a request carries, if any.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -1130,14 +1171,13 @@ async fn kg_search(
     Query(params): Query<SearchParams>,
 ) -> impl IntoResponse {
     let limit = params.limit.unwrap_or(20);
+    if params.q.trim().is_empty() {
+        return tool_error("the search query is empty".to_string());
+    }
     let query = [params.q];
     match kg::search(&state.ctx, &query, limit) {
         Ok(results) => Json(json!({ "ok": true, "data": results })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => tool_error(e.to_string()),
     }
 }
 
@@ -1250,11 +1290,7 @@ async fn vault_asof(
         limit,
     ) {
         Ok(outcome) => Json(json!({ "ok": true, "data": outcome.data })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => tool_error(e.to_string()),
     }
 }
 
@@ -1267,11 +1303,7 @@ async fn vault_recall(
     let query = [params.q];
     match crate::vault::recall(&state.ctx, &query, limit, params.at.as_deref()) {
         Ok(outcome) => Json(json!({ "ok": true, "data": outcome.data })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => tool_error(e.to_string()),
     }
 }
 
@@ -1995,5 +2027,59 @@ mod tests {
         assert_eq!(call(None).await, StatusCode::UNAUTHORIZED);
         assert_eq!(call(Some("wrong")).await, StatusCode::UNAUTHORIZED);
         assert_eq!(call(Some("tok")).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn invalid_input_is_400_and_infrastructure_faults_stay_500() {
+        let bad = tool_error("invalid --at value: yesterday".to_string());
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let empty = tool_error("the search query is empty".to_string());
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        let fault = tool_error("failed to open graph: disk I/O error".to_string());
+        assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn query_rejections_are_converted_to_json_bad_requests() {
+        #[derive(Deserialize)]
+        struct Q {
+            q: String,
+        }
+        async fn needs_q(Query(params): Query<Q>) {
+            let _ = params.q;
+        }
+        let app = Router::new()
+            .route("/needs-q", get(needs_q))
+            .layer(middleware::from_fn(json_rejections));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/needs-q")
+                    .header("host", "127.0.0.1")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/json")),
+            "rejection must be JSON"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("missing field") && text.contains("q")),
+            "{value}"
+        );
     }
 }
