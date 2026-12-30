@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP `evidence_receipt_verify` resolves the served workspace and full commit id.** It now reads `.memnoth/receipts/<full-sha>.json` from the project root for `HEAD`, short IDs and full commit IDs. (#224)
 - **`/checkpoint` + `/undo` now restores the newest checkpoint first, and `/redo` moves forward again.** Cursor semantics changed so the first undo after a checkpoint restores that checkpoint; messages also say only the commit id is recorded and that files are not snapshotted/restored. (#220)
 - **Read-only MCP registrations keep `kg_index` usable.** It is removed from the host deny list and allowed through `mcp test --tool`/expected-denial probes, matching the server's read-only exemption. (#227)
 - **TUI `/status` reports the open chat instead of always `main`.** It passes the current session name to `session status` and shows an empty in-memory summary before a new chat is saved. (#233)

@@ -1330,7 +1330,7 @@ fn push_check(checks: &mut Vec<Value>, name: &str, ok: bool, detail: String) {
 /// that need the commit say so instead of disappearing from the report — a
 /// report listing only what it checked reads as a report where all passed.
 pub(crate) fn evidence_receipt_verify(args: &Value, workspace: Option<&Path>) -> Result<Value> {
-    let wanted = args
+    let mut wanted = args
         .get("commit")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1352,10 +1352,21 @@ pub(crate) fn evidence_receipt_verify(args: &Value, workspace: Option<&Path>) ->
     } else {
         let root = workspace.ok_or_else(|| {
             anyhow::anyhow!(
-                "no vault path is bound to this server; pass `receipt` explicitly to verify a \
+                "no workspace is bound to this server; pass `receipt` explicitly to verify a \
                  caller-supplied document"
             )
         })?;
+        // Receipts are named by the full commit id, even for `HEAD` or a short
+        // hash, so resolve through git before building the path.
+        if let Ok(resolved) = git_text(
+            root,
+            &["rev-parse", "--verify", &format!("{wanted}^{{commit}}")],
+        ) {
+            let resolved = resolved.trim();
+            if !resolved.is_empty() {
+                wanted = resolved.to_string();
+            }
+        }
         let path = root
             .join(".memnoth")
             .join("receipts")

@@ -578,7 +578,10 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_EVIDENCE_RECEIPT_VERIFY,
-        call: |args, surface| tools_agent::evidence_receipt_verify(args, surface.workspace()),
+        call: |args, surface| {
+            let workspace = served_workspace_root(surface.workspace());
+            tools_agent::evidence_receipt_verify(args, workspace.as_deref())
+        },
     });
 
     registry.add(McpTool {
