@@ -874,8 +874,6 @@ pub fn remember(
             .with_fix("use concept, person, file, symbol, decision, project, tool, event or other")
             .with_docs_url(crate::context::docs_url("vault/remember"))
     })?;
-    let kind_value = entity_kind;
-
     let engine = ctx.open_vault().map_err(|e| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to open vault")
             .with_cause(e.to_string())
@@ -889,11 +887,23 @@ pub fn remember(
             .with_fix("check the entity name spelling")
             .with_docs_url(crate::context::docs_url("vault/remember"))
     })?;
-    let (mut entity_id, created) = match existing.first() {
+    // A brand-new entity takes its first fact as its summary in the same insert;
+    // creating then superseding at the same instant left a zero-length closed
+    // version that surfaced as a phantom contradiction.
+    let summary = ellipsize(content.lines().next().unwrap_or(content), 120);
+    let (entity_id, created) = match existing.first() {
         Some(entity) => (entity.id, false),
         None => (
             engine
-                .add_entity(entity_kind, name, confidence, now)
+                .add_entity_full(
+                    entity_kind,
+                    name,
+                    Some(&summary),
+                    confidence,
+                    now,
+                    None,
+                    "{}",
+                )
                 .map_err(|e| {
                     ErrorOutcome::new(ExitCode::Unexpected, "failed to create entity")
                         .with_cause(e.to_string())
@@ -903,39 +913,6 @@ pub fn remember(
             true,
         ),
     };
-    // A brand-new entity has no statement to show in recall: `add_entity`
-    // cannot take a summary, so the first fact becomes the entity's summary
-    // through the same supersede route the importer uses. An entity that
-    // already exists is never superseded here: superseding closes its row and
-    // leaves every belief already accepted on that closed version, so
-    // `asof --name` would answer with none of them. A summary derived from one
-    // remembered fact is not worth breaking the history of the facts already
-    // in the vault.
-    if created {
-        let summary = ellipsize(content.lines().next().unwrap_or(content), 120);
-        if !summary.trim().is_empty() {
-            // `supersede_entity` closes the row and opens the next version, so
-            // it *is* the new entity id: carrying the old one into the
-            // observation would file the fact against a closed version. The
-            // kind and name travel with it, or the version would read as a
-            // nameless stranger to `asof`.
-            entity_id = engine
-                .supersede_entity(
-                    entity_id,
-                    Some(kind_value),
-                    Some(name),
-                    Some(&summary),
-                    Some(confidence),
-                    "vault remember summary",
-                    now,
-                )
-                .map_err(|e| {
-                    ErrorOutcome::new(ExitCode::Unexpected, "failed to attach the entity summary")
-                        .with_cause(e.to_string())
-                        .with_docs_url(crate::context::docs_url("vault/remember"))
-                })?;
-        }
-    }
     // Provenance names the person, not just "the CLI". A shared vault whose
     // facts only say an agent wrote them cannot answer the first question a
     // team asks about a belief: who decided this.
