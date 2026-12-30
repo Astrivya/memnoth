@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mn ask` saves resolved answers in the vault as decision beliefs.** The question names the entity and the answer carries provenance; `--no-store` keeps a strictly read-only query. (#198)
 - **API key prompt title matches the selected model's provider.** Tests guard the form display and routing for OpenRouter and other non-Anthropic providers. (#179)
 - **Palette regression guard keeps not-wired handlers out of offered commands, and `/memory` is covered as a real vault-status screen.** (#163)
 - **`mcp add` edits Codex `config.toml` without deleting comments or formatting.** Codex updates now use `toml_edit` and preserve BOM/CRLF and unrelated tables, matching the remove path. (#213)

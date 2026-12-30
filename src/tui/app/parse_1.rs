@@ -860,6 +860,7 @@ fn parse_ask(args: &[String]) -> Parsed {
             .get("output-format")
             .cloned()
             .unwrap_or_else(|| "text".to_string()),
+        no_store: flags.contains_key("no-store"),
     }))
 }
 /// `/auth` and its subcommands.

@@ -3169,6 +3169,10 @@ pub struct AskArgs {
         value_parser = ["text", "json", "jsonl"]
     )]
     pub output_format: String,
+
+    /// Do not save the answer in the vault as a decision belief.
+    #[arg(long)]
+    pub no_store: bool,
 }
 
 /// `memnoth session`.

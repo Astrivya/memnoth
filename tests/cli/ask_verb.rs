@@ -93,9 +93,8 @@ fn command(provider: &Provider, home: &Path) -> Command {
     command
 }
 
-fn run(provider: &Provider, args: &[&str], input: Option<&str>) -> Output {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let mut command = command(provider, &dir.path().join("home"));
+fn run_in(provider: &Provider, home: &Path, args: &[&str], input: Option<&str>) -> Output {
+    let mut command = command(provider, home);
     command.args(args);
 
     match input {
@@ -118,6 +117,68 @@ fn run(provider: &Provider, args: &[&str], input: Option<&str>) -> Output {
             .output()
             .expect("run memnoth without stdin"),
     }
+}
+
+fn run(provider: &Provider, args: &[&str], input: Option<&str>) -> Output {
+    let dir = tempfile::tempdir().expect("temp dir");
+    run_in(provider, &dir.path().join("home"), args, input)
+}
+
+#[test]
+fn ask_stores_the_answer_as_a_decision_unless_no_store_is_passed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = dir.path().join("home");
+    let provider = start_provider();
+    let init = run_in(&provider, &home, &["vault", "init", "--json"], None);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let provider = start_provider();
+    let out = run_in(
+        &provider,
+        &home,
+        &["ask", "--output-format", "json"],
+        Some("what palette?\n"),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        envelope["data"]["stored"].is_object(),
+        "the answer should be stored: {envelope}"
+    );
+    assert_eq!(envelope["data"]["stored"]["kind"], "decision");
+
+    let status = run_in(&provider, &home, &["vault", "status", "--json"], None);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["data"]["stats"]["observations_total"], 1, "{status}");
+
+    let provider = start_provider();
+    let skipped = run_in(
+        &provider,
+        &home,
+        &["ask", "--no-store", "--output-format", "json"],
+        Some("another question\n"),
+    );
+    assert!(
+        skipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let skipped: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert!(skipped["data"]["stored"].is_null(), "{skipped}");
+    let status = run_in(&provider, &home, &["vault", "status", "--json"], None);
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        status["data"]["stats"]["observations_total"], 1,
+        "--no-store must not add a belief: {status}"
+    );
 }
 
 #[test]
