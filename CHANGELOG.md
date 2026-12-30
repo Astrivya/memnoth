@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`vault remember` creates new entries with their summary directly**, removing the zero-length supersede version that made every new entry show up as a contradiction and appear twice in history. (#215)
+- **`coord_task_claim` is atomic across sessions.** The claim is one conditional UPDATE, so concurrent callers get exactly one winner and the rest are told who holds the task. (#214)
 - **`mn serve` returns JSON 400 for invalid requests instead of plain text or 500.** Missing/invalid query fields and bad path parameters are converted to the `{ok:false,error}` JSON envelope, and empty queries/invalid dates map to 400 while real faults stay 500. (#236)
 - **MCP `evidence_receipt_verify` resolves the served workspace and full commit id.** It now reads `.memnoth/receipts/<full-sha>.json` from the project root for `HEAD`, short IDs and full commit IDs. (#224)
 - **`/checkpoint` + `/undo` now restores the newest checkpoint first, and `/redo` moves forward again.** Cursor semantics changed so the first undo after a checkpoint restores that checkpoint; messages also say only the commit id is recorded and that files are not snapshotted/restored. (#220)

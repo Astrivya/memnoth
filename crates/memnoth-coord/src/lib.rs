@@ -736,31 +736,27 @@ impl Coord {
     /// names the holder instead of silently reassigning the work.
     pub fn task_claim(&self, task_id: &str, session_id: &str) -> Result<()> {
         let now = now_ms();
-        let current: Option<Option<String>> = self
-            .conn
-            .query_row(
-                "SELECT claimed_by FROM coord_tasks WHERE id = ?1",
-                params![task_id],
-                |row| row.get(0),
-            )
-            .ok();
-        let Some(claimed_by) = current else {
-            bail!("task {task_id} not found");
-        };
-        if let Some(holder) = claimed_by
-            && holder != session_id
-        {
-            bail!("task {task_id} is already claimed by {holder}");
-        }
+        // One conditional write: the read and update cannot interleave between
+        // sessions, so exactly one concurrent claim wins.
         let changed = self.conn.execute(
             "UPDATE coord_tasks SET claimed_by = ?1, status = 'in_progress', updated_at = ?2
-             WHERE id = ?3",
+             WHERE id = ?3 AND (claimed_by IS NULL OR claimed_by = ?1)",
             params![session_id, now, task_id],
         )?;
-        if changed == 0 {
-            bail!("task {task_id} not found");
+        if changed > 0 {
+            return Ok(());
         }
-        Ok(())
+        let current: Result<Option<String>, rusqlite::Error> = self.conn.query_row(
+            "SELECT claimed_by FROM coord_tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        );
+        match current {
+            Ok(Some(holder)) => bail!("task {task_id} is already claimed by {holder}"),
+            Ok(None) => bail!("task {task_id} could not be claimed"),
+            Err(rusqlite::Error::QueryReturnedNoRows) => bail!("task {task_id} not found"),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Set a task's status.
@@ -1160,6 +1156,62 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, TaskStatus::InProgress);
         assert_eq!(row.claimed_by.as_deref(), Some(a.as_str()));
+    }
+
+    #[test]
+    fn concurrent_task_claims_have_exactly_one_winner() {
+        let path = std::env::temp_dir().join(format!(
+            "memnoth-coord-claim-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let setup = Coord::open(&path).unwrap();
+        let a = setup.join("a", 1, "/w").unwrap();
+        let b = setup.join("b", 2, "/w").unwrap();
+        let t = setup.task_create("race", "one winner", None).unwrap();
+        drop(setup);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|session| {
+                let path = path.clone();
+                let task = t.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let coord = Coord::open(&path).unwrap();
+                    barrier.wait();
+                    coord.task_claim(&task, &session)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "one session claims the task: {results:?}"
+        );
+        let failure = results
+            .iter()
+            .find_map(|result| result.as_ref().err())
+            .expect("one refusal")
+            .to_string();
+        assert!(failure.contains("already claimed"), "{failure}");
+        let row = Coord::open(&path)
+            .unwrap()
+            .task_list()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == t)
+            .unwrap();
+        assert!(
+            row.claimed_by.as_deref() == Some(a.as_str())
+                || row.claimed_by.as_deref() == Some(b.as_str())
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
