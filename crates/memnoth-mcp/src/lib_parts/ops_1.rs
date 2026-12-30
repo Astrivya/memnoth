@@ -33,7 +33,7 @@ pub async fn run_stdio_server(db_path: PathBuf) -> Result<()> {
 }
 /// Answer the legacy initialize handshake on stdio only. HTTP remains modern
 /// only and continues to reject `initialize` in its transport validator.
-fn legacy_initialize(msg: &Value) -> Option<Value> {
+fn legacy_initialize(msg: &Value, profile: Profile) -> Option<Value> {
     let id = msg.get("id")?.clone();
     if !id.is_string() && !id.is_number() {
         return Some(json!({
@@ -96,7 +96,7 @@ fn legacy_initialize(msg: &Value) -> Option<Value> {
         "protocolVersion": LEGACY_PROTOCOL_VERSION,
         "capabilities": base_capabilities(),
         "serverInfo": server_info(),
-        "instructions": SERVER_INSTRUCTIONS,
+        "instructions": server_instructions(profile),
     });
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
