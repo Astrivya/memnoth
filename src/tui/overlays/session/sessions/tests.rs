@@ -118,6 +118,30 @@ fn draw(overlay: &mut SessionsOverlay, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn rename_shows_an_editable_field_with_the_current_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = two_sessions(dir.path());
+    let mut overlay = SessionsOverlay::new();
+    overlay.visible = true;
+    overlay.store = Some(store.clone());
+    overlay.read(&store, "newer");
+    overlay.load_preview();
+
+    overlay.handle_key(key(KeyCode::Char('r')), &mut App::new("newer", false));
+    assert_eq!(overlay.renaming.as_deref(), Some("newer"));
+    let text = draw(&mut overlay, 80, 24);
+    assert!(text.contains("rename"), "{text}");
+    assert!(
+        text.contains("newer"),
+        "the field holds the current name: {text}"
+    );
+    assert!(
+        text.contains('▌'),
+        "the field shows a cursor where the next character lands: {text}"
+    );
+}
+
+#[test]
 fn a_narrow_frame_puts_the_preview_under_the_list_with_its_context() {
     let dir = tempfile::tempdir().unwrap();
     let store = two_sessions(dir.path());
