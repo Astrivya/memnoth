@@ -1138,6 +1138,19 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             McpCommand::Restart { server, force } => {
                 let report = mcp::restart_impl(ctx, server.clone(), *force)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                if !report.success {
+                    let error = ErrorOutcome::new(
+                        crate::output::ExitCode::Unexpected,
+                        format!("mcp restart failed: {}", report.message),
+                    );
+                    return Err(if *force {
+                        error
+                    } else {
+                        error.with_fix(
+                            "try `memnoth mcp restart --force` to stop the recorded server",
+                        )
+                    });
+                }
                 let data = serde_json::to_value(&report)
                     .context("serialize mcp restart report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
