@@ -236,6 +236,67 @@ fn every_offered_row_inserts_a_runnable_line() {
     );
 }
 
+/// `Usage` is an honest offer only when the parser knows the subcommand and
+/// wants an argument. If a made-up word gets the same answer, it does not.
+#[test]
+fn an_offered_subcommand_is_one_the_parser_knows() {
+    use crate::tui::app::{Parsed, parse_line_quietly};
+    let unknown: Vec<String> = rows()
+        .into_iter()
+        .map(|row| row.command)
+        .filter(|command| {
+            let picked = insertable(command);
+            let mut words = picked.split_whitespace();
+            let (Some(head), Some(subcommand)) = (words.next(), words.next()) else {
+                return false;
+            };
+            let Parsed::Usage(answer) = parse_line_quietly(&picked) else {
+                return false;
+            };
+            matches!(
+                parse_line_quietly(&format!("{head} madeup")),
+                Parsed::Usage(other) if other == answer.replace(&format!("{subcommand:?}"), "\"madeup\"")
+            )
+        })
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "the parser does not know these offered subcommands: {unknown:?}"
+    );
+}
+
+/// `mn` commands without a session form are skipped with a reason, and typing
+/// one names the terminal command, arguments included.
+#[test]
+fn subcommands_without_a_session_form_point_at_a_terminal() {
+    use crate::tui::app::{Parsed, parse_line_quietly};
+    let projected = rows();
+    let skipped = skipped_rows();
+    for (head, line) in [
+        ("/mcp logs", "/mcp logs --tail 5"),
+        ("/mcp profile", "/mcp profile show"),
+        ("/worktree finish", "/worktree finish run-1"),
+    ] {
+        assert!(
+            !projected.iter().any(|row| row.command.starts_with(head)),
+            "{head} is offered but cannot run"
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|row| row.command.starts_with(head) && row.reason == REASON_TERMINAL_ONLY),
+            "{head} is not accounted for"
+        );
+        let terminal = format!("memnoth {}", &line[1..]);
+        assert!(
+            matches!(parse_line_quietly(line), Parsed::Info(message) if message.contains(&terminal)),
+            "{line} must name `{terminal}`"
+        );
+    }
+    // A misspelled subcommand is still a usage answer.
+    assert!(matches!(parse_line_quietly("/mcp lgos"), Parsed::Usage(_)));
+}
+
 /// Commands whose pick opens an existing screen stay offered even when
 /// their registry line carries a placeholder argument.
 #[test]

@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Work deck rows no longer count placeholder actions as runs or commands.** Empty work reports zero, and service commands started by the agent appear in `Commands` under their command line rather than the bare tool name. `start_run` is gated by the same read-only mode refusal as `run_command`.
 - **MCP `mem_related` shows every connection once.** It followed outgoing relations only, so an entity that others point at looked unconnected, and with `hops` above 1 a cycle repeated the same relations. It now walks both directions and lists each relation once.
 - **Failed or disconnected turns finish their streamed rows** instead of leaving `Turn · working` spinners behind.
+- **The command palette no longer offers 12 commands a session cannot run**, such as `/mcp logs` and `/worktree finish`. They only answered with a usage line. Typing one now gives the command to run in a terminal.
 - **MCP progress over stdio arrives while the tool runs.** Updates were held until the answer had been sent, so a long `kg_index` or `mem_ingest` looked frozen. They are now written as they happen and always before the answer, and a cancelled request stops reporting.
 - **Unbudgeted provider requests no longer stringify their whole body for a token estimate.**
 - Incremental `kg index` preserves references in unchanged files when another file introduces a new symbol. (#111)

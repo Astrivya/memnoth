@@ -117,6 +117,15 @@ fn parse_mcp(args: &[String]) -> Parsed {
              stdio pipe; run them from a shell:\n  memnoth mcp serve"
                 .to_string(),
         ),
+        // Real `mn mcp` commands with no session form. `Usage` would read as
+        // "add an argument", and no argument makes them run here.
+        Some(
+            action @ ("apply" | "connect" | "disconnect" | "exposes" | "logs" | "manifest"
+            | "profile" | "remove" | "restart" | "sync" | "watch"),
+        ) => Parsed::Info(format!(
+            "`mcp {action}` does not run inside a session; run it in a terminal:\n  memnoth mcp {}",
+            args.join(" ")
+        )),
         _ => Parsed::Usage("usage: /mcp <doctor|token|refresh|list|activity|test>".to_string()),
     }
 }

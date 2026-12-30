@@ -778,6 +778,11 @@ fn parse_worktree(args: &[String]) -> Parsed {
                 }),
             }))
         }
+        // Real `mn worktree` commands with no session form.
+        "finish" | "prune" => Parsed::Info(format!(
+            "`worktree {action}` does not run inside a session; run it in a terminal:\n  memnoth worktree {}",
+            args.join(" ")
+        )),
         other => Parsed::Usage(format!(
             "unknown worktree command {other:?}\nusage: /worktree create|list|clean|diff"
         )),
