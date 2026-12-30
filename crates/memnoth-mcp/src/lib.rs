@@ -24,8 +24,8 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth defines 61 tools in `TOOL_PROFILES`. `tools/list` advertises 51 by
-//! default or 53 with `MEMNOTH_WEB_RESEARCH=1`: the two egress tools need that
+//! memnoth defines 63 tools in `TOOL_PROFILES`. `tools/list` advertises 53 by
+//! default or 55 with `MEMNOTH_WEB_RESEARCH=1`: the two egress tools need that
 //! opt-in, and 9 secondary KG tools are reached through `kg_more`, so
 //! "defined" and "advertised" are different counts. The HTTP transport adds 6
 //! agent-mode tools, across 6 profiles:
@@ -35,8 +35,8 @@
 //! | `micro` | 6 | Minimal context (coding agents) |
 //! | `memory` | 24 | Memory-focused workflows, incl. the temporal quartet |
 //! | `code` | 24 | Code intelligence: KG navigation + fs/git toolbox |
-//! | `coord` | 14 | Multi-agent coordination |
-//! | `full` | 53 | Complete feature set |
+//! | `coord` | 16 | Multi-agent coordination |
+//! | `full` | 55 | Complete feature set |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -535,6 +535,22 @@ tool_def!(
     "coord_task_list",
     "List tasks",
     Approval::ReadOnly,
+    CostClass::Cheap,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_COORD_TASK_COMPLETE,
+    "coord_task_complete",
+    "Complete a claimed task",
+    Approval::MutatesWorkspace,
+    CostClass::Cheap,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_COORD_TASK_RELEASE,
+    "coord_task_release",
+    "Release a claimed task",
+    Approval::MutatesWorkspace,
     CostClass::Cheap,
     CacheClass::Session,
 );

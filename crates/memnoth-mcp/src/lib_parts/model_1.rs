@@ -307,15 +307,13 @@ pub(crate) fn unavailable_tool_mentions(
     while let Some(pos) = rest.find("\"name\"") {
         rest = &rest[pos + 6..];
         let trimmed = rest.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let trimmed = after_colon.trim_start();
-            if let Some(after_quote) = trimmed.strip_prefix('"') {
-                if let Some(end) = after_quote.find('"') {
-                    let token = &after_quote[..end];
-                    if known.contains(token) && !reachable.contains(token) {
-                        missing.insert(token.to_owned());
-                    }
-                }
+        if let Some(after_colon) = trimmed.strip_prefix(':')
+            && let Some(after_quote) = after_colon.trim_start().strip_prefix('"')
+            && let Some(end) = after_quote.find('"')
+        {
+            let token = &after_quote[..end];
+            if known.contains(token) && !reachable.contains(token) {
+                missing.insert(token.to_owned());
             }
         }
     }
@@ -428,14 +426,14 @@ pub enum Profile {
     /// quartet**, vault hygiene (`mem_duplicates` / `mem_merge`), the
     /// index-health verbs that let a host check its own index, and the clock.
     Memory,
-    /// Coordination profile with 14 tools
+    /// Coordination profile with 16 tools
     Coord,
     /// Code-intelligence profile: the KG navigation verbs, the same index
     /// health set, the filesystem/git toolbox, and (with
     /// `MEMNOTH_WEB_RESEARCH=1`) the two web-research egress tools.
     Code,
-    /// Full profile: every tool in `TOOL_PROFILES` (61 of them). `tools/list`
-    /// advertises 51 by default and 53 with `MEMNOTH_WEB_RESEARCH=1`; 9
+    /// Full profile: every tool in `TOOL_PROFILES` (63 of them). `tools/list`
+    /// advertises 53 by default and 55 with `MEMNOTH_WEB_RESEARCH=1`; 9
     /// secondary `kg_*` tools are reached through `kg_more` (`visible.rs`), so
     /// "defined" and "advertised" are different counts. There is deliberately
     /// NO allowlist for Full — `allows` is unconditional, so a new tool is
@@ -462,7 +460,7 @@ impl Profile {
     ///
     /// **Refuses an unrecognised value.** This process decides which tools a host
     /// is even told about, so a typo must not widen the surface: a machine whose
-    /// operator meant `memory` (24 tools) used to expose `full` (53 tools), and
+    /// operator meant `memory` (24 tools) used to expose `full` (55 tools), and
     /// the only signal was one stderr line nobody reads.
     pub fn from_env() -> anyhow::Result<Self> {
         let raw = std::env::var("MEMNOTH_MCP_PROFILE").ok();

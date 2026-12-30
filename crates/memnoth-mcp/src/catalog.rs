@@ -394,6 +394,40 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             READ_ONLY,
         ),
         tool(
+            "coord_task_complete",
+            "Mark a task you claimed as done; another session's task is refused",
+            &[
+                req(
+                    "task_id",
+                    "string",
+                    "Task id from coord_task_list to complete",
+                ),
+                req(
+                    "session_id",
+                    "string",
+                    "Session id returned by coord_join holding the task",
+                ),
+            ],
+            WRITE,
+        ),
+        tool(
+            "coord_task_release",
+            "Release a task you claimed back to pending so another session can claim it",
+            &[
+                req(
+                    "task_id",
+                    "string",
+                    "Task id from coord_task_list to release",
+                ),
+                req(
+                    "session_id",
+                    "string",
+                    "Session id returned by coord_join holding the task",
+                ),
+            ],
+            WRITE,
+        ),
+        tool(
             "coord_send",
             "Message another coordination session, or broadcast to the whole room",
             &[
