@@ -639,6 +639,9 @@ impl AppContext {
             .flatten();
         let previous_root = std::mem::replace(&mut self.root, root);
         self.previous_root = Some(previous_root);
+        if graph_path.starts_with(project_state_dir(&self.root)) {
+            ensure_graph_ignored(&self.root);
+        }
         self.graph_path = graph_path;
         if let Some(vault_path) = next_vault {
             self.vault_path = vault_path;
@@ -720,6 +723,10 @@ impl AppContext {
         let graph_path = std::env::var_os("MEMNOTH_GRAPH")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(".memnoth").join("graph.db"));
+
+        if graph_path.starts_with(project_state_dir(&root)) {
+            ensure_graph_ignored(&root);
+        }
 
         // Owned before `config` moves: `namespace` is a view into the loaded
         // config, and the struct build moves that config.
@@ -1124,6 +1131,33 @@ pub fn project_state_dir(root: &Path) -> PathBuf {
     root.join(".memnoth")
 }
 
+/// Keep generated workspace graph files out of the user's Git repository
+/// without touching any tracked file.
+pub(crate) fn ensure_graph_ignored(root: &Path) {
+    if !root.ancestors().any(|dir| dir.join(".git").exists()) {
+        return;
+    }
+    let state = project_state_dir(root);
+    let ignore = state.join(".gitignore");
+    if ignore.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&state).is_err() {
+        return;
+    }
+    let _ = std::fs::write(
+        &ignore,
+        "# Generated Memnoth code graph state - never commit.\n\
+         graph.db\n\
+         graph.db-shm\n\
+         graph.db-wal\n\
+         graph.db*\n\
+         *.pre-sync\n\
+         # Keep this ignore file itself out of version control.\n\
+         .gitignore\n",
+    );
+}
+
 /// Whether this workspace has opted into a project-local vault.
 pub fn project_local_vault_enabled(root: &Path) -> bool {
     project_state_dir(root)
@@ -1300,6 +1334,34 @@ mod tests {
             trust_folder: false,
             verb: None,
         }
+    }
+
+    #[test]
+    fn graph_state_is_self_ignored_only_inside_a_git_worktree() {
+        let base = std::env::temp_dir().join(format!(
+            "memnoth-graph-ignore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        ensure_graph_ignored(&repo);
+        let ignore = std::fs::read_to_string(repo.join(".memnoth").join(".gitignore")).unwrap();
+        for pattern in ["graph.db", "graph.db-shm", "graph.db-wal", ".gitignore"] {
+            assert!(ignore.contains(pattern), "missing {pattern}: {ignore}");
+        }
+
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        ensure_graph_ignored(&plain);
+        assert!(
+            !plain.join(".memnoth").exists(),
+            "a non-git folder must not gain a .memnoth directory"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
