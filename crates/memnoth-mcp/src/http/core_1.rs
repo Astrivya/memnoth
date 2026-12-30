@@ -641,7 +641,7 @@ async fn handle_post(
         // `legacy_initialize` answers `None` only for a notification-shaped
         // initialize (no request id); that falls through to the modern
         // validator like any other malformed modern request.
-        if let Some(reply) = crate::legacy_initialize(&message) {
+        if let Some(reply) = crate::legacy_initialize(&message, context.profile) {
             if reply.get("result").is_some() {
                 let session_id = legacy_sessions.mint();
                 return respond(
