@@ -585,15 +585,18 @@ fn add_kg_explore_fallbacks(engine: &MemoryEngine, args: &Value, value: &mut Val
         }));
     }
 
+    let query_json = json_quoted(&query);
     let next_step = match &memory_top {
         Some(name) => format!(
-            "no declaration resolved for {query:?}; memory candidate {name:?} — \
-             vault_history {{\"name\": {name:?}}} (or mem_search {{\"query\": {query:?}}}); \
-             code candidates are labelled source:\"code\" above — kg_explore one by name"
+            "no declaration resolved for {query_json}; memory candidate {} — \
+             vault_history {{\"name\": {}}} (or mem_search {{\"query\": {query_json}}}); \
+             code candidates are labelled source:\"code\" above — kg_explore one by name",
+            json_quoted(name),
+            json_quoted(name)
         ),
         None => format!(
-            "no declaration resolved for {query:?}; try kg_search {{\"query\": {query:?}}} \
-             or mem_search {{\"query\": {query:?}}}"
+            "no declaration resolved for {query_json}; try kg_search {{\"query\": {query_json}}} \
+             or mem_search {{\"query\": {query_json}}}"
         ),
     };
     value["fallbacks"] = json!(fallbacks);
