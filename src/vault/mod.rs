@@ -834,6 +834,12 @@ pub fn remember(
     text: &[String],
     author: Option<&str>,
 ) -> Result<Outcome, ErrorOutcome> {
+    if name.trim().is_empty() {
+        return Err(ErrorOutcome::usage("the entity name is empty")
+            .with_cause("no entity name provided")
+            .with_fix("provide a non-empty entity name")
+            .with_docs_url(crate::context::docs_url("vault/remember")));
+    }
     let content = text.join(" ");
     let content = content.trim();
     if content.is_empty() {
@@ -5120,6 +5126,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn remember_refuses_empty_names_and_facts() {
+        let dir = temp("empty-values");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        for (name, fact) in [("", "valid fact"), ("   ", "valid fact"), ("Valid", "   ")] {
+            assert!(
+                remember(&ctx, name, "fact", None, "concept", &[fact.into()], None).is_err(),
+                "empty value must be refused: name={name:?} fact={fact:?}"
+            );
+        }
+        let engine = ctx.open_vault().unwrap();
+        assert_eq!(
+            engine.stats().unwrap().entities_total,
+            0,
+            "refused input must store nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

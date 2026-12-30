@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Vault and MCP refuse empty entity names and facts.** `vault remember` and MCP `mem_add_fact` reject blank or space-only values instead of storing them under a nameless entry. (#218)
 - **MCP `next_step` calls remain valid JSON for Hindi and other non-ASCII names.** Search/explore/history suggestions now serialize names as JSON string literals instead of Rust debug escapes. (#225)
 - **`mem_ingest` on a single file keeps its own name and errors on missing paths.** Direct file ingests no longer collapse to `file:` and overwrite each other; unreadable files are reported as `files_skipped`. (#207)
 - **MCP activity journal rotation is serialized across processes.** The size check, rotation and append run under an OS file lock, and failed journal writes are logged instead of silently dropped. (#205)
