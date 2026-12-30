@@ -110,7 +110,7 @@ fn fake_server(mut read: PipeReader, mut write: PipeWriter, encoding: Option<Str
     let mut did_change_texts: Vec<String> = Vec::new();
 
     loop {
-        if let Some((body, consumed)) = memnoth_lsp::decode_frame(&buf) {
+        if let memnoth_lsp::Frame::Complete { body, consumed } = memnoth_lsp::decode_frame(&buf) {
             buf.drain(..consumed);
             let msg: Value = serde_json::from_str(&body).expect("client sent valid JSON");
             let method = msg["method"].as_str().unwrap_or("").to_string();
