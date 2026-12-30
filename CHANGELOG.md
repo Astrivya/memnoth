@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP activity journal rotation is serialized across processes.** The size check, rotation and append run under an OS file lock, and failed journal writes are logged instead of silently dropped. (#205)
 - **`mn` no longer waits on an impossible harness connection at startup.** The optional harness handshake runs only when `MEMNOTH_API_SOCKET` names a driver socket, instead of probing the per-process path and paying Windows' two-second TCP timeout for every command. (#237)
 - **TUI slash commands run on the first Enter.** Typing a complete two-word command such as `/kg index` or `/vault status` no longer rewrites it to its family (`/kg `); all two-word palette rows are covered by a regression test. (#219)
 - **`mn config get vault` reports the same path as `mn vault status`.** The effective default now comes from the already-resolved context path, so it respects `MEMNOTH_HOME`, the namespace and a project-local vault instead of printing `~/vault.db`. (#234)

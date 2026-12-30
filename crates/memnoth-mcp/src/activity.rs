@@ -402,12 +402,18 @@ pub fn record_journal(
     record_journal_at(&path, &entry, JOURNAL_MAX_BYTES);
 }
 
-/// Serialize and append `entry` at `path`, swallowing every error.
+/// Serialize and append `entry` at `path`. Best-effort, but failures are
+/// logged instead of silently dropping the entry.
 pub(crate) fn record_journal_at(path: &Path, entry: &JournalEntry, max_bytes: u64) {
     let Ok(line) = serde_json::to_string(entry) else {
         return;
     };
-    let _ = append_journal_at(path, &line, max_bytes);
+    if let Err(error) = append_journal_at(path, &line, max_bytes) {
+        eprintln!(
+            "memnoth-mcp: activity journal not recorded at {}: {error}",
+            path.display()
+        );
+    }
 }
 
 fn rotated_journal_path(path: &Path, slot: u32) -> PathBuf {
@@ -437,15 +443,24 @@ fn rotate_journal(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Append one line, rotating first when the file exceeds `max_bytes`. The
-/// `Err` is for the reporting caller and the unwritable-path test; the
-/// public record path above discards it.
+/// Append one line, rotating first when the file exceeds `max_bytes`.
+///
+/// The size check, rotation and append run under an OS file lock beside the
+/// journal, so multiple MCP processes sharing a home cannot race the
+/// check-then-rename rotation and lose entries.
 fn append_journal_at(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock.lock()?;
     if std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > max_bytes {
         rotate_journal(path)?;
     }
@@ -453,7 +468,10 @@ fn append_journal_at(path: &Path, line: &str, max_bytes: u64) -> std::io::Result
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "{line}")
+    writeln!(file, "{line}")?;
+    file.flush()?;
+    lock.unlock()?;
+    Ok(())
 }
 
 /// Keep a week of calls, capped at 5,000 lines. Called only when the log is
@@ -720,6 +738,36 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .collect();
         assert_eq!(files.len(), 3, "at most three journal files are kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_journal_appends_keep_every_entry() {
+        let dir = journal_tmp_dir("concurrent");
+        let path = dir.join("activity.jsonl");
+        let mut workers = Vec::new();
+        for worker in 0..4 {
+            let path = path.clone();
+            workers.push(std::thread::spawn(move || {
+                for entry in 0..25 {
+                    append_journal_at(
+                        &path,
+                        &format!("{{\"worker\":{worker},\"entry\":{entry}}}"),
+                        1_000_000,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 100, "every concurrent append must survive");
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(lines.len(), 100, "no entry may overwrite another");
         let _ = std::fs::remove_dir_all(dir);
     }
 
