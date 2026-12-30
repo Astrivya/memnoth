@@ -119,7 +119,7 @@ fn accept_slash(app: &mut App) -> Option<bool> {
     app.cursor = app.input.chars().count();
     Some(submit)
 }
-type VaultFactKey = (u64, u128, std::path::PathBuf);
+type VaultFactKey = (i64, u128, std::path::PathBuf);
 /// What the rule set says about one command line.
 ///
 /// `~/.memnoth/rules.txt` is parsed here, and a rule file that does not parse is
