@@ -661,14 +661,15 @@ pub fn history(ctx: &AppContext, name: &str) -> Result<Outcome, ErrorOutcome> {
             // filled in with the agent or the OS user.
             if let Some(facts) = version.get("chain").and_then(Value::as_array) {
                 for fact in facts {
-                    let source = fact["fact"].as_str().unwrap_or("unknown");
+                    let fact_text = fact["fact"].as_str().unwrap_or("unknown");
+                    let source = fact["source"].as_str().unwrap_or("unknown");
                     let author = fact["author"].as_str().unwrap_or("unknown");
                     let date = fact["date"]
                         .as_i64()
                         .map(rfc3339)
                         .unwrap_or_else(|| rfc3339(from));
                     text.push_str(&format!(
-                        "      source: {source}\n        date:   {date}\n      author:   {author}\n",
+                        "      fact:   {fact_text}\n      source: {source}\n      date:   {date}\n      author: {author}\n",
                     ));
                 }
             }
@@ -5126,6 +5127,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn history_prints_the_fact_and_its_source_under_separate_labels() {
+        let dir = temp("history-source");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        let engine = ctx.open_vault().unwrap();
+        let now = now_ms();
+        let entity = engine
+            .add_entity(memnoth_engine::EntityKind::Other, "Cache", 0.9, now)
+            .unwrap();
+        engine
+            .ingest_observation_attributed(
+                entity,
+                "TTL is ten minutes",
+                "fact",
+                0.9,
+                now,
+                r#"{"user":"asha","source":"docs/cache.md"}"#,
+                Some(now),
+            )
+            .unwrap();
+        drop(engine);
+        let text = history(&ctx, "Cache").unwrap().text;
+        assert!(text.contains("fact:   TTL is ten minutes"), "{text}");
+        assert!(text.contains("source: docs/cache.md"), "{text}");
+        assert!(text.contains("author: asha"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
