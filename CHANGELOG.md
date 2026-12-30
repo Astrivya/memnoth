@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Delete a conversation’s checkpoints with the conversation so reusing its name starts with an empty history.
+- **An MCP server that fails to start now says why.** `mn mcp call`, `mn mcp test` and the agent showed only `Broken pipe` or `closed its stdout`. The error now ends with the server's last stderr lines, with the credentials it was given masked.
 - Preserve saved sessions during checkpoint restore.
 - Carry checkpoint history across session renames.
 - Skip occupied checkpoint slots when metadata is damaged.

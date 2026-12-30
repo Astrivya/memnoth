@@ -607,11 +607,25 @@ impl Client {
             idempotency_guard: IdempotencyGuard::new(),
             cancel_check: None,
         };
-        let id = client.next_id();
+        match client.handshake() {
+            Ok(()) => Ok(client),
+            // A server that stops while starting usually says why on stderr.
+            // The transport is dropped here, so this is the last chance to
+            // pass that on.
+            Err(error) => Err(match client.transport.startup_stderr() {
+                Some(reason) => anyhow::anyhow!("{error:#}; server stderr: {reason}"),
+                None => error,
+            }),
+        }
+    }
+
+    /// Discovery first, then the standard lifecycle.
+    fn handshake(&mut self) -> Result<()> {
+        let id = self.next_id();
         // The fast path is deliberately permissive about *why* it failed: a
         // missing method, a transport error or a version mismatch all mean the
         // same thing — try the standard handshake before declaring defeat.
-        if let Ok(reply) = client.request_connect(protocol::discover(id), "server/discover")
+        if let Ok(reply) = self.request_connect(protocol::discover(id), "server/discover")
             && let Ok(result) = protocol::result_of(&reply)
         {
             let speaks_named = result
@@ -623,31 +637,31 @@ impl Client {
                         .any(|version| version.as_str() == Some(protocol::PROTOCOL_VERSION))
                 });
             if speaks_named {
-                client.discover_ttl_ms = result.get("ttlMs").and_then(Value::as_u64);
-                client.tools_list_changed_advertised = tools_list_changed_advertised(&result);
-                client.info.protocol = protocol::PROTOCOL_VERSION.to_string();
+                self.discover_ttl_ms = result.get("ttlMs").and_then(Value::as_u64);
+                self.tools_list_changed_advertised = tools_list_changed_advertised(&result);
+                self.info.protocol = protocol::PROTOCOL_VERSION.to_string();
                 if let Some(server) = result.get("serverInfo") {
-                    client.info.name = text_field(server, "name");
-                    client.info.version = text_field(server, "version");
+                    self.info.name = text_field(server, "name");
+                    self.info.version = text_field(server, "version");
                 }
-                if client.info.name.is_empty() {
+                if self.info.name.is_empty() {
                     // A name is cosmetic; a working server is never refused over it.
-                    client.info.name = client.address();
+                    self.info.name = self.address();
                 }
                 // One bounded listen attempt, made now and never again:
                 // its outcome is recorded, never allowed to fail a
                 // connection that discovery already succeeded on.
-                client.attempt_listen();
-                return Ok(client);
+                self.attempt_listen();
+                return Ok(());
             }
         }
-        client.connect_standard()?;
+        self.connect_standard()?;
         // Same one bounded listen attempt as the discovery path, made
         // after the handshake list is stored: an acknowledgement that
         // rides beside a probe reply can only stale that stored list,
         // which the next `tools()` then re-reads.
-        client.attempt_listen();
-        Ok(client)
+        self.attempt_listen();
+        Ok(())
     }
 
     /// The fallback for a server that speaks the standard MCP lifecycle rather
@@ -2384,5 +2398,52 @@ mod tests {
             .unwrap()
             .with_reconnect(move || spawn(&format!("{DISCOVER}; {CALL}")));
         assert_eq!(client.call("any", json!({})).unwrap().text(), "restarted");
+    }
+
+    /// A server that fails to start names its reason on stderr. The error
+    /// carries it, without the credentials the server was given.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_stops_while_starting_says_why() {
+        let connect = |script: &str| {
+            let transport = crate::StdioTransport::spawn(
+                "sh",
+                &[
+                    "-c".to_string(),
+                    script.to_string(),
+                    "server".to_string(),
+                    "--password".to_string(),
+                    "from-a-flag".to_string(),
+                ],
+                &std::collections::BTreeMap::from([(
+                    "DEMO_API_KEY".to_string(),
+                    "from-the-env".to_string(),
+                )]),
+            )
+            .unwrap();
+            match Client::connect(Box::new(transport), Duration::from_secs(5)) {
+                Ok(_) => panic!("a server that exits must not connect"),
+                Err(error) => format!("{error:#}"),
+            }
+        };
+
+        // The reason may arrive just after stdout closes; it must still be read.
+        let error = connect("exec 1>&-; sleep 0.1; echo 'Error: DEMO_URL is not set' >&2; exit 1");
+        assert!(error.starts_with("initialize failed"), "{error}");
+        assert!(
+            error.ends_with("server stderr: Error: DEMO_URL is not set"),
+            "{error}"
+        );
+
+        let error = connect(
+            "echo \"bad key $DEMO_API_KEY or $2 for postgres://me:p@ss@db/app\" >&2; exit 1",
+        );
+        assert!(
+            error.ends_with("bad key *** or *** for postgres://***@db/app"),
+            "{error}"
+        );
+
+        let error = connect("exit 1");
+        assert!(!error.contains("server stderr"), "{error}");
     }
 }

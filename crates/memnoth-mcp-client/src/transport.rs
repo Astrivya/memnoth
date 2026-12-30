@@ -127,6 +127,12 @@ pub trait Transport: Send {
     fn stderr_tail(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Why the server says it could not start: its last stderr lines, short
+    /// and with known secrets masked. `None` when it said nothing.
+    fn startup_stderr(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// The process to start for `command`.
@@ -234,6 +240,11 @@ pub struct StdioTransport {
     stdin: Arc<Mutex<ChildStdin>>,
     replies: Receiver<Result<Value, String>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    /// Finishes when the server's stderr closes, so a startup failure can wait
+    /// for the last line instead of racing it.
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
+    /// Credentials this server was given; never repeated in an error.
+    secrets: Vec<String>,
     stashed: HashMap<u64, Value>,
     /// Id-less frames seen while waiting for a reply, awaiting classification
     /// by the client. Drained after every round trip and on the list path, so
@@ -249,6 +260,85 @@ pub struct StdioTransport {
 /// How many stderr lines are kept for a diagnostic. A server that logs a thousand lines per call
 /// is exactly the one whose last twenty matter.
 const STDERR_TAIL: usize = 64;
+
+/// How many of those lines, and how much of each, a startup error repeats.
+const STARTUP_STDERR_LINES: usize = 5;
+const STARTUP_STDERR_CHARS: usize = 300;
+
+/// How long a startup failure waits for the server's stderr to close.
+const STARTUP_STDERR_WAIT: Duration = Duration::from_millis(500);
+
+/// Whether an environment variable or flag name says its value is a credential.
+fn names_a_secret(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "AUTH",
+        "CREDENTIAL",
+        "DSN",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+}
+
+/// The credentials a server can see: secret-named variables and flag values.
+fn known_secrets(args: &[String], env: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut secrets: Vec<String> = env
+        .filter(|(name, _)| names_a_secret(name))
+        .map(|(_, value)| value)
+        .collect();
+    for (index, arg) in args.iter().enumerate() {
+        if !arg.starts_with('-') {
+            continue;
+        }
+        match arg.split_once('=') {
+            Some((flag, value)) if names_a_secret(flag) => secrets.push(value.to_string()),
+            None if names_a_secret(arg) => secrets.extend(args.get(index + 1).cloned()),
+            _ => {}
+        }
+    }
+    // Masking a one- or two-letter value would only garble the message.
+    secrets.retain(|secret| secret.trim().len() >= 4);
+    // Longest first, so a secret that contains another is masked whole.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
+    secrets
+}
+
+/// One stderr line, safe to show: no known secret, no URL login, no control
+/// characters, and cut to a readable length.
+fn presentable(line: &str, secrets: &[String]) -> String {
+    let mut line = line.to_string();
+    for secret in secrets {
+        line = line.replace(secret.trim(), "***");
+    }
+    let words: Vec<String> = line
+        .split_whitespace()
+        .map(|word| {
+            let Some(start) = word.find("://").map(|at| at + 3) else {
+                return word.to_string();
+            };
+            match word[start..].rfind('@') {
+                Some(at) => format!("{}***{}", &word[..start], &word[start + at..]),
+                None => word.to_string(),
+            }
+        })
+        .collect();
+    let line = words.join(" ");
+    let mut shown: String = line
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(STARTUP_STDERR_CHARS)
+        .collect();
+    if line.chars().count() > STARTUP_STDERR_CHARS {
+        shown.push('…');
+    }
+    shown
+}
 
 impl StdioTransport {
     /// Start `command` and wire its streams.
@@ -292,6 +382,17 @@ impl StdioTransport {
         cwd: Option<&Path>,
         scrub: bool,
     ) -> Result<Self> {
+        // A scrubbed server only gets the configured `env`; any other also
+        // inherits this process's variables.
+        let inherited = std::env::vars_os()
+            .filter(|_| !scrub)
+            .filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            });
+        let configured = env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()));
+        let secrets = known_secrets(args, inherited.chain(configured));
         let mut process = command_for(command);
         process
             .args(args)
@@ -394,7 +495,7 @@ impl StdioTransport {
         });
 
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        if let Some(stream) = child.stderr.take() {
+        let stderr_reader = child.stderr.take().map(|stream| {
             let tail = Arc::clone(&stderr);
             std::thread::spawn(move || {
                 for line in BufReader::new(stream).lines() {
@@ -408,14 +509,16 @@ impl StdioTransport {
                     }
                     tail.push_back(line);
                 }
-            });
-        }
+            })
+        });
 
         Ok(Self {
             child,
             stdin,
             replies,
             stderr,
+            stderr_reader,
+            secrets,
             stashed: HashMap::new(),
             pending: VecDeque::new(),
             pending_error: None,
@@ -586,6 +689,28 @@ impl Transport for StdioTransport {
             Ok(tail) => tail.iter().cloned().collect(),
             Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
         }
+    }
+
+    fn startup_stderr(&mut self) -> Option<String> {
+        // The write to a dead server can fail before the thread reading its
+        // last words has run.
+        let deadline = Instant::now() + STARTUP_STDERR_WAIT;
+        while self
+            .stderr_reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines: Vec<String> = self
+            .stderr_tail()
+            .iter()
+            .map(|line| presentable(line, &self.secrets))
+            .filter(|line| !line.is_empty())
+            .collect();
+        let recent = &lines[lines.len().saturating_sub(STARTUP_STDERR_LINES)..];
+        (!recent.is_empty()).then(|| recent.join(" | "))
     }
 }
 
