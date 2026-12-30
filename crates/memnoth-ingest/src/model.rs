@@ -7,6 +7,8 @@ pub struct IngestReport {
     pub files_ingested: u64,
     /// Number of files skipped as unchanged.
     pub files_unchanged: u64,
+    /// Number of files skipped because they could not be read as text.
+    pub files_skipped: u64,
     /// Number of entities created.
     pub entities_created: u64,
     /// Number of relations created.

@@ -33,15 +33,20 @@ where
     let mut report = IngestReport::default();
 
     let files = collect_source_files(root)?;
+    let single_file = root.is_file();
 
     for file_path in &files {
         if should_stop() {
             break;
         }
-        let rel = file_path
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| file_path.to_string_lossy().to_string());
+        let rel = if single_file {
+            file_path.to_string_lossy().to_string()
+        } else {
+            file_path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| file_path.to_string_lossy().to_string())
+        };
 
         let seen = report.files_seen + 1;
         report.files_seen = seen;
@@ -51,7 +56,7 @@ where
         let content = match std::fs::read_to_string(file_path) {
             Ok(content) => content,
             Err(_) => {
-                report.files_unchanged += 1;
+                report.files_skipped += 1;
                 continue;
             }
         };
