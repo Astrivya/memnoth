@@ -7,7 +7,7 @@ use crate::cli::{
     AuthCommand, ConnectCommand, KgCommand, McpCommand, McpProfileCommand, SkillCommand,
     TeamLocalCommand, TeamsCommand, VaultCommand, Verb,
 };
-use crate::completion::{Shell, install, render_completions, uninstall};
+use crate::completion::{install, parse_shell, render_completions, uninstall};
 use crate::context::AppContext;
 use crate::output::{ErrorOutcome, ExitCode, Outcome, confirm};
 use serde_json::json;
@@ -1342,14 +1342,13 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Sandbox(args) => sandbox::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Completion(args) => match &args.action {
             crate::cli::CompletionCommand::Show(show_args) => {
-                let shell = match show_args.shell.as_str() {
-                    "bash" => Shell::Bash,
-                    "zsh" => Shell::Zsh,
-                    "fish" => Shell::Fish,
-                    "powershell" => Shell::PowerShell,
-                    "elvish" => Shell::Elvish,
-                    _ => Shell::Bash,
-                };
+                let shell = parse_shell(&show_args.shell).ok_or_else(|| {
+                    ErrorOutcome::usage(format!(
+                        "unsupported shell {:?}; supported shells are bash, zsh, fish, powershell, elvish",
+                        show_args.shell
+                    ))
+                    .with_fix("use --shell bash|zsh|fish|powershell|elvish")
+                })?;
                 let bytes = render_completions(shell).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
 
                 if let Some(path) = &show_args.output {
@@ -1429,14 +1428,15 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 ))
             }
             crate::cli::CompletionCommand::Install(install_args) => {
-                let shell = install_args.shell.as_deref().and_then(|s| match s {
-                    "bash" => Some(Shell::Bash),
-                    "zsh" => Some(Shell::Zsh),
-                    "fish" => Some(Shell::Fish),
-                    "powershell" => Some(Shell::PowerShell),
-                    "elvish" => Some(Shell::Elvish),
-                    _ => None,
-                });
+                let shell = match install_args.shell.as_deref() {
+                    Some(value) => Some(parse_shell(value).ok_or_else(|| {
+                        ErrorOutcome::usage(format!(
+                            "unsupported shell {value:?}; supported shells are bash, zsh, fish, powershell, elvish"
+                        ))
+                        .with_fix("use --shell bash|zsh|fish|powershell|elvish")
+                    })?),
+                    None => None,
+                };
                 let label = shell.map(|s| format!("{s:?}"));
                 install(shell).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new(
@@ -1449,14 +1449,15 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 ))
             }
             crate::cli::CompletionCommand::Uninstall(uninstall_args) => {
-                let shell = uninstall_args.shell.as_deref().and_then(|s| match s {
-                    "bash" => Some(Shell::Bash),
-                    "zsh" => Some(Shell::Zsh),
-                    "fish" => Some(Shell::Fish),
-                    "powershell" => Some(Shell::PowerShell),
-                    "elvish" => Some(Shell::Elvish),
-                    _ => None,
-                });
+                let shell = match uninstall_args.shell.as_deref() {
+                    Some(value) => Some(parse_shell(value).ok_or_else(|| {
+                        ErrorOutcome::usage(format!(
+                            "unsupported shell {value:?}; supported shells are bash, zsh, fish, powershell, elvish"
+                        ))
+                        .with_fix("use --shell bash|zsh|fish|powershell|elvish")
+                    })?),
+                    None => None,
+                };
                 uninstall(shell).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new(
                     "completion.uninstall",
