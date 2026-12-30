@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CLI graph records resolved call edges and MCP KG tools use them.** `mkg index` resolves declaration-scoped calls into a `calls` table; `kg_impact`, `kg_why`, `kg_communities` and `kg_risk` answer from them when present, and still fall back on mention-only graphs. `kg_services` parses compose services and routes, and `kg_semdiff` bridges to `memnoth kg semdiff` when the CLI binary is present. (#160, #156)
+- **`run_command` preserves inline Windows quoting, reports timeouts with partial output, and records test results for goal evaluation.** (#136)
+- **Design brief + plan + goal workflow.** `plan generate --brief` stores the brief as design beliefs and derives plan steps, `plan verify` checks plan steps against workspace/vault/graph state and runs after write turns, design tokens from CSS/Tailwind/brief are indexed for `kg index` (`--brief` captures the brief), design beliefs are injected into model context, goals evaluate after turns against real state, and plans/goals share a project scope across sessions. (#190, #191, #192, #194, #195, #196, #197)
+- **`mn agents run <task>` runs a headless worker and records it on the coordination board** so `agents list` / `agents result` show its status and output. (#153)
+- **Call-receipt rotation now happens on disk.** `append_call` rotates over the line cap (`MEMNOTH_MCP_CALL_RECEIPT_MAX_LINES`, default 10,000) into numbered archive files while keeping the genesis anchor and tail verifiable, and `verify_path` accepts the rotated shape. (#155)
 - **`mn ask` saves resolved answers in the vault as decision beliefs.** The question names the entity and the answer carries provenance; `--no-store` keeps a strictly read-only query. (#198)
 - **API key prompt title matches the selected model's provider.** Tests guard the form display and routing for OpenRouter and other non-Anthropic providers. (#179)
 - **Palette regression guard keeps not-wired handlers out of offered commands, and `/memory` is covered as a real vault-status screen.** (#163)
