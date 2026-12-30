@@ -28,7 +28,7 @@ pub mod protocol;
 pub mod server;
 
 pub use memnoth_codegraph::lsp::{
-    AutoStartPolicy, PositionEncoding, Refusal, ServerSpec, StartDecision, decode_frame,
+    AutoStartPolicy, Frame, PositionEncoding, Refusal, ServerSpec, StartDecision, decode_frame,
     encode_frame, server_for_extension, server_table,
 };
 pub use memnoth_codegraph::precision::{Capabilities, GraphAnswer, Precision, best_available};
