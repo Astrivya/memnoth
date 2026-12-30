@@ -111,6 +111,7 @@ mod http;
 pub mod hub;
 mod kg_index;
 mod kg_tools;
+mod legacy_elicit;
 /// Assisted retrieval (opt-in LLM listwise rerank). Off unless a caller asks for
 /// `rerank=llm` and a key is present; labelled `assisted` when it answers.
 mod llm;

@@ -119,28 +119,69 @@ pub fn client_declares_elicitation(params: &Value) -> bool {
         .is_some()
 }
 
+/// The legacy 2025-11-25 server-initiated confirmation path.
+///
+/// Implemented by the stdio transport, which owns the stream and can wait for
+/// a client's `elicitation/create` response while the vault dispatcher blocks.
+/// `params` is the already-built `elicitation/create` params object. Returning
+/// `true` means the user accepted the form and ticked the confirmation box.
+pub trait LegacyElicit: Send + Sync {
+    /// Send the legacy request and wait for the user's answer.
+    fn elicit(&self, params: &Value) -> bool;
+}
+
 /// Decide how to handle a possibly-confirmed write.
 ///
 /// Called on every `tools/call`, including retries — which is the whole point:
 /// the retry is an ordinary, self-contained request, and this function is
 /// stateless apart from the nonce log.
 pub fn decision(tool: &str, args: &Value, params: &Value, principal: Option<&str>) -> Decision {
+    decision_with_legacy(tool, args, params, principal, None)
+}
+
+/// Like [`decision`], but with the stdio lifecycle transport's legacy
+/// elicitation bridge when the client declared `capabilities.elicitation`
+/// during `initialize`. `None` keeps the modern per-request path (or refusal
+/// when the request declares nothing).
+pub fn decision_with_legacy(
+    tool: &str,
+    args: &Value,
+    params: &Value,
+    principal: Option<&str>,
+    legacy: Option<&dyn LegacyElicit>,
+) -> Decision {
     if !enabled() || !is_confirmed_write(tool) {
         return Decision::Proceed;
     }
 
     let Some(request_state) = params.get("requestState").and_then(Value::as_str) else {
-        // First attempt. Ask only if the host can be asked. A host that cannot
-        // be asked cannot confirm a bulk or destructive write either, so fail
-        // closed instead of running it unasked. Tools outside the confirmed
-        // list already returned `Proceed` above, so reads (and small writes)
-        // keep their synchronous behaviour on such hosts.
+        // First attempt. A 2025-11-25 client that declared elicitation in the
+        // initialize handshake is asked through the legacy server-initiated
+        // request pattern; the change happens only when the user accepts.
+        if let Some(legacy) = legacy {
+            let asked = legacy.elicit(&elicitation_params(args));
+            return if asked {
+                Decision::Proceed
+            } else {
+                Decision::Deny(
+                    "the bulk write was not confirmed, so nothing was written; the legacy \
+                     elicitation was declined, cancelled, or timed out"
+                        .to_string(),
+                )
+            };
+        }
+        // Modern clients ask via MRTR and must declare elicitation per request.
+        // A client that cannot be asked cannot confirm a bulk or destructive
+        // write either, so fail closed instead of running it unasked. Tools
+        // outside the confirmed list already returned `Proceed` above, so reads
+        // (and small writes) keep their synchronous behaviour on such hosts.
         if !client_declares_elicitation(params) {
             return Decision::Deny(format!(
-                "{tool} was not confirmed, so nothing was written: this host did not \
-                 declare elicitation support, and confirmed writes are refused rather \
-                 than run unasked. Use a host that declares elicitation, or set \
-                 {}=off only if the operator accepts running this write without \
+                "{tool} was not confirmed, so nothing was written: confirmation requires \
+                 MCP 2026-07-28 with elicitation declared per request (or a 2025-11-25 \
+                 client that declared elicitation during initialize). This host declared \
+                 neither, and confirmed writes are refused rather than run unasked. \
+                 Set {}=off only if the operator accepts running this write without \
                  confirmation",
                 APPROVAL_ENV
             ));
@@ -235,20 +276,13 @@ pub fn render_mrtr_batch(rows: &[(bool, &str)]) -> String {
         .join("\n")
 }
 
-/// Build the `InputRequiredResult` for a bulk write.
-fn ask(tool: &str, args: &Value, principal: Option<&str>) -> Decision {
+/// The `elicitation/create` params shared by the modern MRTR ask and the
+/// legacy server-initiated request.
+fn elicitation_params(args: &Value) -> Value {
     let target = args
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or("<path missing>");
-
-    let claims = claims_for(tool, args, principal);
-    let request_state = match state::sign(state::process_secret(), &claims) {
-        Ok(token) => token,
-        // Fail closed: an unverifiable state would mean asking again forever, or
-        // worse, trusting the retry's say-so. Refusing the write is the safe end.
-        Err(error) => return Decision::Deny(format!("cannot sign requestState: {error}")),
-    };
 
     // The message is the product here. A prompt that says "confirm?" gets
     // rubber-stamped; one that names the target, the destination and the
@@ -268,17 +302,29 @@ fn ask(tool: &str, args: &Value, principal: Option<&str>) -> Decision {
         },
         "required": ["confirm"],
     });
+    json!({
+        "mode": FORM_MODE,
+        "message": message,
+        "requestedSchema": requested_schema,
+    })
+}
+
+/// Build the `InputRequiredResult` for a bulk write.
+fn ask(tool: &str, args: &Value, principal: Option<&str>) -> Decision {
+    let claims = claims_for(tool, args, principal);
+    let request_state = match state::sign(state::process_secret(), &claims) {
+        Ok(token) => token,
+        // Fail closed: an unverifiable state would mean asking again forever, or
+        // worse, trusting the retry's say-so. Refusing the write is the safe end.
+        Err(error) => return Decision::Deny(format!("cannot sign requestState: {error}")),
+    };
 
     Decision::Ask(json!({
         "resultType": INPUT_REQUIRED,
         "inputRequests": {
             CONFIRM_KEY: {
                 "method": ELICIT_METHOD,
-                "params": {
-                    "mode": FORM_MODE,
-                    "message": message,
-                    "requestedSchema": requested_schema,
-                },
+                "params": elicitation_params(args),
             }
         },
         "requestState": request_state,
@@ -430,6 +476,10 @@ mod tests {
                         assert!(message.contains(tool), "{tool}: {message}");
                         assert!(message.contains("nothing was written"), "{message}");
                         assert!(message.contains("elicitation"), "{message}");
+                        assert!(
+                            message.contains("MCP 2026-07-28"),
+                            "the refusal must name the revision that can confirm: {message}"
+                        );
                     }
                     other => {
                         panic!("a non-eliciting host must not run {tool} unasked, got {other:?}")

@@ -30,6 +30,7 @@ fn tools_call(
     params: &Value,
     principal: Option<&str>,
     vault: Option<&Path>,
+    legacy: Option<&dyn mrtr::LegacyElicit>,
 ) -> Result<Value> {
     let name = params
         .get("name")
@@ -80,7 +81,7 @@ fn tools_call(
     // `kg_more` carries the KG tools that are not advertised; it hands the
     // call back to this function so the inner tool passes the same gate.
     if name == "kg_more" {
-        return kg_more::call(engine, coord, profile, &args, principal, vault);
+        return kg_more::call(engine, coord, profile, &args, principal, vault, legacy);
     }
     if name.starts_with("kg_") {
         args = crate::kg_tools::bind_trusted_workspace(&args, vault)?;
@@ -123,7 +124,7 @@ fn tools_call(
     // dispatch so no code path can reach a bulk write without passing it, and
     // the only way past is the explicit env switch, a host that cannot be
     // asked, or a retry carrying a verified single-use approval.
-    match mrtr::decision(name, &args, params, principal) {
+    match mrtr::decision_with_legacy(name, &args, params, principal, legacy) {
         mrtr::Decision::Proceed => {}
         mrtr::Decision::Ask(result) => return Ok(result),
         mrtr::Decision::Deny(reason) => anyhow::bail!(reason),

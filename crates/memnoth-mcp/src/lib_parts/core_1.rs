@@ -80,7 +80,7 @@ pub fn call(
     let coord = Coord::open(db)?;
     let args = crate::kg_tools::with_default_workspace(name, args, Some(db));
     let params = json!({ "name": name, "arguments": args });
-    tools_call(&engine, &coord, profile, &params, None, Some(db))
+    tools_call(&engine, &coord, profile, &params, None, Some(db), None)
 }
 /// Prove the MCP wire: spawn the stdio server under the active profile, probe it with
 /// `server/discover` (the stateless 2026-07-28 discovery RPC), run a cursor-paginated
@@ -281,6 +281,12 @@ where
     // Answers from the dispatcher. Unbounded on purpose and bounded in
     // practice: at most `MAX_IN_FLIGHT_REQUESTS` answers can be outstanding.
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    // Server-initiated `elicitation/create` for 2025-11-25 stdio clients. The
+    // bridge shares `out_tx`, so its requests travel the same single writer as
+    // every other outgoing message, and its responses are routed here by id.
+    let legacy_elicit = std::sync::Arc::new(crate::legacy_elicit::LegacyElicitationBridge::new(
+        out_tx.clone(),
+    ));
     // Progress has its own bounded channel, so an update is written while its
     // tool is still running and a host that stops reading costs a dropped
     // update rather than memory. A tool sends its updates before its answer, so
@@ -296,6 +302,7 @@ where
     let worker_vault = vault.map(Path::to_path_buf);
     let dispatcher = {
         let registry = std::sync::Arc::clone(&registry);
+        let legacy_elicit = std::sync::Arc::clone(&legacy_elicit);
         std::thread::Builder::new()
             .name("memnoth-mcp-dispatch".to_string())
             .spawn(move || {
@@ -308,6 +315,7 @@ where
                     registry,
                     worker_out,
                     progress,
+                    legacy_elicit,
                 )
             })
             .map_err(|error| anyhow::anyhow!("starting the request dispatcher: {error}"))?
@@ -367,10 +375,20 @@ where
                         continue;
                     }
                 };
+                // A response to a server-initiated legacy elicitation request is
+                // for the waiting dispatcher, not a new client request.
+                if legacy_elicit.route_response(&msg) {
+                    continue;
+                }
                 match msg.get("method").and_then(Value::as_str) {
                     Some("initialize") => {
                         if let Some(resp) = legacy_initialize(&msg, profile) {
                             legacy = resp.get("result").is_some();
+                            let declared = legacy
+                                && msg
+                                    .pointer("/params/capabilities/elicitation")
+                                    .is_some_and(|value| !value.is_null());
+                            legacy_elicit.set_declared(declared);
                             write_line(&mut stdout, &resp).await?;
                             // First connect to a fresh repo: build its graph in the
                             // background, after the handshake answer has gone out.
@@ -386,6 +404,9 @@ where
                     // The one notification that must be handled *while* work runs.
                     // This arm is the reason the reader is not the dispatcher.
                     Some("notifications/cancelled") => {
+                        if let Some(request_id) = msg.pointer("/params/requestId") {
+                            legacy_elicit.cancel(request_id);
+                        }
                         cancel_in_flight(&registry, &msg);
                         continue;
                     }
@@ -464,11 +485,17 @@ where
         }
     }
 
-    // End of input. A pending agent call has no connection left to answer, so
-    // its task is aborted: that drops its future and the registry guard it
-    // holds, instead of leaving the server waiting for a harness reply nobody
-    // will receive. The harness operation itself is not cancelled — see
-    // `run_agent_job`.
+    // No input left means no client can answer a pending legacy elicitation:
+    // wake the dispatcher instead of letting it wait out the timeout. Pending
+    // agent calls similarly have no connection left to answer, so their tasks
+    // are aborted: that drops the future and registry guard instead of leaving
+    // the server waiting for a harness reply nobody will receive. The harness
+    // operation itself is not cancelled — see `run_agent_job`.
+    legacy_elicit.close();
+    // Drop our bridge handle before draining `out_rx`: the bridge holds a
+    // sender clone for server-initiated requests, and the channel closes only
+    // once the dispatcher drops its own handle after finishing the last job.
+    drop(legacy_elicit);
     for handle in agent_jobs.drain(..) {
         handle.abort();
         let _ = handle.await;
@@ -566,6 +593,7 @@ fn dispatch_loop(
     registry: std::sync::Arc<RequestRegistry>,
     out: tokio::sync::mpsc::UnboundedSender<Value>,
     progress: ProgressSink,
+    legacy_elicit: std::sync::Arc<crate::legacy_elicit::LegacyElicitationBridge>,
 ) {
     for job in jobs {
         run_job(
@@ -577,6 +605,7 @@ fn dispatch_loop(
             &out,
             &progress,
             job,
+            &legacy_elicit,
         );
     }
 }
@@ -595,6 +624,7 @@ fn run_job(
     out: &tokio::sync::mpsc::UnboundedSender<Value>,
     progress: &ProgressSink,
     job: Job,
+    legacy_elicit: &crate::legacy_elicit::LegacyElicitationBridge,
 ) {
     // Cleanup on success, error, cancellation and panic alike.
     let _cleanup = job
@@ -627,9 +657,16 @@ fn run_job(
         crate::tests::part_07::gate::maybe_block(&job.msg);
         #[cfg(test)]
         let held_after = job.msg.pointer("/params/_meta/testGateAfter").cloned();
+        let legacy: Option<&dyn mrtr::LegacyElicit> = if legacy_elicit.declared() {
+            Some(legacy_elicit)
+        } else {
+            None
+        };
         let answer = with_progress_sink(Some(&progress), || {
             with_request_token(token.as_ref(), || {
-                handle_message_for_profile(engine, coord, profile, job.msg, None, vault)
+                handle_message_for_profile_with_legacy(
+                    engine, coord, profile, job.msg, None, vault, legacy,
+                )
             })
         });
         // The same barrier after the work and before the answer.

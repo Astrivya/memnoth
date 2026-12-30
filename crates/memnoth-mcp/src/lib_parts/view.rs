@@ -24,6 +24,21 @@ pub(crate) fn handle_message_for_profile(
     principal: Option<&str>,
     vault: Option<&Path>,
 ) -> Option<Value> {
+    handle_message_for_profile_with_legacy(engine, coord, profile, msg, principal, vault, None)
+}
+
+/// Same dispatch as [`handle_message_for_profile`], with the stdio lifecycle
+/// transport's legacy elicitation bridge for a 2025-11-25 client that declared
+/// `capabilities.elicitation` during `initialize`.
+pub(crate) fn handle_message_for_profile_with_legacy(
+    engine: &MemoryEngine,
+    coord: &Coord,
+    profile: Profile,
+    msg: Value,
+    principal: Option<&str>,
+    vault: Option<&Path>,
+    legacy: Option<&dyn mrtr::LegacyElicit>,
+) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method")?.as_str()?.to_string();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -146,7 +161,8 @@ pub(crate) fn handle_message_for_profile(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let outcome = match tools_call(engine, coord, profile, &params, principal, vault) {
+            let outcome = match tools_call(engine, coord, profile, &params, principal, vault, legacy)
+            {
                 // `input_required` is an *interim* result, not a tool result: the
                 // client gathers the answers and retries the same call. Wrapping
                 // it in `content` would hide the prompt from every host that
