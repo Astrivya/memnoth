@@ -3429,7 +3429,7 @@ fn write_codex_backup(
     }
     let servers = root
         .get_mut("mcp_servers")
-        .and_then(toml_edit::Item::as_table_mut)
+        .and_then(toml_edit::Item::as_table_like_mut)
         .with_context(|| format!("`mcp_servers` in {} is not a table", path.display()))?;
     let key = servers
         .iter()
@@ -3441,16 +3441,17 @@ fn write_codex_backup(
     }
     let server = servers
         .get_mut(&key)
-        .and_then(toml_edit::Item::as_table_mut)
+        .and_then(toml_edit::Item::as_table_like_mut)
         .with_context(|| format!("`mcp_servers.{name}` in {} is not a table", path.display()))?;
 
-    fn put_str(table: &mut toml_edit::Table, key: &str, value: &str) {
+    use toml_edit::TableLike;
+    fn put_str(table: &mut dyn TableLike, key: &str, value: &str) {
         table.insert(key, toml_edit::Item::Value(toml_edit::Value::from(value)));
     }
-    fn put_int(table: &mut toml_edit::Table, key: &str, value: i64) {
+    fn put_int(table: &mut dyn TableLike, key: &str, value: i64) {
         table.insert(key, toml_edit::Item::Value(toml_edit::Value::from(value)));
     }
-    fn put_strings(table: &mut toml_edit::Table, key: &str, values: &[String]) {
+    fn put_strings(table: &mut dyn TableLike, key: &str, values: &[String]) {
         let mut array = toml_edit::Array::new();
         for value in values {
             array.push(value.as_str());
@@ -3489,7 +3490,7 @@ fn write_codex_backup(
             }
             let headers = server
                 .get_mut("http_headers")
-                .and_then(toml_edit::Item::as_table_mut)
+                .and_then(toml_edit::Item::as_table_like_mut)
                 .with_context(|| {
                     format!(
                         "`mcp_servers.{name}.http_headers` in {} is not a table",
