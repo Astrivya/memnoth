@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cloud sync --watch no longer reuploads unchanged sessions and `--dry-run` sends no heartbeat.** Watch keeps a per-session fingerprint so a session uploads once until its report changes. (#243, #247)
 - **One unreadable session file no longer blocks cloud sync for healthy sessions.** Damaged files are skipped with a warning naming the path, and the remaining sessions upload. (#199)
 - **Shared tasks can be completed or released, dependencies block claims, and leaving frees unfinished work.** `coord_task_complete` and `coord_task_release` require the claiming session, `depends_on` must name an existing task and blocks claiming until done, and `coord_leave` returns unfinished claimed tasks to pending. (#222)
 - **MCP instructions, the agent guide, and tool descriptions only name tools the active profile can call.** Profiles now get instructions filtered to their advertised surface (plus `kg_more` reachables), and descriptions no longer point at profile-specific tools. (#223)
