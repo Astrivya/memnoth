@@ -35,15 +35,6 @@ pub async fn run_http_server(db_path: PathBuf) -> Result<()> {
              tools can submit prompts, so they must never be served unauthenticated"
         );
     }
-    let agent = match profile {
-        Profile::Agent => {
-            let bridge = std::sync::Arc::new(crate::AgentBridge::from_env());
-            bridge.spawn_reaper();
-            Some(bridge)
-        }
-        _ => None,
-    };
-
     let engine = memnoth_engine::open_vault(&db_path)?;
     let coord = Coord::open(&db_path)?;
 
@@ -71,6 +62,25 @@ pub async fn run_http_server(db_path: PathBuf) -> Result<()> {
             "refusing to serve MCP HTTP without any auth mode on non-loopback address {bind}"
         );
     }
+    let agent = match profile {
+        Profile::Agent => {
+            let mut bridge = crate::AgentBridge::from_env();
+            if !is_loopback {
+                let root = crate::kg_tools::trusted_workspace_root()
+                    .or_else(|| crate::workspace_root_for_vault(Some(&db_path)))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "remote agent mode requires a trusted MCP workspace root"
+                        )
+                    })?;
+                bridge = bridge.with_workspace_root(root);
+            }
+            let bridge = std::sync::Arc::new(bridge);
+            bridge.spawn_reaper();
+            Some(bridge)
+        }
+        _ => None,
+    };
     let auth_label = if open {
         "loopback-only (no auth mode)".to_string()
     } else {

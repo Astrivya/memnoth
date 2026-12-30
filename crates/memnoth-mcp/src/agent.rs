@@ -62,6 +62,8 @@ pub struct AgentBridge {
     ttl: Duration,
     /// Current model name, updated via agent_set_model.
     model: Mutex<Option<String>>,
+    /// When set, `agent_session_new` confines its `cwd` to this workspace.
+    workspace_root: Option<std::path::PathBuf>,
 }
 
 impl AgentBridge {
@@ -72,6 +74,7 @@ impl AgentBridge {
             sessions: Mutex::new(HashMap::new()),
             ttl: session_ttl_from_env(),
             model: Mutex::new(None),
+            workspace_root: None,
         }
     }
 
@@ -89,7 +92,16 @@ impl AgentBridge {
             sessions: Mutex::new(HashMap::new()),
             ttl,
             model: Mutex::new(None),
+            workspace_root: None,
         }
+    }
+
+    /// Confine every new agent session's `cwd` to this trusted workspace root.
+    /// A caller-supplied path outside the root (including `..` and symlink
+    /// escapes) is refused before the harness sees it.
+    pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
+        self.workspace_root = Some(root);
+        self
     }
 
     /// Start the background reaper for this bridge. Called once by the HTTP
@@ -201,6 +213,19 @@ impl AgentBridge {
 
     async fn session_new(&self, args: &Value) -> Result<Value> {
         let cwd = arg_string(args, "cwd")?;
+        let cwd = match &self.workspace_root {
+            Some(root) => {
+                let resolved = crate::kg_tools::resolve_workspace_path(root, &cwd)?;
+                if !resolved.is_dir() {
+                    anyhow::bail!(
+                        "agent session cwd is not a directory: {}",
+                        resolved.display()
+                    );
+                }
+                crate::kg_tools::display_path(&resolved)
+            }
+            None => cwd,
+        };
         let cols = arg_u16(args, "cols").unwrap_or(120);
         let rows = arg_u16(args, "rows").unwrap_or(40);
 

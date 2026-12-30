@@ -615,29 +615,27 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_FS_LIST,
-        call: |args, surface| {
-            tools_agent::fs_list(args, &served_workspace_display(surface.workspace()))
-        },
+        call: |args, surface| tools_agent::fs_list(args, surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_FS_READ,
-        call: |args, _surface| tools_agent::fs_read(args),
+        call: |args, surface| tools_agent::fs_read(args, surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_GIT_STATUS,
-        call: |_args, _surface| tools_agent::git_status(),
+        call: |_args, surface| tools_agent::git_status(surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_GIT_DIFF,
-        call: |args, _surface| tools_agent::git_diff(args),
+        call: |args, surface| tools_agent::git_diff(args, surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_GIT_LOG,
-        call: |args, _surface| tools_agent::git_log(args),
+        call: |args, surface| tools_agent::git_log(args, surface.workspace()),
     });
 
     // ── opt-in web research (egress) ─────────────────────────────────────

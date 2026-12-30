@@ -13,6 +13,10 @@ fn remote_mcp_requires_isolated_state_for_every_user_jwt_mode() {
     assert!(remote_mode_error(Profile::Memory, true, false).is_some());
     assert!(remote_mode_error(Profile::Coord, true, true).is_none());
     assert!(remote_mode_error(Profile::Memory, false, false).is_some());
+    assert!(
+        remote_mode_error(Profile::Memory, false, true).is_some(),
+        "a static bearer can never carry a project-scoped token"
+    );
 }
 
 #[test]
@@ -28,10 +32,65 @@ fn remote_mcp_refuses_profiles_with_unscoped_workspace_or_agent_tools() {
             "{} must not be exposed on a shared remote filesystem",
             profile.name()
         );
+        assert!(
+            remote_mode_error(profile, true, false).is_some(),
+            "{} needs per-tenant state",
+            profile.name()
+        );
+        assert!(
+            remote_mode_error(profile, false, true).is_some(),
+            "{} needs a project-scoped user token",
+            profile.name()
+        );
+        assert!(
+            remote_mode_error(profile, true, true).is_none(),
+            "{} is allowed with per-tenant state and a project-scoped token",
+            profile.name()
+        );
     }
     for profile in [Profile::Micro, Profile::Coord] {
         assert!(remote_mode_error(profile, false, false).is_none());
     }
+}
+
+#[test]
+fn remote_workspace_profiles_require_tenant_state_and_a_project_claim() {
+    for profile in [
+        Profile::Code,
+        Profile::Memory,
+        Profile::Full,
+        Profile::Agent,
+    ] {
+        assert!(
+            remote_workspace_scope_refusal(true, profile, true, None).is_some(),
+            "{} without a project claim must fail closed",
+            profile.name()
+        );
+        assert!(
+            remote_workspace_scope_refusal(true, profile, true, Some("   ")).is_some(),
+            "{} with a blank project claim must fail closed",
+            profile.name()
+        );
+        assert!(
+            remote_workspace_scope_refusal(true, profile, false, Some("proj-1")).is_some(),
+            "{} without tenant state must fail closed",
+            profile.name()
+        );
+        assert!(
+            remote_workspace_scope_refusal(true, profile, true, Some("proj-1")).is_none(),
+            "{} with tenant state and a project claim is allowed",
+            profile.name()
+        );
+        assert!(
+            remote_workspace_scope_refusal(false, profile, false, None).is_none(),
+            "{} loopback/stdio behavior is unchanged",
+            profile.name()
+        );
+    }
+    assert!(
+        remote_workspace_scope_refusal(true, Profile::Coord, false, None).is_none(),
+        "non-workspace profiles do not need a project claim"
+    );
 }
 
 #[test]
@@ -546,6 +605,134 @@ fn test_auth(token: Option<String>) -> (SharedAuthenticator, bool) {
     (auth, open)
 }
 
+fn base64url(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for index in 0..64 {
+        inner_pad[index] ^= block[index];
+        outer_pad[index] ^= block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_hash);
+    let digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Mint a real HS256 token accepted by the production verifier, so the HTTP
+/// project-scope test exercises the same auth path as a hosted caller.
+fn hs256_token(secret: &[u8], project_id: Option<&str>) -> String {
+    let header = base64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let mut claims = serde_json::Map::new();
+    claims.insert("iss".into(), json!("astrivya-memnoth-install"));
+    claims.insert("aud".into(), json!("memnoth-mcp-hosted"));
+    claims.insert("sub".into(), json!("user-1"));
+    claims.insert("jti".into(), json!("jti-1"));
+    claims.insert("exp".into(), json!(chrono::Utc::now().timestamp() + 3600));
+    claims.insert("scope".into(), json!("mcp:read mcp:write"));
+    if let Some(project_id) = project_id {
+        claims.insert("project_id".into(), json!(project_id));
+    }
+    let payload = base64url(serde_json::Value::Object(claims).to_string().as_bytes());
+    let signing_input = format!("{header}.{payload}");
+    let signature = hmac_sha256(secret, signing_input.as_bytes());
+    format!("{signing_input}.{}", base64url(&signature))
+}
+
+/// A loopback listener that the server treats as remote, with per-tenant
+/// state and an HS256 verifier carrying the requested project claim.
+fn start_remote_workspace_server(
+    project_id: Option<&str>,
+    tenants_enabled: bool,
+) -> (std::net::SocketAddr, String) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let secret = b"test-project-scope-secret";
+    let token = hs256_token(secret, project_id);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "memnoth-mcp-remote-ws-{}-{}-{seq}",
+                std::process::id(),
+                memnoth_engine::now_ms()
+            ));
+            let vault_dir = root.join(".memnoth");
+            std::fs::create_dir_all(&vault_dir).unwrap();
+            let db = vault_dir.join("vault.db");
+            let engine = memnoth_engine::open_in_memory().unwrap();
+            let coord = Coord::open(&db).unwrap();
+            let verifier =
+                memnoth_mcp_auth::hs256::Hs256UserJwtVerifier::new(secret, None, None).unwrap();
+            let auth: SharedAuthenticator =
+                std::sync::Arc::new(memnoth_mcp_auth::MultiAuthenticator::new(vec![
+                    std::sync::Arc::new(verifier),
+                ]));
+            let tenants = TenantVaults::new(Some(&db), tenants_enabled);
+            ready_tx.send(addr).unwrap();
+            serve_http_with(
+                engine,
+                coord,
+                Profile::Full,
+                Some(&db),
+                listener,
+                auth,
+                false,
+                None,
+                HttpTiming {
+                    keepalive: std::time::Duration::from_millis(40),
+                    read_deadline: std::time::Duration::from_secs(10),
+                    ..HttpTiming::default()
+                },
+                Some(tenants),
+                Some(true),
+            )
+            .await
+            .unwrap();
+        });
+    });
+    (ready_rx.recv().unwrap(), token)
+}
+
 /// Runs `serve_http` on a dedicated current-thread runtime in an OS
 /// thread: the vault Connection is not Sync, so the server future cannot
 /// cross into the test's own multi-thread runtime. The bound address is
@@ -600,6 +787,55 @@ fn start_server_timed(token: Option<String>, timing: HttpTiming) -> std::net::So
         });
     });
     addr_rx.recv().unwrap()
+}
+
+#[tokio::test]
+async fn remote_workspace_profile_allows_a_project_scoped_token_and_refuses_one_without() {
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "mem_search", "arguments": {"query": "x"}},
+    })
+    .to_string();
+    let request = |token: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+             MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n\
+             Mcp-Name: mem_search\r\nContent-Length: {}\r\n\r\n{call}",
+            call.len()
+        )
+    };
+
+    // Positive: a verified project claim plus tenant state is allowed.
+    let (addr, token) = start_remote_workspace_server(Some("proj-1"), true);
+    let allowed = exchange(addr, &request(&token)).await;
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+    let allowed_body: Value =
+        serde_json::from_str(allowed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(
+        allowed_body.get("error").is_none(),
+        "project-scoped remote workspace call must be served: {allowed_body}"
+    );
+
+    // Negative: the same profile and tenant state without a project claim is
+    // refused at the HTTP boundary before any tool can run.
+    let (addr, token) = start_remote_workspace_server(None, true);
+    let refused = exchange(addr, &request(&token)).await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(
+        refused.contains("project-scoped token") || refused.contains("caller-owned project"),
+        "refusal must name the missing project scope: {refused}"
+    );
+
+    // Negative: a project claim without per-tenant state is refused too.
+    let (addr, token) = start_remote_workspace_server(Some("proj-1"), false);
+    let refused = exchange(addr, &request(&token)).await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(
+        refused.contains("MEMNOTH_MCP_TENANTS") || refused.contains("per-tenant state"),
+        "refusal must name the missing tenant state: {refused}"
+    );
 }
 
 /// The accept loop must not wait for one connection to finish. A client

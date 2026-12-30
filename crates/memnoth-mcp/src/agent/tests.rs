@@ -259,6 +259,44 @@ async fn happy_path_session_prompt_wait_events_set_model() {
 }
 
 #[tokio::test]
+async fn workspace_root_confines_agent_session_cwd() {
+    let socket = spawn_fake_api().await;
+    let temp = std::env::temp_dir().join(format!(
+        "memnoth-agent-cwd-bound-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    let root = temp.join("workspace");
+    let outside = temp.join("outside");
+    std::fs::create_dir_all(root.join("inside")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let bridge = AgentBridge::new(socket).with_workspace_root(root.clone());
+
+    let created = bridge
+        .call("agent_session_new", &json!({"cwd": "inside"}))
+        .await
+        .expect("a relative cwd inside the trusted root is allowed");
+    assert_eq!(created["session_id"], "s-1");
+
+    let traversal = bridge
+        .call("agent_session_new", &json!({"cwd": "../outside"}))
+        .await
+        .expect_err("a traversal outside the trusted root must be refused");
+    assert!(traversal.to_string().contains("escapes"), "{traversal}");
+
+    let absolute = bridge
+        .call(
+            "agent_session_new",
+            &json!({"cwd": outside.display().to_string()}),
+        )
+        .await
+        .expect_err("an absolute path outside the trusted root must be refused");
+    assert!(absolute.to_string().contains("escapes"), "{absolute}");
+
+    let _ = std::fs::remove_dir_all(temp);
+}
+
+#[tokio::test]
 async fn wait_timeout_returns_structured_not_error() {
     let socket = spawn_fake_api().await;
     let bridge = bridge_at(socket);

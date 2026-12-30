@@ -534,6 +534,9 @@ struct ServerContext {
     profile: Profile,
     auth: SharedAuthenticator,
     open: bool,
+    /// True when the listener binds a non-loopback address; workspace-bearing
+    /// profiles then require per-tenant state and a project-scoped token.
+    remote: bool,
     agent: Option<Arc<crate::AgentBridge>>,
     tenants: TenantVaults,
     legacy_sessions: LegacySessions,

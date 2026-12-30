@@ -1,22 +1,55 @@
-/// Remote HTTP mode is a multi-user boundary. Local code/agent tools take
-/// caller-selected filesystem paths (or execute against one server workspace),
-/// so they cannot safely be exposed until every operation is project-scoped.
+fn is_workspace_profile(profile: Profile) -> bool {
+    matches!(
+        profile,
+        Profile::Code | Profile::Full | Profile::Agent | Profile::Memory
+    )
+}
+/// Remote HTTP mode is a multi-user boundary. Workspace-bearing profiles may
+/// run there only when per-tenant state is enabled and the token can carry a
+/// verified project scope (a user-principal JWT mode, never a shared static
+/// bearer). The per-request gate still refuses any call whose token lacks a
+/// non-empty `project_id` claim.
 fn remote_mode_error(
     profile: Profile,
     has_user_principal_auth: bool,
     tenant_vaults_enabled: bool,
 ) -> Option<&'static str> {
-    if matches!(
-        profile,
-        Profile::Code | Profile::Full | Profile::Agent | Profile::Memory
-    ) {
+    if is_workspace_profile(profile) && !(has_user_principal_auth && tenant_vaults_enabled) {
         return Some(
-            "remote MCP cannot use the code, memory, full, or agent profile: workspace graph, filesystem, and agent tools are not yet scoped to a caller-owned project",
+            "remote MCP cannot use the code, memory, full, or agent profile: workspace graph, filesystem, and agent tools require MEMNOTH_MCP_TENANTS=on and a project-scoped token",
         );
     }
     if has_user_principal_auth && !tenant_vaults_enabled {
         return Some(
             "remote MCP with per-user HS256 or RS256 tokens requires MEMNOTH_MCP_TENANTS=on and a file-backed vault",
+        );
+    }
+    None
+}
+/// Per-request authorization for workspace-bearing profiles on a remote
+/// listener. Fails closed unless the request was authenticated with a verified
+/// project claim and per-tenant state was actually opened for the caller.
+fn remote_workspace_scope_refusal(
+    remote: bool,
+    profile: Profile,
+    tenant_state: bool,
+    project_id: Option<&str>,
+) -> Option<&'static str> {
+    if !remote || !is_workspace_profile(profile) {
+        return None;
+    }
+    if !tenant_state {
+        return Some(
+            "remote MCP cannot use the code, memory, full, or agent profile without MEMNOTH_MCP_TENANTS=on and per-tenant state",
+        );
+    }
+    if project_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none()
+    {
+        return Some(
+            "remote MCP cannot use the code, memory, full, or agent profile: workspace graph, filesystem, and agent tools require a caller-owned project scope (project-scoped token)",
         );
     }
     None
@@ -88,7 +121,36 @@ pub(crate) async fn serve_http(
     agent: Option<std::sync::Arc<crate::AgentBridge>>,
     timing: HttpTiming,
 ) -> Result<()> {
-    let tenants = TenantVaults::from_env(vault);
+    serve_http_with(
+        engine, coord, profile, vault, listener, auth, open, agent, timing, None, None,
+    )
+    .await
+}
+/// [`serve_http`] with test-only overrides for the tenant configuration and the
+/// loopback/remote classification. Production callers pass `None` for both so
+/// tenancy comes from `MEMNOTH_MCP_TENANTS` and remoteness from the bound
+/// listener address.
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_with(
+    engine: MemoryEngine,
+    coord: Coord,
+    profile: Profile,
+    vault: Option<&Path>,
+    listener: TcpListener,
+    auth: SharedAuthenticator,
+    open: bool,
+    agent: Option<std::sync::Arc<crate::AgentBridge>>,
+    timing: HttpTiming,
+    tenants_override: Option<TenantVaults>,
+    remote_override: Option<bool>,
+) -> Result<()> {
+    let tenants = tenants_override.unwrap_or_else(|| TenantVaults::from_env(vault));
+    let remote = remote_override.unwrap_or_else(|| {
+        !listener
+            .local_addr()
+            .map(|addr| addr.ip().is_loopback())
+            .unwrap_or(false)
+    });
     if tenants.enabled() {
         eprintln!(
             "memnoth-mcp: per-tenant vaults enabled (MEMNOTH_MCP_TENANTS) — vault dir {}",
@@ -102,6 +164,7 @@ pub(crate) async fn serve_http(
         profile,
         auth,
         open,
+        remote,
         agent,
         tenants,
         legacy_sessions: LegacySessions::new(),
@@ -458,6 +521,25 @@ async fn handle_post(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // Workspace-bearing profiles on a remote listener require per-tenant state
+    // and a verified project claim. Fail closed before scope checks, era
+    // detection or any dispatcher/tool code can run.
+    if let Some(reason) = remote_workspace_scope_refusal(
+        context.remote,
+        context.profile,
+        tenant.is_some(),
+        project_id,
+    ) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": message.get("id").cloned().unwrap_or(Value::Null),
+            "error": {
+                "code": -32600,
+                "message": reason,
+            },
+        });
+        return respond(writer, 403, "Forbidden", &[], body.to_string().as_bytes()).await;
+    }
     // Scope enforcement sits at the transport boundary, before any dispatcher
     // or plugin hook can see the call. A refusal is a 403 naming the exact
     // scope that would allow it, so the model can ask for the smallest grant
