@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP instructions, the agent guide, and tool descriptions only name tools the active profile can call.** Profiles now get instructions filtered to their advertised surface (plus `kg_more` reachables), and descriptions no longer point at profile-specific tools. (#223)
 - **Corrections show the new text in MCP search/as-of results and fact search.** `vault correct` and `mem_supersede` record the corrected summary as a new fact, and `mem_search`/`vault_asof` include entity summaries so the corrected statement is visible. (#209)
 - **`why` and `/evidence` show every current vault fact with its source.** `vault asof` carries provenance-aware facts and both screens read its top-level `facts` list instead of looking for facts nested inside entities. (#216)
 - **Setup web accepts requests whose body arrives after the headers, including on Windows.** Accepted sockets now switch back to blocking mode, and failed POSTs show an error in the page. (#226)
