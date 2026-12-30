@@ -108,9 +108,20 @@ fn history(data: &Value) -> PopoverSpec {
                 .unwrap_or(0);
             let via = present(version, "via").unwrap_or_else(|| "name".to_string());
             let from = present(version, "valid_from_iso")
-                .or_else(|| present(version, "valid_from"))
+                .or_else(|| {
+                    version
+                        .get("valid_from")
+                        .and_then(Value::as_i64)
+                        .map(crate::output::rfc3339)
+                })
                 .unwrap_or_default();
-            let window = match present(version, "valid_to_iso") {
+            let to = present(version, "valid_to_iso").or_else(|| {
+                version
+                    .get("valid_to")
+                    .and_then(Value::as_i64)
+                    .map(crate::output::rfc3339)
+            });
+            let window = match to {
                 Some(to) => format!("{from} → {to}"),
                 None => format!("{from} → now"),
             };

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TUI `/vault history` shows each version's real end time and formats timestamps as dates.** Closed versions no longer look current and raw millisecond values are no longer printed. (#238)
 - **`vault history` labels facts as `fact:` and shows the recorded `source:` separately; unknown sources say `unknown`.** (#239)
 - **TUI `/vault` commands keep names with spaces together.** Quoted names and `/vault remember Name With Spaces -- fact` now save under the full name, and history/forget/asof accept quoted names too. (#208)
 - **TUI `/diff` loads the workspace's uncommitted Git changes.** Opening it no longer always shows an empty viewer; with nothing to review the header says so plainly. (#221)
