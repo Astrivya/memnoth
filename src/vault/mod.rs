@@ -488,42 +488,40 @@ pub fn asof(
 
     let mut facts = Vec::new();
     for entity in &entities {
-        if let Some(known_ms) = known {
+        let rows = if let Some(known_ms) = known {
             // The second clock: what the vault had learned by `known_ms`, not
             // merely what was true at `instant`. Unrecorded facts are excluded
             // by the engine rather than guessed here.
-            let known_facts =
-                memnoth_engine::current_facts_known(&engine, entity.id, instant, known_ms)
-                    .map_err(|e| vault_failure("asof", "failed to read known facts", e))?;
-            for fact in known_facts {
-                facts.push(json!({
-                    "entity": entity.name,
-                    "entity_id": entity.id,
-                    "content": fact["fact"],
-                    "kind": fact["kind"],
-                    "confidence": fact["confidence"],
-                    "valid_from": fact["valid_from"],
-                    "valid_from_iso": rfc3339(fact["valid_from"].as_i64().unwrap_or(0)),
-                    "recorded_at": fact["date"],
-                }));
-            }
+            memnoth_engine::current_facts_known(&engine, entity.id, instant, known_ms)
+                .map_err(|e| vault_failure("asof", "failed to read known facts", e))?
         } else {
-            for observation in engine.observations_for(entity.id, instant).map_err(|e| {
-                ErrorOutcome::new(ExitCode::Unexpected, "failed to read observations")
-                    .with_cause(e.to_string())
-                    .with_fix("check vault integrity with `memnoth vault status`")
-                    .with_docs_url(crate::context::docs_url("vault/asof"))
-            })? {
-                facts.push(json!({
-                    "entity": entity.name,
-                    "entity_id": entity.id,
-                    "content": observation.content,
-                    "kind": observation.kind,
-                    "confidence": observation.confidence,
-                    "valid_from": observation.valid_from,
-                    "valid_from_iso": rfc3339(observation.valid_from),
-                }));
-            }
+            memnoth_engine::vault_history::current_facts(&engine, entity.id, instant).map_err(
+                |e| {
+                    ErrorOutcome::new(ExitCode::Unexpected, "failed to read observations")
+                        .with_cause(e.to_string())
+                        .with_fix("check vault integrity with `memnoth vault status`")
+                        .with_docs_url(crate::context::docs_url("vault/asof"))
+                },
+            )?
+        };
+        for fact in rows {
+            let valid_from = fact["valid_from"].as_i64().unwrap_or(0);
+            facts.push(json!({
+                "entity": entity.name,
+                "entity_id": entity.id,
+                "content": fact["fact"],
+                "kind": fact["kind"],
+                "confidence": fact["confidence"],
+                "valid_from": valid_from,
+                "valid_from_iso": rfc3339(valid_from),
+                "recorded_at": fact["date"],
+                "source": fact["source"],
+                "provenance": {
+                    "user": fact["author"],
+                    "agent": fact["agent"],
+                    "source": fact["source"],
+                },
+            }));
         }
     }
 
