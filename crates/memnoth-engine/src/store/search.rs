@@ -221,10 +221,14 @@ impl MemoryEngine {
                     -bm25(observations_fts) AS score
              FROM observations_fts f
              JOIN observations o ON o.id = f.rowid
+             JOIN entities e ON e.id = o.entity_id
              WHERE observations_fts MATCH ?1
                AND o.valid_from <= ?2
                AND (o.valid_to IS NULL OR o.valid_to > ?2)
                AND (o.invalid_at IS NULL OR o.invalid_at > ?2)
+               AND e.valid_from <= ?2
+               AND (e.valid_to IS NULL OR e.valid_to > ?2)
+               AND (e.invalid_at IS NULL OR e.invalid_at > ?2)
              ORDER BY score DESC
              LIMIT ?3",
         )?;
