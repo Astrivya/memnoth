@@ -2085,6 +2085,30 @@ pub fn correct(
                 .with_fix("check the parameters and try again")
                 .with_docs_url(crate::context::docs_url("vault/correct"))
         })?;
+    if let Some(text) = summary.map(str::trim).filter(|text| !text.is_empty()) {
+        let provenance = json!({
+            "agent": "cli",
+            "source": "vault.correct",
+            "reason": reason,
+        })
+        .to_string();
+        engine
+            .ingest_observation_attributed(
+                new_id,
+                text,
+                "fact",
+                confidence,
+                now,
+                &provenance,
+                Some(now),
+            )
+            .map_err(|e| {
+                ErrorOutcome::new(ExitCode::Unexpected, "failed to record corrected fact")
+                    .with_cause(e.to_string())
+                    .with_fix("check the parameters and try again")
+                    .with_docs_url(crate::context::docs_url("vault/correct"))
+            })?;
+    }
 
     let text = format!(
         "corrected\n  old     {name} (#{})\n  new     {new_name} (#{new_id})\n  kept    {facts_copied} fact(s), {relations_rewired} relation(s)\n  reason  {reason}\n\n`memnoth vault history {new_name}` shows the full chain; `memnoth vault asof --name {new_name}` returns the corrected belief.",
@@ -5198,7 +5222,14 @@ mod tests {
             .map(|fact| fact.content)
             .collect();
         facts.sort();
-        assert_eq!(facts, vec!["retries failed charges 3 times", "uses Stripe"]);
+        assert_eq!(
+            facts,
+            vec![
+                "retries failed charges 3 times",
+                "uses Stripe",
+                "uses Stripe for cards"
+            ]
+        );
         let edges = engine.outgoing_relations(current.id, later).unwrap();
         assert!(
             edges
