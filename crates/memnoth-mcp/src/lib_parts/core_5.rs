@@ -585,7 +585,7 @@ fn add_kg_explore_fallbacks(engine: &MemoryEngine, args: &Value, value: &mut Val
         }));
     }
 
-    let query_json = json_quoted(&query);
+    let query_json = json_quoted(query);
     let next_step = match &memory_top {
         Some(name) => format!(
             "no declaration resolved for {query_json}; memory candidate {} — \

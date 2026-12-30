@@ -131,7 +131,7 @@ fn split_command_words(input: &str) -> Vec<String> {
                 in_word = true;
             }
             Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => {
+            None if !in_word && (ch == '"' || ch == '\'') => {
                 quote = Some(ch);
                 in_word = true;
             }
