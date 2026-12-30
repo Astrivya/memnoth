@@ -26,10 +26,10 @@
           "toolCount": 24
         },
         "coord": {
-          "toolCount": 14
+          "toolCount": 16
         },
         "full": {
-          "toolCount": 53
+          "toolCount": 55
         },
         "memory": {
           "includes": [
@@ -91,8 +91,8 @@
         "bytesPerProfile": {
           "agent": 3395,
           "code": 23842,
-          "coord": 7529,
-          "full": 49636,
+          "coord": 8507,
+          "full": 50614,
           "memory": 27148,
           "micro": 6289
         }
@@ -133,7 +133,7 @@
             "full"
           ],
           "default": "memory",
-          "description": "Tool surface to expose: micro=6, memory=24, code=24, coord=14, full=53. Default: memory.",
+          "description": "Tool surface to expose: micro=6, memory=24, code=24, coord=16, full=55. Default: memory.",
           "name": "MEMNOTH_MCP_PROFILE"
         }
       ],
