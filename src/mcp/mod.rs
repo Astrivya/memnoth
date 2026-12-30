@@ -481,7 +481,8 @@ pub fn serve(
     profile: Option<Profile>,
 ) -> Result<()> {
     let binary = require_server(ctx)?;
-    if profile == Some(Profile::Agent) && !http {
+    let profile = resolve_profile(ctx, profile)?;
+    if profile == Profile::Agent && !http {
         bail!("the agent profile needs the HTTP transport; use `memnoth mcp serve --http`");
     }
     // One vault, named here, resolved to an absolute path once. The child is
@@ -509,9 +510,7 @@ pub fn serve(
     // The child resolves state under the same home this invocation did, even
     // when the host launched us with a bare environment.
     command.env("MEMNOTH_HOME", ctx.home.display().to_string());
-    if let Some(profile) = profile {
-        command.env("MEMNOTH_MCP_PROFILE", profile.name());
-    }
+    command.env("MEMNOTH_MCP_PROFILE", profile.name());
     let child = command
         .spawn()
         .with_context(|| format!("cannot start the MCP server at {}", binary.display()))?;
@@ -2146,15 +2145,10 @@ fn add_all(
         dry_run,
         home,
     } = options;
-    // A team vault is shared coordination state, so its local default is
-    // the coord profile; a personal local registration defaults to memory.
-    let profile = profile.unwrap_or(if local && team.is_some() {
-        Profile::Coord
-    } else if local {
-        Profile::Memory
-    } else {
-        Profile::Full
-    });
+    // Explicit flag wins; then a saved `mcp profile set` choice (or
+    // MEMNOTH_MCP_PROFILE); then the registration's own default: team local is
+    // coord, personal local is memory, hosted is full.
+    let profile = registration_profile(ctx, profile, local, team.is_some())?;
     if local && profile == Profile::Agent {
         bail!(
             "the agent profile needs the HTTP transport; `--local --profile agent` cannot register a stdio server — use `--profile memory` locally or drop `--local` for the hosted endpoint"
@@ -6336,6 +6330,28 @@ pub fn profile_show(ctx: &AppContext) -> Result<ProfileShowReport> {
     })
 }
 
+fn registration_profile(
+    ctx: &AppContext,
+    explicit: Option<Profile>,
+    local: bool,
+    team: bool,
+) -> Result<Profile> {
+    if let Some(profile) = explicit {
+        return Ok(profile);
+    }
+    let saved = ctx.config.profile.is_some() || std::env::var_os("MEMNOTH_MCP_PROFILE").is_some();
+    if saved {
+        return resolve_profile(ctx, None);
+    }
+    Ok(if local && team {
+        Profile::Coord
+    } else if local {
+        Profile::Memory
+    } else {
+        Profile::Full
+    })
+}
+
 /// `memnoth mcp profile set` - persist the profile every client reads.
 pub fn profile_set(ctx: &AppContext, profile_name: &str) -> Result<ProfileSetReport> {
     let profile = Profile::from_name(profile_name).with_context(|| {
@@ -6604,7 +6620,7 @@ fn stop_mcp_server(path: &Path, force: bool) -> Result<(bool, String)> {
         return Ok((
             false,
             format!(
-                "recorded PID {pid} is still running after {} (exit {}); host cannot relaunch yet",
+                "recorded PID {pid} is still running after {} (exit {}); try `memnoth mcp restart --force`",
                 kill_program(),
                 output
                     .status
@@ -6618,7 +6634,7 @@ fn stop_mcp_server(path: &Path, force: bool) -> Result<(bool, String)> {
     Ok((
         true,
         format!(
-            "stopped recorded MCP server PID {pid} with {}; host should relaunch",
+            "stopped recorded MCP server PID {pid} with {}; stdio hosts relaunch it, run `memnoth mcp serve --http` again for an HTTP server",
             kill_program()
         ),
     ))

@@ -471,7 +471,10 @@ pub fn render_profile_show(report: &ProfileShowReport) -> String {
 
 /// `memnoth mcp profile set`.
 pub fn render_profile_set(report: &ProfileSetReport) -> String {
-    format!("mcp profile set to: {}\n", report.profile)
+    format!(
+        "mcp profile set to: {}\nExisting client registrations keep their own profile until `mn mcp add` runs again.\n",
+        report.profile
+    )
 }
 
 /// `memnoth mcp exposes`.

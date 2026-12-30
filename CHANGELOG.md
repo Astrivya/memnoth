@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mn mcp serve` and `mn mcp add --local` use the saved profile.** An explicit `--profile` still wins, and `mcp profile set` now notes that existing client registrations keep their old profile until re-added. (#232)
 - **Generated `.memnoth/graph.db` files stay out of Git.** First use inside a Git worktree writes a self-ignoring `.memnoth/.gitignore` for graph state without changing tracked files; non-Git folders are untouched. (#240)
 - **Vault and MCP refuse empty entity names and facts.** `vault remember` and MCP `mem_add_fact` reject blank or space-only values instead of storing them under a nameless entry. (#218)
 - **MCP `next_step` calls remain valid JSON for Hindi and other non-ASCII names.** Search/explore/history suggestions now serialize names as JSON string literals instead of Rust debug escapes. (#225)
