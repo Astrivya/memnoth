@@ -117,6 +117,42 @@ pub fn parse_line(raw: &str) -> Parsed {
 pub(crate) fn parse_line_quietly(raw: &str) -> Parsed {
     parse_line_inner(raw, false)
 }
+/// Split the arguments of a slash command on whitespace, keeping quoted
+/// names (`"Big Cafe"` or `'Big Cafe'`) as one word with the quotes removed.
+fn split_command_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_word = false;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_word = true;
+            }
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
 /// The parser itself. `suggest` is false only while the projection is built.
 fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
     let line = raw.trim();
@@ -134,12 +170,12 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         return Parsed::Ask(line.split_whitespace().map(str::to_string).collect());
     }
 
-    let mut words = line[1..].split_whitespace();
+    let mut words = split_command_words(&line[1..]).into_iter();
     let Some(head) = words.next() else {
         return Parsed::Unknown("empty command — type /help".to_string());
     };
-    let args: Vec<String> = words.map(str::to_string).collect();
-    match head {
+    let args: Vec<String> = words.collect();
+    match head.as_str() {
         "help" | "?" => Parsed::Help,
         "quit" | "exit" | "q" => Parsed::Quit,
         "clear" => Parsed::Clear,

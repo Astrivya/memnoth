@@ -428,17 +428,25 @@ fn parse_vault(args: &[String]) -> Parsed {
     }
 }
 fn parse_remember(rest: &[String]) -> Parsed {
-    let mut iter = rest.iter();
-    let Some(name) = iter.next() else {
-        return Parsed::Usage("usage: /vault remember <name> [--kind K] <fact…>".to_string());
+    let usage = || Parsed::Usage("usage: /vault remember <name> [--kind K] <fact>".to_string());
+    let separator = rest.iter().position(|token| token == "--");
+    let (before, after) = match separator {
+        Some(index) => (&rest[..index], Some(&rest[index + 1..])),
+        None => (rest, None),
+    };
+    let Some((name, remaining)) = before.split_first() else {
+        return usage();
     };
     if name.starts_with("--") {
-        return Parsed::Usage("usage: /vault remember <name> [--kind K] <fact…>".to_string());
+        return usage();
     }
+    let named_with_separator = separator.is_some();
+    let mut name_words = vec![name.clone()];
     let mut kind = "fact".to_string();
     let mut confidence = None;
     let mut entity_kind = "concept".to_string();
     let mut text = Vec::new();
+    let mut iter = remaining.iter();
     while let Some(token) = iter.next() {
         match token.as_str() {
             "--kind" => kind = iter.next().cloned().unwrap_or_else(|| "fact".into()),
@@ -450,19 +458,25 @@ fn parse_remember(rest: &[String]) -> Parsed {
                 let bare = &other[2..];
                 if OBSERVATION_KINDS.contains(&bare) {
                     kind = bare.to_string();
+                } else if named_with_separator {
+                    name_words.push(other.to_string());
                 } else {
                     text.push(other.to_string());
                 }
             }
+            other if named_with_separator => name_words.push(other.to_string()),
             other => text.push(other.to_string()),
         }
     }
+    if let Some(after) = after {
+        text.extend(after.iter().cloned());
+    }
     if text.is_empty() {
-        return Parsed::Usage("the fact is empty: /vault remember <name> <fact…>".to_string());
+        return Parsed::Usage("the fact is empty: /vault remember <name> <fact>".to_string());
     }
     Parsed::Run(Verb::Vault(VaultArgs {
         action: VaultCommand::Remember {
-            name: name.clone(),
+            name: name_words.join(" "),
             kind,
             confidence,
             entity_kind,
