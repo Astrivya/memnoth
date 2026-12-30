@@ -725,23 +725,32 @@ fn advertised_names(profile: Profile, web_enabled: bool) -> Vec<String> {
     names
 }
 
+const ADVERTISED_PROFILES: [Profile; 5] = [
+    Profile::Micro,
+    Profile::Memory,
+    Profile::Coord,
+    Profile::Code,
+    Profile::Full,
+];
+
 fn advertised_profile_names() -> Vec<(String, Vec<String>)> {
     let web_enabled = web_research_enabled();
-    [
-        Profile::Micro,
-        Profile::Memory,
-        Profile::Coord,
-        Profile::Code,
-        Profile::Full,
-    ]
-    .into_iter()
-    .map(|profile| {
-        (
-            profile.name().to_string(),
-            advertised_names(profile, web_enabled),
-        )
-    })
-    .collect()
+    ADVERTISED_PROFILES
+        .into_iter()
+        .map(|profile| {
+            (
+                profile.name().to_string(),
+                advertised_names(profile, web_enabled),
+            )
+        })
+        .collect()
+}
+
+/// The tool count reported for one profile. It uses the same advertised-name
+/// projection as the per-profile table, so the `profile:` line agrees with
+/// `tools/list` after the KG collapse and web-research opt-out.
+fn advertised_tool_count(profile: Profile) -> usize {
+    advertised_names(profile, web_research_enabled()).len()
 }
 
 pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
@@ -789,7 +798,7 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
         url: ctx.mcp_url(),
         profile: profile.name().to_string(),
         profile_source,
-        profile_tools: profile.tool_names().len(),
+        profile_tools: advertised_tool_count(profile),
         server: server.map(|path| path.display().to_string()),
         server_ok,
         server_detail,
@@ -7082,6 +7091,18 @@ mod tests {
         assert!(web_on.contains(&"web_search".to_string()), "{web_on:?}");
         let memory = advertised_names(Profile::Memory, false);
         assert!(!memory.contains(&"web_fetch".to_string()), "{memory:?}");
+    }
+
+    #[test]
+    fn doctor_profile_count_uses_the_advertised_tool_projection() {
+        for (name, tools) in advertised_profile_names() {
+            let profile = Profile::from_name(&name).expect("advertised profile name parses");
+            assert_eq!(
+                advertised_tool_count(profile),
+                tools.len(),
+                "the profile line must match the published count for {name}"
+            );
+        }
     }
 
     #[test]

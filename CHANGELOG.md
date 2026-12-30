@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mn mcp doctor` reports the advertised tool count for every profile.** The `profile:` line now uses the same KG-collapse and web-opt-out projection as the published table and server, so `code` and `full` no longer look short of tools. (#231)
 - **MCP fact search hides forgotten entities and counts corrected facts once.** `search_observations` now requires the owning entity to be current at the requested instant, so `mem_find_facts`/`search_all` stop returning forgotten facts while `as_of` can still reconstruct them; superseded revisions no longer duplicate a copied fact. (#212)
 - The install script no longer prints `No such file or directory` while it waits for the first bytes of a download. (#177)
 - Exiting the TUI restores the shell screen even when a terminal mode is unsupported and prints a resume command for the saved session.
