@@ -94,6 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An MCP server that fails to start now says why.** `mn mcp call`, `mn mcp test` and the agent showed only `Broken pipe` or `closed its stdout`. The error now ends with the server's last stderr lines, with the credentials it was given masked.
 - **Work deck rows no longer count placeholder actions as runs or commands.** Empty work reports zero, and service commands started by the agent appear in `Commands` under their command line rather than the bare tool name. `start_run` is gated by the same read-only mode refusal as `run_command`.
 - **MCP `mem_related` shows every connection once.** It followed outgoing relations only, so an entity that others point at looked unconnected, and with `hops` above 1 a cycle repeated the same relations. It now walks both directions and lists each relation once.
 - **Failed or disconnected turns finish their streamed rows** instead of leaving `Turn · working` spinners behind.
