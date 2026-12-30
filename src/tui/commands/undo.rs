@@ -24,20 +24,20 @@ fn undo(ctx: &AppContext) -> Result<Outcome> {
         bail!("no checkpoints for {session} — /checkpoint writes one first");
     }
 
-    let cursor = store.cursor(&session).unwrap_or(rows.len());
-    if cursor <= 1 {
+    let cursor = store.cursor(&session).unwrap_or(rows.len() + 1);
+    let Some(target_seq) = cursor.checked_sub(1).filter(|seq| *seq > 0) else {
         bail!(
             "already at checkpoint 1 of {} for {session} — nothing earlier to undo into",
             rows.len()
         );
-    }
+    };
 
     let target = rows
         .iter()
-        .find(|row| row.seq == cursor - 1)
-        .with_context(|| format!("checkpoint {} is missing from the store", cursor - 1))?;
+        .find(|row| row.seq == target_seq)
+        .with_context(|| format!("checkpoint {target_seq} is missing from the store"))?;
     let path = store.restore(&ctx.sessions_dir, &session, target)?;
-    store.set_cursor(&session, cursor - 1)?;
+    store.set_cursor(&session, target_seq)?;
 
     let text = format!(
         "undo → checkpoint {} \"{}\" ({} messages; {} of {})\n  written to: {}\n  resume with: mn --resume {}-rewind\n  {session} itself was not modified",
