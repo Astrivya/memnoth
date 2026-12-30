@@ -2404,6 +2404,57 @@ fn the_brief_reports_a_fresh_workspace_and_always_leaves_a_runnable_row() {
 }
 
 #[test]
+fn vault_counts_refresh_after_new_beliefs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    crate::vault::init(&ctx).unwrap();
+    let before = vault_fact(&ctx);
+    assert!(before.value.contains("empty"), "{}", before.value);
+
+    crate::vault::remember(
+        &ctx,
+        "alpha",
+        "fact",
+        None,
+        "concept",
+        &["first fact".to_string()],
+        None,
+    )
+    .unwrap();
+    let after_one = vault_fact(&ctx);
+    assert!(after_one.value.contains("1 beliefs"), "{}", after_one.value);
+
+    crate::vault::remember(
+        &ctx,
+        "beta",
+        "decision",
+        None,
+        "decision",
+        &["second fact".to_string()],
+        None,
+    )
+    .unwrap();
+    let pane = context_sources_cached(&ctx);
+    assert!(pane.contains("2 entities"), "{pane}");
+    let after_two = vault_fact(&ctx);
+    assert!(after_two.value.contains("2 beliefs"), "{}", after_two.value);
+}
+
+#[test]
+fn database_stamp_changes_when_only_the_wal_sidecar_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    std::fs::write(&path, b"main").unwrap();
+    let before = database_stamp(&path);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    std::fs::write(std::path::PathBuf::from(wal), b"write ahead log").unwrap();
+    let after = database_stamp(&path);
+    assert!(before.is_some() && after.is_some());
+    assert_ne!(before, after);
+}
+
+#[test]
 fn first_run_home_keeps_only_workspace_actions() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
