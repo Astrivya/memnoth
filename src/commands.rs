@@ -295,7 +295,15 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             } => vault::graph(ctx, name, *depth, at.as_deref(), *json),
         },
         Verb::Kg(args) => match &args.action {
-            KgCommand::Index { full, no_embed } => {
+            KgCommand::Index {
+                full,
+                no_embed,
+                brief,
+            } => {
+                if let Some(brief) = brief.as_deref() {
+                    crate::design_brief::store(ctx, brief)
+                        .map_err(|message| ErrorOutcome::usage(message))?;
+                }
                 let mut progress = |line: &str| {
                     // An interactive host owns the terminal: raw lines written
                     // to stderr interleave with its frames and corrupt the
@@ -1800,9 +1808,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
             Ok(Outcome::new("evidence", text, data))
         }
-        Verb::Plan(args) => {
-            crate::tui::commands::plan::run(ctx, args.name.as_deref(), args.step.as_deref())
-        }
+        Verb::Plan(args) => crate::tui::commands::plan::run_args(ctx, args),
         Verb::Goal(args) => crate::tui::commands::goal::run(ctx, args.condition.as_deref()),
         Verb::Budget(args) => budget::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Trust(args) => trust::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),

@@ -146,15 +146,34 @@ fn submit(
             None
         }
         Parsed::Run(Verb::Plan(args)) => {
-            // `--disable` keeps the overlay-only behaviour: the stored
-            // plan opens and the mode gating the next turn does not move.
-            open_plan(
-                app,
-                ctx,
-                args.name.as_deref(),
-                args.step.as_deref(),
-                !args.disable,
-            );
+            match args.action.as_deref() {
+                Some("generate") => match crate::tui::commands::plan::generate(
+                    ctx,
+                    args.name.as_deref().or(Some(app.name.as_str())),
+                    args.brief.as_deref(),
+                ) {
+                    Ok(outcome) => app.push(EntryRole::Info, outcome.text),
+                    Err(error) => app.push(EntryRole::Error, error.message),
+                },
+                Some("verify") => match crate::tui::commands::plan::verify(
+                    ctx,
+                    args.name.as_deref().or(Some(app.name.as_str())),
+                ) {
+                    Ok(outcome) => app.push(EntryRole::Info, outcome.text),
+                    Err(error) => app.push(EntryRole::Error, error.message),
+                },
+                _ => {
+                    // `--disable` keeps the overlay-only behaviour: the stored
+                    // plan opens and the mode gating the next turn does not move.
+                    open_plan(
+                        app,
+                        ctx,
+                        args.name.as_deref(),
+                        args.step.as_deref(),
+                        !args.disable,
+                    );
+                }
+            }
             None
         }
         // Destructive verbs are answered on the TUI's own surface. The CLI's

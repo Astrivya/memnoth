@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::checkpoint::latest_session;
 use crate::context::AppContext;
-use crate::goals::GoalStore;
+use crate::goals::{GoalStore, project_scope};
 use crate::output::{ErrorOutcome, Outcome};
 
 /// `/goal [condition | clear]`.
@@ -19,25 +19,40 @@ pub fn run(ctx: &AppContext, condition: Option<&str>) -> Result<Outcome, ErrorOu
 }
 
 fn goal(ctx: &AppContext, condition: Option<&str>) -> Result<Outcome> {
-    let session = latest_session(&ctx.sessions_dir)?;
+    let session = latest_session(&ctx.sessions_dir)
+        .unwrap_or_else(|_| crate::session::DEFAULT_SESSION.to_string());
+    let scope = project_scope(&ctx.root);
     let store = GoalStore::new(&ctx.home);
 
-    let record = match condition.map(str::trim) {
-        None | Some("") => store.record(&session)?,
-        Some("clear") => store.clear_goal(&session)?,
-        Some("done") => store.mark_goal(&session, true)?,
-        Some("reopen") => store.mark_goal(&session, false)?,
-        Some(condition) => store.set_goal(&session, condition)?,
+    let mut record = match condition.map(str::trim) {
+        None | Some("") => store.record_scoped(&session, &scope)?,
+        Some("clear") => store.clear_goal_scoped(&session, &scope)?,
+        Some("done") => store.mark_goal_scoped(&session, &scope, true)?,
+        Some("reopen") => store.mark_goal_scoped(&session, &scope, false)?,
+        Some(condition) => store.set_goal_scoped(&session, &scope, condition)?,
     };
+    let mut evaluation_detail = None;
+    if record.goal.as_ref().is_some_and(|goal| !goal.done) {
+        if let Some(evaluation) = store.evaluate_scoped(ctx, &session, &scope)? {
+            evaluation_detail = Some(evaluation.detail.clone());
+            if evaluation.met {
+                record = store.record_scoped(&session, &scope)?;
+            }
+        }
+    }
 
     let text = match &record.goal {
         Some(goal) if goal.done => format!(
-            "goal for {session}: {} — done\n  stored in ~/.memnoth/goals/{session}.json\n  /goal reopen reopens it",
-            goal.condition
+            "goal for {session}: {} — done\n  evaluated: {}\n  stored in ~/.memnoth/goals/{session}.json\n  /goal reopen reopens it",
+            goal.condition,
+            evaluation_detail
+                .as_deref()
+                .unwrap_or("met by evaluation or marked manually")
         ),
         Some(goal) => format!(
-            "goal for {session}: {}\n  stored in ~/.memnoth/goals/{session}.json\n  /goal done marks it met; no per-turn evaluator in this build",
-            goal.condition
+            "goal for {session}: {}\n  evaluation: {}\n  stored in ~/.memnoth/goals/{session}.json\n  /goal done marks it met; evaluation also runs after each turn",
+            goal.condition,
+            evaluation_detail.as_deref().unwrap_or("not evaluated")
         ),
         None => format!("no goal set for {session} — /goal <condition> sets one"),
     };
@@ -51,7 +66,9 @@ fn goal(ctx: &AppContext, condition: Option<&str>) -> Result<Outcome> {
             "session": session,
             "condition": record.goal.as_ref().map(|goal| goal.condition.clone()),
             "done": record.goal.as_ref().map(|goal| goal.done).unwrap_or(false),
-            "evaluator": false,
+            "evaluator": true,
+            "evaluation": evaluation_detail,
+            "shared": true,
         }),
     ))
 }

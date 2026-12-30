@@ -59,6 +59,7 @@ pub use platform::cd;
 pub use session::checkpoint;
 pub mod commands;
 pub use context::compaction_loss;
+pub mod design_brief;
 pub use features::confidence_calibration;
 pub use integrations::connect;
 pub use platform::commit_msg;

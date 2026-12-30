@@ -499,6 +499,7 @@ fn parse_kg(args: &[String]) -> Parsed {
                 action: KgCommand::Index {
                     full: flags.contains_key("full"),
                     no_embed: flags.contains_key("no-embed"),
+                    brief: flags.get("brief").cloned(),
                 },
             }))
         }
