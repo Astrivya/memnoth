@@ -181,39 +181,41 @@ pub fn run() -> ExitCode {
     // ask` has none. A refused connection is the normal case, not a reason to
     // stop before the verb runs.
     let _harness = if needs_harness(cli.verb.as_ref()) {
-        tokio::runtime::Runtime::new()
-            .context("harness runtime")
-            .and_then(|rt| {
-                rt.block_on(async {
-                    let stream = Stream::connect(memnoth_harness_api::api_socket_path())
-                        .await
-                        .context("connect harness socket")?;
-                    let (mut reader, mut writer) = stream.into_split();
-                    let frame = ClientFrame::new(
-                        1,
-                        ApiRequest::Hello {
-                            min_version: memnoth_harness_api::API_VERSION_MAJOR,
-                            max_version: memnoth_harness_api::API_VERSION_MAJOR,
-                            client: "memnoth-cli".to_string(),
-                        },
-                    );
-                    let payload = serde_json::to_string(&frame)?;
-                    writer.write_all(payload.as_bytes()).await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
-                    let mut line = String::new();
-                    reader.read_line(&mut line).await?;
-                    let reply: ServerFrame = serde_json::from_str(&line)?;
-                    match reply.event {
-                        ApiEvent::HelloOk { .. } | ApiEvent::Ok => Ok(()),
-                        ApiEvent::Error { code, message } => {
-                            anyhow::bail!("harness hello failed: {code:?} {message}")
+        harness_socket().and_then(|socket| {
+            tokio::runtime::Runtime::new()
+                .context("harness runtime")
+                .and_then(|rt| {
+                    rt.block_on(async {
+                        let stream = Stream::connect(socket)
+                            .await
+                            .context("connect harness socket")?;
+                        let (mut reader, mut writer) = stream.into_split();
+                        let frame = ClientFrame::new(
+                            1,
+                            ApiRequest::Hello {
+                                min_version: memnoth_harness_api::API_VERSION_MAJOR,
+                                max_version: memnoth_harness_api::API_VERSION_MAJOR,
+                                client: "memnoth-cli".to_string(),
+                            },
+                        );
+                        let payload = serde_json::to_string(&frame)?;
+                        writer.write_all(payload.as_bytes()).await?;
+                        writer.write_all(b"\n").await?;
+                        writer.flush().await?;
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await?;
+                        let reply: ServerFrame = serde_json::from_str(&line)?;
+                        match reply.event {
+                            ApiEvent::HelloOk { .. } | ApiEvent::Ok => Ok(()),
+                            ApiEvent::Error { code, message } => {
+                                anyhow::bail!("harness hello failed: {code:?} {message}")
+                            }
+                            other => anyhow::bail!("unexpected reply to hello: {:?}", other),
                         }
-                        other => anyhow::bail!("unexpected reply to hello: {:?}", other),
-                    }
+                    })
                 })
-            })
-            .ok()
+                .ok()
+        })
     } else {
         None
     };
@@ -343,6 +345,21 @@ fn run_session(ctx: &AppContext, cli: &Cli, json: bool) -> ExitCode {
         }
         Err(err) => fail(json, &err),
     }
+}
+
+/// An explicitly configured harness address, if any. The default socket path is
+/// derived from this process's own PID, so no other process can be listening
+/// there; probing it on Windows adds a two-second TCP timeout to every command
+/// for nothing. Only connect when a driver named a socket it is actually
+/// serving.
+fn explicit_harness_socket(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    value
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn harness_socket() -> Option<std::path::PathBuf> {
+    explicit_harness_socket(std::env::var_os("MEMNOTH_API_SOCKET"))
 }
 
 /// Whether this invocation can emit harness API events and therefore needs the
@@ -636,6 +653,20 @@ mod startup_tests {
             assert!(!env_load_allowed(false));
             assert!(env_load_allowed(true));
         });
+    }
+
+    #[test]
+    fn the_harness_is_only_probed_when_an_address_is_explicitly_set() {
+        assert_eq!(explicit_harness_socket(None), None);
+        assert_eq!(
+            explicit_harness_socket(Some(std::ffi::OsString::new())),
+            None,
+            "an empty variable must not fall back to the per-PID socket"
+        );
+        assert_eq!(
+            explicit_harness_socket(Some(std::ffi::OsString::from("/tmp/harness.sock"))),
+            Some(std::path::PathBuf::from("/tmp/harness.sock"))
+        );
     }
 
     #[test]
