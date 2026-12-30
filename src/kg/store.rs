@@ -207,7 +207,19 @@ impl Graph {
                  root       TEXT NOT NULL,
                  created_ms INTEGER NOT NULL,
                  PRIMARY KEY (shard_id, generation)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS calls (
+                 caller_name TEXT NOT NULL,
+                 caller_path TEXT NOT NULL,
+                 caller_line INTEGER NOT NULL,
+                 callee_name TEXT NOT NULL,
+                 callee_path TEXT NOT NULL,
+                 callee_line INTEGER NOT NULL,
+                 line        INTEGER NOT NULL,
+                 PRIMARY KEY (caller_name, caller_path, callee_name, callee_path, line)
+             );
+             CREATE INDEX IF NOT EXISTS calls_caller ON calls(caller_name);
+             CREATE INDEX IF NOT EXISTS calls_callee ON calls(callee_name);",
         )?;
         self.set_meta("schema", &SCHEMA_VERSION.to_string())
     }
@@ -268,10 +280,37 @@ impl Graph {
     pub fn clear(&self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM refs;
+             DELETE FROM calls;
              DELETE FROM symbols;
              DELETE FROM files;
              DELETE FROM shard_generations;
              DELETE FROM meta WHERE key <> 'schema';",
+        )?;
+        Ok(())
+    }
+
+    /// Resolve declaration-scoped mentions into directed call edges.
+    ///
+    /// A mention inside a function-like declaration whose name is also a
+    /// function-like declaration becomes `caller -> callee`; ambiguous names
+    /// stay as one row per candidate and the consumer can report the residue.
+    pub fn rebuild_calls(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM calls", [])?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO calls
+                (caller_name, caller_path, caller_line, callee_name, callee_path, callee_line, line)
+             SELECT r.container, caller.path, caller.line, r.name, callee.path, callee.line, r.line
+             FROM refs r
+             JOIN symbols caller
+               ON caller.name = r.container AND caller.path = r.path
+              AND caller.kind IN ('fn','function','method','func','fun')
+             JOIN symbols callee
+               ON callee.name = r.name
+              AND callee.kind IN ('fn','function','method','func','fun')
+             WHERE r.container IS NOT NULL AND r.container != ''
+               AND r.name != r.container
+             GROUP BY r.id, callee.path",
+            [],
         )?;
         Ok(())
     }

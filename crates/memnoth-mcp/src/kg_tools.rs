@@ -578,6 +578,255 @@ fn with_support(mut answer: Value) -> Value {
     answer
 }
 
+/// Parse compose files and route declarations under `root` into a service map.
+pub(crate) fn service_map_report(root: &Path) -> Value {
+    let mut compose_files = Vec::new();
+    collect_compose(root, 0, &mut compose_files);
+    let mut services: Vec<Value> = Vec::new();
+    for path in compose_files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut in_services = false;
+        let mut current: Option<serde_json::Map<String, Value>> = None;
+        let flush = |current: &mut Option<serde_json::Map<String, Value>>,
+                     services: &mut Vec<Value>| {
+            if let Some(service) = current.take() {
+                services.push(Value::Object(service));
+            }
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.chars().take_while(|ch| *ch == ' ').count();
+            if !in_services {
+                if trimmed == "services:" {
+                    in_services = true;
+                }
+                continue;
+            }
+            if indent == 0 {
+                flush(&mut current, &mut services);
+                in_services = false;
+                continue;
+            }
+            if indent <= 2 && trimmed.ends_with(':') && !trimmed.starts_with('-') {
+                flush(&mut current, &mut services);
+                let name = trimmed
+                    .trim_end_matches(':')
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_string();
+                let mut map = serde_json::Map::new();
+                map.insert("name".into(), json!(name));
+                map.insert("source".into(), json!(relative));
+                map.insert("ports".into(), json!([]));
+                map.insert("depends_on".into(), json!([]));
+                current = Some(map);
+                continue;
+            }
+            let Some(service) = current.as_mut() else {
+                continue;
+            };
+            if let Some((key, value)) = trimmed.split_once(':') {
+                let key = key.trim();
+                let value = value.trim().trim_matches(['"', '\'']);
+                match key {
+                    "image" if !value.is_empty() => {
+                        service.insert("image".into(), json!(value));
+                    }
+                    "build" => {
+                        service.insert("build".into(), json!(value));
+                    }
+                    "container_name" if !value.is_empty() => {
+                        service.insert("container_name".into(), json!(value));
+                    }
+                    _ => {}
+                }
+            } else if let Some(port) = trimmed.strip_prefix("- ") {
+                if port
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ':' || c == '-')
+                {
+                    if let Some(ports) = service.get_mut("ports").and_then(Value::as_array_mut) {
+                        ports.push(json!(port.trim()));
+                    }
+                } else if service.contains_key("depends_on") && !port.contains('/') {
+                    if let Some(deps) = service.get_mut("depends_on").and_then(Value::as_array_mut)
+                    {
+                        deps.push(json!(port.trim()));
+                    }
+                }
+            }
+        }
+        flush(&mut current, &mut services);
+    }
+    let routes = route_declarations(root, &mut 0);
+    json!({
+        "supported": true,
+        "services": services,
+        "count": services.len(),
+        "routes": routes,
+        "note": if services.is_empty() && routes.is_empty() {
+            "no compose services or route declarations were found under the workspace"
+        } else {
+            "services come from compose files; routes come from common route declarations"
+        },
+    })
+}
+
+fn collect_compose(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth > 3 || out.len() >= 20 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if path.is_dir() {
+            if matches!(
+                name.as_str(),
+                ".git" | "node_modules" | "target" | ".memnoth" | "dist" | "build"
+            ) {
+                continue;
+            }
+            collect_compose(&path, depth + 1, out);
+            continue;
+        }
+        if (name.starts_with("docker-compose") || name.starts_with("compose"))
+            && (name.ends_with(".yml") || name.ends_with(".yaml"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn route_declarations(root: &Path, seen: &mut usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if *seen >= 200 || out.len() >= 100 {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if path.is_dir() {
+            if matches!(
+                name.as_str(),
+                ".git" | "node_modules" | "target" | ".memnoth" | "dist" | "build"
+            ) {
+                continue;
+            }
+            out.extend(route_declarations(&path, seen));
+            continue;
+        }
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "tsx" | "js" | "jsx" | "py" | "rs" | "go")
+        ) {
+            continue;
+        }
+        *seen += 1;
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            let route = if let Some(rest) = trimmed
+                .strip_prefix("app.get(")
+                .or_else(|| trimmed.strip_prefix("app.post("))
+                .or_else(|| trimmed.strip_prefix("router.get("))
+                .or_else(|| trimmed.strip_prefix("router.post("))
+            {
+                let method = if trimmed.contains(".get(") {
+                    "GET"
+                } else {
+                    "POST"
+                };
+                rest.split([',', ')']).next().map(|path| {
+                    (
+                        method,
+                        path.trim().trim_matches(['"', '\'', '`']).to_string(),
+                    )
+                })
+            } else if let Some(rest) = trimmed.strip_prefix("@app.route(") {
+                rest.split([',', ')']).next().map(|path| {
+                    (
+                        "ROUTE",
+                        path.trim().trim_matches(['"', '\'', '`']).to_string(),
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some((method, route)) = route
+                && !route.is_empty()
+            {
+                out.push(json!({
+                    "method": method,
+                    "path": route,
+                    "file": relative,
+                    "line": index + 1,
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// Bridge `kg_semdiff` to the CLI's canonical structural-diff receipt when a
+/// sibling `memnoth` binary is available.
+fn semdiff_via_cli(root: &Path, base: &str, head: &str) -> Option<Value> {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("MEMNOTH_CLI_BIN") {
+        candidates.push(std::path::PathBuf::from(explicit));
+    }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(dir) = current.parent()
+    {
+        for name in ["mn.exe", "mn", "memnoth.exe", "memnoth"] {
+            candidates.push(dir.join(name));
+        }
+    }
+    let binary = candidates.into_iter().find(|path| path.is_file())?;
+    let output = std::process::Command::new(binary)
+        .arg("--root")
+        .arg(root)
+        .args(["kg", "semdiff", base, head, "--json"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(&output.stdout).ok()?;
+    if let Some(data) = value.get("data").cloned() {
+        value = data;
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("supported".into(), json!(true));
+        object.insert("engine".into(), json!("memnoth kg semdiff"));
+    }
+    Some(value)
+}
+
 fn dispatch(name: &str, args: &Value) -> Result<Value> {
     match name {
         "kg_index" => crate::kg_index::run_kg_index(args, None),
@@ -1145,7 +1394,10 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             // wearing this report's name. `kg_index` builds the CLI graph
             // whenever it can, which makes this the common path, so the refusal
             // has to be useful rather than an error a caller has to decode.
-            if crate::cli_graph::CliGraph::open(root).is_some() {
+            if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
+                if graph.has_calls() {
+                    return graph.communities(limit);
+                }
                 return Ok(unsupported(
                     "kg_communities",
                     "communities are clusters of call edges; this graph records name mentions, so any partition it produced would be a different metric under this report's name",
@@ -1288,22 +1540,38 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             }))?)
         }
         "kg_services" => {
-            // No layer reads compose files or route tables, and the functions
-            // behind this tool return constants rather than findings. Every
-            // list here would be empty for a reason that has nothing to do with
-            // the repository, so say that instead of returning four empty
-            // arrays that read as "this repo has no services".
+            let workspace = workspace_arg(args)?;
+            Ok(service_map_report(std::path::Path::new(&workspace)))
+        }
+        "kg_risk" => {
+            let workspace = workspace_arg(args)?;
+            let depth = arg_usize(args, "depth", 6) as u32;
+            let root = std::path::Path::new(&workspace);
+            if let Some(graph) = crate::cli_graph::CliGraph::open(root)
+                && graph.has_calls()
+            {
+                return graph.risk(depth);
+            }
             Ok(unsupported(
-                "kg_services",
-                "this build does not map services: no layer reads compose files, route declarations or cross-service calls",
-                Some("kg_search finds a service's entry points by name"),
+                "kg_risk",
+                "taint reach needs resolved call edges; this index holds textual mentions, which would over-count every same-named symbol",
+                Some("kg_impact with depth=2 follows mentions two hops out"),
             ))
         }
-        "kg_risk" => Ok(unsupported(
-            "kg_risk",
-            "taint reach needs resolved call edges; this index holds textual mentions, which would over-count every same-named symbol",
-            Some("kg_impact with depth=2 follows mentions two hops out"),
-        )),
+        "kg_semdiff" => {
+            let workspace = workspace_arg(args)?;
+            let base = arg_str(args, "base")?;
+            let head = arg_str(args, "head")?;
+            let root = std::path::Path::new(&workspace);
+            if let Some(receipt) = semdiff_via_cli(root, &base, &head) {
+                return Ok(receipt);
+            }
+            Ok(unsupported(
+                "kg_semdiff",
+                "structural diff needs the memnoth CLI beside this server; set MEMNOTH_CLI_BIN or run `memnoth kg semdiff <base> <head>`",
+                Some("memnoth kg semdiff <base> <head>"),
+            ))
+        }
         "kg_why" => {
             let workspace = workspace_arg(args)?;
             let from = arg_str(args, "from")?;
@@ -1579,7 +1847,7 @@ mod tests {
     fn a_tool_with_no_data_behind_it_says_so_instead_of_returning_empties() {
         // "no services found" and "this build never looks for services" are
         // different answers, and only one of them is true.
-        for tool in ["kg_services", "kg_risk"] {
+        for tool in ["kg_risk"] {
             let answer = call(tool, &json!({})).expect("an unsupported tool still answers");
             assert_eq!(answer["supported"], false, "{tool}: {answer}");
             assert_eq!(answer["tool"], tool);

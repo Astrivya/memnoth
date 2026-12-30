@@ -774,7 +774,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         // agents write the code, so they benefit most from the answers.
         tool(
             "kg_services",
-            "Service map: NOT AVAILABLE in this build — no layer reads compose files, route declarations or cross-service calls, so this answers supported=false with the reason instead of an empty map. Use kg_search to find a service's entry points by name.",
+            "Service map: parses docker-compose/compose files into services (name, image, build, ports, dependencies) and lists common route declarations found in workspace source files. Answers supported=true with empty lists when nothing is found.",
             &[
                 opt(
                     "workspace",
@@ -791,7 +791,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "kg_risk",
-            "Taint reach: NOT AVAILABLE in this build — it needs resolved call edges, and this index holds textual mentions that would over-count every same-named symbol. Answers supported=false rather than a fabricated map; kg_impact with depth=2 is the nearest real answer.",
+            "Reach over resolved call edges: walks callers up to `depth` hops from the workspace's CLI graph. On mention-only graphs (no resolved call edges) answers supported=false with the reason; kg_impact with depth=2 is the nearest real answer there.",
             &[
                 opt(
                     "workspace",
@@ -843,7 +843,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         // drop (schema_lint L9).
         tool(
             "kg_semdiff",
-            "Structural diff between two revisions: NOT AVAILABLE in this build — the diff core lives in the CLI crate, which this server cannot link, and the server holds no pair of indexed snapshots to diff, so this answers supported=false naming the bridge it needs instead of a fabricated receipt. Use `memnoth kg semdiff <base> <head>` for the canonical receipt.",
+            "Structural diff between two revisions: bridges to `memnoth kg semdiff <base> <head>` when the CLI binary is available (MEMNOTH_CLI_BIN or beside the server), returning its canonical receipt. Answers supported=false with the command when no CLI bridge is present.",
             &[
                 opt(
                     "workspace",

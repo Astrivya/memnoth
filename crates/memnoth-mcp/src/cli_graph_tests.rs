@@ -90,6 +90,75 @@ fn a_database_that_is_not_a_graph_has_no_graph() {
 }
 
 #[test]
+fn resolved_call_edges_answer_impact_risk_communities_and_path() {
+    let root = scratch("call-edges");
+    let conn = create_current(&root);
+    conn.execute_batch(
+        "CREATE TABLE calls (
+            caller_name TEXT NOT NULL, caller_path TEXT NOT NULL, caller_line INTEGER NOT NULL,
+            callee_name TEXT NOT NULL, callee_path TEXT NOT NULL, callee_line INTEGER NOT NULL,
+            line INTEGER NOT NULL,
+            PRIMARY KEY (caller_name, caller_path, callee_name, callee_path, line)
+        );
+        INSERT INTO symbols (path, name, kind, line, end_line, container, exported)
+             VALUES ('src/lib.rs', 'caller', 'function', 1, 3, NULL, 1),
+                    ('src/lib.rs', 'callee', 'function', 5, 7, NULL, 1);
+        INSERT INTO refs (name, path, line, container)
+             VALUES ('callee', 'src/lib.rs', 2, 'caller');
+        INSERT INTO calls VALUES
+            ('caller', 'src/lib.rs', 1, 'callee', 'src/lib.rs', 5, 2);",
+    )
+    .unwrap();
+    drop(conn);
+    let graph = CliGraph::open(&root).expect("graph opens");
+    assert!(graph.has_calls());
+    let impact = graph.impact("callee", 1).unwrap();
+    assert_eq!(impact["references"][0]["name"], "caller", "{impact}");
+    assert_eq!(
+        impact["references"][0]["reference_kind"], "call",
+        "{impact}"
+    );
+    let risk = graph.risk(3).unwrap();
+    assert_eq!(risk["supported"], true, "{risk}");
+    assert!(
+        risk["reachable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "caller"),
+        "{risk}"
+    );
+    let communities = graph.communities(10).unwrap();
+    assert_eq!(communities["communities"][0]["size"], 2, "{communities}");
+    let path = graph.callpath("caller", "callee").unwrap();
+    assert_eq!(path["resolved"], true, "{path}");
+    assert_eq!(path["hops"], 1, "{path}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn service_map_parses_compose_services_and_routes() {
+    let root = scratch("services");
+    std::fs::write(
+        root.join("docker-compose.yml"),
+        "services:\n  api:\n    image: example/api:1\n    ports:\n      - 8080:80\n  db:\n    image: postgres:16\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src").join("server.ts"), "").ok();
+    let report = crate::kg_tools::service_map_report(&root);
+    let names: Vec<&str> = report["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|service| service["name"].as_str())
+        .collect();
+    assert!(names.contains(&"api"), "{report}");
+    assert!(names.contains(&"db"), "{report}");
+    assert_eq!(report["services"][0]["image"], "example/api:1", "{report}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn callpath_follows_container_scoped_mentions_between_declarations() {
     let root = scratch("callpath");
     let conn = create_current(&root);
