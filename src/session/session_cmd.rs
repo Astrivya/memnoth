@@ -40,11 +40,29 @@ pub fn start(
 
     let model_label = model.unwrap_or(SESSION_MODEL);
 
-    let (session, was_resumed) = if let Some(resume_name) = resume {
+    let (mut session, was_resumed) = if let Some(resume_name) = resume {
         let validated_resume = validate_name(resume_name)
             .with_context(|| format!("invalid session name {resume_name:?}"))?;
-        store.load_or_create(&validated_resume)?
+        let path = store.path(&validated_resume)?;
+        if !path.exists() {
+            bail!(
+                "session '{validated_resume}' not found; nothing was created (omit --resume or use --name)"
+            );
+        }
+        let mut session =
+            Session::load(&path).with_context(|| format!("cannot resume {}", path.display()))?;
+        session.id = validated_resume;
+        (session, true)
     } else {
+        let path = store.path(&validated)?;
+        if path.exists() {
+            bail!(
+                "session '{}' already exists at {}; use --resume {} to continue it or choose another --name",
+                validated,
+                path.display(),
+                validated
+            );
+        }
         let mut session = Session::new(model_label);
         session.id = validated.clone();
         // Spend is attributed at the moment the session starts: the project
@@ -54,11 +72,11 @@ pub fn start(
         (session, false)
     };
 
-    // If model was explicitly provided and differs from what's on disk, update it
+    // An explicit --model on resume updates the header instead of being ignored.
     if let Some(m) = model
         && m != session.model
     {
-        // Session was loaded, but model flag overrides
+        session.model = m.to_string();
     }
 
     let path = store.save(&session)?;
@@ -1304,6 +1322,43 @@ mod tests {
         let shown = status(&ctx, Some("clean"), true).unwrap();
         assert_eq!(shown.data["dropped_tail_lines"], 0);
         assert!(!shown.text.contains("Note:"), "{}", shown.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_refuses_to_overwrite_and_resume_requires_an_existing_session() {
+        let dir = std::env::temp_dir().join(format!("memnoth-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = scratch_context(&dir);
+
+        let started = start(&ctx, Some("demo"), None, Some("first-model")).unwrap();
+        assert_eq!(started.data["model"], "first-model");
+        let path = dir.join("sessions").join("demo.jsonl");
+        let before = std::fs::read(&path).unwrap();
+
+        let refused = start(&ctx, Some("demo"), None, None).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("already exists"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a refused start must not rewrite the existing session"
+        );
+
+        let missing = start(&ctx, None, Some("typo"), None).unwrap_err();
+        assert!(format!("{missing:#}").contains("not found"), "{missing:#}");
+        assert!(
+            !dir.join("sessions").join("typo.jsonl").exists(),
+            "a missing resume target must not create a file"
+        );
+
+        let resumed = start(&ctx, None, Some("demo"), Some("second-model")).unwrap();
+        assert_eq!(resumed.data["resumed"], true);
+        assert_eq!(resumed.data["model"], "second-model");
+        let reloaded = Session::load(&path).unwrap();
+        assert_eq!(reloaded.model, "second-model");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
