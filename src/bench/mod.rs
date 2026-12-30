@@ -737,20 +737,52 @@ fn show_ablation(args: &AblationArgs) -> Result<Outcome> {
     };
 
     let data = serde_json::to_value(&matrix).context("serialize ablation matrix")?;
-    Ok(Outcome::new(
-        "bench.ablation",
-        format!(
-            "ablation matrix: {} of {} cells measured ({} pending)",
-            matrix.measured_count(),
-            AblationMatrix::all_cells().len(),
-            matrix.pending().len()
-        ),
-        data,
-    ))
+    let text = ablation_report_text(&matrix);
+    Ok(Outcome::new("bench.ablation", text, data))
+}
+
+/// Render the ablation matrix state for the CLI and benchmark job output,
+/// naming every pending, failed and out-of-scope cell (with its reason).
+fn ablation_report_text(matrix: &AblationMatrix) -> String {
+    let total = AblationMatrix::all_cells().len();
+    let mut text = format!(
+        "ablation matrix: {} done, {} pending, {} failed, {} out-of-scope of {} cells",
+        matrix.done_count(),
+        matrix.pending().len(),
+        matrix.failed().len(),
+        matrix.out_of_scope_count(),
+        total
+    );
+    let pending = matrix.pending();
+    if !pending.is_empty() {
+        let labels: Vec<String> = pending.iter().map(|cell| cell.label()).collect();
+        text.push_str(&format!("; pending: [{}]", labels.join("; ")));
+    }
+    let failed = matrix.failed();
+    if !failed.is_empty() {
+        let labels: Vec<String> = failed.iter().map(|cell| cell.label()).collect();
+        text.push_str(&format!("; failed: [{}]", labels.join("; ")));
+    }
+    let out_of_scope = matrix.out_of_scope();
+    if !out_of_scope.is_empty() {
+        let entries: Vec<String> = out_of_scope
+            .iter()
+            .map(|cell| {
+                format!(
+                    "{}: {}",
+                    cell.label(),
+                    matrix.reason(cell).unwrap_or("no reason recorded")
+                )
+            })
+            .collect();
+        text.push_str(&format!("; out-of-scope: [{}]", entries.join("; ")));
+    }
+    text
 }
 
 /// Build an ablation matrix from a bench result: the full-pipeline cell is
-/// marked done with the measured value, all others pending.
+/// marked done with the measured value; every other cell stays explicitly out
+/// of scope with the default reason until it is actually run.
 fn build_ablation_matrix(result: &BenchResult) -> AblationMatrix {
     let full = AblationCell {
         memory: Axis::On,
@@ -992,6 +1024,37 @@ mod tests {
             matrix.scoreboard.get(&full).map(|e| e.metric.as_str()),
             Some("mean_score")
         );
+        assert_eq!(matrix.out_of_scope_count(), TOTAL_CELLS - 1);
+        assert_eq!(matrix.reason(&full), None);
+    }
+
+    #[test]
+    fn ablation_report_lists_pending_failed_and_out_of_scope_with_reasons() {
+        use memnoth_harness_api::benchmarks::{CellState, OUT_OF_SCOPE_REASON, TOTAL_CELLS};
+        let mut matrix = AblationMatrix::default();
+        let cells = AblationMatrix::all_cells();
+        let pending = cells[0];
+        let failed = cells[1];
+        let scoped = cells[2];
+        matrix.set_state(pending, CellState::Pending);
+        matrix.set_state(failed, CellState::Failed);
+        matrix.mark_out_of_scope(scoped, "needs live model provider");
+
+        let text = ablation_report_text(&matrix);
+        assert!(text.contains("0 done, 1 pending, 1 failed, 30 out-of-scope of 32 cells"));
+        assert!(text.contains(&format!("pending: [{}]", pending.label())));
+        assert!(text.contains(&format!("failed: [{}]", failed.label())));
+        assert!(text.contains(&format!("{}: needs live model provider", scoped.label())));
+        assert!(text.contains(OUT_OF_SCOPE_REASON));
+    }
+
+    #[test]
+    fn default_ablation_report_marks_all_cells_out_of_scope() {
+        let matrix = AblationMatrix::default();
+        let text = ablation_report_text(&matrix);
+        assert!(text.contains("0 done, 0 pending, 0 failed, 32 out-of-scope of 32 cells"));
+        assert!(!text.contains("pending: ["));
+        assert!(!text.contains("failed: ["));
     }
 }
 
