@@ -261,7 +261,11 @@ download_http_progress() {
     dh_pid=$!
     DP_LAST_MILESTONE=-1
     while kill -0 "$dh_pid" 2>/dev/null; do
-        dh_bytes=$(wc -c < "$dh_dest" 2>/dev/null | tr -d ' ')
+        # curl creates the file when the first bytes arrive. Until then the
+        # shell itself reports the missing `<` source, before a later
+        # `2>/dev/null` applies, so look before reading.
+        dh_bytes=0
+        [ -f "$dh_dest" ] && dh_bytes=$(wc -c < "$dh_dest" | tr -d ' ')
         case "$dh_bytes" in
             '' | *[!0-9]*) dh_bytes=0 ;;
         esac

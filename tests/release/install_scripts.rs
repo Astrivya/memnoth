@@ -416,6 +416,91 @@ fn the_animated_path_prints_a_step_summary_when_forced() {
     assert!(bin.join("mn").exists());
 }
 
+/// curl creates its output file only when the first bytes arrive, so the
+/// progress loop starts before there is a file to measure. A stand-in `curl`
+/// makes that gap long enough to see on any machine. (#177)
+#[cfg(unix)]
+#[test]
+fn a_slow_first_byte_prints_progress_and_no_shell_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let bin = fixture.root.join("slow-bin");
+    let tmp = fixture.root.join("slow-tmp");
+    let tools = fixture.root.join("tools");
+    fs::create_dir_all(&tmp).expect("temp dir");
+    fs::create_dir_all(&tools).expect("tools dir");
+
+    let curl = tools.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+out= url= head=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o | --output) out=$2; shift ;;
+        --connect-timeout | --max-time | --write-out) shift ;;
+        -sIL) head=1 ;;
+        -*) ;;
+        *) url=$1 ;;
+    esac
+    shift
+done
+file="$FAKE_DIST/${url#https://mirror.invalid/}"
+if [ "$head" -eq 1 ]; then
+    printf 'content-length: %s\r\n' "$(wc -c < "$file" | tr -d ' ')"
+    exit 0
+fi
+case "$url" in *.tar.gz) sleep 1 ;; esac
+cp "$file" "$out" && printf 200
+"#,
+    )
+    .expect("write stand-in curl");
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).expect("make curl executable");
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // `sh` is dash on some systems and bash on others, and the reported run
+    // piped the script into bash. Cover whichever of them exist here.
+    for shell in [sh.as_path(), Path::new("/bin/bash"), Path::new("/bin/dash")] {
+        if !shell.is_file() {
+            continue;
+        }
+        let output = run_installer_isolated(
+            shell,
+            Path::new("https://mirror.invalid"),
+            Some(&bin),
+            &tmp,
+            &fixture.root,
+            "/bin/sh",
+            &[
+                ("MEMNOTH_PROGRESS", "1"),
+                ("NO_COLOR", ""),
+                ("MEMNOTH_NO_PATH", "1"),
+                ("FAKE_DIST", &posix(&dist)),
+                ("PATH", &path),
+            ],
+        );
+        let what = format!("slow install under {}", shell.display());
+        let (stdout, stderr) = assert_ok(&output, &what);
+        assert!(!stderr.contains("No such file"), "{what}\n{stderr}");
+        for percent in ["  0%", "100%"] {
+            assert!(stdout.contains(percent), "{what}: no {percent}\n{stdout}");
+        }
+        assert!(bin.join("memnoth").is_file(), "{what}");
+    }
+}
+
 #[test]
 fn a_bare_semver_finds_the_v_prefixed_release_directory() {
     let Some((_bash, sh)) = find_shells() else {
