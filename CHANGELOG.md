@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **KG LSP framing distinguishes incomplete frames from malformed headers.** `decode_frame` returns `Complete`, `NeedMore` or `Malformed(reason)`; clients drop bad frames instead of waiting forever and the in-process server returns an error. (#159)
 - **Shared tasks can be completed or released, dependencies block claims, and leaving frees unfinished work.** `coord_task_complete` and `coord_task_release` require the claiming session, `depends_on` must name an existing task and blocks claiming until done, and `coord_leave` returns unfinished claimed tasks to pending. (#222)
 - **MCP instructions, the agent guide, and tool descriptions only name tools the active profile can call.** Profiles now get instructions filtered to their advertised surface (plus `kg_more` reachables), and descriptions no longer point at profile-specific tools. (#223)
 - **Corrections show the new text in MCP search/as-of results and fact search.** `vault correct` and `mem_supersede` record the corrected summary as a new fact, and `mem_search`/`vault_asof` include entity summaries so the corrected statement is visible. (#209)

@@ -316,31 +316,102 @@ pub fn encode_frame(body: &str) -> Vec<u8> {
     frame
 }
 
+/// The outcome of trying to read one framed body from a byte buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// A whole frame: its body and how many bytes it consumed.
+    Complete {
+        /// The framed body.
+        body: String,
+        /// Bytes to drain from the front of the buffer.
+        consumed: usize,
+    },
+    /// The buffer does not yet hold a whole frame; read more and try again.
+    NeedMore,
+    /// The header or body is malformed and cannot become valid by reading more.
+    Malformed(String),
+}
+
 /// Read one framed body from `buffer`.
 ///
-/// Returns the body and the number of bytes consumed, or `None` when the buffer
-/// does not yet hold a whole frame. A malformed header is also `None`: a reader
-/// that cannot trust the length must not guess one.
-pub fn decode_frame(buffer: &[u8]) -> Option<(String, usize)> {
-    let header_end = buffer.windows(4).position(|window| window == b"\r\n\r\n")?;
-    let header = std::str::from_utf8(&buffer[..header_end]).ok()?;
+/// Distinguishes a frame that is still arriving (`NeedMore`) from a malformed
+/// one (`Malformed`), so a reader never stalls forever on a bad header.
+pub fn decode_frame(buffer: &[u8]) -> Frame {
+    let Some(header_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return prefix_state(buffer);
+    };
+    let header = match std::str::from_utf8(&buffer[..header_end]) {
+        Ok(header) => header,
+        Err(_) => return Frame::Malformed("header is not valid UTF-8".to_string()),
+    };
     let mut length: Option<usize> = None;
     for line in header.split("\r\n") {
         let Some((name, value)) = line.split_once(':') else {
-            continue;
+            return Frame::Malformed(format!("malformed header line {line:?}"));
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse::<usize>().ok();
+            match value.trim().parse::<usize>() {
+                Ok(parsed) => length = Some(parsed),
+                Err(_) => {
+                    return Frame::Malformed(format!("invalid Content-Length value {value:?}"));
+                }
+            }
         }
     }
-    let length = length?;
+    let Some(length) = length else {
+        return Frame::Malformed("missing Content-Length header".to_string());
+    };
     let start = header_end + 4;
-    let end = start.checked_add(length)?;
+    let Some(end) = start.checked_add(length) else {
+        return Frame::Malformed("Content-Length overflows the frame size".to_string());
+    };
     if buffer.len() < end {
-        return None;
+        return Frame::NeedMore;
     }
-    let body = std::str::from_utf8(&buffer[start..end]).ok()?.to_string();
-    Some((body, end))
+    match std::str::from_utf8(&buffer[start..end]) {
+        Ok(body) => Frame::Complete {
+            body: body.to_string(),
+            consumed: end,
+        },
+        Err(_) => Frame::Malformed("body is not valid UTF-8".to_string()),
+    }
+}
+
+/// Before the blank-line terminator arrives, reject data that cannot be a
+/// header prefix (such as a raw JSON body) and otherwise wait for more bytes.
+fn prefix_state(buffer: &[u8]) -> Frame {
+    if buffer.is_empty() {
+        return Frame::NeedMore;
+    }
+    for line in buffer.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(colon) = line.iter().position(|byte| *byte == b':') {
+            let name = &line[..colon];
+            if name.is_empty()
+                || !name
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            {
+                return Frame::Malformed("malformed header name".to_string());
+            }
+        } else if !line
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            // A partial header name is fine until a colon arrives, but a line
+            // that already contains non-header punctuation is not a prefix of
+            // any framed message.
+            return Frame::Malformed("not a Content-Length framed message".to_string());
+        }
+    }
+    if buffer.len() > 16 * 1024 {
+        Frame::Malformed("header exceeds 16 KiB".to_string())
+    } else {
+        Frame::NeedMore
+    }
 }
 
 #[cfg(test)]
@@ -421,12 +492,55 @@ mod tests {
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
         let frame = encode_frame(body);
         assert!(frame.starts_with(b"Content-Length: "));
-        let (decoded, consumed) = decode_frame(&frame).expect("a whole frame decodes");
-        assert_eq!(decoded, body);
-        assert_eq!(consumed, frame.len());
-        // A partial frame is not a frame.
-        assert!(decode_frame(&frame[..frame.len() - 1]).is_none());
-        assert!(decode_frame(b"Content-Length: nope\r\n\r\n{}").is_none());
-        assert!(decode_frame(b"{}").is_none());
+        match decode_frame(&frame) {
+            Frame::Complete {
+                body: decoded,
+                consumed,
+            } => {
+                assert_eq!(decoded, body);
+                assert_eq!(consumed, frame.len());
+            }
+            other => panic!("a whole frame decodes: {other:?}"),
+        }
+        // A partial body is not a frame yet.
+        assert_eq!(decode_frame(&frame[..frame.len() - 1]), Frame::NeedMore);
+    }
+
+    #[test]
+    fn split_headers_wait_for_more_bytes() {
+        let body = r#"{"jsonrpc":"2.0","id":1}"#;
+        let frame = encode_frame(body);
+        let header_end = frame
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        for split in [1, 7, header_end - 1] {
+            assert_eq!(
+                decode_frame(&frame[..split]),
+                Frame::NeedMore,
+                "split at {split} must wait for the rest of the header"
+            );
+        }
+        assert_eq!(
+            decode_frame(&frame[..header_end]),
+            Frame::NeedMore,
+            "headers without the body wait for the body"
+        );
+    }
+
+    #[test]
+    fn malformed_headers_are_errors_not_waits() {
+        for bad in [
+            b"Content-Length: nope\r\n\r\n{}".as_slice(),
+            b"Content-Length: 2\r\n\r\n\xff\xfe".as_slice(),
+            b"X-Other: 2\r\n\r\n{}".as_slice(),
+            b"{}".as_slice(),
+        ] {
+            match decode_frame(bad) {
+                Frame::Malformed(reason) => assert!(!reason.is_empty(), "{reason}"),
+                other => panic!("{bad:?} must be malformed, got {other:?}"),
+            }
+        }
     }
 }
