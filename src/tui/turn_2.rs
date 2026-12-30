@@ -450,7 +450,8 @@ fn submit(
             None
         }
         Parsed::DiffOverlay => {
-            open_overlay(app, crate::tui::overlays::OverlayKind::Diff);
+            let overlay = crate::tui::overlays::DiffOverlay::from_workspace(&ctx.root);
+            crate::tui::overlays::present(app, Box::new(overlay));
             None
         }
         Parsed::RewindOverlay => {

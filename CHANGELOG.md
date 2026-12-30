@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TUI `/diff` loads the workspace's uncommitted Git changes.** Opening it no longer always shows an empty viewer; with nothing to review the header says so plainly. (#221)
 - **MCP `git_diff` includes staged and unstaged changes by default.** It compares against `HEAD` (falling back to the index on an unborn branch), while `staged: true` still shows staged changes only. (#210)
 - **Failed `mn mcp restart` now exits non-zero and explains the state.** The error suggests `--force`; a successful stop says stdio hosts relaunch themselves while an HTTP server must be started again. (#235)
 - **`mn mcp serve` and `mn mcp add --local` use the saved profile.** An explicit `--profile` still wins, and `mcp profile set` now notes that existing client registrations keep their old profile until re-added. (#232)
