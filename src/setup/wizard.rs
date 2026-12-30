@@ -434,14 +434,7 @@ impl WizardReport {
                 .to_string();
             }
         }
-        self.verdict = if self.results.iter().any(|r| r.verdict == "registered") {
-            "registered"
-        } else if self.results.iter().any(|r| r.verdict == "needs restart") {
-            "needs restart"
-        } else {
-            "not configured"
-        }
-        .to_string();
+        self.verdict = aggregate_verdict(&self.results);
     }
 
     /// Human-readable lines appended to the setup summary. A restart line is
@@ -475,6 +468,44 @@ impl WizardReport {
         }
         out
     }
+}
+
+/// Overall verdict for the selected hosts. `registered` only when every
+/// selected host was proved; a mix names the failed clients and their detail.
+fn aggregate_verdict(results: &[HostResult]) -> String {
+    let registered = results
+        .iter()
+        .filter(|result| result.verdict == "registered")
+        .count();
+    let needs_restart = results
+        .iter()
+        .filter(|result| result.verdict == "needs restart")
+        .count();
+    let failed: Vec<&HostResult> = results
+        .iter()
+        .filter(|result| result.verdict == "not configured")
+        .collect();
+    if !failed.is_empty() {
+        if registered == 0 && needs_restart == 0 {
+            return "not configured".to_string();
+        }
+        let names = failed
+            .iter()
+            .map(|result| format!("{} ({})", result.client, result.detail))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return format!(
+            "partial: {registered} registered, {needs_restart} needs restart, {} failed: {names}",
+            failed.len()
+        );
+    }
+    if needs_restart > 0 {
+        return "needs restart".to_string();
+    }
+    if registered > 0 && registered == results.len() {
+        return "registered".to_string();
+    }
+    "not configured".to_string()
 }
 
 /// A no-write report for `--dry-run` and for a cancelled wizard.
@@ -743,6 +774,29 @@ mod tests {
             before,
             "an unchosen host must not be written"
         );
+    }
+
+    #[test]
+    fn aggregate_verdict_never_calls_partial_success_registered() {
+        let ok = HostResult {
+            client: "claude".to_string(),
+            path: "claude.json".to_string(),
+            verdict: "registered".to_string(),
+            detail: "ok".to_string(),
+            proof: true,
+        };
+        let failed = HostResult {
+            client: "cursor".to_string(),
+            path: "cursor.json".to_string(),
+            verdict: "not configured".to_string(),
+            detail: "backup failed: permission denied".to_string(),
+            proof: false,
+        };
+        let verdict = aggregate_verdict(&[ok.clone(), failed]);
+        assert!(verdict.starts_with("partial:"), "{verdict}");
+        assert!(verdict.contains("cursor"), "{verdict}");
+        assert!(verdict.contains("permission denied"), "{verdict}");
+        assert_eq!(aggregate_verdict(&[ok]), "registered");
     }
 
     #[test]
