@@ -109,6 +109,16 @@ pub struct CallReceipt {
     pub duration_ms: u64,
 }
 
+/// An unparseable final line left by a crash or power loss, excluded from the
+/// verified chain rather than treated as tampering in the valid prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TornTail {
+    /// Byte offset in the log where the torn line starts.
+    pub offset: u64,
+    /// Length in bytes of the torn line.
+    pub bytes: usize,
+}
+
 /// The outcome of a successful chain verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
@@ -118,6 +128,8 @@ pub struct VerifyReport {
     pub head_seq: u64,
     /// `receipt_hash` of the last receipt, or [`GENESIS_HASH`] when empty.
     pub head_hash: String,
+    /// A torn final line excluded from verification, when present.
+    pub torn_tail: Option<TornTail>,
 }
 
 impl CallReceipt {
@@ -258,7 +270,26 @@ pub fn append_call(
     recorded_at_ms: i64,
 ) -> Result<CallReceipt> {
     let _guard = APPEND_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (seq, prev_hash) = match last_receipt(path)? {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    // One OS-level lock beside the log serialises appends (and rotation)
+    // across processes; the Mutex above only serialises this process.
+    let lock_path = receipt_lock_path(path);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening call receipt lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("locking call receipt log {}", path.display()))?;
+    let (head, needs_newline) = last_receipt_for_append(path)?;
+    let (seq, prev_hash) = match head {
         Some(head) => (head.origin_seq + 1, head.receipt_hash),
         None => (1, GENESIS_HASH.to_string()),
     };
@@ -278,44 +309,82 @@ pub fn append_call(
     receipt.prev_hash = prev_hash;
     receipt.seal();
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
     let line = serde_json::to_string(&receipt).context("serialising a call receipt")?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .with_context(|| format!("opening call receipt log {}", path.display()))?;
+    if needs_newline {
+        writeln!(file)
+            .with_context(|| format!("appending to call receipt log {}", path.display()))?;
+    }
     writeln!(file, "{line}")
         .with_context(|| format!("appending to call receipt log {}", path.display()))?;
     file.flush()
         .with_context(|| format!("flushing call receipt log {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("syncing call receipt log {}", path.display()))?;
+    let _ = lock_file.unlock();
     Ok(receipt)
 }
 
-/// The last receipt in the chain at `path`, reading only the tail of the
-/// file. `None` when the file is absent or empty.
-fn last_receipt(path: &Path) -> Result<Option<CallReceipt>> {
-    let Some(line) = last_line(path)? else {
-        return Ok(None);
-    };
-    let receipt: CallReceipt = serde_json::from_str(&line).with_context(|| {
-        format!(
-            "the last call receipt in {} is not a valid receipt",
-            path.display()
-        )
-    })?;
-    Ok(Some(receipt))
+fn receipt_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
 }
 
-/// The last non-empty line of `path`, found by reading backwards in chunks
-/// so appending never costs a full-file read. `None` when the file is
-/// absent or holds no non-empty line.
-fn last_line(path: &Path) -> Result<Option<String>> {
+/// The last receipt before appending, recovering a torn final line by
+/// truncating it to the start of its last valid predecessor. Returns whether
+/// the log needs a newline inserted before the next receipt.
+fn last_receipt_for_append(path: &Path) -> Result<(Option<CallReceipt>, bool)> {
+    let mut recovered = false;
+    loop {
+        let Some(line) = last_line_raw(path)? else {
+            return Ok((None, false));
+        };
+        match serde_json::from_slice::<CallReceipt>(&line.bytes) {
+            Ok(receipt) => return Ok((Some(receipt), !line.terminated)),
+            Err(error) if !recovered => {
+                eprintln!(
+                    "memnoth-mcp: call receipt log {} has a torn final line at byte offset {} ({} bytes); truncating it before appending ({error})",
+                    path.display(),
+                    line.start,
+                    line.bytes.len()
+                );
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .with_context(|| format!("opening call receipt log {}", path.display()))?;
+                file.set_len(line.start)
+                    .with_context(|| format!("truncating torn tail of {}", path.display()))?;
+                file.sync_all()
+                    .with_context(|| format!("syncing call receipt log {}", path.display()))?;
+                recovered = true;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "the last call receipt in {} is not a valid receipt",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+struct RawLine {
+    bytes: Vec<u8>,
+    start: u64,
+    terminated: bool,
+}
+
+/// The last non-empty line of `path` as raw bytes plus its byte offset,
+/// found by reading backwards in chunks so appending never costs a full-file
+/// read. `None` when the file is absent or holds no non-empty line.
+fn last_line_raw(path: &Path) -> Result<Option<RawLine>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -328,14 +397,9 @@ fn last_line(path: &Path) -> Result<Option<String>> {
     if len == 0 {
         return Ok(None);
     }
-    // Grow the buffered suffix until a newline sits before the last line
-    // (so that line is whole) or the buffer reaches the start of the file.
-    // A trailing newline alone does not count: a last line longer than one
-    // chunk ends in one too, and stopping there would return its tail as
-    // if it were a whole receipt.
     let mut buf: Vec<u8> = Vec::new();
     let mut pos = len;
-    while pos > 0 {
+    loop {
         let chunk_len = 8192u64.min(pos);
         pos -= chunk_len;
         file.seek(SeekFrom::Start(pos))?;
@@ -343,27 +407,29 @@ fn last_line(path: &Path) -> Result<Option<String>> {
         file.read_exact(&mut chunk)?;
         chunk.extend_from_slice(&buf);
         buf = chunk;
-        let whole = buf
-            .iter()
-            .rposition(|byte| *byte != b'\n' && *byte != b'\r')
-            .map(|end| buf[..end].contains(&b'\n'))
-            .unwrap_or(false);
-        if whole {
-            break;
+        let Some(last_non_ws) = buf.iter().rposition(|b| !b.is_ascii_whitespace()) else {
+            if pos == 0 {
+                return Ok(None);
+            }
+            continue;
+        };
+        let end = last_non_ws + 1;
+        if let Some(nl) = buf[..end].iter().rposition(|b| *b == b'\n') {
+            let line_start = nl + 1;
+            return Ok(Some(RawLine {
+                bytes: buf[line_start..end].to_vec(),
+                start: pos + line_start as u64,
+                terminated: buf.last() == Some(&b'\n'),
+            }));
+        }
+        if pos == 0 {
+            return Ok(Some(RawLine {
+                bytes: buf[..end].to_vec(),
+                start: 0,
+                terminated: buf.last() == Some(&b'\n'),
+            }));
         }
     }
-    let text = String::from_utf8(buf)
-        .with_context(|| format!("call receipt log {} is not UTF-8", path.display()))?;
-    let mut lines = text.lines();
-    if pos > 0 {
-        // The first segment is a partial line (the buffer started
-        // mid-line); drop it. The newline that stopped the loop
-        // guarantees at least one whole line follows.
-        let _ = lines.next();
-    }
-    Ok(lines
-        .rfind(|line| !line.trim().is_empty())
-        .map(str::to_string))
 }
 
 /// Every receipt in the chain at `path`, in file order. A missing file is
@@ -388,9 +454,54 @@ pub fn read_receipts(path: &Path) -> Result<Vec<CallReceipt>> {
     Ok(receipts)
 }
 
+/// Read every whole receipt, separating an unparseable final line into a
+/// [`TornTail`] instead of failing. Corruption anywhere before the final line
+/// is still an error.
+fn read_receipts_with_torn(path: &Path) -> Result<(Vec<CallReceipt>, Option<TornTail>)> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("call receipt log {} cannot be read", path.display()))?;
+    let mut lines: Vec<(usize, u64, &[u8])> = Vec::new();
+    let mut offset = 0u64;
+    for (index, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        let start = offset;
+        offset += raw.len() as u64;
+        let trimmed_end = raw
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if trimmed_end == 0 {
+            continue;
+        }
+        lines.push((index + 1, start, &raw[..trimmed_end]));
+    }
+    let mut receipts = Vec::new();
+    let mut torn = None;
+    for (position, (line_no, start, line)) in lines.iter().enumerate() {
+        match serde_json::from_slice::<CallReceipt>(line) {
+            Ok(receipt) => receipts.push(receipt),
+            Err(_) if position + 1 == lines.len() => {
+                torn = Some(TornTail {
+                    offset: *start,
+                    bytes: line.len(),
+                });
+                break;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("line {line_no} of {} is not a call receipt", path.display())
+                });
+            }
+        }
+    }
+    Ok((receipts, torn))
+}
+
 /// Verify the chain file at `path`: schema, sequence, predecessor links and
 /// every receipt hash, naming the first bad `origin_seq` on failure.
 /// A missing file fails with the reason stated, never as an empty success.
+/// An unparseable final line is reported as [`VerifyReport::torn_tail`]
+/// instead of being confused with tampering in the valid prefix.
 pub fn verify_path(path: &Path) -> Result<VerifyReport> {
     if !path.is_file() {
         bail!(
@@ -398,7 +509,10 @@ pub fn verify_path(path: &Path) -> Result<VerifyReport> {
             path.display()
         );
     }
-    verify_receipts(&read_receipts(path)?)
+    let (receipts, torn_tail) = read_receipts_with_torn(path)?;
+    let mut report = verify_receipts(&receipts)?;
+    report.torn_tail = torn_tail;
+    Ok(report)
 }
 
 /// Verify a chain already in memory, in stored order. The first receipt
@@ -460,6 +574,7 @@ fn verify_chain_from(
         count: receipts.len(),
         head_seq,
         head_hash,
+        torn_tail: None,
     })
 }
 
@@ -576,6 +691,7 @@ pub fn verify_tail_after_rotation(receipts: &[CallReceipt]) -> Result<VerifyRepo
         count: receipts.len(),
         head_seq: report.head_seq,
         head_hash: report.head_hash,
+        torn_tail: None,
     })
 }
 
@@ -961,6 +1077,104 @@ mod tests {
 
         // An unrotated chain is still accepted by the same entry point.
         assert_eq!(verify_tail_after_rotation(&receipts).unwrap().count, 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn torn_final_line_is_reported_and_repaired_before_append() {
+        let (dir, path) = tmp_chain("torn");
+        let first = append_sample(
+            &path,
+            "mem_search",
+            &json!({"query": "alpha"}),
+            &json!({"hits": 1}),
+            1_000,
+        );
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(b"{\"schema\":\"mn-call/1\",\"origin_seq\":2")
+                .unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let torn_offset = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|index| index as u64 + 1)
+            .unwrap();
+        let torn_bytes = bytes.len() - torn_offset as usize;
+
+        let report = verify_path(&path).expect("the valid prefix still verifies");
+        assert_eq!(report.count, 1);
+        assert_eq!(report.head_seq, 1);
+        assert_eq!(
+            report.torn_tail,
+            Some(TornTail {
+                offset: torn_offset,
+                bytes: torn_bytes,
+            })
+        );
+
+        let second = append_sample(&path, "now", &json!({}), &json!({"now_ms": 2}), 2_000);
+        assert_eq!(second.origin_seq, 2);
+        assert_eq!(second.prev_hash, first.receipt_hash);
+        let clean = verify_path(&path).expect("the repaired chain verifies");
+        assert_eq!(clean.count, 2);
+        assert_eq!(clean.torn_tail, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tampering_in_the_valid_prefix_is_still_rejected_with_a_torn_tail() {
+        let (dir, path) = tmp_chain("torn-tamper");
+        append_sample(
+            &path,
+            "mem_search",
+            &json!({"query": "alpha"}),
+            &json!({"hits": 1}),
+            1_000,
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replace("mem_search", "mem_search_tampered");
+        std::fs::write(&path, format!("{tampered}{{\"partial\":")).unwrap();
+        let error = verify_path(&path).expect_err("tampering in the prefix must fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("origin_seq 1"), "{message}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_waits_for_the_cross_process_lock_file() {
+        let (dir, path) = tmp_chain("lock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lock_path = receipt_lock_path(&path);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+        let thread_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            append_sample(
+                &thread_path,
+                "now",
+                &json!({}),
+                &json!({"now_ms": 1}),
+                1_000,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !handle.is_finished(),
+            "append must wait for the OS lock held by another handle"
+        );
+        lock_file.unlock().unwrap();
+        let receipt = handle.join().unwrap();
+        assert_eq!(receipt.origin_seq, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
