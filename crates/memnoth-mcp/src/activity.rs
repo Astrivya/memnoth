@@ -457,6 +457,7 @@ fn append_journal_at(path: &Path, line: &str, max_bytes: u64) -> std::io::Result
     let lock_path = path.with_extension("lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)?;
@@ -736,6 +737,7 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
             .collect();
         assert_eq!(files.len(), 3, "at most three journal files are kept");
         let _ = std::fs::remove_dir_all(dir);
