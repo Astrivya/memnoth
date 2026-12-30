@@ -281,6 +281,7 @@ pub fn append_call(
     let lock_path = receipt_lock_path(path);
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -1152,6 +1153,7 @@ mod tests {
         let lock_path = receipt_lock_path(&path);
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)
