@@ -535,16 +535,20 @@ pub fn verify_path(path: &Path) -> Result<VerifyReport> {
 /// in chain order.
 fn archived_receipts_for(path: &Path) -> Result<Vec<CallReceipt>> {
     let mut archived = Vec::new();
-    for archive_path in archive_paths_for(path)? {
+    for archive_path in archive_paths_for(path, None)? {
         archived.extend(read_receipts(&archive_path)?);
     }
     Ok(archived)
 }
 
 /// The archive files belonging to the active file at `path`, sorted by
-/// their numeric suffix. See [`archived_receipts_for`].
-fn archive_paths_for(path: &Path) -> Result<Vec<PathBuf>> {
-    let prefix = archive_prefix_for(path);
+/// their numeric suffix. `prefix` overrides the derived archive prefix
+/// when given. See [`archived_receipts_for`].
+fn archive_paths_for(path: &Path, prefix: Option<&str>) -> Result<Vec<PathBuf>> {
+    let prefix = match prefix {
+        Some(prefix) if !prefix.trim().is_empty() => prefix.to_string(),
+        _ => archive_prefix_for(path),
+    };
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(Vec::new());
     };
@@ -721,12 +725,15 @@ impl RotationPolicy {
 /// `None` when the log is at or under the cap (or absent/empty).
 ///
 /// The split follows [`plan_rotation`]: the prefix between the genesis
-/// anchor and the kept tail is written to a new numbered archive file
-/// beside `path` (created, never overwritten), then the active file is
+/// anchor and the kept tail is written to a numbered archive file
+/// beside `path` via a temp file renamed into place (so a crash can
+/// never leave a partial archive visible), then the active file is
 /// rewritten as anchor plus kept tail via a same-directory temp file
-/// renamed over it. The archive is written first, so a crash between
-/// the two leaves the unrotated chain intact and rotation safely
-/// re-runnable. The chain is verified in its current shape (plain or
+/// renamed over it. The archive lands first, so a crash between the
+/// two leaves the unrotated chain intact; on retry, an archive whose
+/// lines already match the prefix exactly is reused instead of
+/// creating a duplicate under the next number. The chain is verified
+/// in its current shape (plain or
 /// already anchored) before anything moves, and appending afterwards
 /// chains from the kept tail's head as usual. Serialised against
 /// appends by the same process-wide lock.
@@ -759,11 +766,11 @@ fn rotate_at_cap_locked(path: &Path, policy: &RotationPolicy) -> Result<Option<R
     }
     verify_tail_after_rotation(&receipts)
         .with_context(|| format!("refusing to rotate an invalid chain in {}", path.display()))?;
-    let archive_name = next_archive_name(path, policy.archive_prefix.as_deref())?;
-    let plan = plan_rotation(receipts.len(), policy.max_lines, &archive_name);
-    let Some(archive_name) = plan.archive.clone() else {
+    let candidate_name = next_archive_name(path, policy.archive_prefix.as_deref())?;
+    let mut plan = plan_rotation(receipts.len(), policy.max_lines, &candidate_name);
+    if plan.archive.is_none() {
         return Ok(None);
-    };
+    }
     let keep_tail = plan.keep_tail.min(receipts.len().saturating_sub(1));
     let tail_start = receipts.len() - keep_tail;
     let parent = path
@@ -772,25 +779,58 @@ fn rotate_at_cap_locked(path: &Path, policy: &RotationPolicy) -> Result<Option<R
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Archive first, created new: an existing numbered archive is never
-    // overwritten, and until the rewrite below lands the active file is
-    // still the complete chain.
+    // A previous attempt that died after writing its archive but before
+    // renaming the active file left that archive orphaned beside the
+    // still-unrotated chain. Reuse it when its lines already match the
+    // prefix this rotation would archive — writing the same prefix
+    // under the next number instead would duplicate those sequences
+    // and verify_path would fail concatenating both archives.
+    let archived_lines = &lines[1..tail_start];
+    let archive_name =
+        find_reusable_archive(path, policy.archive_prefix.as_deref(), archived_lines)?
+            .unwrap_or(candidate_name);
+    plan.archive = Some(archive_name.clone());
+
+    // Archive first, via a temp file renamed into place: an existing
+    // numbered archive is never overwritten, a crash during the write
+    // leaves only ignored temp debris (never a partial archive the
+    // verifier would concatenate), and until the rewrite below lands
+    // the active file is still the complete chain.
     let archive_path = parent.join(&archive_name);
-    {
-        let mut archive = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&archive_path)
-            .with_context(|| format!("creating call receipt archive {}", archive_path.display()))?;
-        for line in &lines[1..tail_start] {
-            writeln!(archive, "{line}").with_context(|| {
-                format!("writing call receipt archive {}", archive_path.display())
+    if !archive_path.is_file() {
+        let archive_temp = parent.join(format!(".{archive_name}.tmp"));
+        {
+            let mut archive = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&archive_temp)
+                .with_context(|| {
+                    format!("creating call receipt archive {}", archive_temp.display())
+                })?;
+            for line in archived_lines {
+                writeln!(archive, "{line}").with_context(|| {
+                    format!("writing call receipt archive {}", archive_temp.display())
+                })?;
+            }
+            archive.flush().with_context(|| {
+                format!("flushing call receipt archive {}", archive_temp.display())
             })?;
+            let _ = archive.sync_all();
         }
-        archive
-            .flush()
-            .with_context(|| format!("flushing call receipt archive {}", archive_path.display()))?;
-        let _ = archive.sync_all();
+        if archive_path.exists() {
+            let _ = std::fs::remove_file(&archive_temp);
+            bail!(
+                "call receipt archive {} appeared during rotation; refusing to overwrite it",
+                archive_path.display()
+            );
+        }
+        if let Err(error) = std::fs::rename(&archive_temp, &archive_path) {
+            let _ = std::fs::remove_file(&archive_temp);
+            return Err(error).with_context(|| {
+                format!("installing call receipt archive {}", archive_path.display())
+            });
+        }
     }
 
     // Then rewrite the active file as anchor plus kept tail, via a temp
@@ -833,6 +873,35 @@ fn rotate_at_cap_locked(path: &Path, policy: &RotationPolicy) -> Result<Option<R
     }
     store_line_count(path, 1 + keep_tail);
     Ok(Some(plan))
+}
+
+/// The name of an existing archive beside `path` whose lines already
+/// match `archived_lines` exactly — the orphan of a rotation attempt
+/// that died after writing its archive but before renaming the active
+/// file — or `None` when no archive matches. Reusing it keeps exactly
+/// one copy of the prefix in the archive sequence.
+fn find_reusable_archive(
+    path: &Path,
+    prefix: Option<&str>,
+    archived_lines: &[String],
+) -> Result<Option<String>> {
+    for archive_path in archive_paths_for(path, prefix)? {
+        let Ok(text) = std::fs::read_to_string(&archive_path) else {
+            continue;
+        };
+        let existing: Vec<String> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        if existing.as_slice() == archived_lines {
+            return Ok(archive_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string));
+        }
+    }
+    Ok(None)
 }
 
 /// The next unused archive file name for `path`: `<prefix>-<NNNN>.jsonl`
@@ -1522,6 +1591,73 @@ mod tests {
         let archive = path.parent().unwrap().join("mcp-call-receipts-0001.jsonl");
         assert_eq!(seqs(&read_receipts(&archive).unwrap()), vec![2, 3, 4]);
         assert_eq!(verify_path(&path).unwrap().head_seq, 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rotation_retry_reuses_orphan_archive_left_by_crash_before_rename() {
+        let (dir, path) = tmp_chain("rotate-orphan");
+        let roomy = RotationPolicy {
+            max_lines: 100,
+            archive_prefix: None,
+        };
+        for index in 1..=6 {
+            append_sample_with_policy(
+                &path,
+                &roomy,
+                "now",
+                &json!({}),
+                &json!({"now_ms": index}),
+                index * 1_000,
+            );
+        }
+
+        // Simulate a crash after writing archive 0001 but before the
+        // active file was rewritten: the complete prefix (seq 2..=4 at
+        // a cap of 3) sits beside the still-unrotated chain.
+        let raw_lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let parent = path.parent().unwrap();
+        let orphan = parent.join("mcp-call-receipts-0001.jsonl");
+        std::fs::write(&orphan, format!("{}\n", raw_lines[1..4].join("\n"))).unwrap();
+
+        // The retry reuses the orphan instead of duplicating its
+        // contents under 0002, then completes the rotation.
+        let tight = RotationPolicy {
+            max_lines: 3,
+            archive_prefix: None,
+        };
+        let plan = rotate_at_cap(&path, &tight)
+            .unwrap()
+            .expect("the retry completes the interrupted rotation");
+        assert_eq!(
+            plan.archive.as_deref(),
+            Some("mcp-call-receipts-0001.jsonl"),
+            "the orphan archive is reused, not duplicated"
+        );
+        assert!(
+            !parent.join("mcp-call-receipts-0002.jsonl").exists(),
+            "no duplicate archive is created"
+        );
+        assert_eq!(seqs(&read_receipts(&path).unwrap()), vec![1, 5, 6]);
+        assert_eq!(verify_path(&path).unwrap().head_seq, 6);
+
+        // And rotation keeps working afterwards: the next crossing
+        // archives seq 5 under the next number, chain still verifying.
+        let seventh = append_sample_with_policy(
+            &path,
+            &tight,
+            "now",
+            &json!({}),
+            &json!({"now_ms": 7}),
+            7_000,
+        );
+        assert_eq!(seventh.origin_seq, 7);
+        assert_eq!(seqs(&read_receipts(&path).unwrap()), vec![1, 6, 7]);
+        assert_eq!(verify_path(&path).unwrap().head_seq, 7);
         let _ = std::fs::remove_dir_all(dir);
     }
 
