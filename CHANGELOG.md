@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TUI slash commands run on the first Enter.** Typing a complete two-word command such as `/kg index` or `/vault status` no longer rewrites it to its family (`/kg `); all two-word palette rows are covered by a regression test. (#219)
 - **`mn config get vault` reports the same path as `mn vault status`.** The effective default now comes from the already-resolved context path, so it respects `MEMNOTH_HOME`, the namespace and a project-local vault instead of printing `~/vault.db`. (#234)
 - **`mn mcp doctor` reports the advertised tool count for every profile.** The `profile:` line now uses the same KG-collapse and web-opt-out projection as the published table and server, so `code` and `full` no longer look short of tools. (#231)
 - **MCP fact search hides forgotten entities and counts corrected facts once.** `search_observations` now requires the owning entity to be current at the requested instant, so `mem_find_facts`/`search_all` stop returning forgotten facts while `as_of` can still reconstruct them; superseded revisions no longer duplicate a copied fact. (#212)

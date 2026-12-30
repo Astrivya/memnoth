@@ -489,6 +489,38 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_two_word_command_runs_with_one_enter() {
+        for line in ["/kg index", "/vault status", "/mcp list", "/skills list"] {
+            let mut menu = opened(line);
+            assert!(menu.is_open(), "{line} keeps its exact command row open");
+            let (picked, submit) = menu.accept().expect("the exact command is highlighted");
+            assert_eq!(picked, line, "Enter must not rewrite {line} to its family");
+            assert!(submit, "{line} is complete and must run on the first Enter");
+            assert!(!menu.is_open(), "{line} closes the dropdown");
+        }
+    }
+
+    #[test]
+    fn every_offered_two_word_command_survives_enter() {
+        for item in palette_items() {
+            let line = display_name(&item.command);
+            if !line.contains(' ') {
+                continue;
+            }
+            let mut menu = opened(line);
+            if !menu.is_open() {
+                continue;
+            }
+            let (picked, _) = menu.accept().expect("the typed command is offered");
+            assert_eq!(
+                picked.trim_end(),
+                line,
+                "Enter lost a word from {line:?} (got {picked:?})"
+            );
+        }
+    }
+
+    #[test]
     fn accepting_a_plain_command_asks_for_it_to_be_run() {
         let mut menu = opened("/help");
         let (line, submit) = menu.accept().expect("a row is highlighted");

@@ -128,12 +128,13 @@ impl SlashMenu {
         // (which needs auth and hides the local, read-only overview). Families
         // whose root has no runnable action resolve to Usage/Unknown and keep
         // their child navigation.
-        let root_resolves = matches!(
-            crate::tui::app::parse_line(&path_name),
-            crate::tui::app::Parsed::Run(_)
-                | crate::tui::app::Parsed::OrganizationOverlay
-                | crate::tui::app::Parsed::Help
-        );
+        let root_resolves = !path.contains(' ')
+            && matches!(
+                crate::tui::app::parse_line(&path_name),
+                crate::tui::app::Parsed::Run(_)
+                    | crate::tui::app::Parsed::OrganizationOverlay
+                    | crate::tui::app::Parsed::Help
+            );
         if !trailing_space && root_resolves {
             return None;
         }
@@ -739,24 +740,36 @@ impl SlashMenu {
         anchor_mode: (bool, Option<String>, Option<String>),
     ) {
         if anchor_mode != self.selection_mode() {
-            self.selected = 0;
+            let query = self.query.strip_prefix('/').unwrap_or(&self.query);
+            self.selected = if self.argument.is_none() && !query.is_empty() {
+                self.rows()
+                    .iter()
+                    .position(|row| {
+                        row.name
+                            .trim_start_matches('/')
+                            .eq_ignore_ascii_case(query)
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             return;
         }
         // Completing a command's exact spelling highlights that command,
         // even when the anchor row still fuzzy-matches the longer query:
         // the highlight must not stay parked on a row the typed name has
-        // already passed.
-        if self.subcommand_prefix.is_none()
-            && self.argument.is_none()
-            && !self.query.is_empty()
-            && let Some(position) = self.rows().iter().position(|row| {
+        // already passed. This applies at each subcommand level too, so
+        // `/org invite` selects `invite` rather than the longer `invites`.
+        if self.argument.is_none() && !self.query.is_empty() {
+            let query = self.query.strip_prefix('/').unwrap_or(&self.query);
+            if let Some(position) = self.rows().iter().position(|row| {
                 row.name
                     .trim_start_matches('/')
-                    .eq_ignore_ascii_case(&self.query)
-            })
-        {
-            self.selected = position;
-            return;
+                    .eq_ignore_ascii_case(query)
+            }) {
+                self.selected = position;
+                return;
+            }
         }
         if let Some(name) = anchor
             && let Some(position) = self.rows().iter().position(|row| row.name == name)
