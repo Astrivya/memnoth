@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TUI sidebar and brief vault counts refresh after local vault changes.** The cache key includes the SQLite `-wal`/`-shm` sidecars, so writes that have not checkpointed still update entities and facts. (#186)
 - **TUI `/sessions` rename shows a clear editable field with the current name and a cursor.** Typing edits the visible field instead of seeming to do nothing. (#189)
 - **Shared tasks can be completed or released, dependencies block claims, and leaving frees unfinished work.** `coord_task_complete` and `coord_task_release` require the claiming session, `depends_on` must name an existing task and blocks claiming until done, and `coord_leave` returns unfinished claimed tasks to pending. (#222)
 - **MCP instructions, the agent guide, and tool descriptions only name tools the active profile can call.** Profiles now get instructions filtered to their advertised surface (plus `kg_more` reachables), and descriptions no longer point at profile-specific tools. (#223)
