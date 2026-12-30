@@ -2455,6 +2455,30 @@ fn database_stamp_changes_when_only_the_wal_sidecar_changes() {
 }
 
 #[test]
+fn memory_palette_command_shows_real_vault_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    crate::vault::init(&ctx).unwrap();
+    let mut app = App::new("memory-test", false);
+    run_memory(&mut app, &ctx);
+    let text: String = app
+        .entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("/memory"), "{text}");
+    assert!(!text.contains("not yet implemented"), "{text}");
+    assert!(!text.contains("not wired"), "{text}");
+    assert!(
+        crate::tui::overlays::command_rows::rows()
+            .iter()
+            .any(|row| row.command.eq_ignore_ascii_case("/memory")),
+        "/memory must stay in the palette"
+    );
+}
+
+#[test]
 fn first_run_home_keeps_only_workspace_actions() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());

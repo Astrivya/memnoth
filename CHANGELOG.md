@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **API key prompt title matches the selected model's provider.** Tests guard the form display and routing for OpenRouter and other non-Anthropic providers. (#179)
+- **Palette regression guard keeps not-wired handlers out of offered commands, and `/memory` is covered as a real vault-status screen.** (#163)
 - **`mcp add` edits Codex `config.toml` without deleting comments or formatting.** Codex updates now use `toml_edit` and preserve BOM/CRLF and unrelated tables, matching the remove path. (#213)
 - **MCP call receipts serialize appends across processes and recover from a torn final line.** An OS file lock beside the log guards read-tail-then-append, appends sync to disk, a crash-torn last line is logged and truncated before the next append, and `verify_path` reports it as `torn_tail` while still verifying the valid prefix. (#202, #204)
 - **Cloud sync --watch no longer reuploads unchanged sessions and `--dry-run` sends no heartbeat.** Watch keeps a per-session fingerprint so a session uploads once until its report changes. (#243, #247)

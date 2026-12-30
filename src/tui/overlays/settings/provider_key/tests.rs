@@ -50,6 +50,23 @@ fn enter_on_an_empty_field_stores_nothing() {
 }
 
 #[test]
+fn the_prompt_title_names_the_provider_it_was_built_for() {
+    let form = KeyForm::new("openrouter", "OpenRouter");
+    let backend = ratatui::backend::TestBackend::new(50, 5);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| form.render(frame, frame.area()))
+        .expect("key form renders");
+    let buffer = terminal.backend().buffer();
+    let mut title = String::new();
+    for x in 0..buffer.area.width {
+        title.push_str(buffer[(x, 0)].symbol());
+    }
+    assert!(title.contains("key for OpenRouter"), "{title}");
+    assert!(!title.contains("Anthropic"), "{title}");
+}
+
+#[test]
 fn the_caret_sits_after_the_masked_text_and_stays_on_the_row() {
     let mut form = KeyForm::new("anthropic", "Anthropic");
     form.paste("abc");

@@ -266,6 +266,11 @@ fn enter_on_a_keyless_model_opens_the_key_field_and_keeps_the_choice() {
 
     let form = overlay.key_form.as_ref().expect("the key field opens");
     assert_eq!(form.provider(), row.provider.as_str());
+    assert_eq!(
+        form.display(),
+        display_name(&row.provider),
+        "the key prompt names the selected model's provider, not the active config's"
+    );
     assert_eq!(overlay.wanted.as_deref(), Some(row.id.as_str()));
     assert!(
         app.config.provider.is_none(),
