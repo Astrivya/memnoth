@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use memnoth::lsp_diag::{after_write_with, diagnose_with};
 use memnoth_codegraph::lsp::{AutoStartPolicy, ServerSpec};
-use memnoth_lsp::{decode_frame, encode_frame};
+use memnoth_lsp::{Frame, decode_frame, encode_frame};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -44,22 +44,28 @@ fn fake_lsp_server_loop() {
             Ok(n) => n,
         };
         buffer.extend_from_slice(&chunk[..read]);
-        while let Some((body, consumed)) = decode_frame(&buffer) {
-            if let Ok(msg) = serde_json::from_str::<Value>(&body) {
-                match msg["method"].as_str() {
-                    // The client performs an initialize handshake before any
-                    // document notification; without this reply it never gets
-                    // as far as didOpen.
-                    Some("initialize") => write_frame(&json!({
-                        "jsonrpc": "2.0",
-                        "id": msg.get("id").cloned().unwrap_or(Value::Null),
-                        "result": { "capabilities": { "positionEncoding": "utf-16" } }
-                    })),
-                    Some("textDocument/didOpen") => publish_diagnostics(&msg),
-                    _ => {}
+        loop {
+            match decode_frame(&buffer) {
+                Frame::Complete { body, consumed } => {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&body) {
+                        match msg["method"].as_str() {
+                            // The client performs an initialize handshake before any
+                            // document notification; without this reply it never gets
+                            // as far as didOpen.
+                            Some("initialize") => write_frame(&json!({
+                                "jsonrpc": "2.0",
+                                "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                                "result": { "capabilities": { "positionEncoding": "utf-16" } }
+                            })),
+                            Some("textDocument/didOpen") => publish_diagnostics(&msg),
+                            _ => {}
+                        }
+                    }
+                    buffer.drain(..consumed);
                 }
+                Frame::Malformed(reason) => panic!("fake server got malformed frame: {reason}"),
+                Frame::NeedMore => break,
             }
-            buffer.drain(..consumed);
         }
     }
 }

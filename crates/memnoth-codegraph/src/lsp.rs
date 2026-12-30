@@ -346,6 +346,9 @@ pub fn decode_frame(buffer: &[u8]) -> Frame {
     };
     let mut length: Option<usize> = None;
     for line in header.split("\r\n") {
+        if line.is_empty() {
+            continue;
+        }
         let Some((name, value)) = line.split_once(':') else {
             return Frame::Malformed(format!("malformed header line {line:?}"));
         };
