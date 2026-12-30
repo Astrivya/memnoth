@@ -811,6 +811,7 @@ fn build_ablation_matrix(result: &BenchResult) -> AblationMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memnoth_harness_api::benchmarks::TOTAL_CELLS;
 
     #[test]
     fn default_dataset_directory_holds_the_committed_suites() {
@@ -1030,7 +1031,7 @@ mod tests {
 
     #[test]
     fn ablation_report_lists_pending_failed_and_out_of_scope_with_reasons() {
-        use memnoth_harness_api::benchmarks::{CellState, OUT_OF_SCOPE_REASON, TOTAL_CELLS};
+        use memnoth_harness_api::benchmarks::{CellState, OUT_OF_SCOPE_REASON};
         let mut matrix = AblationMatrix::default();
         let cells = AblationMatrix::all_cells();
         let pending = cells[0];
