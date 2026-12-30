@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`mcp add` edits Codex `config.toml` without deleting comments or formatting.** Codex updates now use `toml_edit` and preserve BOM/CRLF and unrelated tables, matching the remove path. (#213)
+- **MCP call receipts serialize appends across processes and recover from a torn final line.** An OS file lock beside the log guards read-tail-then-append, appends sync to disk, a crash-torn last line is logged and truncated before the next append, and `verify_path` reports it as `torn_tail` while still verifying the valid prefix. (#202, #204)
 - **Shared tasks can be completed or released, dependencies block claims, and leaving frees unfinished work.** `coord_task_complete` and `coord_task_release` require the claiming session, `depends_on` must name an existing task and blocks claiming until done, and `coord_leave` returns unfinished claimed tasks to pending. (#222)
 - **MCP instructions, the agent guide, and tool descriptions only name tools the active profile can call.** Profiles now get instructions filtered to their advertised surface (plus `kg_more` reachables), and descriptions no longer point at profile-specific tools. (#223)
 - **Corrections show the new text in MCP search/as-of results and fact search.** `vault correct` and `mem_supersede` record the corrected summary as a new fact, and `mem_search`/`vault_asof` include entity summaries so the corrected statement is visible. (#209)
