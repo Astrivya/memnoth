@@ -671,8 +671,12 @@ const READ_ONLY_REFUSED_TOOLS: &[&str] = &[
     "coord_send",
     "coord_task_claim",
     "coord_task_create",
-    "kg_index",
 ];
+
+/// Writes the server deliberately allows while read-only (its own
+/// `READ_ONLY_EXEMPT_TOOLS`): `kg_index` only rebuilds the disposable code
+/// graph cache. A host deny list must not hide it and a test probe may call it.
+const READ_ONLY_ALLOWED_WRITES: &[&str] = &["kg_index"];
 
 /// The refused-while-read-only tools one profile advertises, in the sorted
 /// order [`advertised_names`] already returns.
@@ -3644,7 +3648,7 @@ pub fn call(
                     .map(|candidate| candidate.read_only_hint)
             })
             .flatten();
-        if hint == Some(false) {
+        if hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&tool) {
             bail!(
                 "tool `{tool}` is mutating (readOnlyHint=false) and the registered server is read-only; refusing to call it. Pass --allow-writes to allow writes for this call (the read-only flag is dropped for the probe)"
             );
@@ -4285,7 +4289,7 @@ pub fn test(
             .iter()
             .find(|(name, _, _)| name == &tool_name)
             .and_then(|(_, _, hint)| *hint);
-        if hint == Some(false) {
+        if hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&tool_name.as_str()) {
             return Ok(TestReport {
                 tools_list_ok: true,
                 tool_count,
@@ -4328,7 +4332,9 @@ pub fn test(
     let expected_denial = if read_only {
         advertised
             .iter()
-            .find(|(_, _, hint)| *hint == Some(false))
+            .find(|(name, _, hint)| {
+                *hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&name.as_str())
+            })
             .map(|(denial_tool, _, _)| {
                 let tool = denial_tool.clone();
                 match client.call(&tool, json!({})) {
@@ -4637,7 +4643,9 @@ pub fn test_registered_client(
     let expected_denial = if read_only {
         advertised
             .iter()
-            .find(|(_, _, hint)| *hint == Some(false))
+            .find(|(name, _, hint)| {
+                *hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&name.as_str())
+            })
             .map(|(denial_tool, _, _)| {
                 let tool = denial_tool.clone();
                 match client.call(&tool, json!({})) {
@@ -7370,7 +7378,11 @@ mod tests {
     fn read_only_disabled_tools_match_the_profile_and_never_name_a_serving_tool() {
         let memory = read_only_disabled_tools(Profile::Memory);
         assert!(memory.contains(&"mem_add_fact".to_string()), "{memory:?}");
-        assert!(memory.contains(&"kg_index".to_string()), "{memory:?}");
+        assert!(
+            !memory.contains(&"kg_index".to_string()),
+            "kg_index is exempt from read-only refusal on the server: {memory:?}"
+        );
+        assert!(READ_ONLY_ALLOWED_WRITES.contains(&"kg_index"));
         assert_eq!(
             read_only_disabled_tools(Profile::Micro),
             vec!["mem_add_fact".to_string()],
@@ -7389,7 +7401,14 @@ mod tests {
             Profile::Full,
         ] {
             let disabled = read_only_disabled_tools(profile);
-            for serving in ["mem_search", "mem_find_facts", "think", "kg_explore", "now"] {
+            for serving in [
+                "mem_search",
+                "mem_find_facts",
+                "think",
+                "kg_explore",
+                "kg_index",
+                "now",
+            ] {
                 assert!(
                     !disabled.iter().any(|name| name == serving),
                     "{profile:?} must not deny {serving}: {disabled:?}"

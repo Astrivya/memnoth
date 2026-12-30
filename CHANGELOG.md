@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Read-only MCP registrations keep `kg_index` usable.** It is removed from the host deny list and allowed through `mcp test --tool`/expected-denial probes, matching the server's read-only exemption. (#227)
 - **TUI `/status` reports the open chat instead of always `main`.** It passes the current session name to `session status` and shows an empty in-memory summary before a new chat is saved. (#233)
 - **Setup console closing summary remembers clients written during the session.** Later dry runs or Clear selection no longer overwrite the result with `not configured`/`no changes`; the summary names the written clients. (#230)
 - **`mn setup --yes` no longer reports MCP as ready without starting or registering it.** It prints the same "available but not started" note as a declined prompt and drops the misleading "starting MCP server" line. (#229)
