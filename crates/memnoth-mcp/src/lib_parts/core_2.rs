@@ -761,6 +761,26 @@ fn mcp_registry() -> Registry {
     });
 
     registry.add(McpTool {
+        def: &TOOL_COORD_TASK_COMPLETE,
+        call: |args, surface| {
+            surface
+                .coord()
+                .task_complete(&arg_str(args, "task_id")?, &arg_str(args, "session_id")?)?;
+            Ok(json!({"ok": true}))
+        },
+    });
+
+    registry.add(McpTool {
+        def: &TOOL_COORD_TASK_RELEASE,
+        call: |args, surface| {
+            surface
+                .coord()
+                .task_release(&arg_str(args, "task_id")?, &arg_str(args, "session_id")?)?;
+            Ok(json!({"ok": true}))
+        },
+    });
+
+    registry.add(McpTool {
         def: &TOOL_COORD_SEND,
         call: |args, surface| {
             let from = arg_str(args, "from_session")?;

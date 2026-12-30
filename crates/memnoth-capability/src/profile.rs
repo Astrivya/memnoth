@@ -242,6 +242,8 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("coord_task_create", &[Profile::Coord, Profile::Full]),
     ("coord_task_claim", &[Profile::Coord, Profile::Full]),
     ("coord_task_list", &[Profile::Coord, Profile::Full]),
+    ("coord_task_complete", &[Profile::Coord, Profile::Full]),
+    ("coord_task_release", &[Profile::Coord, Profile::Full]),
     ("coord_send", &[Profile::Coord, Profile::Full]),
     ("coord_inbox", &[Profile::Coord, Profile::Full]),
     // The team's unattended queue: beliefs agents and teammates proposed that no
@@ -427,8 +429,8 @@ mod tests {
                 ("micro", 6),
                 ("memory", 24),
                 ("code", 32),
-                ("coord", 14),
-                ("full", 61)
+                ("coord", 16),
+                ("full", 63)
             ],
             "a profile changed size: update the published tables with it"
         );
@@ -468,8 +470,8 @@ mod tests {
                 ("micro", 6),
                 ("memory", 24),
                 ("code", 32),
-                ("coord", 14),
-                ("full", 61),
+                ("coord", 16),
+                ("full", 63),
             ],
             "surface_report must match TOOL_PROFILES membership",
         );
