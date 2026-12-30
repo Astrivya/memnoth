@@ -186,7 +186,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "search_all",
-            "Search every source in ONE call: memory entities (mem_search core), atomic facts (mem_find_facts core), code symbols (kg_search FTS core) and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
+            "Search every source in ONE call: memory entities, atomic facts, code symbols and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
             &[
                 req(
                     "query",
@@ -610,7 +610,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         typed_tool(
             "kg_search",
-            "Symbol search over the code graph: qname, kind, file, start line, signature. Uses FTS+vector hybrid RRF when embeddings are available (vector_ranked=true), plain FTS otherwise. Use when you want a compact ranked list of matching symbols BEFORE deciding what to read in full (kg_explore returns sources; kg_search returns the index).",
+            "Symbol search over the code graph: qname, kind, file, start line, signature. Uses FTS+vector hybrid RRF when embeddings are available (vector_ranked=true), plain FTS otherwise. Use when you want a compact ranked list of matching symbols BEFORE deciding what to read in full.",
             &[
                 opt(
                     "workspace",
@@ -686,7 +686,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "kg_unresolved",
-            "Resolution residue. From a `memnoth kg` graph this answers supported=false: the graph records where a name appears, not what it binds to, so an unresolved mention is indistinguishable from one never seen. `kg_impact` lists each mention with its source line.",
+            "Resolution residue. From a `memnoth kg` graph this answers supported=false: the graph records where a name appears, not what it binds to, so an unresolved mention is indistinguishable from one never seen. The impact walk lists each mention with its source line when that tool is available.",
             &[
                 opt(
                     "workspace",
@@ -835,7 +835,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         // Code/Full only — never memory. Prefer the local layers first.
         tool(
             "web_search",
-            "Discover CURRENT facts that are not in the local vault or code graph: recent releases, docs, incidents, prices, anything that could have changed since this repo was written. Prefer mem_search and kg_explore for anything local — they are cached, free and need no egress. The result names its `source`: `exa` when MEMNOTH_EXA_API_KEY is set (POST to Exa), otherwise keyless DuckDuckGo HTML. Use web_fetch to read one of the returned URLs in full. Opt-in only: requires MEMNOTH_WEB_RESEARCH=1 and the code or full profile.",
+            "Discover CURRENT facts that are not in the local vault or code graph: recent releases, docs, incidents, prices, anything that could have changed since this repo was written. Prefer local memory and code-graph reads for anything local — they are cached, free and need no egress. The result names its `source`: `exa` when MEMNOTH_EXA_API_KEY is set (POST to Exa), otherwise keyless DuckDuckGo HTML. Use web_fetch to read one of the returned URLs in full. Opt-in only: requires MEMNOTH_WEB_RESEARCH=1 and the code or full profile.",
             &[
                 req(
                     "query",

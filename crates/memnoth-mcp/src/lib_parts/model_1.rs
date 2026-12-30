@@ -257,6 +257,164 @@ and its advertised count, so a host narrowing its surface can see what it
 kept. A tool you expect but cannot see is a profile setting, not a missing
 capability.
 "#;
+
+/// Every tool name defined anywhere in the server, used to recognise tool
+/// mentions in prose so profile filtering can remove what a profile cannot
+/// call.
+pub(crate) fn all_known_tool_names() -> std::collections::BTreeSet<String> {
+    crate::tool_definitions()
+        .into_iter()
+        .chain(crate::tools_agent::tool_definitions())
+        .chain(crate::agent_tool_definitions())
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The tools a profile can call: advertised directly or reached by name
+/// through `kg_more` when that hatch is advertised.
+pub(crate) fn reachable_tool_names(profile: Profile) -> std::collections::BTreeSet<String> {
+    let mut names: std::collections::BTreeSet<String> = crate::visible_tools(profile)
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    for hidden in crate::visible::hidden_kg_tools(profile) {
+        names.insert(hidden);
+    }
+    names
+}
+
+/// Tool names mentioned in text that are not reachable under the profile.
+pub(crate) fn unavailable_tool_mentions(
+    text: &str,
+    reachable: &std::collections::BTreeSet<String>,
+    known: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut missing = std::collections::BTreeSet::new();
+    // Backticked tokens catch names that are also ordinary words (`now`,
+    // `think`) and never match prose like "true now".
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else { break };
+        let token = after[..end].trim();
+        if known.contains(token) && !reachable.contains(token) {
+            missing.insert(token.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    // Recipe examples spell tools as JSON `"name": "tool"` without backticks.
+    let mut rest = text;
+    while let Some(pos) = rest.find("\"name\"") {
+        rest = &rest[pos + 6..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let trimmed = after_colon.trim_start();
+            if let Some(after_quote) = trimmed.strip_prefix('"') {
+                if let Some(end) = after_quote.find('"') {
+                    let token = &after_quote[..end];
+                    if known.contains(token) && !reachable.contains(token) {
+                        missing.insert(token.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    // Any word containing `_` that matches a defined tool is a tool mention;
+    // English prose in these strings never contains an underscore.
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if word.contains('_') && known.contains(word) && !reachable.contains(word) {
+            missing.insert(word.to_owned());
+        }
+    }
+    missing.into_iter().collect()
+}
+
+/// Drop markdown blocks that name tools the active profile cannot call, then
+/// drop sections left empty. Full keeps the template byte for byte.
+fn profile_markdown(template: &str, profile: Profile) -> String {
+    if profile == Profile::Full {
+        return template.to_string();
+    }
+    let reachable = reachable_tool_names(profile);
+    let known = all_known_tool_names();
+    let lines: Vec<&str> = template.lines().collect();
+    let mut blocks: Vec<(char, Vec<&str>)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if line.starts_with('#') {
+            blocks.push(('#', vec![line]));
+            i += 1;
+            continue;
+        }
+        let kind = if line.starts_with("- ") { '-' } else { 'p' };
+        let mut group = vec![line];
+        i += 1;
+        while i < lines.len() {
+            let next = lines[i];
+            if next.trim().is_empty() || next.starts_with('#') {
+                break;
+            }
+            if kind == '-' && next.starts_with("- ") {
+                break;
+            }
+            if kind == 'p' && next.starts_with("- ") {
+                break;
+            }
+            group.push(next);
+            i += 1;
+        }
+        blocks.push((kind, group));
+    }
+    let kept: Vec<&(char, Vec<&str>)> = blocks
+        .iter()
+        .filter(|(kind, group)| {
+            *kind == '#'
+                || unavailable_tool_mentions(&group.join(" "), &reachable, &known).is_empty()
+        })
+        .collect();
+    let mut out = String::new();
+    for (index, (kind, group)) in kept.iter().enumerate() {
+        if *kind == '#' {
+            let heading = group[0];
+            // A subheading with nothing kept before the next heading is noise.
+            if heading.starts_with('#') && !heading.starts_with("# ") {
+                let has_content = kept[index + 1..]
+                    .iter()
+                    .take_while(|(next_kind, _)| *next_kind != '#')
+                    .next()
+                    .is_some();
+                if !has_content {
+                    continue;
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&group.join("\n"));
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Instructions for the profile the server actually serves: every named tool
+/// must be callable by that profile.
+pub(crate) fn server_instructions(profile: Profile) -> String {
+    profile_markdown(SERVER_INSTRUCTIONS, profile)
+}
+
+/// The agent guide, filtered to the active profile's tool surface.
+pub(crate) fn guide_markdown(profile: Profile) -> String {
+    profile_markdown(GUIDE_MARKDOWN, profile)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Tool profile for the MCP server.
 ///
