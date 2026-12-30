@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`why` and `/evidence` show every current vault fact with its source.** `vault asof` carries provenance-aware facts and both screens read its top-level `facts` list instead of looking for facts nested inside entities. (#216)
 - **Setup web accepts requests whose body arrives after the headers, including on Windows.** Accepted sockets now switch back to blocking mode, and failed POSTs show an error in the page. (#226)
 - **Setup web no longer resets host checkboxes every 1.5 seconds.** Polling updates only the event log, preserving user selection and checkbox focus, and client-side error/verdict lines survive refreshes. Clear selection explicitly re-renders the list. (#211)
 - **Setup reports `partial` with failed client names/details when only some selected hosts succeed.** `registered` now requires every selected host to be proved; the event log and terminal summary surface the failing host. (#228)
