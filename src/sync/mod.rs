@@ -318,8 +318,18 @@ fn collect_session_data(ctx: &AppContext, mode: SyncPrivacyMode) -> Result<Vec<S
             continue;
         }
 
-        // Try to load session header to get basic info
-        let content = fs::read_to_string(&path)?;
+        // One damaged session file must not block syncing the healthy ones,
+        // and the warning names the file so it can be found and removed.
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                eprintln!(
+                    "mn cloud sync: skipping unreadable session {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
         let mut lines = content.lines();
 
         // First line is header
@@ -2024,6 +2034,23 @@ mod tests {
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].project_id.as_deref(), saved_project);
         }
+    }
+
+    #[test]
+    fn sync_skips_an_unreadable_session_and_keeps_the_valid_ones() {
+        let dir = TempDir::new().unwrap();
+        let ctx = test_context(&dir);
+        fs::create_dir_all(&ctx.sessions_dir).unwrap();
+        fs::write(
+            ctx.sessions_dir.join("session.jsonl"),
+            r#"{"version":1,"id":"session","model":"test","created_ms":0}"#,
+        )
+        .unwrap();
+        fs::write(ctx.sessions_dir.join("damaged.jsonl"), [0xffu8]).unwrap();
+        let reports = collect_session_data(&ctx, SyncPrivacyMode::MetadataOnly)
+            .expect("a damaged file must not abort the whole sync");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].id, "session");
     }
 
     #[test]
