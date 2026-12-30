@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP `next_step` calls remain valid JSON for Hindi and other non-ASCII names.** Search/explore/history suggestions now serialize names as JSON string literals instead of Rust debug escapes. (#225)
 - **`mem_ingest` on a single file keeps its own name and errors on missing paths.** Direct file ingests no longer collapse to `file:` and overwrite each other; unreadable files are reported as `files_skipped`. (#207)
 - **MCP activity journal rotation is serialized across processes.** The size check, rotation and append run under an OS file lock, and failed journal writes are logged instead of silently dropped. (#205)
 - **`mn` no longer waits on an impossible harness connection at startup.** The optional harness handshake runs only when `MEMNOTH_API_SOCKET` names a driver socket, instead of probing the per-process path and paying Windows' two-second TCP timeout for every command. (#237)

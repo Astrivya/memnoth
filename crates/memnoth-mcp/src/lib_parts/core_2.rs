@@ -243,7 +243,9 @@ fn mcp_registry() -> Registry {
                 .map(str::to_owned);
             let next_step = if has_more {
                 match &top_name {
-                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    Some(name) => {
+                        format!("vault_history {{\"name\": {}}}", json_quoted(name))
+                    }
                     None => String::new(),
                 }
             } else {
@@ -265,7 +267,13 @@ fn mcp_registry() -> Registry {
         def: &TOOL_MEM_ADD_FACT,
         call: |args, surface| {
             let entity_name = arg_str(args, "entity_name")?;
+            if entity_name.trim().is_empty() {
+                anyhow::bail!("entity_name must not be empty");
+            }
             let content = arg_str(args, "content")?;
+            if content.trim().is_empty() {
+                anyhow::bail!("content must not be empty");
+            }
             let kind = args
                 .get("kind")
                 .and_then(|v| v.as_str())

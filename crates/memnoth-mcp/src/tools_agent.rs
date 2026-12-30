@@ -700,7 +700,8 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
                     "has_more": false,
                     "unattributed_facts": 0,
                     "next_step": format!(
-                        "{asked:?} is ambiguous; call vault_history with one exact candidate name from `candidates`"
+                        "{} is ambiguous; call vault_history with one exact candidate name from `candidates`",
+                        crate::json_quoted(&asked)
                     ),
                 }));
             }
@@ -715,7 +716,9 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
                     "has_more": false,
                     "unattributed_facts": 0,
                     "next_step": format!(
-                        "no entity matches {asked:?}; call mem_search {{\"query\": {asked:?}}} to find the right name"
+                        "no entity matches {}; call mem_search {{\"query\": {}}} to find the right name",
+                        crate::json_quoted(&asked),
+                        crate::json_quoted(&asked)
                     ),
                 }));
             }
@@ -779,7 +782,8 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
     result["has_more"] = json!(has_more);
     result["next_step"] = json!(if has_more {
         format!(
-            "vault_history {{\"name\": {name:?}, \"limit\": {limit}, \"offset\": {}}}",
+            "vault_history {{\"name\": {}, \"limit\": {limit}, \"offset\": {}}}",
+            crate::json_quoted(&name),
             offset + returned
         )
     } else {
