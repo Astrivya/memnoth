@@ -23,7 +23,7 @@ fn redo(ctx: &AppContext) -> Result<Outcome> {
         bail!("no checkpoints for {session} — /checkpoint writes one first");
     }
 
-    let cursor = store.cursor(&session).unwrap_or(rows.len());
+    let cursor = store.cursor(&session).unwrap_or(rows.len() + 1);
     if cursor >= rows.len() {
         bail!(
             "already at the newest checkpoint ({} of {}) for {session}",
@@ -32,12 +32,13 @@ fn redo(ctx: &AppContext) -> Result<Outcome> {
         );
     }
 
+    let target_seq = cursor + 1;
     let target = rows
         .iter()
-        .find(|row| row.seq == cursor + 1)
-        .with_context(|| format!("checkpoint {} is missing from the store", cursor + 1))?;
+        .find(|row| row.seq == target_seq)
+        .with_context(|| format!("checkpoint {target_seq} is missing from the store"))?;
     let path = store.restore(&ctx.sessions_dir, &session, target)?;
-    store.set_cursor(&session, cursor + 1)?;
+    store.set_cursor(&session, target_seq)?;
 
     let text = format!(
         "redo → checkpoint {} \"{}\" ({} messages; {} of {})\n  written to: {}\n  resume with: mn --resume {}-rewind",
