@@ -439,6 +439,9 @@ fn port_is_valid(tail: &str) -> bool {
 /// between requests.
 fn handle_connection(stream: TcpStream, state: &Mutex<State>, shutdown: &AtomicBool) {
     let mut stream = stream;
+    // The accept loop is non-blocking; on Windows the accepted socket
+    // inherits that mode, which turns a not-yet-arrived body into WouldBlock.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let response = match read_request(&mut stream) {
@@ -666,7 +669,7 @@ fn page_html() -> String {
         if(out.data&&out.data.verdict){clientLog.push("verdict: "+out.data.verdict);var p=byId("log");p.textContent+=(p.textContent?"\n":"")+"verdict: "+out.data.verdict;}
         if(path==="/api/clear"){hostsRendered=false;clientLog=[];}
         refresh();
-      }).catch(function(){});
+      }).catch(function(){clientLog.push("error: request did not reach the console");var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: request did not reach the console";});
   }
   byId("apply").onclick=function(){post("/api/apply",{names:selected(),dry_run:false});};
   byId("dry").onclick=function(){post("/api/apply",{names:selected(),dry_run:true});};
@@ -919,6 +922,41 @@ mod tests {
         let body = String::from_utf8(response.body).expect("json body");
         assert!(!body.contains(secret), "{body}");
         assert!(body.contains("[REDACTED]"), "{body}");
+    }
+
+    #[test]
+    fn accepted_socket_waits_for_a_body_sent_after_a_pause() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path());
+        fake_hosts(dir.path());
+        let state = Arc::new(Mutex::new(State::new(test_ctx(dir.path())).expect("state")));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = {
+            let state = state.clone();
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, &state, &shutdown);
+            })
+        };
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let body = r#"{"names":[],"dry_run":true}"#;
+        let headers = format!(
+            "POST /api/apply HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(headers.as_bytes()).expect("headers");
+        client.flush().expect("flush headers");
+        std::thread::sleep(POLL_INTERVAL + Duration::from_millis(150));
+        client.write_all(body.as_bytes()).expect("body");
+        client.flush().expect("flush body");
+        let mut response = String::new();
+        client.read_to_string(&mut response).expect("read response");
+        server.join().expect("server thread");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"dry_run\":true"), "{response}");
     }
 
     #[test]
