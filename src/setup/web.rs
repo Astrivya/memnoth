@@ -633,17 +633,23 @@ fn page_html() -> String {
 (function(){
   "use strict";
   var rows=[];
+  var hostsRendered=false;
+  var clientLog=[];
   function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
   function byId(id){return document.getElementById(id);}
   function render(s){
     rows=s.rows||[];
-    byId("hosts").innerHTML=rows.map(function(row,i){
-      return '<label class="card"><input type="checkbox" data-i="'+i+'"'+(row.selected?" checked":"")+'>'+
-        '<span class="body"><span class="name">'+esc(row.name)+'</span>'+
-        '<span class="badge'+(row.detected?" det":"")+'">'+(row.detected?"detected":"not detected")+'</span>'+
-        '<span class="path">'+esc(row.path)+'</span></span></label>';
-    }).join("");
-    byId("log").textContent=(s.log||[]).join("\n");
+    if(!hostsRendered){
+      byId("hosts").innerHTML=rows.map(function(row,i){
+        return '<label class="card"><input type="checkbox" data-i="'+i+'"'+(row.selected?" checked":"")+'>'+
+          '<span class="body"><span class="name">'+esc(row.name)+'</span>'+
+          '<span class="badge'+(row.detected?" det":"")+'">'+(row.detected?"detected":"not detected")+'</span>'+
+          '<span class="path">'+esc(row.path)+'</span></span></label>';
+      }).join("");
+      hostsRendered=true;
+    }
+    var lines=(s.log||[]).concat(clientLog);
+    byId("log").textContent=lines.join("\n");
   }
   function refresh(){
     fetch("/api/state",{cache:"no-store"}).then(function(r){return r.ok?r.json():null;}).then(function(s){if(s)render(s);}).catch(function(){});
@@ -656,8 +662,9 @@ fn page_html() -> String {
     fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload||{})})
       .then(function(r){return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,data:d};});})
       .then(function(out){
-        if(!out.ok){var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: "+esc(out.data.error||"request failed");return;}
-        if(out.data&&out.data.verdict){var p=byId("log");p.textContent+=(p.textContent?"\n":"")+"verdict: "+esc(out.data.verdict);}
+        if(!out.ok){clientLog.push("error: "+(out.data.error||"request failed"));var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: "+(out.data.error||"request failed");return;}
+        if(out.data&&out.data.verdict){clientLog.push("verdict: "+out.data.verdict);var p=byId("log");p.textContent+=(p.textContent?"\n":"")+"verdict: "+out.data.verdict;}
+        if(path==="/api/clear"){hostsRendered=false;clientLog=[];}
         refresh();
       }).catch(function(){});
   }

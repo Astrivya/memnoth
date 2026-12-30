@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Setup web no longer resets host checkboxes every 1.5 seconds.** Polling updates only the event log, preserving user selection and checkbox focus, and client-side error/verdict lines survive refreshes. Clear selection explicitly re-renders the list. (#211)
 - **Setup reports `partial` with failed client names/details when only some selected hosts succeed.** `registered` now requires every selected host to be proved; the event log and terminal summary surface the failing host. (#228)
 - **TUI model-free search falls back to individual meaningful words.** Questions like "which database do we use" and "where is beta defined" now find vault facts and graph symbols, and built graphs no longer get told to run `kg index`. (#217)
 - **`vault remember` creates new entries with their summary directly**, removing the zero-length supersede version that made every new entry show up as a contradiction and appear twice in history. (#215)
