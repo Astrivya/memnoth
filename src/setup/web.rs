@@ -87,17 +87,14 @@ pub fn run(ctx: &AppContext, args: &crate::cli::SetupArgs) -> Result<Outcome> {
     let final_state = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let verdict = if final_state.last_verdict.is_empty() {
-        "no changes".to_string()
-    } else {
-        final_state.last_verdict.clone()
-    };
+    let verdict = closing_verdict(&final_state);
     let text =
         format!("setup console closed\n\nurl: {url}\nverdict: {verdict}\n\nnext: mn mcp doctor\n");
     let data = json!({
         "url": url,
         "port": port,
         "verdict": verdict,
+        "clients_written": final_state.written,
         "non_interactive": !wizard::stdin_is_terminal() || args.yes,
     });
     Ok(Outcome::new("setup", text, data))
@@ -176,6 +173,20 @@ struct State {
     rows: Vec<wizard::HostRow>,
     log: Vec<String>,
     last_verdict: String,
+    /// Clients whose config this session actually wrote, kept across later dry
+    /// runs and Clear selection so the closing summary cannot deny the writes.
+    written: Vec<String>,
+}
+
+fn closing_verdict(state: &State) -> String {
+    if !state.written.is_empty() {
+        return format!("registered: {}", state.written.join(", "));
+    }
+    if state.last_verdict.is_empty() {
+        "no changes".to_string()
+    } else {
+        state.last_verdict.clone()
+    }
 }
 
 impl State {
@@ -191,7 +202,16 @@ impl State {
             rows,
             log: Vec::new(),
             last_verdict: String::new(),
+            written: Vec::new(),
         })
+    }
+
+    fn note_written(&mut self, report: &wizard::WizardReport) {
+        for result in &report.results {
+            if result.verdict != "not configured" && !self.written.contains(&result.client) {
+                self.written.push(result.client.clone());
+            }
+        }
     }
 
     fn push_log(&mut self, line: &str) {
@@ -239,6 +259,9 @@ impl State {
             .collect();
         let report =
             wizard::apply_selected(&self.ctx, Some(self.home.clone()), &selected, dry_run)?;
+        if !dry_run {
+            self.note_written(&report);
+        }
         self.last_verdict = report.verdict.clone();
         self.push_log(&format!(
             "apply dry_run={dry_run} selected={} verdict={}",
@@ -889,6 +912,32 @@ mod tests {
         let body = String::from_utf8(response.body).expect("json body");
         assert!(!body.contains(secret), "{body}");
         assert!(body.contains("[REDACTED]"), "{body}");
+    }
+
+    #[test]
+    fn closing_verdict_keeps_clients_written_before_dry_run_and_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path());
+        fake_hosts(dir.path());
+        let mut state = State::new(test_ctx(dir.path())).expect("state");
+        let report = wizard::WizardReport {
+            dry_run: false,
+            selected: vec!["claude".to_string()],
+            results: vec![wizard::HostResult {
+                client: "claude".to_string(),
+                path: dir.path().join(".claude.json").display().to_string(),
+                verdict: "needs restart".to_string(),
+                detail: "written".to_string(),
+                proof: false,
+            }],
+            verdict: "needs restart".to_string(),
+            server_detail: String::new(),
+        };
+        state.note_written(&report);
+        state.apply(&["claude".to_string()], true).ok();
+        state.clear();
+        assert_eq!(state.written, ["claude"]);
+        assert_eq!(closing_verdict(&state), "registered: claude");
     }
 
     #[test]
