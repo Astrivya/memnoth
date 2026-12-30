@@ -1258,6 +1258,17 @@ impl CloudClient {
         Self::handle_response(self.patch(&format!("sessions/{id}"), &body)?)
     }
 
+    /// POST /api/v1/sessions/{id}/rename — move a session row to the new local
+    /// id and display name after a TUI rename.
+    ///
+    /// A local session's id is its file name, so renaming the conversation
+    /// changes both fields on the same row; history, totals and project filing
+    /// stay where they were.
+    pub fn rename_session(&self, id: &str, new_id: &str, name: &str) -> CloudResult<OkResponse> {
+        let body = serde_json::json!({ "id": new_id, "name": name });
+        Self::handle_response(self.post(&format!("sessions/{id}/rename"), &body)?)
+    }
+
     /// GET /api/v1/vault/beliefs — the org's console-visible belief vault.
     ///
     /// Kept as the stable three-argument read; use [`Self::vault_beliefs_page`]
@@ -2066,6 +2077,30 @@ mod tests {
         assert!(params.range.is_none());
         assert!(params.by.is_none());
         assert!(params.since.is_none());
+    }
+
+    #[test]
+    fn rename_session_posts_the_new_id_and_name_to_the_rename_route() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/api/v1/sessions/chat-3/rename")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body(mockito::Matcher::JsonString(
+                r#"{"id":"chat-3renamcheck","name":"chat-3renamcheck"}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"ok":true}"#)
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let answer = client
+            .rename_session("chat-3", "chat-3renamcheck", "chat-3renamcheck")
+            .expect("rename succeeds");
+
+        assert!(answer.ok);
+        mock.assert();
     }
 
     #[test]

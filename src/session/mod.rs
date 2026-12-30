@@ -39,6 +39,15 @@ pub const DEFAULT_SESSION: &str = "main";
 /// well inside every filesystem's limit.
 const MAX_NAME: usize = 64;
 
+/// Local journal of renames the cloud has not been told about yet.
+///
+/// Every rename appends `from -> to` here; the TUI reporter clears the entry
+/// after moving the cloud row, and `mn sync` replaying a leftover entry is what
+/// covers a rename that happened offline or before sign-in. Live outside the
+/// `.jsonl` session files so session listing and collection never mistake it
+/// for a conversation.
+const PENDING_RENAMES_FILE: &str = ".session-renames";
+
 /// The session directory, and the naming rule for what lives in it.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
@@ -545,6 +554,17 @@ impl SessionStore {
         }
         std::fs::rename(&source, &target)
             .with_context(|| format!("cannot rename {from} to {to}"))?;
+        // The file name is the session's identity, so the header id moves with
+        // it. Without this an inactive session renamed in the picker kept the
+        // old header id until it was opened and saved again, and a cloud sync
+        // reading the header would report the old id as a second row.
+        // Best-effort: the rename itself has already happened, and a malformed
+        // header is left for the loader to report rather than turned into a
+        // failed move with the file already at its new name.
+        let _ = rewrite_header_id(&target, &to);
+        // Remember the move until the cloud has been told; best-effort for the
+        // same reason as the header rewrite.
+        let _ = record_pending_rename(&self.dir, &from, &to);
         // The remembered working directory belongs to the conversation, not
         // to the name it happened to be saved under: a renamed session that
         // loses it resumes at the launch root for no reason the person gave.
@@ -594,6 +614,104 @@ impl SessionStore {
         }
         self.save(session)
     }
+}
+
+fn pending_renames_path(dir: &Path) -> PathBuf {
+    dir.join(PENDING_RENAMES_FILE)
+}
+
+/// Append one `from -> to` move to the local pending-rename journal.
+fn record_pending_rename(dir: &Path, from: &str, to: &str) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = pending_renames_path(dir);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    writeln!(file, "{}", json!({"from": from, "to": to}))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
+/// Every `from -> to` move still waiting to reach the control plane.
+pub(crate) fn pending_renames(dir: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(pending_renames_path(dir)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let value: Value = serde_json::from_str(line).ok()?;
+            let from = value.get("from")?.as_str()?.to_string();
+            let to = value.get("to")?.as_str()?.to_string();
+            (!from.is_empty() && !to.is_empty() && from != to).then_some((from, to))
+        })
+        .collect()
+}
+
+/// Replace the journal with exactly `entries`; an empty journal is removed
+/// rather than left as an empty file.
+pub(crate) fn write_pending_renames(dir: &Path, entries: &[(String, String)]) -> Result<()> {
+    let path = pending_renames_path(dir);
+    if entries.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot remove {}", path.display()));
+            }
+        }
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let mut out = String::new();
+    for (from, to) in entries {
+        out.push_str(&serde_json::to_string(&json!({"from": from, "to": to}))?);
+        out.push('\n');
+    }
+    let temporary = dir.join(format!("{PENDING_RENAMES_FILE}.tmp"));
+    std::fs::write(&temporary, out.as_bytes())
+        .with_context(|| format!("cannot write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
+    Ok(())
+}
+
+/// Drop the `from -> to` journal entries a reporter has just delivered.
+pub(crate) fn forget_pending_rename(dir: &Path, from: &str, to: &str) {
+    let entries = pending_renames(dir);
+    let remaining: Vec<(String, String)> = entries
+        .into_iter()
+        .filter(|(entry_from, entry_to)| entry_from != from || entry_to != to)
+        .collect();
+    let _ = write_pending_renames(dir, &remaining);
+}
+
+/// Rewrite only the `id` field of a session file's header line, preserving
+/// every body row byte-for-byte. Used by [`SessionStore::rename`] so the header
+/// agrees with the file's new name before any loader opens it.
+fn rewrite_header_id(path: &Path, id: &str) -> Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let (header_line, rest) = match text.split_once('\n') {
+        Some((header, body)) => (header, Some(body)),
+        None => (text.as_str(), None),
+    };
+    let mut header: Value = serde_json::from_str(header_line.trim_start_matches('\u{feff}').trim())
+        .context("session header is not valid JSON")?;
+    let object = header
+        .as_object_mut()
+        .context("session header is not a JSON object")?;
+    object.insert("id".to_string(), Value::String(id.to_string()));
+    let mut out = serde_json::to_string(&header)?;
+    if let Some(rest) = rest {
+        out.push('\n');
+        out.push_str(rest);
+    }
+    let temporary = path.with_extension("jsonl.tmp");
+    std::fs::write(&temporary, out.as_bytes())
+        .with_context(|| format!("cannot write {}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
+    Ok(())
 }
 
 /// A generated conversation name (`chat-12`, or the exhausted fallback `chat`)
@@ -981,6 +1099,42 @@ mod tests {
         assert!(!store.cwd_path("after").unwrap().exists());
         // A session reusing the name starts with no inherited directory.
         assert_eq!(store.load_cwd("after"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_rewrites_the_header_id_and_preserves_the_body() {
+        let dir =
+            std::env::temp_dir().join(format!("memnoth-rename-header-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir);
+        let (mut session, _) = store.load_or_create("before").unwrap();
+        store.record(&mut session, "hi", "hello").unwrap();
+
+        let renamed = store.rename("before", "after").unwrap();
+        assert_eq!(renamed, "after");
+        let text = std::fs::read_to_string(store.path("after").unwrap()).unwrap();
+        let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(header["id"], "after");
+        assert!(
+            text.contains("\"hello\""),
+            "the transcript body survives the header rewrite"
+        );
+        // Loading through the store keeps the new identity and messages.
+        let loaded = store.load("after").unwrap();
+        assert_eq!(loaded.id, "after");
+        assert_eq!(loaded.messages.len(), 2);
+        // The rename is journaled until the cloud is told, and forgetting it
+        // removes only the matching move.
+        assert_eq!(
+            pending_renames(&dir),
+            vec![("before".to_string(), "after".to_string())]
+        );
+        forget_pending_rename(&dir, "other", "after");
+        assert_eq!(pending_renames(&dir).len(), 1);
+        forget_pending_rename(&dir, "before", "after");
+        assert!(pending_renames(&dir).is_empty());
+        assert!(!dir.join(PENDING_RENAMES_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

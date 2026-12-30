@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cli::{PrivacyArgs, PrivacyCommand, SyncArgs, SyncTopArgs, SyncTopCommand};
 use crate::context::AppContext;
 use crate::output::Outcome;
+use crate::session::{pending_renames, write_pending_renames};
 use memnoth_cloud_client::{
     CloudClient, CloudError, CloudResult, HeartbeatRequest, OkResponse, SessionReport, SyncScope,
 };
@@ -464,6 +465,62 @@ fn process_queue(ctx: &AppContext, client: &CloudClient, dry_run: bool) -> Resul
         &mut sleep_fn,
         &mut log,
     )
+}
+
+/// Replay local session renames on the control plane before uploading the
+/// session rows they produced.
+///
+/// The CLI's local session id is the file name, so a rename changes the row id
+/// on the dashboard. The TUI reporter moves it immediately; this drains the
+/// local journal left by a rename that happened offline, before sign-in, or
+/// while the reporter was unavailable. A row that is already gone (`404`) needs
+/// no move — the follow-up report opens the new id — while a transport or server
+/// failure keeps the entry for the next sync.
+fn flush_pending_renames_with(
+    sessions_dir: &Path,
+    dry_run: bool,
+    rename: &mut dyn FnMut(&str, &str) -> CloudResult<OkResponse>,
+    log: &mut dyn FnMut(&str),
+) -> usize {
+    let pending = pending_renames(sessions_dir);
+    if pending.is_empty() {
+        return 0;
+    }
+    if dry_run {
+        return pending.len();
+    }
+    let mut remaining = Vec::new();
+    let mut applied = 0usize;
+    for (from, to) in pending {
+        match rename(&from, &to) {
+            Ok(response) if response.ok => applied += 1,
+            Ok(_) => {
+                log(&format!(
+                    "session rename {from} -> {to} was not confirmed; keeping it for retry"
+                ));
+                remaining.push((from, to));
+            }
+            Err(CloudError::NotFound(_)) => applied += 1,
+            Err(error) => {
+                log(&format!(
+                    "session rename {from} -> {to} failed: {error}; keeping it for retry"
+                ));
+                remaining.push((from, to));
+            }
+        }
+    }
+    if let Err(error) = write_pending_renames(sessions_dir, &remaining) {
+        log(&format!(
+            "cannot update the pending session-rename journal: {error}"
+        ));
+    }
+    applied
+}
+
+fn flush_pending_renames(ctx: &AppContext, client: &CloudClient) -> usize {
+    let mut rename = |from: &str, to: &str| client.rename_session(from, to, to);
+    let mut log = |line: &str| eprintln!("mn cloud sync: {line}");
+    flush_pending_renames_with(&ctx.sessions_dir, false, &mut rename, &mut log)
 }
 
 fn process_queue_with(
@@ -1002,6 +1059,9 @@ pub fn run_sync(ctx: &AppContext, args: &SyncArgs) -> Result<Outcome> {
         ));
     }
 
+    // Move any cloud rows a rename moved locally before the new ids are sent.
+    flush_pending_renames(ctx, &client);
+
     // Collect new session data and add to queue
     let new_items = collect_session_data(ctx, mode)?;
     let mut queue = SyncQueue::load(&queue_path)?;
@@ -1076,6 +1136,9 @@ fn run_watch_mode(
         std::collections::HashMap::new();
 
     loop {
+        if !dry_run {
+            flush_pending_renames(ctx, &client);
+        }
         // Check for new sessions every 10 seconds
         if last_queue_check.elapsed() >= Duration::from_secs(10) {
             let collected = collect_session_data(ctx, mode)?;
@@ -2011,6 +2074,63 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("mutually exclusive")
+        );
+    }
+
+    #[test]
+    fn pending_session_renames_replay_before_reports_and_keep_failures() {
+        let dir = TempDir::new().unwrap();
+        let sessions = dir.path().join("sessions");
+        write_pending_renames(
+            &sessions,
+            &[
+                ("old".to_string(), "new".to_string()),
+                ("gone".to_string(), "gone2".to_string()),
+                ("retry".to_string(), "retry2".to_string()),
+            ],
+        )
+        .unwrap();
+
+        let mut calls = Vec::new();
+        let mut logs = Vec::new();
+        let applied = {
+            let mut rename = |from: &str, to: &str| -> CloudResult<OkResponse> {
+                calls.push((from.to_string(), to.to_string()));
+                match from {
+                    "old" => Ok(OkResponse { ok: true }),
+                    "gone" => Err(CloudError::NotFound("session not found".into())),
+                    _ => Err(CloudError::NetworkError("offline".into())),
+                }
+            };
+            let mut log = |line: &str| logs.push(line.to_string());
+            flush_pending_renames_with(&sessions, false, &mut rename, &mut log)
+        };
+        assert_eq!(applied, 2, "success and an already-missing row both clear");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            pending_renames(&sessions),
+            vec![("retry".to_string(), "retry2".to_string())],
+            "only the failure stays queued"
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("retry -> retry2") && line.contains("failed"))
+        );
+
+        calls.clear();
+        let would = {
+            let mut rename = |from: &str, to: &str| -> CloudResult<OkResponse> {
+                calls.push((from.to_string(), to.to_string()));
+                Ok(OkResponse { ok: true })
+            };
+            let mut log = |_line: &str| {};
+            flush_pending_renames_with(&sessions, true, &mut rename, &mut log)
+        };
+        assert_eq!(would, 1);
+        assert!(calls.is_empty(), "a dry run sends nothing");
+        assert_eq!(
+            pending_renames(&sessions),
+            vec![("retry".to_string(), "retry2".to_string())]
         );
     }
 

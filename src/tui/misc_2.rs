@@ -793,10 +793,19 @@ fn switch_session(
             // The file moved, so the writer moves with it: `Session::id` is the
             // file name, and leaving it behind would recreate the old path on
             // the next save.
-            if app.name == from {
+            let active = app.name == from;
+            if active {
                 session.id = renamed.clone();
                 app.name = renamed.clone();
             }
+            // A remote console row is keyed by the old file name; move it too
+            // so the next refresh shows the new name instead of the old row.
+            crate::report::renamed(
+                ctx,
+                &from,
+                &renamed,
+                if active { Some(&*session) } else { None },
+            );
             app.push(
                 EntryRole::Info,
                 format!("renamed \"{from}\" to \"{renamed}\""),

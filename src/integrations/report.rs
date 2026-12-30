@@ -25,7 +25,9 @@ use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use memnoth_cloud_client::{BatchIngestRequest, HeartbeatRequest, IngestEvent, SessionReport};
+use memnoth_cloud_client::{
+    BatchIngestRequest, CloudError, HeartbeatRequest, IngestEvent, SessionReport,
+};
 use memnoth_session::{Role, Session};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -66,6 +68,15 @@ struct Job {
     event: Event,
 }
 
+/// One queued rename: the old id the plane knows and the new identity the local
+/// file now has, plus the live session when the rename touched the open screen.
+struct RenameJob {
+    ctx: AppContext,
+    from: String,
+    to: String,
+    session: Option<Session>,
+}
+
 /// Report that a conversation has been opened.
 ///
 /// Called once per screen, after the session file has been read or created: the
@@ -90,6 +101,27 @@ pub fn updated(ctx: &AppContext, name: &str, session: &Session) {
 /// session the dashboard shows and the charts never count.
 pub fn finished(ctx: &AppContext, name: &str, session: &Session) {
     enqueue(ctx, name, session, Event::Finished);
+}
+
+/// Report that a conversation was renamed in the TUI.
+///
+/// The session's file name is its id, so a rename changes both the id and the
+/// display name. The plane moves the existing row (`POST
+/// /api/v1/sessions/{from}/rename`) instead of leaving the old label behind and
+/// growing a second row on the next turn. When the renamed conversation is the
+/// one this screen is recording, `session` is passed so a row that was never
+/// reported yet gets created under the new id too.
+pub fn renamed(ctx: &AppContext, from: &str, to: &str, session: Option<&Session>) {
+    if from.is_empty() || from == to || to.is_empty() || !signed_in(ctx) {
+        return;
+    }
+    let job = RenameJob {
+        ctx: ctx.clone(),
+        from: from.to_string(),
+        to: to.to_string(),
+        session: session.cloned(),
+    };
+    let _ = worker().send(Message::Renamed(Box::new(job)));
 }
 
 /// Aggregate the local MCP activity ledger into UTC daily call counts for the
@@ -368,6 +400,8 @@ enum Message {
     // barrier beside it is sixteen bytes. Unboxed, every queue slot paid for
     // the largest row a session could produce.
     Report(Box<Job>),
+    /// A session rename to replay before any later report for the new id.
+    Renamed(Box<RenameJob>),
     /// Aggregate graph counts, queued after a successful local index.
     Graph(Box<AppContext>),
     /// Answered only after every message queued before it has been handled,
@@ -415,6 +449,7 @@ fn worker() -> &'static Sender<Message> {
                 while let Ok(message) = rx.recv() {
                     match message {
                         Message::Report(job) => send(&job),
+                        Message::Renamed(job) => send_rename(&job),
                         Message::Graph(ctx) => send_graph_snapshot(&ctx),
                         // Every earlier message has been handled by the time this
                         // arrives, because one thread consumes the channel in
@@ -487,6 +522,65 @@ fn send(job: &Job) {
         append_log(
             Some(&job.ctx),
             &format!("POST /api/v1/instances/heartbeat failed: {error}"),
+        );
+    }
+}
+
+/// Move a renamed session's cloud row, then refresh its report when it is the
+/// conversation still open on this screen.
+///
+/// A missing row is not an error: the session may have been created before
+/// telemetry was on, so the follow-up report opens it under the new id. Other
+/// failures are logged and leave the local file as the record of truth.
+fn send_rename(job: &RenameJob) {
+    if !job.ctx.config().telemetry_enabled() {
+        return;
+    }
+    let client = match crate::sync::get_cloud_client(&job.ctx) {
+        Ok(client) => client,
+        Err(error) => {
+            append_log(Some(&job.ctx), &format!("no client for rename: {error}"));
+            return;
+        }
+    };
+    let refresh = match client.rename_session(&job.from, &job.to, &job.to) {
+        Ok(_) => {
+            crate::session::forget_pending_rename(&job.ctx.sessions_dir, &job.from, &job.to);
+            true
+        }
+        // Leave the journal entry for sync to drain: the row may be missing
+        // because it was never reported (the follow-up report opens it), or
+        // because an earlier rename in the same chain has not landed yet.
+        Err(CloudError::NotFound(_)) => job.session.is_some(),
+        Err(error) => {
+            append_log(
+                Some(&job.ctx),
+                &format!("POST /api/v1/sessions/{}/rename failed: {error}", job.from),
+            );
+            false
+        }
+    };
+    let Some(session) = job.session.as_ref() else {
+        return;
+    };
+    if !refresh {
+        return;
+    }
+    let mode = crate::sync::get_sync_privacy_mode(&job.ctx);
+    let project = project_id(&job.ctx);
+    let report = body(
+        &job.ctx.root,
+        Some(&job.ctx.home),
+        mode,
+        project.as_deref(),
+        &job.to,
+        session,
+        Event::Updated,
+    );
+    if let Err(error) = client.record_session(&report) {
+        append_log(
+            Some(&job.ctx),
+            &format!("POST /api/v1/sessions for {} failed: {error}", report.id),
         );
     }
 }
@@ -1278,6 +1372,27 @@ mod tests {
         assert_eq!(summary["message_counts"]["assistant"], 2);
         assert_eq!(summary["message_counts"]["tool_calls"], 1);
         assert_eq!(summary["last_assistant_msg"], "done");
+    }
+
+    /// After a rename the session report carries the new file-name id and the
+    /// new display name, still marked running with no end time.
+    #[test]
+    fn a_renamed_session_report_carries_the_new_id_and_name() {
+        let mut session = Session::new("memnoth/auto");
+        session.id = "chat-3renamcheck".to_string();
+        let report = body(
+            std::path::Path::new("/home/dev/project"),
+            None,
+            SyncPrivacyMode::MetadataOnly,
+            None,
+            "chat-3renamcheck",
+            &session,
+            Event::Updated,
+        );
+        assert_eq!(report.id, "chat-3renamcheck");
+        assert_eq!(report.name, "chat-3renamcheck");
+        assert_eq!(report.status, "running");
+        assert!(report.ended_at.is_none());
     }
 
     /// A session with no turns yet reports no transcript at all, so the console

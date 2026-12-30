@@ -470,9 +470,11 @@ fn open_plan(
 fn rename_session(app: &mut App, ctx: &AppContext, session: &mut Session, name: &str) {
     match crate::tui::commands::rename::run(ctx, name) {
         Ok(outcome) => {
+            let from = outcome.data["from"].as_str().unwrap_or_default().to_string();
             let renamed = outcome.data["to"].as_str().unwrap_or_default().to_string();
             session.id = renamed.clone();
-            app.name = renamed;
+            app.name = renamed.clone();
+            crate::report::renamed(ctx, &from, &renamed, Some(&*session));
             app.push(EntryRole::Info, outcome.text);
         }
         Err(error) => app.push(EntryRole::Error, error.message),
