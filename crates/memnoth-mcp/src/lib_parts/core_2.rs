@@ -133,7 +133,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         let method = if relaxed {
@@ -148,7 +148,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         (items, format!("{base_ranking} (cross-encoder unavailable)"))
@@ -161,7 +161,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         (items, method)
@@ -171,7 +171,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         let reason = if llm::client().is_some() {
@@ -188,7 +188,7 @@ fn mcp_registry() -> Registry {
                     .into_iter()
                     .map(|(e, score)| {
                         note_access(surface.engine(), e.id, now);
-                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                     })
                     .collect();
                 let method = if relaxed {
@@ -205,7 +205,7 @@ fn mcp_registry() -> Registry {
                     .into_iter()
                     .map(|(e, score)| {
                         note_access(surface.engine(), e.id, now);
-                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                     })
                     .collect();
                 (items, base_ranking)

@@ -860,7 +860,7 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
     for id in &ids {
         let row = conn
             .query_row(
-                "SELECT id, name, canonical_name, valid_from, valid_to \
+                "SELECT id, name, canonical_name, valid_from, valid_to, summary \
                    FROM entities WHERE id = ?1 AND valid_from <= ?2 \
                      AND (valid_to IS NULL OR valid_to > ?2) \
                      AND (invalid_at IS NULL OR invalid_at > ?2)",
@@ -872,6 +872,7 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
                         "canonical_name": r.get::<_, Option<String>>(2)?,
                         "valid_from": r.get::<_, i64>(3)?,
                         "valid_to": r.get::<_, Option<i64>>(4)?,
+                        "summary": r.get::<_, Option<String>>(5)?,
                     }))
                 },
             )

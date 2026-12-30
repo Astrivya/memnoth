@@ -574,6 +574,25 @@ fn mem_supersede(
     // and copies each fact's whole temporal record.
     let (successor_id, copied, rewired) =
         engine.mem_supersede(&target.name, new_name, summary, confidence, reason, now)?;
+    // The corrected statement is new knowledge, not just a renamed container:
+    // record it as a fact so fact search finds the correction too.
+    if let Some(text) = summary.map(str::trim).filter(|text| !text.is_empty()) {
+        let provenance = json!({
+            "agent": "mcp",
+            "source": "mem_supersede",
+            "reason": reason,
+        })
+        .to_string();
+        let _ = engine.ingest_observation_attributed(
+            successor_id,
+            text,
+            "fact",
+            confidence.unwrap_or(0.9),
+            now,
+            &provenance,
+            Some(now),
+        );
+    }
 
     let successor = engine.entity_at(successor_id, now)?;
     Ok(json!({
