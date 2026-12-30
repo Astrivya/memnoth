@@ -687,11 +687,30 @@ impl Overlay for SessionsOverlay {
             self.render_list(frame, body);
         }
 
-        frame.render_widget(
-            Paragraph::new(ellipsize(&self.keys(), footer.width as usize))
-                .style(Style::default().fg(t.muted)),
-            footer,
-        );
+        if let Some(buffer) = &self.renaming {
+            let line = Line::from(vec![
+                Span::styled(
+                    "rename  ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    buffer.clone(),
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("▌", Style::default().fg(t.accent)),
+                Span::styled(
+                    "  enter renames · esc cancels",
+                    Style::default().fg(t.muted),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(line), footer);
+        } else {
+            frame.render_widget(
+                Paragraph::new(ellipsize(&self.keys(), footer.width as usize))
+                    .style(Style::default().fg(t.muted)),
+                footer,
+            );
+        }
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
