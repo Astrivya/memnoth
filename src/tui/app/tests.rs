@@ -2497,9 +2497,18 @@ fn an_empty_combined_search_says_what_to_do_next() {
     let answer = combined_search_answer(
         &Ok(serde_json::json!({"count": 0})),
         &Ok(serde_json::json!({"count": 0})),
+        false,
     );
     assert!(answer.contains("kg index"));
     assert!(answer.contains("vault remember"));
+
+    let built = combined_search_answer(
+        &Ok(serde_json::json!({"count": 0})),
+        &Ok(serde_json::json!({"count": 0})),
+        true,
+    );
+    assert!(!built.contains("kg index"), "{built}");
+    assert!(built.contains("vault remember"), "{built}");
 }
 
 fn mention_workspace() -> tempfile::TempDir {
