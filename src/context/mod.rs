@@ -639,9 +639,6 @@ impl AppContext {
             .flatten();
         let previous_root = std::mem::replace(&mut self.root, root);
         self.previous_root = Some(previous_root);
-        if graph_path.starts_with(project_state_dir(&self.root)) {
-            ensure_graph_ignored(&self.root);
-        }
         self.graph_path = graph_path;
         if let Some(vault_path) = next_vault {
             self.vault_path = vault_path;
@@ -723,10 +720,6 @@ impl AppContext {
         let graph_path = std::env::var_os("MEMNOTH_GRAPH")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(".memnoth").join("graph.db"));
-
-        if graph_path.starts_with(project_state_dir(&root)) {
-            ensure_graph_ignored(&root);
-        }
 
         // Owned before `config` moves: `namespace` is a view into the loaded
         // config, and the struct build moves that config.
