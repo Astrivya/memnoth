@@ -360,7 +360,10 @@ fn an_env_named_config_dir_is_honoured_for_codex() {
         .filter_map(toml::Value::as_str)
         .collect();
     assert!(disabled.contains(&"mem_add_fact"), "{disabled:?}");
-    assert!(disabled.contains(&"kg_index"), "{disabled:?}");
+    assert!(
+        !disabled.contains(&"kg_index"),
+        "the server allows kg_index while read-only: {disabled:?}"
+    );
     assert!(!disabled.contains(&"mem_search"), "{disabled:?}");
     assert!(!disabled.contains(&"mem_find_facts"), "{disabled:?}");
     assert!(!disabled.contains(&"think"), "{disabled:?}");
