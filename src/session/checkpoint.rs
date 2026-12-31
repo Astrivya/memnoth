@@ -134,7 +134,8 @@ impl CheckpointStore {
                 continue;
             }
             let text = std::fs::read_to_string(&path)?;
-            if let Ok(row) = serde_json::from_str::<Checkpoint>(&text) {
+            if let Ok(mut row) = serde_json::from_str::<Checkpoint>(&text) {
+                row.snapshot = path.with_extension("jsonl").display().to_string();
                 rows.push(row);
             }
         }

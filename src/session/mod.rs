@@ -552,8 +552,27 @@ impl SessionStore {
         if target.exists() {
             bail!("session \"{to}\" already exists");
         }
-        std::fs::rename(&source, &target)
-            .with_context(|| format!("cannot rename {from} to {to}"))?;
+        let checkpoints = self
+            .dir
+            .parent()
+            .context("session directory has no parent")?
+            .join("checkpoints");
+        let old = checkpoints.join(&from);
+        let new = checkpoints.join(&to);
+        if new.try_exists()? {
+            bail!("checkpoint history already exists for {to}");
+        }
+        let move_history = old.try_exists()?;
+        if move_history {
+            std::fs::rename(&old, &new).context("cannot move checkpoint history")?;
+        }
+        if let Err(error) = std::fs::rename(&source, &target) {
+            if move_history {
+                std::fs::rename(&new, &old)
+                    .context("cannot roll back checkpoint history rename")?;
+            }
+            return Err(error).with_context(|| format!("cannot rename {from} to {to}"));
+        }
         // The file name is the session's identity, so the header id moves with
         // it. Without this an inactive session renamed in the picker kept the
         // old header id until it was opened and saved again, and a cloud sync
