@@ -1,6 +1,56 @@
 fn mcp_registry() -> Registry {
     let mut registry = Registry::empty();
 
+    // ── unified context surface ──────────────────────────────────────────
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_SEARCH,
+        call: |args, surface| {
+            crate::context::search(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_REMEMBER,
+        call: |args, surface| {
+            crate::context::remember(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_CORRECT,
+        call: |args, surface| {
+            crate::context::correct(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_SUPERSEDE,
+        call: |args, surface| {
+            crate::context::supersede(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_FORGET,
+        call: |args, surface| {
+            crate::context::forget(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_EXPLAIN,
+        call: |args, surface| {
+            crate::context::explain(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_PACK,
+        call: |args, surface| {
+            crate::context::pack(surface.engine(), surface.workspace(), args)
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_STALE,
+        call: |args, surface| {
+            crate::context::stale(surface.engine(), surface.workspace(), args)
+        },
+    });
+
     // ── vault surface ────────────────────────────────────────────────────
     registry.add(McpTool {
         def: &TOOL_MEM_SEARCH,

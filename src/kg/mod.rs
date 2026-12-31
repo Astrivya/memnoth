@@ -23,6 +23,7 @@
 //! and `doctor` call `status`.
 
 pub mod causal;
+mod design;
 pub mod drift;
 mod extract;
 pub mod oracle;
@@ -721,6 +722,8 @@ fn index_at(
     // different fact from "when did the content last change".
     if !rebuild && changed.is_empty() && deleted.is_empty() && existing.len() == files.len() {
         graph.set_meta("built_at_ms", &now.to_string())?;
+        design::upsert(&graph, root)?;
+        graph.rebuild_calls()?;
         progress("no changes: the graph is already current");
         let counts = graph.counts()?;
         return Ok(IndexReport {
@@ -871,6 +874,8 @@ fn index_at(
             graph.insert_refs(&file.relative, &refs)?;
         }
 
+        design::upsert(graph, root)?;
+        graph.rebuild_calls()?;
         graph.set_meta("root", &root_label)?;
         graph.set_meta("built_at_ms", &now.to_string())?;
         graph.set_meta("refs_truncated", if truncated { "1" } else { "0" })?;
@@ -1397,9 +1402,9 @@ pub fn search(ctx: &AppContext, query: &[String], limit: usize) -> Result<Vec<Sy
     let graph = open_for_read(ctx)?;
     let mut seen: HashSet<(String, String, usize)> = HashSet::new();
     let mut hits = Vec::new();
-    for row in graph.like_name(trimmed, MAX_SEARCH_SCAN)? {
+    let mut push = |row: store::SearchRow, hits: &mut Vec<SymbolHit>| {
         if !seen.insert((row.name.clone(), row.path.clone(), row.line)) {
-            continue;
+            return;
         }
         hits.push(SymbolHit {
             name: row.name,
@@ -1408,8 +1413,31 @@ pub fn search(ctx: &AppContext, query: &[String], limit: usize) -> Result<Vec<Sy
             line: row.line,
             container: row.container,
         });
+    };
+    for row in graph.like_name(trimmed, MAX_SEARCH_SCAN)? {
+        push(row, &mut hits);
         if hits.len() >= limit {
             break;
+        }
+    }
+    // Multi-word queries such as "brand colors" should also find a token named
+    // `brand_colors` or `brand colors #22c55e`: require every word to appear in
+    // the name when the literal phrase did not.
+    let words: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|word| word.to_ascii_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if hits.is_empty() && words.len() > 1 {
+        let first = trimmed.split_whitespace().next().unwrap_or(trimmed);
+        for row in graph.like_name(first, MAX_SEARCH_SCAN)? {
+            let lower = row.name.to_ascii_lowercase().replace(['_', '-'], " ");
+            if words.iter().all(|word| lower.contains(word.as_str())) {
+                push(row, &mut hits);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
         }
     }
     Ok(hits)
@@ -4573,6 +4601,51 @@ mod tests {
                 report.imports
             );
         }
+    }
+
+    #[test]
+    fn index_resolves_simple_call_edges_and_design_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn callee() {}\nfn caller() { callee(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("globals.css"),
+            ":root {\n  --color-primary: #22c55e;\n}\n",
+        )
+        .unwrap();
+        let direct = design::extract(dir.path());
+        assert!(!direct.is_empty(), "design extract found nothing");
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let conn = rusqlite::Connection::open(&ctx.graph_path).unwrap();
+        let callers: Vec<String> = {
+            let mut statement = conn
+                .prepare("SELECT caller_name FROM calls WHERE callee_name = 'callee'")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert_eq!(callers, vec!["caller".to_string()]);
+        let hits = search(&ctx, &["brand colors".to_string()], 10).unwrap();
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM symbols ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            hits.iter().any(|hit| hit.name == "brand colors"),
+            "{hits:?} names={names:?}"
+        );
+        assert!(search(&ctx, &["SEO".to_string()], 10).is_ok());
     }
 
     /// Issue #55: the outline paired a child with a parent by the parent's

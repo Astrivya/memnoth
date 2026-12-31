@@ -104,7 +104,7 @@ async fn stdio_supports_legacy_initialize_and_legacy_tools_list() {
     responses.read_line(&mut line).await.unwrap();
     let listed: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(listed["id"], 2);
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 32);
     assert!(listed["result"].get("resultType").is_none());
     assert!(listed["result"].get("_meta").is_none());
     assert!(listed["result"].get("ttlMs").is_none());
@@ -181,11 +181,11 @@ async fn legacy_stdio_lifecycle_keeps_the_profile_tool_boundary() {
 }
 
 #[test]
-fn tools_list_full_surface_has_53() {
+fn tools_list_full_surface_has_61() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(2, "tools/list", json!({}))).unwrap();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 53);
+    assert_eq!(tools.len(), 61);
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn coord_task_dependency_complete_and_release_tools_work() {
 #[test]
 fn schemas_declare_required_and_descriptions() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 47);
+    assert_eq!(defs.len(), 55);
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         let s = &def["inputSchema"];
@@ -340,7 +340,7 @@ fn kg_index_advertises_the_embed_opt_out() {
 #[test]
 fn annotations_classify_all_tools() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 47);
+    assert_eq!(defs.len(), 55);
     let mut read_only = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap().to_string();
@@ -366,6 +366,10 @@ fn annotations_classify_all_tools() {
     assert_eq!(
         read_only,
         vec![
+            "context_explain",
+            "context_pack",
+            "context_search",
+            "context_stale",
             "coord_inbox",
             "coord_status",
             "coord_task_list",
@@ -401,9 +405,17 @@ fn annotations_classify_all_tools() {
         defs.iter().find(|d| d["name"] == "mem_ingest").unwrap()["annotations"]["openWorldHint"],
         json!(true)
     );
-    // The destructive quartet closes or replaces vault state, so a host
+    // The destructive family closes or replaces vault state, so a host
     // gating on destructiveHint has to see it before the call runs.
-    for name in ["mem_forget", "mem_merge", "mem_supersede", "mem_ingest"] {
+    for name in [
+        "mem_forget",
+        "mem_merge",
+        "mem_supersede",
+        "mem_ingest",
+        "context_correct",
+        "context_supersede",
+        "context_forget",
+    ] {
         let a = &defs.iter().find(|d| d["name"] == name).unwrap()["annotations"];
         assert_eq!(a["destructiveHint"], json!(true), "{name} is destructive");
         assert_eq!(a["readOnlyHint"], json!(false), "{name} is not read-only");
@@ -841,10 +853,10 @@ fn profile_filters_tool_list() {
             .len()
     };
     assert_eq!(count(Profile::Micro), 6);
-    assert_eq!(count(Profile::Memory), 24);
-    assert_eq!(count(Profile::Code), 22);
+    assert_eq!(count(Profile::Memory), 32);
+    assert_eq!(count(Profile::Code), 26);
     assert_eq!(count(Profile::Coord), 16);
-    assert_eq!(count(Profile::Full), 53);
+    assert_eq!(count(Profile::Full), 61);
 }
 
 /// The moat, asserted by name — with the docstring's own reason in the
@@ -1051,8 +1063,8 @@ fn profile_membership_is_a_pure_function_of_metadata() {
 fn memory_profile_stays_within_a_defensible_size() {
     let names = Profile::Memory.tool_names();
     assert!(
-        names.len() <= 24,
-        "Profile::Memory exposes {} tools, over the 24-tool ceiling.\n\
+        names.len() <= 32,
+        "Profile::Memory exposes {} tools, over the 32-tool ceiling.\n\
              Profiles exist to cut context tax, which memorix markets explicitly: it ships micro \
              9 / lite 20, codegraph advertises one tool, codebase-memory-mcp ships scout 7 / \
              analysis 11. A host that wanted everything would load `full`.\n\
@@ -1485,4 +1497,363 @@ fn the_preference_arm_reorders_only_on_intent_and_only_marker_bearing_documents(
         serde_json::to_string(&neutral_boost["results"]).unwrap(),
         "a factual question must be untouched by the preference arm"
     );
+}
+
+/// The legacy stdio path: a 2025-11-25 client that declared elicitation in
+/// `initialize` is asked through a server-initiated `elicitation/create`
+/// request, and the vault changes only when the user accepts and ticks confirm.
+/// Declining or cancelling writes nothing.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn legacy_stdio_elicitation_asks_before_confirmed_writes() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _queue = hold_notification_queue();
+    let (engine, coord) = setup();
+    let (mut request_tx, request_rx) = tokio::io::duplex(65_536);
+    let (response_tx, response_rx) = tokio::io::duplex(65_536);
+    let server = tokio::spawn(serve(
+        engine,
+        coord,
+        Profile::Memory,
+        None,
+        request_rx,
+        response_tx,
+        None,
+    ));
+    let mut responses = BufReader::new(response_rx);
+
+    async fn send(tx: &mut tokio::io::DuplexStream, value: Value) {
+        tx.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        tx.flush().await.unwrap();
+    }
+    async fn read(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "server closed the stream while a reply was expected");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"elicitation": {}},
+                "clientInfo": {"name": "legacy-elicitation", "version": "1.0"}
+            }
+        }),
+    )
+    .await;
+    let initialized = read(&mut responses).await;
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+
+    // Accept: the write runs only after the client answers the server request.
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "mem_add_fact", "arguments": {"entity_name": "Alpha", "content": "legacy alpha"}}
+        }),
+    )
+    .await;
+    assert_ne!(read(&mut responses).await["result"]["isError"], true);
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "mem_forget", "arguments": {"name": "Alpha", "reason": "obsolete"}}
+        }),
+    )
+    .await;
+    let ask = read(&mut responses).await;
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    assert!(
+        ask["id"].is_string(),
+        "server request id must be a string: {ask}"
+    );
+    assert_eq!(ask["params"]["mode"], "form", "{ask}");
+    assert_eq!(
+        ask["params"]["requestedSchema"]["properties"]["confirm"]["type"], "boolean",
+        "{ask}"
+    );
+    let elicitation_id = ask["id"].clone();
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": elicitation_id,
+            "result": {"action": "accept", "content": {"confirm": true}}
+        }),
+    )
+    .await;
+    let forgotten = read(&mut responses).await;
+    assert_eq!(forgotten["id"], 3, "{forgotten}");
+    assert_ne!(forgotten["result"]["isError"], true, "{forgotten}");
+    assert!(
+        forgotten["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("revoked"),
+        "{forgotten}"
+    );
+
+    // Decline: nothing is written and the entity is still current.
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "mem_add_fact", "arguments": {"entity_name": "Beta", "content": "legacy beta"}}
+        }),
+    )
+    .await;
+    assert_ne!(read(&mut responses).await["result"]["isError"], true);
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "mem_forget", "arguments": {"name": "Beta", "reason": "obsolete"}}
+        }),
+    )
+    .await;
+    let ask = read(&mut responses).await;
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": ask["id"],
+            "result": {"action": "decline"}
+        }),
+    )
+    .await;
+    let denied = read(&mut responses).await;
+    assert_eq!(denied["id"], 5, "{denied}");
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let denial = denied["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(denial.contains("nothing was written"), "{denial}");
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "mem_search", "arguments": {"query": "Beta"}}
+        }),
+    )
+    .await;
+    let still_there = read(&mut responses).await;
+    assert!(
+        still_there["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Beta"),
+        "a declined forget must leave the entity: {still_there}"
+    );
+
+    // Cancel: same guarantee as decline.
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "mem_add_fact", "arguments": {"entity_name": "Gamma", "content": "legacy gamma"}}
+        }),
+    )
+    .await;
+    assert_ne!(read(&mut responses).await["result"]["isError"], true);
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "mem_forget", "arguments": {"name": "Gamma", "reason": "obsolete"}}
+        }),
+    )
+    .await;
+    let ask = read(&mut responses).await;
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": ask["id"],
+            "result": {"action": "cancel"}
+        }),
+    )
+    .await;
+    let cancelled = read(&mut responses).await;
+    assert_eq!(cancelled["id"], 8, "{cancelled}");
+    assert_eq!(cancelled["result"]["isError"], true, "{cancelled}");
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "mem_search", "arguments": {"query": "Gamma"}}
+        }),
+    )
+    .await;
+    let still_there = read(&mut responses).await;
+    assert!(
+        still_there["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Gamma"),
+        "a cancelled forget must leave the entity: {still_there}"
+    );
+
+    drop(request_tx);
+    server.await.unwrap().unwrap();
+}
+
+/// A legacy client that answered the handshake without declaring elicitation
+/// is refused with a message naming the revision that can confirm, and no
+/// server-initiated request is sent.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn legacy_stdio_without_elicitation_is_refused_with_revision_hint() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _queue = hold_notification_queue();
+    let (engine, coord) = setup();
+    let (mut request_tx, request_rx) = tokio::io::duplex(65_536);
+    let (response_tx, response_rx) = tokio::io::duplex(65_536);
+    let server = tokio::spawn(serve(
+        engine,
+        coord,
+        Profile::Memory,
+        None,
+        request_rx,
+        response_tx,
+        None,
+    ));
+    let mut responses = BufReader::new(response_rx);
+
+    async fn send(tx: &mut tokio::io::DuplexStream, value: Value) {
+        tx.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        tx.flush().await.unwrap();
+    }
+    async fn read(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "server closed the stream while a reply was expected");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "legacy-no-elicitation", "version": "1.0"}
+            }
+        }),
+    )
+    .await;
+    let _ = read(&mut responses).await;
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "mem_add_fact", "arguments": {"entity_name": "Delta", "content": "legacy delta"}}
+        }),
+    )
+    .await;
+    assert_ne!(read(&mut responses).await["result"]["isError"], true);
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "mem_forget", "arguments": {"name": "Delta", "reason": "obsolete"}}
+        }),
+    )
+    .await;
+    let refused = read(&mut responses).await;
+    assert_eq!(
+        refused["id"], 3,
+        "no server-initiated request may arrive: {refused}"
+    );
+    assert!(refused.get("method").is_none(), "{refused}");
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let message = refused["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("nothing was written"), "{message}");
+    assert!(message.contains("MCP 2026-07-28"), "{message}");
+
+    drop(request_tx);
+    server.await.unwrap().unwrap();
+}
+
+/// EOF while the server waits for the legacy elicitation answer is a refusal,
+/// not a hung dispatcher or a silent write.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn legacy_stdio_eof_during_elicitation_writes_nothing() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _queue = hold_notification_queue();
+    let (engine, coord) = setup();
+    let (mut request_tx, request_rx) = tokio::io::duplex(65_536);
+    let (response_tx, response_rx) = tokio::io::duplex(65_536);
+    let server = tokio::spawn(serve(
+        engine,
+        coord,
+        Profile::Memory,
+        None,
+        request_rx,
+        response_tx,
+        None,
+    ));
+    let mut responses = BufReader::new(response_rx);
+
+    async fn send(tx: &mut tokio::io::DuplexStream, value: Value) {
+        tx.write_all(format!("{value}\n").as_bytes()).await.unwrap();
+        tx.flush().await.unwrap();
+    }
+    async fn read(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "server closed the stream while a reply was expected");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"elicitation": {}},
+                "clientInfo": {"name": "legacy-eof", "version": "1.0"}
+            }
+        }),
+    )
+    .await;
+    let _ = read(&mut responses).await;
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "mem_add_fact", "arguments": {"entity_name": "Epsilon", "content": "legacy epsilon"}}
+        }),
+    )
+    .await;
+    assert_ne!(read(&mut responses).await["result"]["isError"], true);
+    send(
+        &mut request_tx,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "mem_forget", "arguments": {"name": "Epsilon", "reason": "obsolete"}}
+        }),
+    )
+    .await;
+    let ask = read(&mut responses).await;
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+
+    // Close stdin without answering: the pending ask is denied.
+    drop(request_tx);
+    let refused = read(&mut responses).await;
+    assert_eq!(refused["id"], 3, "{refused}");
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    server.await.unwrap().unwrap();
 }

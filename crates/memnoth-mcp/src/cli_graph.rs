@@ -381,14 +381,50 @@ impl CliGraph {
         vec!["?"; count].join(",")
     }
 
-    /// Shortest call path between two symbols (`kg_why`): BFS over the
-    /// container-scoped mention graph, the same lexical relation `callpath`
-    /// uses in the CLI. Names not declared in the graph resolve to nothing.
+    /// Whether this graph carries resolved call rows.
+    pub(crate) fn has_calls(&self) -> bool {
+        self.count("calls") > 0
+    }
+
+    fn call_edges(&self) -> Vec<(String, String, String, String, i64)> {
+        let Ok(mut statement) = self.conn.prepare(
+            "SELECT caller_name, caller_path, callee_name, callee_path, line
+             FROM calls ORDER BY caller_name, callee_name, line",
+        ) else {
+            return Vec::new();
+        };
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Call-path between two symbols, preferring resolved call edges when the
+    /// graph has them and falling back to declaration-scoped mentions.
     pub(crate) fn callpath(&self, from: &str, to: &str) -> Result<Value> {
-        use std::collections::{HashSet, VecDeque};
+        use std::collections::{HashMap, HashSet, VecDeque};
 
         let from_names = self.names(from)?;
         let to_names = self.names(to)?;
+        let calls = self.call_edges();
+        let has_calls = !calls.is_empty();
+        let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+        if has_calls {
+            for (caller, _, callee, _, _) in &calls {
+                adjacency
+                    .entry(caller.clone())
+                    .or_default()
+                    .push(callee.clone());
+            }
+        }
         let mut path: Vec<String> = Vec::new();
         if !from_names.is_empty() && !to_names.is_empty() {
             let to_set: HashSet<String> = to_names.iter().cloned().collect();
@@ -399,20 +435,33 @@ impl CliGraph {
                     queue.push_back((name.clone(), vec![name.clone()]));
                 }
             }
-            let mut statement = self.conn.prepare(
-                "SELECT DISTINCT r.name FROM refs r
-                   JOIN symbols s ON s.name = r.name
-                  WHERE r.container = ?1 ORDER BY r.name",
-            )?;
+            let mut refs_fallback = if has_calls {
+                None
+            } else {
+                Some(self.conn.prepare(
+                    "SELECT DISTINCT r.name FROM refs r
+                       JOIN symbols s ON s.name = r.name
+                      WHERE r.container = ?1 ORDER BY r.name",
+                )?)
+            };
             while let Some((current, current_path)) = queue.pop_front() {
                 if to_set.contains(&current) {
                     path = current_path;
                     break;
                 }
-                let callees: Vec<String> = statement
-                    .query_map([&current], |row| row.get::<_, String>(0))?
-                    .flatten()
-                    .collect();
+                let callees: Vec<String> = if has_calls {
+                    let mut next = adjacency.get(&current).cloned().unwrap_or_default();
+                    next.sort();
+                    next.dedup();
+                    next
+                } else if let Some(statement) = refs_fallback.as_mut() {
+                    statement
+                        .query_map([&current], |row| row.get::<_, String>(0))?
+                        .flatten()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 for callee in callees {
                     if visited.insert(callee.clone()) {
                         let mut next = current_path.clone();
@@ -451,8 +500,159 @@ impl CliGraph {
             "resolved": !path.is_empty(),
             "path": nodes,
             "hops": path.len().saturating_sub(1),
-            "precision": "lexical",
-            "note": "path follows declaration-scoped mentions, not a resolved type/binding graph",
+            "precision": if has_calls { "call-edges" } else { "lexical" },
+            "note": if has_calls {
+                "path follows resolved call edges from the CLI graph"
+            } else {
+                "path follows declaration-scoped mentions, not a resolved type/binding graph"
+            },
+            "indexed": self.provenance(),
+        }))
+    }
+
+    /// Connected components over the resolved call edges.
+    pub(crate) fn communities(&self, limit: usize) -> Result<Value> {
+        use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+        let calls = self.call_edges();
+        if calls.is_empty() {
+            anyhow::bail!("no resolved call edges");
+        }
+        let mut adjacency: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        for (caller, _, callee, _, _) in &calls {
+            adjacency
+                .entry(caller.clone())
+                .or_default()
+                .insert(callee.clone());
+            adjacency
+                .entry(callee.clone())
+                .or_default()
+                .insert(caller.clone());
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut degree: HashMap<String, usize> = HashMap::new();
+        for (name, neighbors) in &adjacency {
+            degree.insert(name.clone(), neighbors.len());
+        }
+        let mut components: Vec<Vec<String>> = Vec::new();
+        for start in adjacency.keys() {
+            if !visited.insert(start.clone()) {
+                continue;
+            }
+            let mut queue = VecDeque::from([start.clone()]);
+            let mut component = Vec::new();
+            while let Some(node) = queue.pop_front() {
+                component.push(node.clone());
+                if let Some(neighbors) = adjacency.get(&node) {
+                    for neighbor in neighbors {
+                        if visited.insert(neighbor.clone()) {
+                            queue.push_back(neighbor.clone());
+                        }
+                    }
+                }
+            }
+            components.push(component);
+        }
+        let total_nodes = adjacency.len();
+        let mut communities: Vec<Value> = components
+            .into_iter()
+            .map(|mut members| {
+                let size = members.len();
+                members.sort_by(|a, b| {
+                    degree
+                        .get(b)
+                        .unwrap_or(&0)
+                        .cmp(degree.get(a).unwrap_or(&0))
+                        .then_with(|| a.cmp(b))
+                });
+                let internal_edges = members
+                    .iter()
+                    .map(|name| {
+                        adjacency
+                            .get(name)
+                            .map(|neighbors| {
+                                neighbors
+                                    .iter()
+                                    .filter(|neighbor| members.contains(neighbor))
+                                    .count()
+                            })
+                            .unwrap_or(0)
+                    })
+                    .sum::<usize>()
+                    / 2;
+                let possible = size.saturating_mul(size.saturating_sub(1)) / 2;
+                let cohesion = if possible == 0 {
+                    0.0
+                } else {
+                    (internal_edges as f64 / possible as f64).min(1.0)
+                };
+                json!({
+                    "size": size,
+                    "cohesion": cohesion,
+                    "top_symbols": members.into_iter().take(5).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        communities.sort_by(|a, b| {
+            b["size"]
+                .as_u64()
+                .cmp(&a["size"].as_u64())
+                .then_with(|| a.to_string().cmp(&b.to_string()))
+        });
+        let truncated = communities.len() > limit;
+        communities.truncate(limit);
+        Ok(json!({
+            "graph": "memnoth kg",
+            "supported": true,
+            "communities": communities,
+            "outside": total_nodes.saturating_sub(adjacency.len()),
+            "truncated": truncated,
+            "precision": "call-edges",
+            "note": "communities are connected components of resolved CLI-graph call edges",
+            "indexed": self.provenance(),
+        }))
+    }
+
+    /// Taint reach over resolved call edges: depth-bounded caller closure.
+    pub(crate) fn risk(&self, depth: u32) -> Result<Value> {
+        use std::collections::{BTreeSet, HashMap};
+        let calls = self.call_edges();
+        if calls.is_empty() {
+            anyhow::bail!("no resolved call edges");
+        }
+        let mut callers: HashMap<String, Vec<String>> = HashMap::new();
+        for (caller, _, callee, _, _) in &calls {
+            callers
+                .entry(callee.clone())
+                .or_default()
+                .push(caller.clone());
+        }
+        let mut reached: BTreeSet<String> = BTreeSet::new();
+        let mut frontier: Vec<String> = callers.keys().cloned().collect();
+        for _ in 0..depth.max(1) {
+            let mut next = Vec::new();
+            for symbol in frontier {
+                if let Some(upstream) = callers.get(&symbol) {
+                    for caller in upstream {
+                        if reached.insert(caller.clone()) {
+                            next.push(caller.clone());
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        Ok(json!({
+            "graph": "memnoth kg",
+            "supported": true,
+            "depth": depth,
+            "edges": calls.len(),
+            "reachable": reached.into_iter().collect::<Vec<_>>(),
+            "truncated": false,
+            "precision": "call-edges",
+            "note": "callers up to `depth` hops over resolved CLI-graph call edges",
             "indexed": self.provenance(),
         }))
     }
@@ -515,6 +715,37 @@ impl CliGraph {
             })?
             .flatten()
             .collect();
+        // Prefer resolved call edges when the CLI graph has them: a call is a
+        // narrower claim than a textual mention, and the caller's declaration
+        // is the useful row for impact.
+        if let Ok(mut statement) = self.conn.prepare(&format!(
+            "SELECT caller_name, caller_path, line FROM calls
+             WHERE callee_name IN ({}) ORDER BY caller_path, line LIMIT {}",
+            Self::placeholders(names.len()),
+            MAX_REFERENCES
+        )) && let Ok(rows) = statement.query_map(params_from_iter(names.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            let callers: Vec<(String, String, i64)> = rows.flatten().collect();
+            if !callers.is_empty() {
+                references = callers
+                    .into_iter()
+                    .map(|(caller, path, line)| {
+                        json!({
+                            "name": caller,
+                            "path": path,
+                            "line": line,
+                            "container": caller,
+                            "reference_kind": "call",
+                        })
+                    })
+                    .collect();
+            }
+        }
         let truncated = references.len() >= MAX_REFERENCES;
         let direct = references.len();
 
@@ -595,7 +826,7 @@ impl CliGraph {
             }
             if row.get("horn").is_some() {
                 row["reference_kind"] = json!("transitive");
-            } else {
+            } else if row.get("reference_kind").is_none() {
                 row["reference_kind"] = json!("direct");
             }
         }

@@ -626,6 +626,7 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
         action: crate::cli::KgCommand::Index {
             full: args.full,
             no_embed: args.no_embed,
+            brief: None,
         },
     };
 

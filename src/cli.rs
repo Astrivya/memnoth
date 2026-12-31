@@ -3330,6 +3330,12 @@ pub struct PlanArgs {
     /// Append a step to the plan artifact.
     #[arg(long, value_name = "TEXT")]
     pub step: Option<String>,
+    /// `generate` or `verify`; omitted shows/edits the plan artifact.
+    #[arg(value_name = "ACTION")]
+    pub action: Option<String>,
+    /// Design brief text for `plan generate`.
+    #[arg(long, value_name = "TEXT")]
+    pub brief: Option<String>,
     /// Enable/disable plan mode.
     #[arg(long, action = clap::ArgAction::SetTrue)]
     pub enable: bool,
@@ -4206,7 +4212,7 @@ pub struct AgentListArgs {
 /// Arguments for `mn agents run <task>`.
 #[derive(Debug, Args)]
 pub struct AgentRunArgs {
-    /// Task description.
+    /// Run the task headlessly and record the worker on the coordination board.
     pub task: String,
     /// Output as JSON.
     #[arg(long, global = true)]
@@ -5696,6 +5702,9 @@ pub enum KgCommand {
         /// Structure only: skip embeddings (search stays lexical until a later run).
         #[arg(long)]
         no_embed: bool,
+        /// Capture a design brief as vault beliefs and graph design tokens.
+        #[arg(long, value_name = "TEXT")]
+        brief: Option<String>,
     },
     /// What was built, when, and from where.
     Status,

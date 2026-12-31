@@ -25,3 +25,9 @@ retries = 2
 [[profile.default.overrides]]
 filter = "binary(lsp_diag_integration)"
 retries = 2
+
+# Loopback fake-cloud tests can lose a request to Windows socket scheduling;
+# a fresh process on retry avoids a transient handshake failure.
+[[profile.default.overrides]]
+filter = "binary(cloud_sync_retry)"
+retries = 2

@@ -99,6 +99,32 @@ impl Profile {
 /// and the registry answers "can this build run it"; keeping them separate is
 /// what lets the server adopt the table before adopting every body.
 pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
+    // ── unified context layer ───────────────────────────────────────────
+    // One canonical vocabulary over vault beliefs and the code graph. The
+    // legacy `mem_*`, `vault_*` and `kg_*` tools stay callable beside these
+    // names; the context tools add citations, lifecycle, explainability,
+    // budgeted packing and stale-evidence detection rather than replacing
+    // the legacy rows.
+    (
+        "context_search",
+        &[Profile::Memory, Profile::Code, Profile::Full],
+    ),
+    ("context_remember", &[Profile::Memory, Profile::Full]),
+    ("context_correct", &[Profile::Memory, Profile::Full]),
+    ("context_supersede", &[Profile::Memory, Profile::Full]),
+    ("context_forget", &[Profile::Memory, Profile::Full]),
+    (
+        "context_explain",
+        &[Profile::Memory, Profile::Code, Profile::Full],
+    ),
+    (
+        "context_pack",
+        &[Profile::Memory, Profile::Code, Profile::Full],
+    ),
+    (
+        "context_stale",
+        &[Profile::Memory, Profile::Code, Profile::Full],
+    ),
     // ── vault: the memory surface ───────────────────────────────────────
     (
         "mem_search",
@@ -185,7 +211,7 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
         &[Profile::Memory, Profile::Code, Profile::Full],
     ),
     // Code-only on purpose: a memory host has `kg_status`/`kg_coverage` for
-    // staleness, and the `memory` profile has a hard 24-tool ceiling
+    // staleness, and the `memory` profile has a hard 32-tool ceiling
     // (`memory_profile_stays_within_a_defensible_size`). `kg_doctor` is a
     // *code-graph* verdict — parse failures, unresolved call sites, semantic
     // state — so it belongs to the profile that owns the code graph.
@@ -224,7 +250,7 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("web_search", &[Profile::Code, Profile::Full]),
     ("web_fetch", &[Profile::Code, Profile::Full]),
     // Evidence: local receipt verification. Code+full only, so the default
-    // `memory` profile keeps its 24-tool ceiling — provenance and both-sided
+    // `memory` profile keeps its 32-tool ceiling — provenance and both-sided
     // contradiction are already answered there by vault_history /
     // vault_contradictions. Read-only, so it stays callable under
     // MEMNOTH_MCP_READ_ONLY=1.
@@ -248,7 +274,7 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("coord_inbox", &[Profile::Coord, Profile::Full]),
     // The team's unattended queue: beliefs agents and teammates proposed that no
     // person has accepted yet. Coordination owns it because acceptance is a team
-    // decision; `memory` sits exactly at its 24-tool ceiling, and widening that
+    // decision; `memory` sits exactly at its 32-tool ceiling, and widening that
     // ceiling to carry a review queue would trade the memory surface's context
     // budget for a workflow it does not own.
     ("vault_proposals", &[Profile::Coord, Profile::Full]),
@@ -427,10 +453,10 @@ mod tests {
             counts,
             vec![
                 ("micro", 6),
-                ("memory", 24),
-                ("code", 32),
+                ("memory", 32),
+                ("code", 36),
                 ("coord", 16),
-                ("full", 63)
+                ("full", 71)
             ],
             "a profile changed size: update the published tables with it"
         );
@@ -468,10 +494,10 @@ mod tests {
             counts,
             vec![
                 ("micro", 6),
-                ("memory", 24),
-                ("code", 32),
+                ("memory", 32),
+                ("code", 36),
                 ("coord", 16),
-                ("full", 63),
+                ("full", 71),
             ],
             "surface_report must match TOOL_PROFILES membership",
         );

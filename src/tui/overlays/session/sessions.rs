@@ -264,6 +264,12 @@ impl SessionsOverlay {
         }
         match store.rename(&from, to) {
             Ok(renamed) => {
+                // A conversation that is not the open one has no live Session
+                // here, but its cloud row still carries the old file-name id;
+                // the reporter moves that row by the from/to pair.
+                if let Some(ctx) = app.ctx.as_ref() {
+                    crate::report::renamed(ctx, &from, &renamed, None);
+                }
                 self.read(&store, &app.name);
                 self.load_preview();
                 self.note = Some(format!("renamed \"{from}\" to \"{renamed}\""));

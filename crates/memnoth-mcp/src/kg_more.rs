@@ -53,6 +53,7 @@ pub(crate) fn call(
     args: &Value,
     principal: Option<&str>,
     vault: Option<&Path>,
+    legacy: Option<&dyn crate::mrtr::LegacyElicit>,
 ) -> Result<Value> {
     let requested = args.get("tool").and_then(Value::as_str);
     let Some(tool) = resolve(requested, profile)? else {
@@ -76,6 +77,7 @@ pub(crate) fn call(
         &json!({"name": tool, "arguments": inner}),
         principal,
         vault,
+        legacy,
     )
 }
 

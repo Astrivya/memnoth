@@ -418,6 +418,7 @@ fn settle(
             session.add_checkpoint(turn_id, format!("turn {}", turn_id));
 
             // Record write receipts from the turn
+            let had_writes = !writes.is_empty();
             for write in writes {
                 session.record_write(write);
             }
@@ -487,6 +488,31 @@ fn settle(
             app.context_window_used = answer.context_window_used;
             app.context_compaction_used = None;
             persist(app, store, session, &busy.prompt, &answer.text);
+            if let Some(ctx) = app.ctx.clone() {
+                let scope = crate::goals::project_scope(&ctx.root);
+                let store = crate::goals::GoalStore::new(&ctx.home);
+                if let Ok(Some(evaluation)) =
+                    store.evaluate_scoped(&ctx, &app.name, &scope)
+                    && evaluation.met
+                {
+                    app.push(
+                        EntryRole::Info,
+                        format!("goal evaluated and met: {}", evaluation.detail),
+                    );
+                }
+                if had_writes
+                    && let Ok(outcome) =
+                        crate::tui::commands::plan::verify(&ctx, Some(&app.name))
+                    && outcome.data["issues"]
+                        .as_array()
+                        .is_some_and(|issues| !issues.is_empty())
+                {
+                    app.push(
+                        EntryRole::Info,
+                        format!("post-turn plan verification:\n{}", outcome.text),
+                    );
+                }
+            }
         }
         Err(error) => {
             app.finish_stream();

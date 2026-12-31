@@ -1020,7 +1020,7 @@ async fn stateless_discover_needs_no_version_and_everything_else_declares_it() {
     assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
     let listed_body: Value =
         serde_json::from_str(listed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 53);
+    assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 61);
 
     // The legacy handshake is not served even with a valid version.
     let legacy_raw = post_body(5, "initialize");
@@ -1132,7 +1132,7 @@ async fn legacy_initialize_over_http_mints_a_session_and_serves_legacy_responses
     assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
     let listed_body: Value =
         serde_json::from_str(listed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 53);
+    assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 61);
     for field in ["resultType", "_meta", "ttlMs", "cacheScope"] {
         assert!(
             listed_body["result"].get(field).is_none(),

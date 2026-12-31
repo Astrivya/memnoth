@@ -346,14 +346,18 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             let (flags, positional) = split_flags(&args);
             // `/plan step <text>` appends a step; anything else names the
             // session and shows the artifact.
-            let (name, step) = match positional.first().map(String::as_str) {
-                Some("step") => (None, Some(positional[1..].join(" "))),
-                Some(_) => (Some(positional.join(" ")), None),
-                None => (None, None),
+            let (action, name, step) = match positional.first().map(String::as_str) {
+                Some("step") => (None, None, Some(positional[1..].join(" "))),
+                Some("generate") => (Some("generate".to_string()), None, None),
+                Some("verify") => (Some("verify".to_string()), None, None),
+                Some(_) => (None, Some(positional.join(" ")), None),
+                None => (None, None, None),
             };
             Parsed::Run(Verb::Plan(PlanArgs {
                 name,
                 step,
+                action,
+                brief: flags.get("brief").cloned(),
                 enable: false,
                 disable: false,
                 json: flags.contains_key("json"),

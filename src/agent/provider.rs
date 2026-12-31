@@ -3697,9 +3697,20 @@ impl<'a> Toolbox<'a> {
 
         let mut command_process =
             std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        #[cfg(windows)]
+        {
+            // `cmd /C` needs the command text verbatim: Rust's ordinary
+            // argument quoting escapes the inner double quotes of inline
+            // scripts (`python -c "..."`) and cmd then misparses them.
+            use std::os::windows::process::CommandExt;
+            command_process.arg("/C");
+            command_process.raw_arg(&command);
+        }
+        #[cfg(not(windows))]
+        {
+            command_process.arg("-c").arg(&command);
+        }
         command_process
-            .arg(if cfg!(windows) { "/C" } else { "-c" })
-            .arg(&command)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -3734,6 +3745,8 @@ impl<'a> Toolbox<'a> {
         let pid = child.id();
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watching = finished.clone();
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out_watch = timed_out.clone();
         // The watchdog also carries the turn's cancellation token: a cancel
         // requested while a check runs kills its process tree at the next
         // poll instead of waiting out the timeout.
@@ -3754,6 +3767,7 @@ impl<'a> Toolbox<'a> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            timed_out_watch.store(true, std::sync::atomic::Ordering::Relaxed);
             kill_tree(pid);
         });
         let output = child
@@ -3773,7 +3787,21 @@ impl<'a> Toolbox<'a> {
             // the one place a failure is observed.
             self.debug_reproduced = true;
         }
+        if command.to_ascii_lowercase().contains("test") {
+            crate::goals::record_test_run(
+                self.workspace_root(),
+                command.trim(),
+                code,
+                crate::session::now_ms(),
+            );
+        }
+        let was_timed_out = timed_out.load(std::sync::atomic::Ordering::Relaxed);
         let mut text = format!("$ {command}\nexit {code}\n");
+        if was_timed_out {
+            text.push_str(&format!(
+                "--timeout--\ncommand exceeded {timeout_ms} ms; the process tree was killed and the output below is everything captured before the timeout\n"
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !stdout.trim().is_empty() {
@@ -6335,6 +6363,13 @@ fn prompt_pieces(root: &Path, allowed: Option<&[String]>, activatable: bool) -> 
             layer: Layer::Session,
             slot: "vault",
             text: vault,
+        });
+    }
+    if let Some(design) = crate::design_brief::default_prompt_block() {
+        pieces.push(Piece {
+            layer: Layer::Session,
+            slot: "design_brief",
+            text: design,
         });
     }
     // Turn layer: mutable tail, changes per request. The hint is generated

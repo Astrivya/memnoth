@@ -89,17 +89,77 @@ fn list(ctx: &AppContext, _args: &AgentListArgs) -> Result<Outcome, ErrorOutcome
     Ok(Outcome::new("agents.list", lines.join("\n"), data))
 }
 
-/// `mn agents run <task>` — fail closed until a headless worker runner exists.
-fn run_agent(_ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutcome> {
-    Err(ErrorOutcome::unsupported(format!(
-        "`mn agents run` is not implemented in this build: no headless worker runner exists, \
-             so nothing was recorded or started for {:?}",
-        args.task
-    ))
-    .with_fix(format!(
-        "use `mn delegate general-purpose {:?}` for a one-shot subagent with a configured provider",
-        args.task
-    )))
+/// `mn agents run <task>` — run one headless worker and record it on the
+/// coordination board so `agents list` / `agents result` can see it.
+fn run_agent(ctx: &AppContext, args: &AgentRunArgs) -> Result<Outcome, ErrorOutcome> {
+    if args.task.trim().is_empty() {
+        return Err(ErrorOutcome::usage("agents run needs a task")
+            .with_fix("usage: mn agents run \"<task>\""));
+    }
+    let settings = crate::provider::Settings::load(&ctx.config).map_err(|error| {
+        ErrorOutcome::usage(format!("model config: {error:#}"))
+            .with_fix("run `mn doctor` to see the provider settings")
+    })?;
+    if !settings.ready() {
+        return Err(ErrorOutcome::auth("no model configured").with_fix(format!(
+            "export {} or run `mn connect add`",
+            settings.key_hint()
+        )));
+    }
+
+    let coord = Coord::open(&ctx.coord_path()).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    let session_id = format!("agents-run-{}", std::process::id());
+    let worker = coord
+        .worker_create("general-purpose", &session_id, &args.task)
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+    coord
+        .worker_start(&worker.id)
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+
+    let mut toolbox = crate::provider::Toolbox::new(ctx);
+    let spec = toolbox
+        .resolve_delegate_spec("general-purpose")
+        .map_err(|message| {
+            ErrorOutcome::usage(message)
+                .with_fix("use a built-in agent, or add a spec under .memnoth/agents")
+        })?;
+    let outcome = match toolbox.run_delegate_prepared(&spec, &args.task, Some(settings)) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let message = format!("{error:#}");
+            let _ = coord.worker_fail(&worker.id, &message);
+            return Err(crate::ask::provider_failure(
+                &error,
+                &format!("mn agents run {:?}", args.task),
+            ));
+        }
+    };
+    coord
+        .worker_complete(&worker.id, &outcome.text)
+        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+
+    let text = format!(
+        "{}\n\nagent: {} ({})\nmodel: {} — {}\nusage: {} tool call(s)\nlog: {}",
+        outcome.text,
+        outcome.name,
+        worker.id,
+        outcome.model,
+        outcome.provider,
+        outcome.tool_calls,
+        outcome.log_path.display(),
+    );
+    let data = json!({
+        "agent_id": worker.id,
+        "agent": outcome.name,
+        "task": outcome.task,
+        "status": "done",
+        "result": outcome.text,
+        "model": outcome.model,
+        "provider": outcome.provider,
+        "tool_calls": outcome.tool_calls,
+        "log": outcome.log_path.display().to_string(),
+    });
+    Ok(Outcome::new("agents.run", text, data))
 }
 
 /// The refusal for an id no agent in the coordination room carries.
@@ -264,44 +324,11 @@ mod tests {
     }
 
     #[test]
-    fn run_fails_closed_and_records_nothing_until_a_runner_exists() {
+    fn run_rejects_an_empty_task() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = scratch_context(dir.path());
-
-        let error = run_agent(&ctx, &run_args("write hello.txt")).unwrap_err();
-        assert_eq!(error.code, crate::output::ExitCode::Unsupported as u8);
-        assert!(
-            error.message.contains("not implemented"),
-            "the refusal must say the runner is missing: {}",
-            error.message
-        );
-        assert!(
-            error.message.contains("nothing was recorded"),
-            "the refusal must say no task was queued: {}",
-            error.message
-        );
-        assert!(
-            error
-                .fix
-                .as_deref()
-                .is_some_and(|fix| fix.contains("mn delegate")),
-            "the fix points at the working verb: {:?}",
-            error.fix
-        );
-
-        let coord = Coord::open(&ctx.coord_path()).unwrap();
-        assert!(
-            coord.status().unwrap().is_empty(),
-            "a refused run must not leave a ghost session"
-        );
-        assert!(
-            coord.worker_list(None).unwrap().is_empty(),
-            "a refused run must not record a phantom pending worker"
-        );
-        assert!(
-            coord.task_list().unwrap().is_empty(),
-            "a refused run must not create a pending task"
-        );
+        let error = run_agent(&ctx, &run_args("   ")).unwrap_err();
+        assert_eq!(error.code, crate::output::ExitCode::Usage as u8);
     }
 
     #[test]
