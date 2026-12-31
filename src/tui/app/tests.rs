@@ -488,7 +488,8 @@ fn verbs_parse_to_the_same_commands_the_cli_exposes() {
         Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Sync {
                 project: None,
-                team: None
+                team: None,
+                dry_run: false
             }
         }))
     ));
@@ -497,7 +498,8 @@ fn verbs_parse_to_the_same_commands_the_cli_exposes() {
         Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Sync {
                 project: Some(ref id),
-                team: None
+                team: None,
+                dry_run: false
             }
         })) if id == "p1"
     ));
@@ -506,9 +508,20 @@ fn verbs_parse_to_the_same_commands_the_cli_exposes() {
         Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Sync {
                 project: None,
-                team: Some(ref id)
+                team: Some(ref id),
+                dry_run: false
             }
         })) if id == "t1"
+    ));
+    assert!(matches!(
+        parse_line("/vault sync --dry-run"),
+        Parsed::Run(Verb::Vault(VaultArgs {
+            action: VaultCommand::Sync {
+                project: None,
+                team: None,
+                dry_run: true
+            }
+        }))
     ));
     assert!(matches!(
         parse_line("/vault sync --project p1 --team t1"),

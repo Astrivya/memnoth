@@ -4776,7 +4776,7 @@ pub enum OrgCommand {
     /// List the organizations this credential belongs to.
     #[command(name = "orgs")]
     Orgs(OrgOrgsArgs),
-    /// Switch a browser session to another organization.
+    /// Switch the active organization for this credential, by slug.
     #[command(name = "switch-org")]
     SwitchOrg(OrgSwitchArgs),
 }
@@ -5422,7 +5422,9 @@ pub enum VaultCommand {
     /// recovery phrase). `--team` targets one team's plaintext projection:
     /// pushed observations are tagged with that team id and only that team's
     /// beliefs are pulled. `--project` and `--team` are mutually exclusive.
-    /// Never deletes local data.
+    /// Without either scope, beliefs sync org-wide (project views in the
+    /// console filter by project and may hide org-wide rows). Never deletes
+    /// local data.
     Sync {
         /// Cloud project id to scope the synced beliefs to. Defaults to the
         /// selected project (`memnoth projects use` or `MEMNOTH_PROJECT_ID`).
@@ -5433,6 +5435,10 @@ pub enum VaultCommand {
         /// team's plaintext projection.
         #[arg(long, value_name = "ID", conflicts_with = "project")]
         team: Option<String>,
+        /// Preview what would be pushed and pulled without writing to cloud
+        /// or local vault.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Read-only proofs of the ten memory invariants (MI-1 … MI-10).
     ///

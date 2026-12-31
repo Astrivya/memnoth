@@ -225,11 +225,11 @@ pub fn build_p0_registry() -> RegistryBuilder {
             cli_path: vec!["vault".into(), "sync".into()],
             slash: SlashSpec {
                 name: "sync".into(),
-                palette: Some("vault sync [--project ID] [--team ID]".into()),
+                palette: Some("vault sync [--project ID] [--team ID] [--dry-run]".into()),
                 description: "Sync local beliefs with the console /vault or team projection"
                     .into(),
                 long_description: Some(
-                    "Push local vault observations into the plaintext belief projection shown at the console `/vault` page (or one team's plaintext team projection with `--team`) and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase). `--project` and `--team` are mutually exclusive: `--project` scopes to a cloud project, while `--team` tags pushed observations with that team id and pulls only that team's beliefs. Requires an account credential, never deletes local data, and reports pushed, duplicate, skipped, and retracted counts."
+                    "Push local vault observations into the plaintext belief projection shown at the console `/vault` page (or one team's plaintext team projection with `--team`) and pull new or edited beliefs back. This is not the encrypted whole-vault snapshot (`sync now` / `sync restore` with a recovery phrase). `--project` and `--team` are mutually exclusive: `--project` scopes to a cloud project, while `--team` tags pushed observations with that team id and pulls only that team's beliefs. With neither flag the sync is org-wide (project views in the console filter by project and may hide org-wide rows). `--dry-run` previews pushes and pulls without writing to cloud or local vault. Requires an account credential, never deletes local data, and reports the active org, resolved scope, pushed, duplicate, skipped, and retracted counts."
                         .into(),
                 ),
                 params: vec![
@@ -242,6 +242,10 @@ pub fn build_p0_registry() -> RegistryBuilder {
                         "team",
                         "Cloud team id to scope the synced beliefs to (mutually exclusive with --project)",
                         "",
+                    ),
+                    ParamSpec::bool(
+                        "dry_run",
+                        "Preview what would be pushed and pulled without writing to cloud or local vault",
                     ),
                 ],
                 overlay: OverlayType::None,
@@ -256,6 +260,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "vault sync".into(),
                     "vault sync --project 4f2a9c10-0000-4000-8000-000000000001".into(),
                     "vault sync --team 7c9d1e20-0000-4000-8000-000000000002".into(),
+                    "vault sync --dry-run".into(),
                 ],
             },
             handler: "vault_sync".into(),
@@ -5354,7 +5359,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
         cloud_spec(
             "org.switch-org",
             &["org", "switch-org"],
-            "Switch the active organization, by slug as `mn org orgs` reports it",
+            "Switch the active organization for this credential, by slug as `mn org orgs` reports it",
             vec![
                 ParamSpec::string("slug", "Organization slug, as `mn org orgs` reports it")
                     .positional(0),

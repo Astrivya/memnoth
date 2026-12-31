@@ -578,8 +578,8 @@ pub struct OrganizationsResponse {
 /// One org the caller belongs to, as `GET /api/v1/orgs` reports it.
 ///
 /// There is no opaque org id on the wire: `slug` is the machine scope, and
-/// `current` says which one a browser session has selected (always false for a
-/// key, which is bound to the org it was minted in).
+/// `current` says which org the credential is acting in (a browser session or
+/// a personal key switched with `POST /api/v1/auth/session/org`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizationInfo {
     pub slug: String,

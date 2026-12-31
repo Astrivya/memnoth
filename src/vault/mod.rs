@@ -4759,6 +4759,18 @@ pub fn sync_cloud_scoped(
     project_override: Option<&str>,
     team_override: Option<&str>,
 ) -> Result<Outcome, ErrorOutcome> {
+    sync_cloud_scoped_with_options(ctx, project_override, team_override, false)
+}
+
+/// [`sync_cloud_scoped`] with an explicit `--dry-run` preview. A dry run asks
+/// the server to validate the import without persisting it, reads the pull
+/// pages, and never writes to the local vault.
+pub fn sync_cloud_scoped_with_options(
+    ctx: &AppContext,
+    project_override: Option<&str>,
+    team_override: Option<&str>,
+    dry_run: bool,
+) -> Result<Outcome, ErrorOutcome> {
     let project_override = project_override
         .map(str::trim)
         .filter(|value| !value.is_empty());
@@ -4776,7 +4788,7 @@ pub fn sync_cloud_scoped(
             .with_cause(error.to_string())
             .with_fix("run `mn auth login` or set MEMNOTH_API_KEY")
     })?;
-    sync_cloud_scoped_with_client(ctx, &client, project_override, team_override)
+    sync_cloud_scoped_with_client_options(ctx, &client, project_override, team_override, dry_run)
 }
 
 /// Same bridge with an already-authenticated client (`mn sync now` reuses one).
@@ -4797,6 +4809,17 @@ pub fn sync_cloud_scoped_with_client(
     project_override: Option<&str>,
     team_override: Option<&str>,
 ) -> Result<Outcome, ErrorOutcome> {
+    sync_cloud_scoped_with_client_options(ctx, client, project_override, team_override, false)
+}
+
+/// Team-aware implementation with the dry-run flag.
+pub fn sync_cloud_scoped_with_client_options(
+    ctx: &AppContext,
+    client: &memnoth_cloud_client::CloudClient,
+    project_override: Option<&str>,
+    team_override: Option<&str>,
+    dry_run: bool,
+) -> Result<Outcome, ErrorOutcome> {
     let project_override = project_override
         .map(str::trim)
         .filter(|value| !value.is_empty());
@@ -4816,6 +4839,15 @@ pub fn sync_cloud_scoped_with_client(
         project_override
             .map(str::to_string)
             .or_else(|| crate::report::project_id(ctx))
+    };
+    // Best-effort context: the org is reported so a user can see where the
+    // beliefs landed, but a failed read must not block the sync itself (the
+    // import call below will surface an auth error if the credential is bad).
+    let active_org = client.org().ok();
+    let scope_description = match (&team, &project) {
+        (Some(team_id), _) => format!("team {team_id}"),
+        (None, Some(project_id)) => format!("project {project_id}"),
+        (None, None) => "org-wide scope".to_string(),
     };
     let engine = ctx.open_vault().map_err(|error| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to open the local vault")
@@ -4872,18 +4904,13 @@ pub fn sync_cloud_scoped_with_client(
             .import_vault_beliefs(&memnoth_cloud_client::VaultImportRequest {
                 project_id: project.clone(),
                 team_id: team.clone(),
-                dry_run: false,
+                dry_run,
                 items: chunk.to_vec(),
             })
             .map_err(|error| {
-                ErrorOutcome::new(
-                    ExitCode::Unexpected,
-                    "failed to push vault beliefs to cloud",
-                )
-                .with_cause(error.to_string())
-                .with_fix("check `mn auth status` and try `mn vault sync` again")
+                cloud_scope_failure("push", &scope_description, active_org.as_ref(), &error)
             })?;
-        pushed += result.created;
+        pushed += effective_created(&result);
         duplicates += result.duplicates;
         invalid += result.invalid;
         if team_name.is_none() {
@@ -4906,11 +4933,12 @@ pub fn sync_cloud_scoped_with_client(
     //    observation. A non-open (retracted) cloud belief is counted and
     //    skipped; local history is never deleted by this bridge. The provenance
     //    names the cloud source and belief id, so a console edit is auditable
-    //    locally too.
+    //    locally too. A dry run counts what would apply and writes nothing.
     const PAGE_LIMIT: i64 = 5_000;
     let mut pulled = 0usize;
     let mut skipped = 0usize;
     let mut retracted = 0usize;
+    let mut would_apply_seen: HashSet<String> = HashSet::new();
     let mut offset = 0i64;
     loop {
         let list = client
@@ -4923,12 +4951,7 @@ pub fn sync_cloud_scoped_with_client(
                 offset,
             })
             .map_err(|error| {
-                ErrorOutcome::new(
-                    ExitCode::Unexpected,
-                    "failed to pull vault beliefs from cloud",
-                )
-                .with_cause(error.to_string())
-                .with_fix("check `mn auth status` and try `mn vault sync` again")
+                cloud_scope_failure("pull", &scope_description, active_org.as_ref(), &error)
             })?;
         let page_len = list.beliefs.len() as i64;
         for belief in list.beliefs {
@@ -4960,12 +4983,36 @@ pub fn sync_cloud_scoped_with_client(
             if content.is_empty() {
                 continue;
             }
-            let entity = engine
+            let existing_entity = engine
                 .find_entities_by_name(&belief.entity_name, now)
                 .map_err(|error| vault_failure("sync", "failed to look up a belief entity", error))?
                 .into_iter()
                 .next();
-            let entity_id = match entity {
+            if dry_run {
+                let already_local = match &existing_entity {
+                    Some(entity) => {
+                        let existing =
+                            engine.observations_for(entity.id, now).map_err(|error| {
+                                vault_failure("sync", "failed to read local observations", error)
+                            })?;
+                        existing.iter().any(|observation| {
+                            observation.content == content && observation.kind == belief.kind
+                        })
+                    }
+                    None => false,
+                };
+                let key = format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    belief.entity_name, belief.kind, content
+                );
+                if already_local || !would_apply_seen.insert(key) {
+                    skipped += 1;
+                } else {
+                    pulled += 1;
+                }
+                continue;
+            }
+            let entity_id = match existing_entity {
                 Some(entity) => entity.id,
                 None => engine
                     .add_entity(
@@ -5043,18 +5090,55 @@ pub fn sync_cloud_scoped_with_client(
         (None, _, Some(project)) => format!("project {project}"),
         _ => "org-wide".to_string(),
     };
-    let text = format!(
-        "vault sync complete\n  pushed     {} new ({} already present, {} invalid)\n  pulled     {} applied ({} already local, {} retracted skipped)\n  scope      {}",
-        pushed, duplicates, invalid, pulled, skipped, retracted, scope_label
-    );
+    let org_label = match &active_org {
+        Some(org) if !org.name.trim().is_empty() && org.name != org.slug => {
+            format!("{} ({})", org.name, org.slug)
+        }
+        Some(org) => org.slug.clone(),
+        None => "unknown".to_string(),
+    };
+    let hint = if team.is_none() && project.is_none() {
+        Some(
+            "no project selected: beliefs sync org-wide, and console project views filter by \
+             project so they may be hidden; select one with `mn projects use <id>` or run \
+             `mn vault sync --project <id>`"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let hint_line = hint
+        .as_deref()
+        .map(|hint| format!("\n  hint       {hint}"))
+        .unwrap_or_default();
+    let text = if dry_run {
+        format!(
+            "vault sync dry run (no changes written)\n  org        {org_label}\n  scope      {scope_label}\n  would push {} new ({} already present, {} invalid)\n  would pull {} to apply ({} already local, {} retracted skipped){}",
+            pushed, duplicates, invalid, pulled, skipped, retracted, hint_line
+        )
+    } else {
+        format!(
+            "vault sync complete\n  org        {org_label}\n  scope      {scope_label}\n  pushed     {} new ({} already present, {} invalid)\n  pulled     {} applied ({} already local, {} retracted skipped){}",
+            pushed, duplicates, invalid, pulled, skipped, retracted, hint_line
+        )
+    };
     Ok(Outcome::new(
         "vault.sync",
         text,
         json!({
+            "dry_run": dry_run,
             "scope": scope,
             "project_id": project,
             "team_id": team,
             "team_name": team_name,
+            "org_slug": active_org.as_ref().map(|org| org.slug.clone()),
+            "org_name": active_org.as_ref().map(|org| org.name.clone()),
+            "org": active_org.as_ref().map(|org| json!({
+                "slug": org.slug,
+                "name": org.name,
+                "role": org.role,
+            })),
+            "hint": hint,
             "pushed": pushed,
             "duplicates": duplicates,
             "invalid": invalid,
@@ -5064,6 +5148,60 @@ pub fn sync_cloud_scoped_with_client(
             "errors": import_errors,
         }),
     ))
+}
+
+/// Count rows the import created. The server has been observed returning
+/// `created: 0` while `beliefs` lists the rows it inserted, so a non-empty
+/// created list must count as a push even when the counter is behind.
+fn effective_created(result: &memnoth_cloud_client::VaultImportResult) -> usize {
+    result.created.max(result.beliefs.len())
+}
+
+/// Turn a rejected project/team/org request into an actionable error naming the
+/// active org and the commands that fix or diagnose the scope mismatch.
+fn cloud_scope_failure(
+    action: &str,
+    scope: &str,
+    org: Option<&memnoth_cloud_client::OrgInfo>,
+    error: &memnoth_cloud_client::CloudError,
+) -> ErrorOutcome {
+    use memnoth_cloud_client::CloudError;
+    let org_label = match org {
+        Some(org) if !org.name.trim().is_empty() && org.name != org.slug => {
+            format!("{} ({})", org.name, org.slug)
+        }
+        Some(org) => org.slug.clone(),
+        None => "unknown org (run `mn auth status`)".to_string(),
+    };
+    let rejected = matches!(
+        error,
+        CloudError::NotFound(_) | CloudError::ClientError { status: 403, .. }
+    );
+    if rejected {
+        let reason = match error {
+            CloudError::NotFound(_) => "not found or not accessible",
+            CloudError::ClientError { status: 403, .. } => "access denied",
+            _ => "rejected",
+        };
+        return ErrorOutcome::new(
+            ExitCode::Unexpected,
+            format!(
+                "failed to {action} vault beliefs: {scope} was rejected ({reason}) in org {org_label}"
+            ),
+        )
+        .with_cause(error.to_string())
+        .with_fix(
+            "run `mn projects list` (and `mn teams list` for team scope) to see what this org \
+             exposes, or `mn org switch-org <slug>` if the scope belongs to another organization \
+             (`mn org orgs` lists your organizations)",
+        );
+    }
+    ErrorOutcome::new(
+        ExitCode::Unexpected,
+        format!("failed to {action} vault beliefs: {scope} in org {org_label}"),
+    )
+    .with_cause(error.to_string())
+    .with_fix("check `mn auth status` and try `mn vault sync` again")
 }
 
 #[cfg(test)]
@@ -6095,7 +6233,17 @@ mod sync_cloud_tests {
             .map(|index| belief_json(&format!("b{index}"), "open", " "))
             .collect();
         let page_two = vec![belief_json("retracted", "retracted", "gone")];
+        let org_body = serde_json::json!({
+            "org": {
+                "slug": "default",
+                "name": "Default",
+                "plan": "free",
+                "role": "owner"
+            }
+        })
+        .to_string();
         let pages = [
+            org_body,
             serde_json::json!({
                 "beliefs": page_one,
                 "total": 5_001,
@@ -6177,26 +6325,393 @@ mod sync_cloud_tests {
 
         assert_eq!(
             requests.len(),
-            2,
-            "both pages must be requested: {requests:?}"
+            3,
+            "org lookup and both pages must be requested: {requests:?}"
         );
         assert!(
-            requests[0].starts_with("GET /api/v1/vault/beliefs?limit=5000 "),
+            requests[0].starts_with("GET /api/v1/org "),
             "{:?}",
             requests[0]
         );
         assert!(
-            requests[1].starts_with("GET /api/v1/vault/beliefs?limit=5000&offset=5000 "),
+            requests[1].starts_with("GET /api/v1/vault/beliefs?limit=5000 "),
             "{:?}",
             requests[1]
+        );
+        assert!(
+            requests[2].starts_with("GET /api/v1/vault/beliefs?limit=5000&offset=5000 "),
+            "{:?}",
+            requests[2]
         );
         assert_eq!(outcome.data["pull_applied"], 0);
         assert_eq!(outcome.data["retracted_skipped"], 1);
         assert_eq!(outcome.data["project_id"], serde_json::Value::Null);
         assert_eq!(outcome.data["team_id"], serde_json::Value::Null);
         assert_eq!(outcome.data["scope"], "org");
+        assert_eq!(outcome.data["org_slug"], "default");
+        assert_eq!(outcome.data["org_name"], "Default");
+        assert!(
+            outcome.data["hint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("mn projects use <id>")
+                    && hint.contains("mn vault sync --project <id>")),
+            "org-wide sync must carry an actionable project hint: {}",
+            outcome.data["hint"]
+        );
         let text = outcome.text;
         assert!(text.contains("retracted skipped"), "{text}");
+        assert!(text.contains("Default (default)"), "{text}");
+        assert!(text.contains("hint"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serve a small scripted sequence of JSON responses and return the request
+    /// lines received. The first request is always the active-org lookup.
+    fn serve_json(
+        responses: Vec<(u16, String)>,
+        expected: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake cloud");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("fake cloud address");
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let started = Instant::now();
+            while requests.len() < expected && started.elapsed() < Duration::from_secs(10) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_http_request(&mut stream);
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        let first_line = text.lines().next().unwrap_or("").to_string();
+                        let body = text
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body.to_string())
+                            .unwrap_or_default();
+                        requests.push((first_line, body));
+                        let (status, response) = &responses[requests.len() - 1];
+                        let reason = if *status == 200 { "OK" } else { "Error" };
+                        let header = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            response.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            requests
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn org_envelope(slug: &str, name: &str) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({
+                "org": { "slug": slug, "name": name, "plan": "pro", "role": "owner" }
+            })
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn project_scope_pushes_with_the_selected_project_and_reports_org() {
+        let import_body = serde_json::json!({
+            "dry_run": false,
+            "created": 1,
+            "duplicates": 0,
+            "invalid": 0,
+            "errors": [],
+            "beliefs": [belief_json("b_new", "open", "local project fact")]
+        })
+        .to_string();
+        let page_body = serde_json::json!({
+            "beliefs": [],
+            "total": 0,
+            "limit": 5_000,
+            "offset": 0
+        })
+        .to_string();
+        let (base, server) = serve_json(
+            vec![
+                org_envelope("memnoth", "Memnoth"),
+                (200, import_body),
+                (200, page_body),
+            ],
+            3,
+        );
+        let dir =
+            std::env::temp_dir().join(format!("memnoth-vault-project-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        {
+            let engine = ctx.open_vault().expect("local vault");
+            let now = now_ms();
+            let entity = engine
+                .add_entity(EntityKind::Concept, "deploy", 0.9, now)
+                .expect("entity");
+            engine
+                .ingest_observation_attributed(
+                    entity,
+                    "local project fact",
+                    "decision",
+                    0.9,
+                    now,
+                    "{}",
+                    Some(now),
+                )
+                .expect("observation");
+        }
+        let mut client = memnoth_cloud_client::CloudClient::with_base_url(&base).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let outcome = sync_cloud_scoped_with_client(&ctx, &client, Some("proj_1"), None)
+            .expect("project-scoped sync");
+        let requests = server.join().expect("fake cloud thread");
+
+        assert_eq!(requests[0].0, "GET /api/v1/org HTTP/1.1");
+        assert!(
+            requests[1]
+                .0
+                .starts_with("POST /api/v1/vault/beliefs/import ")
+        );
+        let import: serde_json::Value = serde_json::from_str(&requests[1].1).expect("import body");
+        assert_eq!(import["project_id"], "proj_1");
+        assert!(import.get("team_id").is_none(), "{import}");
+        assert!(
+            requests[2]
+                .0
+                .starts_with("GET /api/v1/vault/beliefs?project=proj_1&limit=5000 "),
+            "{:?}",
+            requests[2].0
+        );
+        assert_eq!(outcome.data["scope"], "project");
+        assert_eq!(outcome.data["project_id"], "proj_1");
+        assert_eq!(outcome.data["org_slug"], "memnoth");
+        assert_eq!(outcome.data["org_name"], "Memnoth");
+        assert!(outcome.data["hint"].is_null(), "{}", outcome.data);
+        assert_eq!(outcome.data["pushed"], 1);
+        assert!(outcome.text.contains("project proj_1"), "{}", outcome.text);
+        assert!(
+            outcome.text.contains("Memnoth (memnoth)"),
+            "{}",
+            outcome.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_created_count_is_recovered_from_returned_beliefs() {
+        // Regression: a production import returned `created: 0` while it
+        // inserted four beliefs and listed all four under `beliefs`; the next
+        // run saw four duplicates. The first sync must report the pushes.
+        let beliefs: Vec<_> = (0..4)
+            .map(|index| {
+                let mut belief = belief_json(&format!("b{index}"), "open", "local fact");
+                belief["project_id"] = serde_json::json!("proj_1");
+                belief
+            })
+            .collect();
+        let import_body = serde_json::json!({
+            "dry_run": false,
+            "created": 0,
+            "duplicates": 0,
+            "invalid": 0,
+            "errors": [],
+            "beliefs": beliefs
+        })
+        .to_string();
+        let page_body = serde_json::json!({
+            "beliefs": [],
+            "total": 0,
+            "limit": 5_000,
+            "offset": 0
+        })
+        .to_string();
+        let (base, server) = serve_json(
+            vec![
+                org_envelope("default", "Default"),
+                (200, import_body),
+                (200, page_body),
+            ],
+            3,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-vault-created-count-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        {
+            let engine = ctx.open_vault().expect("local vault");
+            let now = now_ms();
+            for index in 0..4 {
+                let entity = engine
+                    .add_entity(EntityKind::Concept, &format!("e{index}"), 0.9, now)
+                    .expect("entity");
+                engine
+                    .ingest_observation_attributed(
+                        entity,
+                        "local fact",
+                        "fact",
+                        0.9,
+                        now,
+                        "{}",
+                        Some(now),
+                    )
+                    .expect("observation");
+            }
+        }
+        let mut client = memnoth_cloud_client::CloudClient::with_base_url(&base).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let outcome = sync_cloud_scoped_with_client(&ctx, &client, Some("proj_1"), None)
+            .expect("project-scoped sync");
+        let _requests = server.join().expect("fake cloud thread");
+
+        assert_eq!(outcome.data["pushed"], 4, "{}", outcome.data);
+        assert_eq!(outcome.data["duplicates"], 0);
+        assert!(
+            outcome.text.contains("pushed     4 new"),
+            "{}",
+            outcome.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_previews_without_writing_locally() {
+        let import_body = serde_json::json!({
+            "dry_run": true,
+            "created": 1,
+            "duplicates": 0,
+            "invalid": 0,
+            "errors": [],
+            "beliefs": []
+        })
+        .to_string();
+        let page_body = serde_json::json!({
+            "beliefs": [belief_json("b_remote", "open", "remote preview fact")],
+            "total": 1,
+            "limit": 5_000,
+            "offset": 0
+        })
+        .to_string();
+        let (base, server) = serve_json(
+            vec![
+                org_envelope("memnoth", "Memnoth"),
+                (200, import_body),
+                (200, page_body),
+            ],
+            3,
+        );
+        let dir =
+            std::env::temp_dir().join(format!("memnoth-vault-dry-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        {
+            let engine = ctx.open_vault().expect("local vault");
+            let now = now_ms();
+            let entity = engine
+                .add_entity(EntityKind::Concept, "deploy", 0.9, now)
+                .expect("entity");
+            engine
+                .ingest_observation_attributed(
+                    entity,
+                    "local preview fact",
+                    "decision",
+                    0.9,
+                    now,
+                    "{}",
+                    Some(now),
+                )
+                .expect("observation");
+        }
+        let mut client = memnoth_cloud_client::CloudClient::with_base_url(&base).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let outcome =
+            sync_cloud_scoped_with_client_options(&ctx, &client, Some("proj_1"), None, true)
+                .expect("dry-run sync");
+        let requests = server.join().expect("fake cloud thread");
+
+        let import: serde_json::Value = serde_json::from_str(&requests[1].1).expect("import body");
+        assert_eq!(import["dry_run"], true);
+        assert_eq!(outcome.data["dry_run"], true);
+        assert_eq!(outcome.data["pushed"], 1);
+        assert_eq!(outcome.data["pull_applied"], 1);
+        assert!(outcome.text.contains("dry run"), "{}", outcome.text);
+        assert!(
+            outcome.text.contains("no changes written"),
+            "{}",
+            outcome.text
+        );
+
+        // Nothing from the remote page was inserted locally.
+        let engine = ctx.open_vault().expect("local vault");
+        let now = now_ms();
+        let entity = engine
+            .find_entities_by_name("ignored", now)
+            .expect("lookup")
+            .into_iter()
+            .next();
+        assert!(entity.is_none(), "dry run must not create remote entities");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_refusal_names_active_org_and_fix_commands() {
+        let (base, server) = serve_json(
+            vec![
+                org_envelope("memnoth", "Memnoth"),
+                (404, r#"{"error":"project not found"}"#.to_string()),
+            ],
+            2,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-vault-scope-refusal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        let mut client = memnoth_cloud_client::CloudClient::with_base_url(&base).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let error = sync_cloud_scoped_with_client(&ctx, &client, Some("missing_proj"), None)
+            .expect_err("404 scope must fail clearly");
+        let _ = server.join();
+
+        assert_eq!(error.code, 1);
+        assert!(
+            error.message.contains("Memnoth (memnoth)"),
+            "message must name the active org: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("project missing_proj"),
+            "{}",
+            error.message
+        );
+        let fix = error.fix.unwrap_or_default();
+        assert!(fix.contains("mn projects list"), "{fix}");
+        assert!(fix.contains("mn org switch-org <slug>"), "{fix}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6236,7 +6751,14 @@ mod sync_cloud_tests {
         let address = listener.local_addr().expect("fake cloud address");
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            let responses = [import_body, page_body];
+            let responses = [
+                serde_json::json!({
+                    "org": { "slug": "memnoth", "name": "Memnoth", "plan": "pro", "role": "owner" }
+                })
+                .to_string(),
+                import_body,
+                page_body,
+            ];
             let started = Instant::now();
             while requests.len() < responses.len() && started.elapsed() < Duration::from_secs(10) {
                 match listener.accept() {
@@ -6293,31 +6815,39 @@ mod sync_cloud_tests {
             sync_cloud_scoped_with_client(&ctx, &client, None, Some("team_1")).expect("vault sync");
         let requests = server.join().expect("fake cloud thread");
 
-        assert_eq!(requests.len(), 2, "import then pull: {requests:?}");
+        assert_eq!(requests.len(), 3, "org, import then pull: {requests:?}");
         assert!(
-            requests[0]
-                .0
-                .starts_with("POST /api/v1/vault/beliefs/import "),
+            requests[0].0.starts_with("GET /api/v1/org "),
             "{:?}",
             requests[0].0
         );
+        assert!(
+            requests[1]
+                .0
+                .starts_with("POST /api/v1/vault/beliefs/import "),
+            "{:?}",
+            requests[1].0
+        );
         let import: serde_json::Value =
-            serde_json::from_str(&requests[0].1).expect("import request body");
+            serde_json::from_str(&requests[1].1).expect("import request body");
         assert_eq!(import["team_id"], "team_1");
         assert!(import.get("project_id").is_none(), "{import}");
         assert_eq!(import["items"][0]["content"], "local team fact");
         assert!(
-            requests[1]
+            requests[2]
                 .0
                 .starts_with("GET /api/v1/vault/beliefs?team=team_1&limit=5000 "),
             "{:?}",
-            requests[1].0
+            requests[2].0
         );
 
         assert_eq!(outcome.data["scope"], "team");
         assert_eq!(outcome.data["team_id"], "team_1");
         assert_eq!(outcome.data["team_name"], "Platform");
         assert_eq!(outcome.data["project_id"], serde_json::Value::Null);
+        assert_eq!(outcome.data["org_slug"], "memnoth");
+        assert_eq!(outcome.data["org_name"], "Memnoth");
+        assert!(outcome.data["hint"].is_null());
         assert_eq!(outcome.data["pushed"], 1);
         assert_eq!(outcome.data["pull_applied"], 1);
         assert_eq!(outcome.data["retracted_skipped"], 1);

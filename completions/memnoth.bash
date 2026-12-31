@@ -9088,7 +9088,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__vault__subcmd__sync)
-            opts="-h --project --team --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --project --team --dry-run --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

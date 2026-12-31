@@ -1623,10 +1623,12 @@ impl CloudClient {
         Self::handle_response(self.get("orgs")?)
     }
 
-    /// POST /api/v1/auth/session/org — move a browser session's org selection.
+    /// POST /api/v1/auth/session/org - set the active organization for this
+    /// credential.
     ///
-    /// Refused for an API key by design: a key is bound to the org it was
-    /// minted in. The CLI surfaces the refusal verbatim rather than retrying.
+    /// Personal device-flow keys can switch between the organizations their
+    /// account belongs to. An org-scoped key may still be refused with 403;
+    /// the CLI surfaces that refusal instead of retrying with another key.
     pub fn switch_org(&self, slug: &str) -> CloudResult<OrgSwitch> {
         Self::handle_response(self.post("auth/session/org", &serde_json::json!({ "org": slug }))?)
     }
@@ -2515,6 +2517,48 @@ mod tests {
         assert_eq!(log.entries.len(), 1);
         assert_eq!(log.entries[0].action, "project.created");
         assert_eq!(log.entries[0].meta["name"], "payments");
+        mock.assert();
+    }
+
+    #[test]
+    fn switch_org_posts_the_slug_and_reads_the_new_selection() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/api/v1/auth/session/org")
+            .match_header("authorization", "Bearer test-token")
+            .match_header("content-type", "application/json")
+            .match_body(mockito::Matcher::JsonString(
+                r#"{"org":"memnoth"}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"slug":"memnoth","role":"owner"}"#)
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let switched = client.switch_org("memnoth").expect("switch succeeds");
+
+        assert_eq!(switched.slug, "memnoth");
+        assert_eq!(switched.role, "owner");
+        mock.assert();
+    }
+
+    #[test]
+    fn switch_org_refusal_stays_a_403_client_error() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/api/v1/auth/session/org")
+            .with_status(403)
+            .with_body(r#"{"error":"an API key cannot switch organizations"}"#)
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let error = client
+            .switch_org("memnoth")
+            .expect_err("org-scoped key refused");
+
+        assert!(matches!(error, CloudError::ClientError { status: 403, .. }));
         mock.assert();
     }
 

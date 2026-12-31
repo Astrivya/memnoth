@@ -630,25 +630,72 @@ fn orgs(ctx: &AppContext) -> Result<Outcome> {
     Ok(Outcome::new("org.orgs", out, data))
 }
 
-/// `mn org switch-org <slug>` — move a browser session's org selection.
+/// `mn org switch-org <slug>` — make another organization the active one for
+/// this credential.
 ///
-/// An API key is bound to the org it was minted in and the server refuses the
-/// switch; that refusal is surfaced, not retried into a different credential.
+/// The control plane allows personal device-flow keys to switch between the
+/// orgs their account belongs to; an org-scoped key can still be refused with
+/// 403, and that refusal is surfaced with a pointer to `mn org orgs` rather
+/// than retried into a different credential.
 fn switch_org(ctx: &AppContext, slug: &str) -> Result<Outcome> {
     let slug = slug.trim();
     anyhow::ensure!(!slug.is_empty(), "an organization slug is required");
     let client = crate::cloud::signed_in_client(ctx)?;
-    let switched = client.switch_org(slug)?;
+    switch_org_with_client(ctx, &client, slug)
+}
 
-    Ok(Outcome::new(
-        "org.switch_org",
-        format!(
-            "Session org selection is now {} (role {})\n\
-             An API key stays bound to the org it was minted in.\n",
-            switched.slug, switched.role
-        ),
-        json!({ "slug": switched.slug, "role": switched.role }),
+fn switch_org_with_client(
+    _ctx: &AppContext,
+    client: &memnoth_cloud_client::CloudClient,
+    slug: &str,
+) -> Result<Outcome> {
+    let switched = client.switch_org(slug).map_err(|error| match &error {
+        memnoth_cloud_client::CloudError::ClientError { status: 403, .. } => {
+            anyhow::anyhow!(
+                "cloud refused to switch to organization {slug}: {error}. \
+                 Run `mn org orgs` to list the organizations this credential can see."
+            )
+        }
+        _ => anyhow::anyhow!("failed to switch to organization {slug}: {error}"),
+    })?;
+    // The switch response names slug + role; `/org` supplies the display name
+    // and the freshly active identity. A failed read still reports the switch.
+    let active = client.org().ok();
+    let active_slug = switched.slug.clone();
+    let active_org = active.as_ref().filter(|org| org.slug == active_slug);
+    let active_name = active_org
+        .map(|org| org.name.clone())
+        .filter(|name| !name.trim().is_empty());
+    let active_role = active_org
+        .map(|org| org.role.clone())
+        .unwrap_or(switched.role);
+    // Persist the new org locally so `mn auth status --json` and `whoami`
+    // reflect it without another network read.
+    let _ = crate::auth::record_active_org(&active_slug, active_name.as_deref(), &active_role);
+    Ok(switch_org_outcome(
+        &active_slug,
+        active_name.as_deref(),
+        &active_role,
     ))
+}
+
+fn switch_org_outcome(slug: &str, name: Option<&str>, role: &str) -> Outcome {
+    let text = match name {
+        Some(name) if !name.trim().is_empty() => {
+            format!("Active organization is now {name} ({slug}) (role {role})\n")
+        }
+        _ => format!("Active organization is now {slug} (role {role})\n"),
+    };
+    Outcome::new(
+        "org.switch_org",
+        text,
+        json!({
+            "slug": slug,
+            "name": name,
+            "role": role,
+            "org": { "slug": slug, "name": name, "role": role },
+        }),
+    )
 }
 
 /// `mn org namespace` — the vault namespace this org's memory lives under.
@@ -1359,6 +1406,31 @@ mod tests {
             progress_tx: None,
             exe_path: std::path::PathBuf::from("memnoth"),
         }
+    }
+
+    #[test]
+    fn switching_org_reports_the_new_org_slug_and_name() {
+        let outcome = switch_org_outcome("memnoth", Some("Memnoth"), "owner");
+        assert_eq!(outcome.command, "org.switch_org");
+        assert!(
+            outcome.text.contains("Memnoth (memnoth)"),
+            "{}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("role owner"), "{}", outcome.text);
+        assert!(
+            !outcome.text.contains("API key stays bound"),
+            "{}",
+            outcome.text
+        );
+        assert_eq!(outcome.data["slug"], "memnoth");
+        assert_eq!(outcome.data["name"], "Memnoth");
+        assert_eq!(outcome.data["role"], "owner");
+        assert_eq!(outcome.data["org"]["slug"], "memnoth");
+
+        let bare = switch_org_outcome("memnoth", None, "member");
+        assert!(bare.text.contains("memnoth"), "{}", bare.text);
+        assert!(bare.data["name"].is_null());
     }
 
     fn removal_args(yes: bool, dry_run: bool) -> crate::cli::OrgRemoveMemberArgs {

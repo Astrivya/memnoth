@@ -23,7 +23,7 @@ vault/
 | **Maintenance** | `gc`, `prune`, `reindex`, `merge`, `duplicates`, `top` |
 | **Transfer** | `export`, `import`, `backup`, `restore` |
 | **Audit** | `audit` |
-| **Cloud sync** | `sync`, `sync --project`, `sync --team` |
+| **Cloud sync** | `sync [--project ID \| --team ID] [--dry-run]` (reports active org and resolved scope; org-wide default hints at `mn projects use`) |
 
 ## Architecture
 

@@ -32,8 +32,16 @@ fn parse_vault(args: &[String]) -> Parsed {
                     "--project and --team cannot be combined; choose one scope".to_string(),
                 );
             }
+            let dry_run = flags
+                .get("dry-run")
+                .or_else(|| flags.get("dry_run"))
+                .is_some_and(|value| value != "false" && value != "0");
             Parsed::Run(Verb::Vault(VaultArgs {
-                action: VaultCommand::Sync { project, team },
+                action: VaultCommand::Sync {
+                    project,
+                    team,
+                    dry_run,
+                },
             }))
         }
         "asof" => {

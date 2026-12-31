@@ -1090,8 +1090,20 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
     // This is distinct from the encrypted project/team snapshot below
     // (`mn vault sync --project/--team` is the explicit plaintext route).
     let vault_sync =
-        crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref())
-            .map_err(|error| anyhow::anyhow!("vault console sync failed: {}", error.message))?;
+        crate::vault::sync_cloud_with_client(ctx, &client, bound_project_id.as_deref()).map_err(
+            |error| {
+                let fix = error
+                    .fix
+                    .as_deref()
+                    .map(|fix| format!(" ({fix})"))
+                    .unwrap_or_default();
+                anyhow::anyhow!("vault console sync failed: {}{fix}", error.message)
+            },
+        )?;
+    let vault_org_slug = vault_sync.data["org_slug"].clone();
+    let vault_org_name = vault_sync.data["org_name"].clone();
+    let vault_scope = vault_sync.data["scope"].clone();
+    let vault_hint = vault_sync.data["hint"].clone();
 
     let encrypted = if let Some(phrase) = phrase.as_deref() {
         // Pull first: on a second machine the remote manifest is newer than the
@@ -1152,6 +1164,10 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
         };
         let mut data = json!({
             "project_id": bound_project_id,
+            "org_slug": vault_org_slug,
+            "org_name": vault_org_name,
+            "vault_scope": vault_scope,
+            "vault_hint": vault_hint,
             "pulled": pulled.changed,
             "merged_events": pulled.merged_events,
             "conflicts": pulled.conflicts,
@@ -1194,6 +1210,10 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
         };
         let mut data = json!({
             "project_id": bound_project_id,
+            "org_slug": vault_org_slug,
+            "org_name": vault_org_name,
+            "vault_scope": vault_scope,
+            "vault_hint": vault_hint,
             "pulled": false,
             "merged_events": 0,
             "conflicts": 0,
@@ -1224,13 +1244,37 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
 }
 
 fn vault_sync_text(data: &serde_json::Value) -> String {
-    format!(
-        "vault beliefs pushed={} already_present={} pulled={} project={}",
+    let org = match (
+        data["org_slug"].as_str(),
+        data["org_name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty()),
+    ) {
+        (Some(slug), Some(name)) if name != slug => format!("{name} ({slug})"),
+        (Some(slug), _) => slug.to_string(),
+        _ => "unknown".to_string(),
+    };
+    let scope = match (
+        data["scope"].as_str().unwrap_or("org"),
+        data["project_id"].as_str(),
+        data["team_id"].as_str(),
+    ) {
+        ("team", _, Some(team)) => format!("team {team}"),
+        ("project", Some(project), _) => format!("project {project}"),
+        _ => "org-wide".to_string(),
+    };
+    let mut text = format!(
+        "vault beliefs pushed={} already_present={} pulled={} org={} scope={}",
         data["pushed"].as_u64().unwrap_or(0),
         data["duplicates"].as_u64().unwrap_or(0),
         data["pull_applied"].as_u64().unwrap_or(0),
-        data["project_id"].as_str().unwrap_or("org-wide"),
-    )
+        org,
+        scope,
+    );
+    if let Some(hint) = data["hint"].as_str() {
+        text.push_str(&format!("; hint: {hint}"));
+    }
+    text
 }
 
 fn sync_restore(

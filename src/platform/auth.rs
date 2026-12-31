@@ -876,6 +876,80 @@ fn cache_whoami_direct(whoami: &StoredWhoami) -> Result<()> {
     Ok(())
 }
 
+/// Update the cached identity after `mn org switch-org` succeeds, so
+/// `auth status` and `whoami` reflect the newly active org even when the
+/// server cannot be reached on the next command.
+pub fn record_active_org(slug: &str, name: Option<&str>, role: &str) -> Result<()> {
+    let store = create_credential_store()?;
+    record_active_org_in_store(&store, slug, name, role)
+}
+
+fn record_active_org_in_store(
+    store: &MultiCredentialStore,
+    slug: &str,
+    name: Option<&str>,
+    role: &str,
+) -> Result<()> {
+    if let Some(raw) = store.get_sync("whoami")?
+        && let Ok(mut whoami) = serde_json::from_str::<StoredWhoami>(&raw)
+    {
+        apply_org_to_whoami(&mut whoami, slug, name, role);
+        store.set_sync("whoami", serde_json::to_string(&whoami)?)?;
+    }
+    if let Some(raw) = store.get_sync("token_metadata")?
+        && let Ok(mut token) = serde_json::from_str::<StoredToken>(&raw)
+    {
+        token.org_id = slug.to_string();
+        if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+            token.org_name = name.to_string();
+        }
+        store.set_sync("token_metadata", serde_json::to_string(&token)?)?;
+    }
+    Ok(())
+}
+
+fn apply_org_to_whoami(whoami: &mut StoredWhoami, slug: &str, name: Option<&str>, role: &str) {
+    whoami.org_id = slug.to_string();
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        whoami.org_name = name.to_string();
+    }
+    whoami.role = role.to_string();
+}
+
+/// Effective org fields for `auth status`: the live `/org` read wins over the
+/// cached whoami so a just-switched org shows immediately; cached values stay
+/// as the offline fallback.
+type StatusOrgFields = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<&'static str>,
+);
+
+fn status_org_fields(
+    live_org: Option<&memnoth_cloud_client::OrgInfo>,
+    whoami: Option<&StoredWhoami>,
+) -> StatusOrgFields {
+    let slug = live_org
+        .map(|org| org.slug.clone())
+        .or_else(|| whoami.map(|w| w.org_id.clone()));
+    let name = live_org
+        .map(|org| org.name.clone())
+        .or_else(|| whoami.map(|w| w.org_name.clone()));
+    let role = live_org
+        .map(|org| org.role.clone())
+        .or_else(|| whoami.map(|w| w.role.clone()));
+    let source = if live_org.is_some() {
+        Some("live")
+    } else if whoami.is_some() {
+        Some("cached")
+    } else {
+        None
+    };
+    (slug.clone(), name, role, slug, source)
+}
+
 /// The credential entries `mn auth login` writes. Logout removes every one of
 /// them, and any one of them still present means someone was signed in.
 const LOGIN_ENTRIES: [&str; 3] = ["api_key", "token_metadata", "whoami"];
@@ -962,15 +1036,19 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
     // An expired local deadline or a server refusal is not an authenticated
     // session, whatever cached identity is still on disk.
     let authenticated = whoami.is_some() && !expired;
+    let (org_id, org_name, role, org_slug, org_source) =
+        status_org_fields(live_org.as_ref(), whoami.as_ref());
 
     let data = serde_json::json!({
         "authenticated": authenticated,
         "account_id": whoami.as_ref().map(|w| w.account_id.clone()),
         "email": whoami.as_ref().map(|w| w.email.clone()),
         "name": whoami.as_ref().and_then(|w| w.name.clone()),
-        "org_id": whoami.as_ref().map(|w| w.org_id.clone()),
-        "org_name": whoami.as_ref().map(|w| w.org_name.clone()),
-        "role": whoami.as_ref().map(|w| w.role.clone()),
+        "org_id": org_id,
+        "org_name": org_name,
+        "org_slug": org_slug,
+        "org_source": org_source,
+        "role": role,
         "tier": token.as_ref().map(|t| t.tier.clone()),
         "status": token.as_ref().map(|t| t.status.clone()),
         "expires_at": expires_at,
@@ -1008,8 +1086,12 @@ pub fn auth_status(ctx: &AppContext, _args: &AuthStatusArgs) -> Result<Outcome> 
             if let Some(name) = &w.name {
                 println!("Name:          {}", name);
             }
-            println!("Organization:  {} ({})", w.org_name, w.org_id);
-            println!("Role:          {}", w.role);
+            println!(
+                "Organization:  {} ({})",
+                org_name.as_deref().unwrap_or(&w.org_name),
+                org_id.as_deref().unwrap_or(&w.org_id)
+            );
+            println!("Role:          {}", role.as_deref().unwrap_or(&w.role));
             if let Some(t) = &token {
                 println!("Tier:          {}", t.tier);
                 println!("Status:        {}", t.status);
@@ -1655,5 +1737,97 @@ mod tests {
         store.set_sync("whoami", "{}".into()).expect("seed");
         assert!(clear_login(&store).expect("clear"));
         assert_eq!(store.get_sync("whoami").expect("read"), None);
+    }
+
+    #[test]
+    fn status_prefers_the_live_org_over_cached_whoami() {
+        let live = memnoth_cloud_client::OrgInfo {
+            slug: "memnoth".into(),
+            name: "Memnoth".into(),
+            plan: "pro".into(),
+            role: "owner".into(),
+            member_count: 1,
+            seats_used: 1,
+            seats: 1,
+            team_count: 0,
+            project_count: 1,
+            unassigned_sessions: 0,
+            created_at: String::new(),
+        };
+        let mut whoami = StoredWhoami {
+            account_id: "acct".into(),
+            email: "dev@example.com".into(),
+            name: None,
+            org_id: "default".into(),
+            org_name: "Default".into(),
+            role: "member".into(),
+        };
+        let (slug, name, role, _, source) = status_org_fields(Some(&live), Some(&whoami));
+        assert_eq!(slug.as_deref(), Some("memnoth"));
+        assert_eq!(name.as_deref(), Some("Memnoth"));
+        assert_eq!(role.as_deref(), Some("owner"));
+        assert_eq!(source, Some("live"));
+
+        let (slug, name, role, _, source) = status_org_fields(None, Some(&whoami));
+        assert_eq!(slug.as_deref(), Some("default"));
+        assert_eq!(name.as_deref(), Some("Default"));
+        assert_eq!(role.as_deref(), Some("member"));
+        assert_eq!(source, Some("cached"));
+
+        apply_org_to_whoami(&mut whoami, "memnoth", Some("Memnoth"), "owner");
+        assert_eq!(whoami.org_id, "memnoth");
+        assert_eq!(whoami.org_name, "Memnoth");
+        assert_eq!(whoami.role, "owner");
+    }
+
+    #[test]
+    fn switching_orgs_updates_cached_identity_and_token_metadata() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = file_store(&dir);
+        let whoami = StoredWhoami {
+            account_id: "acct".into(),
+            email: "dev@example.com".into(),
+            name: None,
+            org_id: "default".into(),
+            org_name: "Default".into(),
+            role: "member".into(),
+        };
+        let token = stored(None);
+        store
+            .set_sync(
+                "whoami",
+                serde_json::to_string(&whoami).expect("whoami json"),
+            )
+            .expect("seed whoami");
+        store
+            .set_sync(
+                "token_metadata",
+                serde_json::to_string(&token).expect("token json"),
+            )
+            .expect("seed token");
+
+        record_active_org_in_store(&store, "memnoth", Some("Memnoth"), "owner")
+            .expect("record active org");
+
+        let saved: StoredWhoami = serde_json::from_str(
+            &store
+                .get_sync("whoami")
+                .expect("read")
+                .expect("whoami present"),
+        )
+        .expect("parse whoami");
+        assert_eq!(saved.org_id, "memnoth");
+        assert_eq!(saved.org_name, "Memnoth");
+        assert_eq!(saved.role, "owner");
+        let saved_token: StoredToken = serde_json::from_str(
+            &store
+                .get_sync("token_metadata")
+                .expect("read")
+                .expect("token present"),
+        )
+        .expect("parse token");
+        assert_eq!(saved_token.org_id, "memnoth");
+        assert_eq!(saved_token.org_name, "Memnoth");
+        assert_eq!(saved_token.api_key, "mn_live_test");
     }
 }
