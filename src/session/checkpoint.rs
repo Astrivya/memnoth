@@ -173,16 +173,36 @@ impl CheckpointStore {
     ) -> Result<PathBuf> {
         std::fs::create_dir_all(sessions_dir)
             .with_context(|| format!("cannot create {}", sessions_dir.display()))?;
-        let target = sessions_dir.join(format!("{session}-rewind.jsonl"));
-        std::fs::copy(&checkpoint.snapshot, &target).with_context(|| {
-            format!(
-                "cannot restore {} to {}",
-                checkpoint.snapshot,
-                target.display()
-            )
-        })?;
-        Ok(target)
+        for index in 1usize.. {
+            let suffix = if index == 1 {
+                "-rewind".to_owned()
+            } else {
+                format!("-rewind-{index}")
+            };
+            let prefix: String = session
+                .chars()
+                .take(super::MAX_NAME - suffix.len())
+                .collect();
+            let target = sessions_dir.join(format!("{prefix}{suffix}.jsonl"));
+            match copy_new(Path::new(&checkpoint.snapshot), &target) {
+                Ok(()) => return Ok(target),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error).context("cannot restore checkpoint"),
+            }
+        }
+        bail!("rewind names exhausted")
     }
+}
+
+fn copy_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    let mut output = std::fs::File::create_new(target)?;
+    if let Err(error) = std::io::copy(&mut input, &mut output) {
+        drop(output);
+        let _ = std::fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]

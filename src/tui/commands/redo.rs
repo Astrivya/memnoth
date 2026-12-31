@@ -40,15 +40,16 @@ fn redo(ctx: &AppContext) -> Result<Outcome> {
     let path = store.restore(&ctx.sessions_dir, &session, target)?;
     store.set_cursor(&session, target_seq)?;
 
+    let resume_name = path.file_stem().unwrap_or_default().to_string_lossy();
     let text = format!(
-        "redo → checkpoint {} \"{}\" ({} messages; {} of {})\n  written to: {}\n  resume with: mn --resume {}-rewind",
+        "redo → checkpoint {} \"{}\" ({} messages; {} of {})\n  written to: {}\n  resume with: mn --resume {}",
         target.seq,
         target.name,
         target.messages,
         target.seq,
         rows.len(),
         path.display(),
-        session
+        resume_name
     );
 
     Ok(Outcome::new(
@@ -62,7 +63,7 @@ fn redo(ctx: &AppContext) -> Result<Outcome> {
             "of": rows.len(),
             "messages": target.messages,
             "restored_path": path.display().to_string(),
-            "resume": format!("mn --resume {session}-rewind"),
+            "resume": format!("mn --resume {resume_name}"),
         }),
     ))
 }

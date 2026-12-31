@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve saved sessions during checkpoint restore.
 - **CLI graph records resolved call edges and MCP KG tools use them.** `mkg index` resolves declaration-scoped calls into a `calls` table; `kg_impact`, `kg_why`, `kg_communities` and `kg_risk` answer from them when present, and still fall back on mention-only graphs. `kg_services` parses compose services and routes, and `kg_semdiff` bridges to `memnoth kg semdiff` when the CLI binary is present. (#160, #156)
 - **`run_command` preserves inline Windows quoting, reports timeouts with partial output, and records test results for goal evaluation.** (#136)
 - **Design brief + plan + goal workflow.** `plan generate --brief` stores the brief as design beliefs and derives plan steps, `plan verify` checks plan steps against workspace/vault/graph state and runs after write turns, design tokens from CSS/Tailwind/brief are indexed for `kg index` (`--brief` captures the brief), design beliefs are injected into model context, goals evaluate after turns against real state, and plans/goals share a project scope across sessions. (#190, #191, #192, #194, #195, #196, #197)

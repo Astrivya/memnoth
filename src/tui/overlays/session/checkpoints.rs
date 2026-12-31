@@ -74,11 +74,11 @@ impl CheckpointsOverlay {
             Ok(path) => {
                 let _ = store.set_cursor(&self.session, row.seq);
                 self.note = Some(format!(
-                    "restored checkpoint {} \"{}\" to {} — resume with mn --resume {}-rewind",
+                    "restored checkpoint {} \"{}\" to {} — resume with mn --resume {}",
                     row.seq,
                     row.name,
                     path.display(),
-                    self.session
+                    path.file_stem().unwrap_or_default().to_string_lossy()
                 ));
             }
             Err(error) => self.note = Some(format!("{error}")),
