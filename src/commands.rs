@@ -4,8 +4,8 @@ use memnoth_skills::{SkillCommand as SkillsSkillCommand, execute_skill_command};
 
 use crate::auth::{auth_status, login, logout, whoami};
 use crate::cli::{
-    AuthCommand, ConnectCommand, KgCommand, McpCommand, McpProfileCommand, SkillCommand,
-    TeamLocalCommand, TeamsCommand, VaultCommand, Verb,
+    AuthCommand, ConnectCommand, ContextCommand, KgCommand, McpCommand, McpProfileCommand,
+    SkillCommand, TeamLocalCommand, TeamsCommand, VaultCommand, Verb,
 };
 use crate::completion::{install, parse_shell, render_completions, uninstall};
 use crate::context::AppContext;
@@ -1953,6 +1953,75 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
             Ok(Outcome::new("expert-routing", text, data))
         }
+        Verb::Context(args) => match &args.action {
+            ContextCommand::Search {
+                query,
+                scope,
+                type_filter,
+                as_of,
+                limit,
+            } => crate::context::unified::search(
+                ctx,
+                query,
+                scope,
+                type_filter.as_deref(),
+                as_of.as_deref(),
+                *limit,
+                ctx.json,
+            ),
+            ContextCommand::Remember {
+                kind,
+                text,
+                name,
+                scope,
+                confidence,
+            } => crate::context::unified::remember(
+                ctx,
+                kind,
+                text,
+                name.as_deref(),
+                Some(scope.as_str()),
+                *confidence,
+                ctx.json,
+            ),
+            ContextCommand::Explain {
+                target,
+                symbol,
+                id,
+                as_of,
+            } => crate::context::unified::explain(
+                ctx,
+                target,
+                symbol.as_deref(),
+                *id,
+                as_of.as_deref(),
+                ctx.json,
+            ),
+            ContextCommand::Pack {
+                task,
+                budget,
+                scope,
+                type_filter,
+                as_of,
+                limit,
+            } => crate::context::unified::pack(
+                ctx,
+                task,
+                *budget,
+                scope,
+                type_filter.as_deref(),
+                as_of.as_deref(),
+                *limit,
+                ctx.json,
+            ),
+            ContextCommand::Stale { name, scope, limit } => crate::context::unified::stale(
+                ctx,
+                name.as_deref(),
+                scope.as_deref(),
+                *limit,
+                ctx.json,
+            ),
+        },
         Verb::ContextCompile(args) => {
             let data = crate::context_compile_verb::run(args)
                 .map_err(|e| ErrorOutcome::from_anyhow(&e))?;

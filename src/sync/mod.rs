@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::cli::{PrivacyArgs, PrivacyCommand, SyncArgs, SyncTopArgs, SyncTopCommand};
+use crate::cli::{
+    PrivacyArgs, PrivacyCommand, SyncArgs, SyncLocalConflictsArgs, SyncResolveArgs,
+    SyncResolveStrategy, SyncTopArgs, SyncTopCommand,
+};
 use crate::context::AppContext;
 use crate::output::Outcome;
 use crate::session::{pending_renames, write_pending_renames};
@@ -650,7 +653,11 @@ pub fn run_sync_top(ctx: &AppContext, args: &SyncTopArgs) -> Result<Outcome> {
     match &args.action {
         SyncTopCommand::Status(args) => {
             let scope = resolve_sync_scope(&args.scope)?;
-            sync_status(ctx, &scope)
+            sync_status(ctx, &scope, args.deep)
+        }
+        SyncTopCommand::Doctor(args) => {
+            let scope = resolve_sync_scope(&args.scope)?;
+            sync_doctor(ctx, &scope)
         }
         SyncTopCommand::Now(args) => {
             let scope = resolve_sync_scope(&args.scope)?;
@@ -660,6 +667,14 @@ pub fn run_sync_top(ctx: &AppContext, args: &SyncTopArgs) -> Result<Outcome> {
         SyncTopCommand::Restore(args) => {
             let scope = resolve_sync_scope(&args.scope)?;
             sync_restore(ctx, args.phrase.as_deref(), args.force, &scope)
+        }
+        SyncTopCommand::Conflicts(args) => {
+            let scope = resolve_sync_scope(&args.scope)?;
+            sync_local_conflicts(ctx, &scope, args)
+        }
+        SyncTopCommand::Resolve(args) => {
+            let scope = resolve_sync_scope(&args.scope)?;
+            sync_resolve(ctx, &scope, args)
         }
     }
 }
@@ -691,9 +706,192 @@ fn sync_identity(ctx: &AppContext) -> Result<(CloudClient, String)> {
     Ok((client, org.slug))
 }
 
-fn sync_status(ctx: &AppContext, scope: &SyncScope) -> Result<Outcome> {
+fn sync_manifest_inputs(ctx: &AppContext) -> crate::sync::sync_manifest::ScanInputs {
+    crate::sync::sync_manifest::ScanInputs {
+        home: ctx.home.clone(),
+        workspace: Some(ctx.root.clone()),
+        vault: Some(ctx.vault_path.clone()),
+        graph: Some(ctx.graph_path.clone()),
+    }
+}
+
+fn offline_store_path(paths: &crate::sync_engine::SyncPaths) -> std::path::PathBuf {
+    paths.dir.join("v2")
+}
+
+fn open_offline_store(
+    ctx: &AppContext,
+    scope: &SyncScope,
+) -> Result<crate::sync::sync_manifest::Store> {
+    let paths = crate::sync_engine::SyncPaths::from_context_scoped(ctx, scope)?;
+    let device = crate::report::instance_id(ctx);
+    crate::sync::sync_manifest::Store::open(offline_store_path(&paths), device)
+}
+
+fn refresh_offline_profile(
+    ctx: &AppContext,
+    paths: &crate::sync_engine::SyncPaths,
+    now: u64,
+) -> Option<crate::sync::sync_manifest::ScanSummary> {
+    let device = crate::report::instance_id(ctx);
+    let mut store =
+        crate::sync::sync_manifest::Store::open(offline_store_path(paths), device).ok()?;
+    let summary = store.refresh_from_scan(&sync_manifest_inputs(ctx), now);
+    let _ = store.write_profile(now);
+    Some(summary)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn sync_doctor(ctx: &AppContext, scope: &SyncScope) -> Result<Outcome> {
+    let status = sync_status(ctx, scope, true)?;
+    let text = format!("sync doctor\n{}", status.text);
+    Ok(Outcome::new("sync.doctor", text, status.data))
+}
+
+fn sync_local_conflicts(
+    ctx: &AppContext,
+    scope: &SyncScope,
+    args: &SyncLocalConflictsArgs,
+) -> Result<Outcome> {
+    let store = open_offline_store(ctx, scope)?;
+    let mut conflicts: Vec<&crate::sync::sync_manifest::ConflictRecord> = store
+        .conflicts()
+        .iter()
+        .filter(|conflict| {
+            args.all || conflict.status == crate::sync::sync_manifest::ConflictStatus::Pending
+        })
+        .collect();
+    conflicts.sort_by(|left, right| left.id.cmp(&right.id));
+    let pending = store.pending_conflicts();
+    let rows: Vec<serde_json::Value> = conflicts
+        .iter()
+        .map(|conflict| {
+            json!({
+                "id": conflict.id,
+                "kind": conflict.kind.as_str(),
+                "status": conflict.status,
+                "base_revision": conflict.base_revision,
+                "local_revision": conflict.local.revision,
+                "remote_revision": conflict.remote.revision,
+                "local_version": conflict.local.version,
+                "remote_version": conflict.remote.version,
+                "detected_at": conflict.detected_at,
+                "resolution": conflict.resolution,
+            })
+        })
+        .collect();
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "conflicts pending={} shown={} scope={}",
+        pending,
+        rows.len(),
+        scope.label()
+    ));
+    for conflict in &conflicts {
+        lines.push(format!(
+            "  {} kind={} status={:?} local={} remote={} run `mn sync resolve --id {} --strategy local|remote|keep-both`",
+            conflict.id,
+            conflict.kind.as_str(),
+            conflict.status,
+            &conflict.local.revision[..conflict.local.revision.len().min(12)],
+            &conflict.remote.revision[..conflict.remote.revision.len().min(12)],
+            conflict.id,
+        ));
+    }
+    let text = lines.join("\n");
+    Ok(Outcome::new(
+        "sync.conflicts",
+        text,
+        json!({
+            "scope": scope.kind(),
+            "scope_id": scope.id(),
+            "scope_label": scope.label(),
+            "pending": pending,
+            "resolved": store
+                .conflicts()
+                .iter()
+                .filter(|conflict| conflict.status == crate::sync::sync_manifest::ConflictStatus::Resolved)
+                .count(),
+            "conflicts": rows,
+        }),
+    ))
+}
+
+fn sync_resolve(ctx: &AppContext, scope: &SyncScope, args: &SyncResolveArgs) -> Result<Outcome> {
+    let mut store = open_offline_store(ctx, scope)?;
+    let strategy = match args.strategy {
+        SyncResolveStrategy::Local => crate::sync::sync_manifest::ResolutionStrategy::Local,
+        SyncResolveStrategy::Remote => crate::sync::sync_manifest::ResolutionStrategy::Remote,
+        SyncResolveStrategy::KeepBoth => crate::sync::sync_manifest::ResolutionStrategy::KeepBoth,
+    };
+    let now = now_unix_secs();
+    let outcomes = if args.all {
+        store.resolve_all(strategy, now)?
+    } else {
+        let id = args
+            .id
+            .as_deref()
+            .context("pass --id <artifact-id> or --all to resolve conflicts")?;
+        match store.resolve_conflict(id, strategy, now)? {
+            Some(outcome) => vec![outcome],
+            None => anyhow::bail!("no pending sync conflict for `{id}`"),
+        }
+    };
+    let pending = store.pending_conflicts();
+    let text = if outcomes.is_empty() {
+        "no pending conflicts to resolve".to_string()
+    } else {
+        format!(
+            "resolved {} conflict(s) with strategy {} ({} pending)",
+            outcomes.len(),
+            strategy.as_str(),
+            pending
+        )
+    };
+    Ok(Outcome::new(
+        "sync.resolve",
+        text,
+        json!({
+            "scope": scope.kind(),
+            "scope_id": scope.id(),
+            "scope_label": scope.label(),
+            "strategy": strategy.as_str(),
+            "resolved": outcomes.len(),
+            "conflicts_pending": pending,
+            "outcomes": outcomes,
+        }),
+    ))
+}
+
+fn sync_status(ctx: &AppContext, scope: &SyncScope, deep: bool) -> Result<Outcome> {
     let paths = crate::sync_engine::SyncPaths::from_context_scoped(ctx, scope)?;
     let state = crate::sync_engine::SyncState::load(&paths)?;
+    let offline_store = open_offline_store(ctx, scope)?;
+    let offline_summary = offline_store.summary();
+    let live_scan = if deep {
+        Some(crate::sync::sync_manifest::scan_sources(
+            &sync_manifest_inputs(ctx),
+        ))
+    } else {
+        None
+    };
+    let mut skipped = offline_summary.skipped.clone();
+    if let Some(scan) = &live_scan {
+        skipped = scan.skipped.clone();
+        skipped.sort();
+        skipped.dedup();
+    }
+    skipped.extend(offline_store.load_warnings().iter().cloned());
+    let coverage = live_scan
+        .as_ref()
+        .map(|scan| scan.coverage.clone())
+        .or_else(|| offline_summary.coverage.clone());
     let enabled = ctx
         .config()
         .sync
@@ -746,19 +944,88 @@ fn sync_status(ctx: &AppContext, scope: &SyncScope) -> Result<Outcome> {
         None if scope.is_org() => "\n  graph       no cloud project selected".to_string(),
         None => String::new(),
     };
-    let scope_line = if scope.is_org() {
+    let scope_line = if scope.is_org() && !deep {
         String::new()
     } else {
         format!("\n  scope       {}", scope.label())
     };
+    let last_sync = offline_summary
+        .last_sync_at
+        .and_then(|seconds| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds as i64, 0))
+        .map(|time| time.to_rfc3339())
+        .unwrap_or_else(|| "never".to_string());
+    let coverage_text = coverage.as_ref().map_or_else(
+        || "none".to_string(),
+        |coverage| {
+            format!(
+                "total={} vault={} graph={} plan={} goal={} session={} checkpoint={}",
+                coverage.total,
+                coverage.vault,
+                coverage.graph,
+                coverage.plan,
+                coverage.goal,
+                coverage.session,
+                coverage.checkpoint,
+            )
+        },
+    );
+    let skipped_lines = if skipped.is_empty() {
+        String::new()
+    } else {
+        let mut rendered = String::new();
+        for file in skipped.iter().take(10) {
+            rendered.push_str(&format!(
+                "\n    {} {}: {}",
+                file.kind, file.path, file.reason
+            ));
+        }
+        rendered
+    };
+    let pending_ids: Vec<String> = offline_store
+        .conflicts()
+        .iter()
+        .filter(|conflict| conflict.status == crate::sync::sync_manifest::ConflictStatus::Pending)
+        .map(|conflict| conflict.id.clone())
+        .collect();
+    let conflict_detail = if deep && !pending_ids.is_empty() {
+        format!("\n    pending ids: {}", pending_ids.join(", "))
+    } else {
+        String::new()
+    };
+    let offline_lines = format!(
+        "\n  last sync   {}\n  tombstones  {}\n  conflicts   {} pending / {} resolved{}\n  skipped     {} malformed file(s){}\n  coverage    {}",
+        last_sync,
+        offline_summary.tombstones,
+        offline_summary.conflicts_pending,
+        offline_summary.conflicts_resolved,
+        conflict_detail,
+        skipped.len(),
+        skipped_lines,
+        coverage_text,
+    );
+    let deep_line = if deep {
+        format!(
+            "\n  artifacts   {} · unified profile generation {} · manifest {}",
+            offline_summary.artifacts,
+            offline_summary.generation,
+            offline_summary
+                .last_manifest_hash
+                .as_deref()
+                .unwrap_or("none"),
+        )
+    } else {
+        String::new()
+    };
     let text = format!(
-        "sync {}\n  generation  {}\n  manifest    {}\n  vault hash  {}\n  pending     {}{}{}",
+        "sync {}\n  generation  {}\n  manifest    {}\n  vault hash  {}\n  pending     {}{}{}{}{}",
         if enabled { "enabled" } else { "paused" },
         state.generation,
         state.manifest_hash.as_deref().unwrap_or("none"),
         state.vault_hash.as_deref().unwrap_or("none"),
         if state.pending.is_some() { "yes" } else { "no" },
         scope_line,
+        offline_lines,
+        deep_line,
         graph_line,
     );
     Ok(Outcome::new(
@@ -776,6 +1043,16 @@ fn sync_status(ctx: &AppContext, scope: &SyncScope) -> Result<Outcome> {
             "vault_hash": state.vault_hash,
             "object_hash": state.object_hash,
             "pending": state.pending.is_some(),
+            "last_sync_at": offline_summary.last_sync_at,
+            "tombstones": offline_summary.tombstones,
+            "conflicts_pending": offline_summary.conflicts_pending,
+            "conflicts_resolved": offline_summary.conflicts_resolved,
+            "pending_conflict_ids": pending_ids,
+            "offline_artifacts": offline_summary.artifacts,
+            "malformed_skipped": skipped.len(),
+            "skipped_files": skipped,
+            "deep": deep,
+            "coverage": coverage,
             "project_graph": project_graph,
         }),
     ))
@@ -803,6 +1080,9 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
     let (client, org) = sync_identity(ctx)?;
     let device = crate::report::instance_id(ctx);
     let bound_project_id = crate::report::project_id(ctx);
+    // Refresh the unified local profile first (local-only; no network) so the
+    // manifest/pending/tombstone state reflects local deletions before pull/push.
+    let offline_profile = refresh_offline_profile(ctx, &paths, now_unix_secs());
 
     // The console-visible plaintext belief projection sync is explicit and does
     // not need the encrypted-sync recovery phrase. Run it on every `sync now`,
@@ -887,6 +1167,7 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
                 "note": graph.note,
             })),
             "vault_sync": vault_sync.data,
+            "offline_profile": offline_profile,
         });
         if let Some(object) = data.as_object_mut()
             && let Some(fields) = scope_fields().as_object()
@@ -924,6 +1205,7 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>, scope: &SyncScope) -> Result
             "project_graph": null,
             "encrypted_sync": "skipped: no recovery phrase or MEMNOTH_SYNC_PHRASE",
             "vault_sync": vault_sync.data,
+            "offline_profile": offline_profile,
         });
         if let Some(object) = data.as_object_mut()
             && let Some(fields) = scope_fields().as_object()
@@ -961,6 +1243,7 @@ fn sync_restore(
     let paths = crate::sync_engine::SyncPaths::from_context_scoped(ctx, scope)?;
     let (client, org) = sync_identity(ctx)?;
     let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, force)?;
+    let offline_profile = refresh_offline_profile(ctx, &paths, now_unix_secs());
     let bound_project_id = crate::report::project_id(ctx);
     let project_graph = if scope.is_org() {
         bound_project_id
@@ -1003,6 +1286,7 @@ fn sync_restore(
             "bytes_written": pulled.bytes_written,
             "merged_events": pulled.merged_events,
             "conflicts": pulled.conflicts,
+            "offline_profile": offline_profile,
             "project_graph": project_graph.as_ref().map(|graph| json!({
                 "changed": graph.changed,
                 "version": graph.version,
@@ -2222,7 +2506,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let ctx = test_context(&dir);
         let scope = SyncScope::Project("11111111-1111-4111-8111-111111111111".into());
-        let outcome = sync_status(&ctx, &scope).unwrap();
+        let outcome = sync_status(&ctx, &scope, false).unwrap();
         assert_eq!(outcome.data["scope"], "project");
         assert_eq!(outcome.data["scope_id"], scope.id().unwrap());
         assert_eq!(outcome.data["generation"], 0);
@@ -2403,3 +2687,4 @@ pub mod sync_conflicts;
 pub mod sync_conflicts_verb;
 pub mod sync_crypto;
 pub mod sync_engine;
+pub mod sync_manifest;

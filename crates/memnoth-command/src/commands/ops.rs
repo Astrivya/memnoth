@@ -6429,6 +6429,136 @@ pub fn build_p0_registry() -> RegistryBuilder {
             spec.slash.palette = Some("retrieval-experiments".into());
             spec
         },
+        {
+            let params = vec![
+                ParamSpec::string("query", "What to look for").positional(0),
+                ParamSpec::string_opt("scope", "Source scope: all, vault or code", "all"),
+                ParamSpec::string_opt("type", "Restrict to one belief or symbol type", ""),
+                ParamSpec::string_opt("as_of", "Answer as of this instant (RFC 3339, date, epoch ms)", ""),
+                ParamSpec::integer_opt("limit", "Maximum results to return", 10),
+            ];
+            let mut spec = cloud_spec(
+                "context.search",
+                &["context", "search"],
+                "Unified cited search over vault beliefs and code graph symbols",
+                params,
+                DangerLevel::Safe,
+                AuthLevel::Session,
+                "context search retry --scope all --type decision",
+                &["context.explain", "context.pack", "context.remember"],
+            );
+            spec.slash.palette = Some("context search <query>".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec {
+                    required: true,
+                    ..ParamSpec::enum_param(
+                        "kind",
+                        "Belief kind",
+                        vec![
+                            "belief".into(),
+                            "fact".into(),
+                            "decision".into(),
+                            "lesson".into(),
+                            "gotcha".into(),
+                            "correction".into(),
+                        ],
+                    )
+                }
+                .positional(0),
+                ParamSpec {
+                    required: true,
+                    ..ParamSpec::array(
+                        "text",
+                        "The belief itself",
+                        ParamType::String {
+                            pattern: None,
+                            completions: None,
+                        },
+                    )
+                }
+                .positional(1),
+                ParamSpec::string_opt("name", "Entity name; derived from the text when omitted", ""),
+                ParamSpec::string_opt("scope", "Scope the belief applies to", "workspace"),
+                ParamSpec::string_opt("confidence", "Confidence, 0.0-1.0", "0.9"),
+            ];
+            let mut spec = cloud_spec(
+                "context.remember",
+                &["context", "remember"],
+                "Record a belief with scope, provenance and confidence",
+                params,
+                DangerLevel::LocalWrite,
+                AuthLevel::Session,
+                "context remember decision retries capped at 3 --name RetryPolicy --scope payments",
+                &["context.search", "context.explain", "vault.remember"],
+            );
+            spec.slash.palette = Some("context remember <kind> <text>".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec::string("target", "Vault entity id, citation, name or code symbol")
+                    .positional(0),
+                ParamSpec::string_opt("symbol", "Explain this code symbol directly", ""),
+                ParamSpec::string_opt("id", "Explain this vault entity id directly", ""),
+                ParamSpec::string_opt("as_of", "Answer as of this instant (RFC 3339, date, epoch ms)", ""),
+            ];
+            let mut spec = cloud_spec(
+                "context.explain",
+                &["context", "explain"],
+                "Explain provenance and source chain for a belief or code symbol",
+                params,
+                DangerLevel::Safe,
+                AuthLevel::Session,
+                "context explain RetryPolicy",
+                &["context.search", "vault.explain", "kg.explore"],
+            );
+            spec.slash.palette = Some("context explain <id-or-query>".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec::string("task", "The task to assemble context for").positional(0),
+                ParamSpec::integer_opt("budget", "Token budget for the pack", 1200),
+                ParamSpec::string_opt("scope", "Source scope: all, vault or code", "all"),
+                ParamSpec::string_opt("type", "Restrict to one belief or symbol type", ""),
+                ParamSpec::string_opt("as_of", "Answer as of this instant (RFC 3339, date, epoch ms)", ""),
+                ParamSpec::integer_opt("limit", "Maximum candidates to consider", 20),
+            ];
+            let mut spec = cloud_spec(
+                "context.pack",
+                &["context", "pack"],
+                "Token-budgeted, cited context bundle across vault and code graph",
+                params,
+                DangerLevel::Safe,
+                AuthLevel::Session,
+                "context pack retry backoff --budget 1200",
+                &["context.search", "context.explain"],
+            );
+            spec.slash.palette = Some("context pack <task>".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec::string_opt("name", "Restrict to entities whose name contains this", ""),
+                ParamSpec::string_opt("scope", "Restrict to one belief scope", ""),
+                ParamSpec::integer_opt("limit", "Maximum stale rows to return", 100),
+            ];
+            let mut spec = cloud_spec(
+                "context.stale",
+                &["context", "stale"],
+                "List beliefs whose linked files or symbols are missing from workspace/graph",
+                params,
+                DangerLevel::Safe,
+                AuthLevel::Session,
+                "context stale",
+                &["context.search", "kg.status"],
+            );
+            spec.slash.palette = Some("context stale".into());
+            spec
+        },
     ];
     builder = builder.commands(hidden_verbs).unwrap();
     builder.apply_public_surface()

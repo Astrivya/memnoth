@@ -8,8 +8,9 @@ Where everything lives on disk, resolved once. Plus the context-assembly feature
 context/
 ├── mod.rs                  AppContext, Config, session mode, MCP resolution (1,761 lines)
 │
-├── context_compile.rs      Pure lowering core: task → compile plan (1,364 lines)
-├── context_compile_verb.rs CLI front end for the compile core (375 lines)
+├── context_compile.rs      Pure lowering core: task → compile plan
+├── context_compile_verb.rs CLI front end for the compile core
+├── unified.rs              Unified cited context: mn context search/remember/explain/pack/stale
 ├── context_verify.rs       Pure receipt verification: prefix identity (496 lines)
 ├── context_verify_verb.rs  mn context verify wiring (422 lines)
 ├── compaction_loss.rs      Compaction loss accounting per event (2,013 lines)

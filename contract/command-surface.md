@@ -860,6 +860,126 @@ memnoth context-verify session.jsonl --turn 0
 
 ---
 
+### `memnoth context search`
+
+Unified cited search over vault beliefs and code graph symbols
+
+**Examples:**
+
+```bash
+memnoth context search retry --scope all --type decision
+```
+
+**Required arguments:**
+
+- `--query` (string) — What to look for
+
+**Optional arguments:**
+
+- `--scope` (string) — Source scope: all, vault or code (default: "all")
+- `--type` (string) — Restrict to one belief or symbol type (default: "")
+- `--as_of` (string) — Answer as of this instant (RFC 3339, date, epoch ms) (default: "")
+- `--limit` (integer) — Maximum results to return (default: 10)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
+### `memnoth context remember`
+
+Record a belief with scope, provenance and confidence
+
+**Examples:**
+
+```bash
+memnoth context remember decision retries capped at 3 --name RetryPolicy --scope payments
+```
+
+**Required arguments:**
+
+- `--kind` (enum) — Belief kind
+- `--text` (array) — The belief itself
+
+**Optional arguments:**
+
+- `--name` (string) — Entity name; derived from the text when omitted (default: "")
+- `--scope` (string) — Scope the belief applies to (default: "workspace")
+- `--confidence` (string) — Confidence, 0.0-1.0 (default: "0.9")
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `Session`
+
+---
+
+### `memnoth context explain`
+
+Explain provenance and source chain for a belief or code symbol
+
+**Examples:**
+
+```bash
+memnoth context explain RetryPolicy
+```
+
+**Required arguments:**
+
+- `--target` (string) — Vault entity id, citation, name or code symbol
+
+**Optional arguments:**
+
+- `--symbol` (string) — Explain this code symbol directly (default: "")
+- `--id` (string) — Explain this vault entity id directly (default: "")
+- `--as_of` (string) — Answer as of this instant (RFC 3339, date, epoch ms) (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
+### `memnoth context pack`
+
+Token-budgeted, cited context bundle across vault and code graph
+
+**Examples:**
+
+```bash
+memnoth context pack retry backoff --budget 1200
+```
+
+**Required arguments:**
+
+- `--task` (string) — The task to assemble context for
+
+**Optional arguments:**
+
+- `--budget` (integer) — Token budget for the pack (default: 1200)
+- `--scope` (string) — Source scope: all, vault or code (default: "all")
+- `--type` (string) — Restrict to one belief or symbol type (default: "")
+- `--as_of` (string) — Answer as of this instant (RFC 3339, date, epoch ms) (default: "")
+- `--limit` (integer) — Maximum candidates to consider (default: 20)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
+### `memnoth context stale`
+
+List beliefs whose linked files or symbols are missing from workspace/graph
+
+**Examples:**
+
+```bash
+memnoth context stale
+```
+
+**Optional arguments:**
+
+- `--name` (string) — Restrict to entities whose name contains this (default: "")
+- `--scope` (string) — Restrict to one belief scope (default: "")
+- `--limit` (integer) — Maximum stale rows to return (default: 100)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
 ## CONTEXT-ACCESS-AUDIT
 
 ### `memnoth context-access-audit`

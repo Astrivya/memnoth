@@ -136,6 +136,10 @@ pub struct SyncState {
     /// Vault objects whose ciphertext changed and need re-uploading.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty_objects: Vec<String>,
+    /// Hash of the offline tombstone-id set included in the last pushed
+    /// manifest, so a deletion-only change is not skipped by the early return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstones_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingUpload>,
 }
@@ -155,8 +159,27 @@ pub struct PendingUpload {
     pub object_hash: String,
     pub object_size: u64,
     pub manifest_hash: String,
+    /// Tombstone-id hash baked into this pending manifest, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstones_hash: Option<String>,
     /// Bytes the server had accepted at the last checkpoint.
     pub offset: u64,
+}
+
+/// Tombstone ids currently persisted by the offline unified profile.
+fn local_tombstone_ids(paths: &SyncPaths) -> Vec<String> {
+    crate::sync::sync_manifest::load_tombstone_ids(&paths.dir.join("v2"))
+}
+
+/// Deterministic identity of the tombstone-id set carried in a manifest.
+fn tombstone_ids_hash(ids: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"memnoth-sync-tombstones-v1\0");
+    for id in ids {
+        hasher.update(id.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 /// What a push did.
@@ -378,6 +401,7 @@ pub fn push(
     device: &str,
 ) -> Result<PushOutcome> {
     let plaintext_hash = read_vault_hash(paths)?;
+    let tombstones_hash = tombstone_ids_hash(&local_tombstone_ids(paths));
     let mut state = load_state(paths)?;
     if state.org != org || state.device != device {
         state.org = org.to_string();
@@ -387,6 +411,7 @@ pub fn push(
     if state.vault_hash.as_deref() == Some(plaintext_hash.as_str())
         && state.manifest_hash.is_some()
         && state.dirty_objects.is_empty()
+        && state.tombstones_hash.as_deref() == Some(tombstones_hash.as_str())
     {
         return Ok(PushOutcome {
             changed: false,
@@ -398,8 +423,15 @@ pub fn push(
     }
 
     let key = OrgKey::derive(phrase, &sync_scope_salt(org, &paths.scope))?;
-    let (pending, object, manifest, resumed) =
-        prepare_upload(paths, &state, &key, org, device, &plaintext_hash)?;
+    let (pending, object, manifest, resumed) = prepare_upload(
+        paths,
+        &state,
+        &key,
+        org,
+        device,
+        &plaintext_hash,
+        &tombstones_hash,
+    )?;
     if !resumed {
         state.pending = Some(pending.clone());
         save_state(paths, &state)?;
@@ -483,6 +515,7 @@ pub fn push(
     state.vault_hash = Some(plaintext_hash);
     state.object_hash = Some(pending.object_hash.clone());
     state.dirty_objects.clear();
+    state.tombstones_hash = Some(tombstones_hash);
     state.pending = None;
     save_state(paths, &state)?;
     remove_pending(paths);
@@ -552,6 +585,15 @@ pub fn pull(
 
     let key = OrgKey::derive(phrase, &sync_scope_salt(org, &paths.scope))?;
     let manifest = Manifest::open(&key, &envelope).context("cannot open the sync manifest")?;
+    // Absorb remote tombstones before any local bytes change so restore/apply
+    // cannot resurrect a deleted artifact.
+    if !manifest.tombstones.is_empty() {
+        crate::sync::sync_manifest::absorb_remote_tombstone_ids(
+            &paths.dir.join("v2"),
+            &manifest.tombstones,
+            manifest.generation,
+        )?;
+    }
     if manifest.generation != latest.version as u64 {
         bail!(
             "manifest says generation {} but the server listed {}",
@@ -672,9 +714,12 @@ fn prepare_upload(
     org: &str,
     device: &str,
     plaintext_hash: &str,
+    tombstones_hash: &str,
 ) -> Result<(PendingUpload, Vec<u8>, Vec<u8>, bool)> {
     if let Some(pending) = &state.pending {
-        if pending.plaintext_hash == plaintext_hash {
+        if pending.plaintext_hash == plaintext_hash
+            && pending.tombstones_hash.as_deref() == Some(tombstones_hash)
+        {
             let object = fs::read(paths.pending_object()).ok();
             let manifest = fs::read(paths.pending_manifest()).ok();
             if let (Some(object), Some(manifest)) = (object, manifest)
@@ -700,7 +745,9 @@ fn prepare_upload(
             size: object.len() as u64,
             clock: BTreeMap::from([(device.to_string(), version)]),
         }],
-        tombstones: Vec::new(),
+        // Carry offline tombstones so a restore/replay on another machine can
+        // never resurrect an artifact forgotten locally.
+        tombstones: crate::sync::sync_manifest::load_tombstone_ids(&paths.dir.join("v2")),
     };
 
     // A fresh upload gets a fresh nonce. A retry reuses the written envelope.
@@ -714,6 +761,7 @@ fn prepare_upload(
         object_hash,
         object_size: object.len() as u64,
         manifest_hash,
+        tombstones_hash: Some(tombstones_hash.to_string()),
         offset: 0,
     };
 
