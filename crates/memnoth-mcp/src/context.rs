@@ -2158,7 +2158,7 @@ mod tests {
         let meta = json!({crate::META_CLIENT_CAPABILITIES: {"elicitation": {}}});
         let mut params = json!({"name": name, "arguments": args, "_meta": meta.clone()});
         for _ in 0..4 {
-            let value = crate::tools_call(&engine, &coord, profile, &params, None, Some(db))?;
+            let value = crate::tools_call(&engine, &coord, profile, &params, None, Some(db), None)?;
             if value["resultType"].as_str() == Some(crate::mrtr::INPUT_REQUIRED) {
                 let state = value["requestState"]
                     .as_str()
@@ -2432,6 +2432,7 @@ mod tests {
             &json!({"name": "context_forget", "arguments": {"name": "OldName", "reason": "wrong"}}),
             None,
             Some(&db),
+            None,
         );
         assert!(refused.is_err(), "confirmed write must require approval");
         let message = refused.unwrap_err().to_string();
