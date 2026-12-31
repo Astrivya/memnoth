@@ -126,16 +126,16 @@ pub fn parse_skill_file(path: &Path) -> Result<SkillFrontmatter> {
 
     let mut parsed = parse_skill_content(&content)?;
     let has_frontmatter = content.starts_with("---\n") || content.starts_with("---\r\n");
-    if !has_frontmatter && parsed.metadata.name == "unnamed" {
-        if let Some(folder) = path
+    if !has_frontmatter
+        && parsed.metadata.name == "unnamed"
+        && let Some(folder) = path
             .parent()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .map(str::trim)
             .filter(|folder| !folder.is_empty() && *folder != "." && *folder != "..")
-        {
-            parsed.metadata.name = folder.to_string();
-        }
+    {
+        parsed.metadata.name = folder.to_string();
     }
     Ok(parsed)
 }
