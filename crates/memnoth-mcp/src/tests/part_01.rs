@@ -104,7 +104,7 @@ async fn stdio_supports_legacy_initialize_and_legacy_tools_list() {
     responses.read_line(&mut line).await.unwrap();
     let listed: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(listed["id"], 2);
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 32);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 33);
     assert!(listed["result"].get("resultType").is_none());
     assert!(listed["result"].get("_meta").is_none());
     assert!(listed["result"].get("ttlMs").is_none());
