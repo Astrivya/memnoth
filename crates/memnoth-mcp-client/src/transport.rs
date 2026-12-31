@@ -188,6 +188,37 @@ fn reply_id(message: &Value) -> Result<u64> {
     }
 }
 
+/// What to send back when `message` is a request *from* the server, and `None`
+/// when it is a reply or a notification.
+///
+/// A request has both a method and an id. The two sides number their requests
+/// separately, so its id may equal one of ours: only the method tells it from
+/// a reply. This client offers no roots, sampling or elicitation, so `ping` is
+/// the one request it can satisfy. The others are refused, because a server
+/// left without an answer may wait for one until the call times out.
+fn answer_to_server(message: &Value) -> Option<Value> {
+    let method = message.get("method")?.as_str()?;
+    let id = message.get("id").filter(|id| !id.is_null())?;
+    Some(match method {
+        "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        _ => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("this client does not support {method}") },
+        }),
+    })
+}
+
+/// Write one newline-delimited message to a server's stdin.
+fn write_message(stdin: &Mutex<ChildStdin>, message: &Value) -> std::io::Result<()> {
+    let mut stdin = match stdin.lock() {
+        Ok(stdin) => stdin,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    stdin.write_all(format!("{message}\n").as_bytes())?;
+    stdin.flush()
+}
+
 /// A server that can answer anything gets one deadline per request, not one per session.
 fn expired(id: u64, timeout: Duration) -> anyhow::Error {
     anyhow::anyhow!("timed out after {timeout:?} waiting for the reply to request {id}")
@@ -198,7 +229,9 @@ fn expired(id: u64, timeout: Duration) -> anyhow::Error {
 /// A child process speaking newline-delimited JSON-RPC on its stdin/stdout.
 pub struct StdioTransport {
     child: Child,
-    stdin: ChildStdin,
+    /// Shared with the thread reading stdout, which answers the server's own
+    /// requests even while no call is running.
+    stdin: Arc<Mutex<ChildStdin>>,
     replies: Receiver<Result<Value, String>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
     stashed: HashMap<u64, Value>,
@@ -316,7 +349,7 @@ impl StdioTransport {
             .with_context(|| format!("cannot start `{command}`"))?;
 
         let stdin = match child.stdin.take() {
-            Some(stdin) => stdin,
+            Some(stdin) => Arc::new(Mutex::new(stdin)),
             None => bail!("`{command}` has no stdin to write to"),
         };
         let stdout = match child.stdout.take() {
@@ -325,6 +358,7 @@ impl StdioTransport {
         };
 
         let (tx, replies) = std::sync::mpsc::channel();
+        let answers = Arc::clone(&stdin);
         std::thread::spawn(move || {
             for line in stdout.lines() {
                 let line = match line {
@@ -347,6 +381,12 @@ impl StdioTransport {
                         continue;
                     }
                 };
+                if let Some(answer) = answer_to_server(&message) {
+                    // A server that no longer reads is reported by the next
+                    // request, which has somewhere to report it.
+                    drop(write_message(&answers, &answer));
+                    continue;
+                }
                 if tx.send(Ok(message)).is_err() {
                     return;
                 }
@@ -384,11 +424,7 @@ impl StdioTransport {
     }
 
     fn write_line(&mut self, message: &Value) -> Result<()> {
-        let mut line = serde_json::to_string(message).context("cannot serialise a request")?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.flush())
+        write_message(&self.stdin, message)
             .with_context(|| format!("cannot write to `{}`", self.label))
     }
 }
@@ -597,6 +633,9 @@ impl Drop for StdioTransport {
 
 // ---------------------------------------------------------------- Streamable HTTP
 
+/// The most one HTTP reply may hold.
+const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+
 /// One POST per message, with a JSON or SSE reply. Stateless: no session id
 /// is issued or sent; the named revision travels in the
 /// `MCP-Protocol-Version` header on every request.
@@ -720,8 +759,9 @@ fn http_exchange(
     let request = client
         .post(url)
         .timeout(timeout)
-        .headers(headers)
+        .headers(headers.clone())
         .json(message);
+    let deadline = Instant::now() + timeout;
     let mut response = request
         .send()
         .with_context(|| format!("cannot reach `{label}`"))?;
@@ -738,7 +778,19 @@ fn http_exchange(
             "`{label}` answered with a redirect ({status}); redirects are refused for MCP endpoints"
         );
     }
-    const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+    if status.is_success() && content_type.contains("text/event-stream") {
+        return read_event_stream(response, label, id, |answer| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let sent = client
+                .post(url)
+                .timeout(remaining)
+                .headers(headers.clone())
+                .json(answer)
+                .send();
+            // If this fails the server may still reply, so keep reading.
+            drop(sent);
+        });
+    }
     let mut body = String::new();
     {
         use std::io::Read as _;
@@ -759,6 +811,52 @@ fn http_exchange(
     }
     parse_http_body_with_notifications(&body, &content_type, id)
         .with_context(|| format!("`{label}` sent a reply this client cannot read"))
+}
+
+/// Read events until the reply to `id` arrives, handing `answer` what the
+/// server's own requests are owed. Returns the reply and the notifications
+/// seen before it.
+///
+/// The stream is read as it comes, not to its end: a server may hold the
+/// reply back until it has our answer, or keep the stream open after it.
+fn read_event_stream(
+    stream: impl std::io::Read,
+    label: &str,
+    id: u64,
+    answer: impl Fn(&Value),
+) -> Result<(Value, Vec<Value>)> {
+    let mut events = BufReader::new(stream.take((MAX_HTTP_BODY + 1) as u64));
+    let mut notifications = Vec::new();
+    let mut read = 0;
+    loop {
+        let mut line = String::new();
+        let count = events
+            .read_line(&mut line)
+            .with_context(|| format!("cannot read the reply from `{label}`"))?;
+        read += count;
+        if read > MAX_HTTP_BODY {
+            bail!(
+                "`{label}` reply exceeds the {} MiB MCP response limit",
+                MAX_HTTP_BODY / (1024 * 1024)
+            );
+        }
+        if count == 0 {
+            bail!(
+                "`{label}` sent a reply this client cannot read: \
+                 the event stream carried no reply for request {id}"
+            );
+        }
+        let Some(value) = event_data(&line) else {
+            continue;
+        };
+        if let Some(reply) = answer_to_server(&value) {
+            answer(&reply);
+        } else if value.get("id").and_then(Value::as_u64) == Some(id) {
+            return Ok((value, notifications));
+        } else if value.get("id").is_none() {
+            notifications.push(value);
+        }
+    }
 }
 
 fn http_send_notification(
@@ -913,17 +1011,12 @@ pub fn parse_http_body_with_notifications(
     if content_type.contains("text/event-stream") {
         let mut notifications = Vec::new();
         for line in body.lines() {
-            let Some(payload) = line.trim().strip_prefix("data:") else {
+            let Some(value) = event_data(line) else {
                 continue;
             };
-            let payload = payload.trim();
-            if payload.is_empty() {
+            if answer_to_server(&value).is_some() {
                 continue;
             }
-            let value: Value = match serde_json::from_str(payload) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
             if value.get("id").and_then(Value::as_u64) == Some(id) {
                 return Ok((value, notifications));
             }
@@ -937,6 +1030,11 @@ pub fn parse_http_body_with_notifications(
         serde_json::from_str(body).context("the reply body is not JSON")?,
         Vec::new(),
     ))
+}
+
+/// The JSON on one `data:` line of an event stream, if it carries any.
+fn event_data(line: &str) -> Option<Value> {
+    serde_json::from_str(line.trim().strip_prefix("data:")?.trim()).ok()
 }
 
 /// The reply alone, for callers that do not classify notifications. Kept so
@@ -982,5 +1080,114 @@ mod tests {
             refused.contains("cannot hold"),
             "a probe-only transport refuses to open a held stream: {refused}"
         );
+    }
+
+    /// The server asks for the roots under the very id of our call, then pings,
+    /// and finishes the call only if both answers are right.
+    #[cfg(unix)]
+    #[test]
+    fn a_stdio_server_gets_answers_to_its_own_requests() {
+        let script = r#"
+            read -r _; echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersions":["2026-07-28"]}}'
+            read -r _; echo '{"jsonrpc":"2.0","id":3,"method":"roots/list"}'
+            read -r roots; echo '{"jsonrpc":"2.0","id":"srv-1","method":"ping"}'
+            read -r ping
+            case "$roots" in *-32601*'"id":3'*) ;; *) exit 1 ;; esac
+            case "$ping" in *'"id":"srv-1"'*'"result":{}'*) ;; *) exit 1 ;; esac
+            echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"done"}]}}'
+            read -r _
+        "#;
+        let transport = StdioTransport::spawn(
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut client =
+            crate::Client::connect(Box::new(transport), Duration::from_secs(5)).unwrap();
+        let outcome = client.call("any", serde_json::json!({})).unwrap();
+        assert_eq!(outcome.text(), "done");
+    }
+
+    /// The same over HTTP: the reply comes only after the answer to a `ping`
+    /// on its stream, and the stream then stays open.
+    #[test]
+    fn an_http_server_gets_answers_while_its_stream_is_open() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (answered, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut open = None;
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    let line = line.trim().to_ascii_lowercase();
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let mut stream = stream.into_inner();
+                let event = |value: Value| format!("event: message\ndata: {value}\n\n");
+                if message["method"] == "tools/call" {
+                    let ping = serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "method": "ping" });
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        event(ping)
+                    )
+                    .unwrap();
+                    open = Some((stream, message["id"].clone()));
+                } else if message["method"].is_null() {
+                    answered.send(message).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    let (call, id) = open.as_mut().unwrap();
+                    let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+                        "content": [{ "type": "text", "text": "done" }],
+                    } });
+                    write!(call, "{}", event(reply)).unwrap();
+                } else {
+                    let reply =
+                        serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": {
+                        "protocolVersions": [crate::protocol::PROTOCOL_VERSION],
+                    } })
+                        .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let transport = HttpTransport::new(url, BTreeMap::new(), None).unwrap();
+        let policy = crate::RecoveryPolicy {
+            call_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let mut client = crate::Client::connect_with_policy(Box::new(transport), policy).unwrap();
+        // A call that can be cancelled takes its own path through the transport.
+        for cancellable in [false, true] {
+            if cancellable {
+                client.set_cancel_check(Some(Arc::new(|| false)));
+            }
+            let outcome = client.call("any", serde_json::json!({})).unwrap();
+            assert_eq!(outcome.text(), "done");
+            assert_eq!(answers.recv().unwrap()["result"], serde_json::json!({}));
+        }
     }
 }
