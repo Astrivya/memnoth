@@ -32,12 +32,12 @@ fn goal(ctx: &AppContext, condition: Option<&str>) -> Result<Outcome> {
         Some(condition) => store.set_goal_scoped(&session, &scope, condition)?,
     };
     let mut evaluation_detail = None;
-    if record.goal.as_ref().is_some_and(|goal| !goal.done) {
-        if let Some(evaluation) = store.evaluate_scoped(ctx, &session, &scope)? {
-            evaluation_detail = Some(evaluation.detail.clone());
-            if evaluation.met {
-                record = store.record_scoped(&session, &scope)?;
-            }
+    if record.goal.as_ref().is_some_and(|goal| !goal.done)
+        && let Some(evaluation) = store.evaluate_scoped(ctx, &session, &scope)?
+    {
+        evaluation_detail = Some(evaluation.detail.clone());
+        if evaluation.met {
+            record = store.record_scoped(&session, &scope)?;
         }
     }
 

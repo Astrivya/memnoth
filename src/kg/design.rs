@@ -96,7 +96,7 @@ pub(crate) fn extract(root: &Path) -> Vec<ExtractedSymbol> {
     }
 
     let mut sources = Vec::new();
-    collect_design_files(root, root, 0, &mut sources);
+    collect_design_files(root, 0, &mut sources);
     for path in sources {
         let relative = path
             .strip_prefix(root)
@@ -181,23 +181,23 @@ pub(crate) fn extract(root: &Path) -> Vec<ExtractedSymbol> {
                     }
                 }
                 // `primary: "#22c55e"` style keys become named color tokens.
-                if lower.contains("color") || lower.contains('#') {
-                    if let Some((key, _)) = trimmed.split_once(':') {
-                        let key = key.trim().trim_matches(|ch: char| {
-                            !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-'
+                if (lower.contains("color") || lower.contains('#'))
+                    && let Some((key, _)) = trimmed.split_once(':')
+                {
+                    let key = key.trim().trim_matches(|ch: char| {
+                        !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-'
+                    });
+                    if key.len() >= 2
+                        && key
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                        && !matches!(key.to_ascii_lowercase().as_str(), "colors" | "color")
+                    {
+                        category("brand colors", index + 1);
+                        let name = format!("brand colors {key}");
+                        tokens.entry(name.clone()).or_insert_with(|| {
+                            token(name, "design_token", index + 1, Some("brand colors"))
                         });
-                        if key.len() >= 2
-                            && key
-                                .chars()
-                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-                            && !matches!(key.to_ascii_lowercase().as_str(), "colors" | "color")
-                        {
-                            category("brand colors", index + 1);
-                            let name = format!("brand colors {key}");
-                            tokens.entry(name.clone()).or_insert_with(|| {
-                                token(name, "design_token", index + 1, Some("brand colors"))
-                            });
-                        }
                     }
                 }
             }
@@ -217,7 +217,7 @@ pub(crate) fn extract(root: &Path) -> Vec<ExtractedSymbol> {
     symbols
 }
 
-fn collect_design_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+fn collect_design_files(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
     if depth > 4 || out.len() >= 80 {
         return;
     }
@@ -234,7 +234,7 @@ fn collect_design_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<std
             ) {
                 continue;
             }
-            collect_design_files(root, &path, depth + 1, out);
+            collect_design_files(&path, depth + 1, out);
             continue;
         }
         let lower = name.to_ascii_lowercase();
@@ -245,6 +245,25 @@ fn collect_design_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<std
             out.push(path);
         }
     }
+}
+
+/// Replace the synthetic design rows in `graph` with the current extraction.
+pub(crate) fn upsert(graph: &Graph, root: &Path) -> anyhow::Result<usize> {
+    let symbols = extract(root);
+    graph.delete_file(DESIGN_PATH)?;
+    if symbols.is_empty() {
+        return Ok(0);
+    }
+    let bytes: i64 = symbols.iter().map(|symbol| symbol.name.len() as i64).sum();
+    let now = memnoth_engine::now_ms();
+    graph.upsert_file(DESIGN_PATH, "design", bytes, now, symbols.len() as i64)?;
+    graph.insert_symbols(DESIGN_PATH, &symbols)?;
+    let refs: Vec<(String, usize, Option<String>)> = symbols
+        .iter()
+        .map(|symbol| (symbol.name.clone(), symbol.line, symbol.container.clone()))
+        .collect();
+    graph.insert_refs(DESIGN_PATH, &refs)?;
+    Ok(symbols.len())
 }
 
 #[cfg(test)]
@@ -278,33 +297,11 @@ mod tests {
             "var --color-primary",
             "var --font-sans",
         ] {
-            assert!(
-                names.iter().any(|name| *name == expected),
-                "missing {expected}: {names:?}"
-            );
+            assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
         assert!(
             names.iter().any(|name| name.contains("#22c55e")),
             "{names:?}"
         );
     }
-}
-
-/// Replace the synthetic design rows in `graph` with the current extraction.
-pub(crate) fn upsert(graph: &Graph, root: &Path) -> anyhow::Result<usize> {
-    let symbols = extract(root);
-    graph.delete_file(DESIGN_PATH)?;
-    if symbols.is_empty() {
-        return Ok(0);
-    }
-    let bytes: i64 = symbols.iter().map(|symbol| symbol.name.len() as i64).sum();
-    let now = memnoth_engine::now_ms();
-    graph.upsert_file(DESIGN_PATH, "design", bytes, now, symbols.len() as i64)?;
-    graph.insert_symbols(DESIGN_PATH, &symbols)?;
-    let refs: Vec<(String, usize, Option<String>)> = symbols
-        .iter()
-        .map(|symbol| (symbol.name.clone(), symbol.line, symbol.container.clone()))
-        .collect();
-    graph.insert_refs(DESIGN_PATH, &refs)?;
-    Ok(symbols.len())
 }

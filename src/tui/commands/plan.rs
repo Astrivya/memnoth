@@ -154,7 +154,7 @@ pub fn generate(
             ErrorOutcome::usage("plan generate needs a design brief")
                 .with_fix("run `memnoth plan generate --brief \"<brief>\"`")
         })?;
-    let facts = design_brief::store(ctx, brief).map_err(|message| ErrorOutcome::usage(message))?;
+    let facts = design_brief::store(ctx, brief).map_err(ErrorOutcome::usage)?;
     let steps = steps_from_brief(brief);
     let session = session_name(ctx, name);
     let scope = project_scope(&ctx.root);

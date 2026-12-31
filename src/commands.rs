@@ -301,8 +301,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 brief,
             } => {
                 if let Some(brief) = brief.as_deref() {
-                    crate::design_brief::store(ctx, brief)
-                        .map_err(|message| ErrorOutcome::usage(message))?;
+                    crate::design_brief::store(ctx, brief).map_err(ErrorOutcome::usage)?;
                 }
                 let mut progress = |line: &str| {
                     // An interactive host owns the terminal: raw lines written
