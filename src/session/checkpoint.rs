@@ -313,6 +313,21 @@ mod tests {
     }
 
     #[test]
+    fn restore_preserves_an_existing_rewind_session() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        write_session(&sessions, "demo", 1);
+        let store = CheckpointStore::new(home.path());
+        let row = store.create(&sessions, "demo", "first", None).unwrap();
+        let existing = sessions.join("demo-rewind.jsonl");
+        std::fs::write(&existing, b"keep this").unwrap();
+        let restored = store.restore(&sessions, "demo", &row).unwrap();
+        assert_eq!(restored, sessions.join("demo-rewind-2.jsonl"));
+        assert_eq!(std::fs::read(existing).unwrap(), b"keep this");
+    }
+
+    #[test]
     fn restoring_writes_a_second_session_and_leaves_the_live_one_alone() {
         let home = tempfile::tempdir().unwrap();
         let sessions = tempfile::tempdir().unwrap();
