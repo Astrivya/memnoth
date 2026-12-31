@@ -357,7 +357,6 @@ fn append_call_with_policy(
 ) -> Result<CallReceipt> {
     let _guard = APPEND_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let lines_before = counted_lines(path)?;
-    let (seq, prev_hash) = match last_receipt(path)? {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -615,8 +614,8 @@ pub fn verify_path(path: &Path) -> Result<VerifyReport> {
             path.display()
         );
     }
-    let receipts = read_receipts(path)?;
-    let report = verify_tail_after_rotation(&receipts)?;
+    let (receipts, torn_tail) = read_receipts_with_torn(path)?;
+    let mut report = verify_tail_after_rotation(&receipts)?;
     if receipts.len() > 1 && receipts[1].origin_seq > 2 {
         let archived = archived_receipts_for(path)?;
         if archived.is_empty() {
@@ -637,6 +636,7 @@ pub fn verify_path(path: &Path) -> Result<VerifyReport> {
             )
         })?;
     }
+    report.torn_tail = torn_tail;
     Ok(report)
 }
 
@@ -697,10 +697,6 @@ fn archive_prefix_for(path: &Path) -> String {
         .and_then(|stem| stem.to_str())
         .unwrap_or("mcp-call-receipts")
         .to_string()
-    let (receipts, torn_tail) = read_receipts_with_torn(path)?;
-    let mut report = verify_receipts(&receipts)?;
-    report.torn_tail = torn_tail;
-    Ok(report)
 }
 
 /// Verify a chain already in memory, in stored order. The first receipt
@@ -1765,11 +1761,17 @@ mod tests {
                 index * 1_000,
             );
         }
-        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        let mut names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec![RECEIPT_FILE.to_string()]);
+        names.sort();
+        // The cross-process lock file is expected beside the log; what
+        // under-cap appends must not create is any archive file.
+        assert_eq!(
+            names,
+            vec![RECEIPT_FILE.to_string(), format!("{RECEIPT_FILE}.lock")]
+        );
         assert!(rotate_at_cap(&path, &policy).unwrap().is_none());
         assert_eq!(verify_path(&path).unwrap().count, 3);
         let _ = std::fs::remove_dir_all(dir);
