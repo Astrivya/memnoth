@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compaction pins persist in the vault across sessions.** Pinning an entry in a compaction-loss record writes a `fact` observation keyed by the entry's content hash. Context selection honours a live pin in later sessions by keeping the matching fact verbatim. Unpinning revokes the pin entity, and an expiry deadline stops the pin from being honoured at or after that instant.
 - The open `/mcps` Hosts view refreshes after the companion applies an agent change from the web console.
 - The MCP client enforces `idle_timeout` (5 minutes by default). The next request after that long without a reply checks the server with a `ping` first, and reconnects if it no longer answers. A server that answers keeps its connection and state. (#154)
+- **Memnoth answers requests that an MCP server sends it.** A server that pinged Memnoth or asked for its roots during a call got no answer, so the call hung until it timed out. If the request happened to use the call's id, it was even read as the call's result. `ping` is now answered and the rest are refused, over stdio and HTTP. HTTP event streams are read as they arrive.
 
 ### Added
 
