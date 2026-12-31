@@ -1063,9 +1063,11 @@ fn profile_membership_is_a_pure_function_of_metadata() {
 #[test]
 fn memory_profile_stays_within_a_defensible_size() {
     let names = Profile::Memory.tool_names();
+    // 33 deliberately includes the read-only `context_handoff` packet tool
+    // (it composes the memory profile's cited context into a portable handoff).
     assert!(
-        names.len() <= 32,
-        "Profile::Memory exposes {} tools, over the 32-tool ceiling.\n\
+        names.len() <= 33,
+        "Profile::Memory exposes {} tools, over the 33-tool ceiling.\n\
              Profiles exist to cut context tax, which memorix markets explicitly: it ships micro \
              9 / lite 20, codegraph advertises one tool, codebase-memory-mcp ships scout 7 / \
              analysis 11. A host that wanted everything would load `full`.\n\
