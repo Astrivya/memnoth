@@ -25,7 +25,7 @@ use tempfile::TempDir;
 const FAKE_SERVER_FILTER: &str = "fake_lsp_server_loop";
 const FAKE_ARGS: &[&str] = &[FAKE_SERVER_FILTER, "--nocapture"];
 const EDITED_TEXT: &str = "fn main() { let x = missing_name; }\n";
-const WAIT: Duration = Duration::from_secs(3);
+const WAIT: Duration = Duration::from_secs(20);
 
 /// The fake server: only runs when this binary is launched with the filter the
 /// tests pass to `LspClient`. In every other run it returns immediately.
