@@ -123,7 +123,13 @@ fn is_exported(language: &str, line: &str, container: Option<&str>) -> bool {
         "rust" => trimmed.starts_with("pub"),
         "typescript" | "tsx" | "javascript" | "jsx" => trimmed.starts_with("export"),
         "java" | "csharp" | "kotlin" | "swift" | "scala" | "cpp" | "c" | "php" => {
-            trimmed.starts_with("public") || trimmed.starts_with("export")
+            trimmed.starts_with("public")
+                || trimmed.starts_with("export")
+                || (container.is_none()
+                    && !trimmed.starts_with("private")
+                    && !trimmed.starts_with("protected")
+                    && !trimmed.starts_with("internal")
+                    && !trimmed.starts_with("static"))
         }
         _ => container.is_none(),
     }
@@ -149,7 +155,7 @@ enum StringScan {
     Raw(usize),
 }
 
-fn count_braces(line: &str, state: &mut BraceScanState) -> (i32, i32) {
+fn count_braces(line: &str, state: &mut BraceScanState, multiline_quotes: bool) -> (i32, i32) {
     let mut opens = 0i32;
     let mut closes = 0i32;
     let chars: Vec<char> = line.chars().collect();
@@ -224,21 +230,49 @@ fn count_braces(line: &str, state: &mut BraceScanState) -> (i32, i32) {
                     continue;
                 }
             }
-            // Handle char literals like `'{'` or `'}'` without tripping on Rust lifetimes (`'a`)
+            // Character literals: `'x'`, `'"'`, `'{'`, `'\''`, `'\u{...}'`.
+            // A lifetime (`'a`) has no closing quote and is left alone.
             '\'' => {
-                if let Some(&next) = chars.get(i + 1)
-                    && (next == '{' || next == '}')
-                    && chars.get(i + 2) == Some(&'\'')
-                {
+                if chars.get(i + 1) == Some(&'\\') {
+                    let start = if matches!(chars.get(i + 2), Some(&'u') | Some(&'x')) {
+                        i + 2
+                    } else {
+                        i + 3
+                    };
+                    let mut j = start;
+                    while j < chars.len() && j <= i + 12 {
+                        if chars[j] == '\'' {
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if i > start {
+                        continue;
+                    }
+                } else if chars.get(i + 2) == Some(&'\'') {
                     i += 3;
                     continue;
                 }
+                i += 1;
+                continue;
             }
             '{' => opens += 1,
             '}' => closes += 1,
             _ => {}
         }
         i += 1;
+    }
+    // A normal double-quoted string cannot continue past its line in most
+    // languages; leaving it open swallowed every brace in the rest of the file.
+    // Rust allows multi-line literals, so the caller keeps those open there.
+    if !multiline_quotes
+        && matches!(
+            state.string,
+            Some(StringScan::Double) | Some(StringScan::Backtick)
+        )
+    {
+        state.string = None;
     }
     (opens, closes)
 }
@@ -268,12 +302,13 @@ fn brace_extract_with_depth(
     let mut depth: i32 = 0;
     let mut last_line = 0usize;
     let mut scan_state = BraceScanState::default();
+    let multiline_quotes = language == "rust";
 
     for (offset, raw) in text.lines().enumerate() {
         let line_number = offset + 1;
         last_line = line_number;
         let trimmed = raw.trim();
-        let (opens, closes) = count_braces(raw, &mut scan_state);
+        let (opens, closes) = count_braces(raw, &mut scan_state, multiline_quotes);
         if trimmed.is_empty() {
             continue;
         }
@@ -356,71 +391,82 @@ struct Patterns {
     typed_fun: Regex,
     typed_func: Regex,
     typed_function: Regex,
+    typed_method: Regex,
+    typed_constructor: Regex,
 }
 
 static P: LazyLock<Patterns> = LazyLock::new(|| {
     let re = |pattern: &str| Regex::new(pattern).expect("extractor patterns are valid");
     Patterns {
         rust_fn: re(
-            r#"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+            r#"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?(?:const\s+)?fn\s+([\p{L}_][\p{L}\p{N}_]*)"#,
         ),
-        rust_struct: re(r"^(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        rust_enum: re(r"^(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        rust_trait: re(r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        rust_mod: re(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        rust_type: re(r"^(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        rust_union: re(r"^(?:pub(?:\([^)]*\))?\s+)?union\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        rust_const: re(r"^(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:"),
+        rust_struct: re(r"^(?:pub(?:\([^)]*\))?\s+)?struct\s+([\p{L}_][\p{L}\p{N}_]*)"),
+        rust_enum: re(r"^(?:pub(?:\([^)]*\))?\s+)?enum\s+([\p{L}_][\p{L}\p{N}_]*)"),
+        rust_trait: re(r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([\p{L}_][\p{L}\p{N}_]*)"),
+        rust_mod: re(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([\p{L}_][\p{L}\p{N}_]*)"),
+        rust_type: re(r"^(?:pub(?:\([^)]*\))?\s+)?type\s+([\p{L}_][\p{L}\p{N}_]*)"),
+        rust_union: re(r"^(?:pub(?:\([^)]*\))?\s+)?union\s+([\p{L}_][\p{L}\p{N}_]*)"),
+        rust_const: re(r"^(?:pub(?:\([^)]*\))?\s+)?const\s+([\p{L}_][\p{L}\p{N}_]*)\s*:"),
         rust_static: re(
-            r"^(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:",
+            r"^(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?([\p{L}_][\p{L}\p{N}_]*)\s*:",
         ),
-        rust_macro: re(r"^macro_rules!\s*([A-Za-z_][A-Za-z0-9_]*)"),
-        script_fn: re(r"^(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)"),
-        script_class: re(r"^class\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-        script_interface: re(r"^interface\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-        script_enum: re(r"^enum\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-        script_type: re(r"^type\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-        script_namespace: re(r"^namespace\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
+        rust_macro: re(r"^macro_rules!\s*([\p{L}_][\p{L}\p{N}_]*)"),
+        script_fn: re(r"^(?:async\s+)?function\s*\*?\s*([\p{L}_$][\p{L}\p{N}_$]*)"),
+        script_class: re(r"^class\s+([\p{L}_$][\p{L}\p{N}_$]*)"),
+        script_interface: re(r"^interface\s+([\p{L}_$][\p{L}\p{N}_$]*)"),
+        script_enum: re(r"^enum\s+([\p{L}_$][\p{L}\p{N}_$]*)"),
+        script_type: re(r"^type\s+([\p{L}_$][\p{L}\p{N}_$]*)"),
+        script_namespace: re(r"^namespace\s+([\p{L}_$][\p{L}\p{N}_$]*)"),
         script_assign: re(
-            r"^(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(.*)$",
+            r"^(?:const|let|var)\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*(?::[^=]+)?=\s*(.*)$",
         ),
         script_method: re(
-            r"^(?:(?:public|private|protected|static|async|readonly|get|set|override|abstract)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(",
+            r"^(?:(?:public|private|protected|static|async|readonly|get|set|override|abstract)\s+)*([\p{L}_$][\p{L}\p{N}_$]*)\s*\(",
         ),
-        go_fn: re(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)"),
-        go_type: re(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z]+)"),
+        go_fn: re(r"^func\s+(?:\([^)]*\)\s*)?([\p{L}_][\p{L}\p{N}_]*)"),
+        go_type: re(r"^type\s+([\p{L}_][\p{L}\p{N}_]*)\s+([A-Za-z]+)"),
         typed_class: re(
-            r"^(?:(?:final|abstract|public|private|internal|protected|sealed|partial|static|open|data|readonly)\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:final|abstract|public|private|internal|protected|sealed|partial|static|open|data|readonly)\s+)*class\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_interface: re(
-            r"^(?:(?:public|private|internal|protected|sealed|abstract|partial)\s+)*interface\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected|sealed|abstract|partial)\s+)*interface\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_enum: re(
-            r"^(?:(?:public|private|internal|protected)\s+)*enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected)\s+)*enum\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_struct: re(
-            r"^(?:(?:public|private|internal|protected)\s+)*struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected)\s+)*struct\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_record: re(
-            r"^(?:(?:public|private|internal|protected)\s+)*record\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected)\s+)*record\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_protocol: re(
-            r"^(?:(?:public|private|internal|protected)\s+)*protocol\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected)\s+)*protocol\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_trait: re(
-            r"^(?:(?:public|private|internal|protected)\s+)*trait\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected)\s+)*trait\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_namespace: re(
-            r"^(?:(?:public|private|internal|protected)\s+)*namespace\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected)\s+)*namespace\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_fun: re(
-            r"^(?:(?:public|private|internal|protected|static|override|final|open|suspend|inline)\s+)*fun\s+(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected|static|override|final|open|suspend|inline)\s+)*fun\s+(?:<[^>]*>\s*)?([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_func: re(
-            r"^(?:(?:public|private|internal|protected|static|override|mutating|class)\s+)*func\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|internal|protected|static|override|mutating|class)\s+)*func\s+([\p{L}_][\p{L}\p{N}_]*)",
         ),
         typed_function: re(
-            r"^(?:(?:public|private|protected|static|abstract)\s+)*function\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:(?:public|private|protected|static|abstract)\s+)*function\s+([\p{L}_][\p{L}\p{N}_]*)",
+        ),
+        // Return-type function/method declarations (C, C++, Java, C#, PHP):
+        // `int cart_total(int x) {`, `public List<String> names() {`.
+        typed_method: re(
+            r"^(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|sealed|extern|inline|constexpr|const|unsigned|signed|struct|enum|async|native|synchronized|partial|unsafe|suspend|readonly)\s+)*(?:[\p{L}_][\p{L}\p{N}_:<>\[\],*&\s]*?)\s+([\p{L}_][\p{L}\p{N}_]*)\s*\([^)]*\)\s*(?:const\s*)?(?:throws\s+[^{]+)?\{",
+        ),
+        // Constructors and methods with no return type inside a class body.
+        typed_constructor: re(
+            r"^(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|sealed|extern|inline|async|native|synchronized|partial|unsafe)\s+)*([\p{L}_][\p{L}\p{N}_]*)\s*\([^;]*\)\s*(?:const\s*)?(?:throws\s+[^{]+)?\{",
         ),
     }
 });
@@ -599,7 +645,7 @@ fn detect_go(line: &str, _depth: i32) -> Option<(String, &'static str)> {
     None
 }
 
-fn detect_typed(line: &str, _depth: i32) -> Option<(String, &'static str)> {
+fn detect_typed(line: &str, depth: i32) -> Option<(String, &'static str)> {
     let patterns: [(&Regex, &'static str); 11] = [
         (&P.typed_class, "class"),
         (&P.typed_interface, "interface"),
@@ -618,15 +664,57 @@ fn detect_typed(line: &str, _depth: i32) -> Option<(String, &'static str)> {
             return Some((caps[1].to_string(), kind));
         }
     }
+    // Control-flow and statement lines can look like `keyword (args) {`.
+    let first_word = line
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .next()
+        .unwrap_or("");
+    if matches!(
+        first_word,
+        "if" | "else"
+            | "for"
+            | "foreach"
+            | "while"
+            | "switch"
+            | "return"
+            | "catch"
+            | "try"
+            | "do"
+            | "lock"
+            | "using"
+            | "fixed"
+            | "sizeof"
+            | "delete"
+            | "new"
+            | "throw"
+            | "case"
+            | "when"
+            | "synchronized"
+            | "assert"
+            | "defer"
+    ) {
+        return None;
+    }
+    if let Some(caps) = P.typed_method.captures(line) {
+        return Some((caps[1].to_string(), "method"));
+    }
+    if depth > 0
+        && line.ends_with('{')
+        && !line.contains('=')
+        && !line.contains("=>")
+        && let Some(caps) = P.typed_constructor.captures(line)
+    {
+        return Some((caps[1].to_string(), "method"));
+    }
     None
 }
 
 fn extract_python(text: &str) -> Vec<ExtractedSymbol> {
     static DEF: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid")
+        Regex::new(r"^(?:async\s+)?def\s+([\p{L}_][\p{L}\p{N}_]*)").expect("valid")
     });
     static CLASS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid"));
+        LazyLock::new(|| Regex::new(r"^class\s+([\p{L}_][\p{L}\p{N}_]*)").expect("valid"));
 
     let lines: Vec<&str> = text.lines().collect();
     let mut symbols: Vec<ExtractedSymbol> = Vec::new();
@@ -684,12 +772,12 @@ fn extract_python(text: &str) -> Vec<ExtractedSymbol> {
 
 fn extract_ruby(text: &str) -> Vec<ExtractedSymbol> {
     static DEF: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^def\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*[?!]?)").expect("valid")
+        Regex::new(r"^def\s+(?:self\.)?([\p{L}_][\p{L}\p{N}_]*[?!]?)").expect("valid")
     });
     static CLASS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^class\s+([A-Za-z_][A-Za-z0-9_:]*)").expect("valid"));
+        LazyLock::new(|| Regex::new(r"^class\s+([\p{L}_][\p{L}\p{N}_:]*)").expect("valid"));
     static MODULE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^module\s+([A-Za-z_][A-Za-z0-9_:]*)").expect("valid"));
+        LazyLock::new(|| Regex::new(r"^module\s+([\p{L}_][\p{L}\p{N}_:]*)").expect("valid"));
 
     let mut symbols = Vec::new();
     let mut container: Vec<(usize, String)> = Vec::new();
@@ -718,14 +806,24 @@ fn extract_ruby(text: &str) -> Vec<ExtractedSymbol> {
         let Some((name, kind)) = declaration else {
             continue;
         };
+        // Ruby closes with `end`; indentation is the convention every formatter
+        // produces, and it is enough to give a body range so callers/callees can
+        // attribute mentions inside a method.
+        let mut end = offset + 1;
+        for (next_offset, next) in text.lines().enumerate().skip(offset + 1) {
+            if next.trim().is_empty() || next.trim().starts_with('#') {
+                continue;
+            }
+            if indentation(next) <= indent {
+                break;
+            }
+            end = next_offset + 1;
+        }
         symbols.push(ExtractedSymbol {
             name: name.clone(),
             kind,
             line: offset + 1,
-            // Ruby closes with `end`; tracking that without parsing strings and
-            // blocks would guess. One line is honest; the reference scan still
-            // finds mentions.
-            end_line: offset + 1,
+            end_line: end,
             exported: container.is_empty(),
             container: container.last().map(|(_, name)| name.clone()),
         });
@@ -739,6 +837,16 @@ fn indentation(line: &str) -> usize {
         .take_while(|ch| *ch == ' ' || *ch == '\t')
         .map(|ch| if ch == '\t' { 4 } else { 1 })
         .sum()
+}
+
+/// Function-like symbol kinds every detector can emit. The call-edge builder
+/// and `dead-code` both ask this list, so a language whose functions use a new
+/// kind cannot be silently left out of either report.
+pub(crate) const FUNCTION_KINDS: &[&str] = &["fn", "function", "method", "def", "func", "fun"];
+
+/// Whether `kind` is one of the function-like kinds a call edge can connect.
+pub(crate) fn is_function_kind(kind: &str) -> bool {
+    FUNCTION_KINDS.contains(&kind)
 }
 
 /// Words that look like calls but are control flow. Excluded from method
@@ -1082,5 +1190,122 @@ fn after() {
         let symbols = extract("python", source);
         let f = symbols.iter().find(|symbol| symbol.name == "f").expect("f");
         assert_eq!(f.end_line, 4);
+    }
+
+    #[test]
+    fn quote_char_literals_and_escapes_keep_containers() {
+        let source = "pub fn is_open(c: char) -> bool {\n    c == '\"'\n}\n\npub fn escapes(c: char) -> bool {\n    c == '\\'' || c == '{' || c == '}'\n}\n\npub fn helper() -> u32 {\n    1\n}\n\npub fn total() -> u32 {\n    helper() + 2\n}\n";
+        let symbols = extract("rust", source);
+        let is_open = symbols.iter().find(|s| s.name == "is_open").unwrap();
+        assert_eq!(is_open.end_line, 3);
+        let escapes = symbols.iter().find(|s| s.name == "escapes").unwrap();
+        assert_eq!(escapes.end_line, 7);
+        let total = symbols.iter().find(|s| s.name == "total").unwrap();
+        assert_eq!(total.line, 13);
+        assert_eq!(total.end_line, 15);
+        let lifetime = extract(
+            "rust",
+            "pub fn borrow<'a>(s: &'a str) -> &'a str {\n    s\n}\n",
+        );
+        assert_eq!(lifetime[0].end_line, 3);
+    }
+
+    #[test]
+    fn javascript_regex_with_quote_or_backtick_does_not_swallow_braces() {
+        let source = "function isOpen(s) {\n  return /[\"`]/.test(s);\n}\n\nfunction helper() {\n  return 1;\n}\n\nfunction total() {\n  return helper() + 2;\n}\n";
+        let symbols = extract("javascript", source);
+        let is_open = symbols.iter().find(|s| s.name == "isOpen").unwrap();
+        assert_eq!(is_open.end_line, 3);
+        let total = symbols.iter().find(|s| s.name == "total").unwrap();
+        assert_eq!(total.line, 9);
+        assert_eq!(total.end_line, 11);
+    }
+
+    #[test]
+    fn unicode_identifiers_are_preserved() {
+        let python =
+            "def größe_messen():\n    pass\n\ndef café():\n    pass\n\ndef 计算():\n    pass\n";
+        let names: Vec<String> = extract("python", python)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(names.contains(&"größe_messen".to_string()), "{names:?}");
+        assert!(names.contains(&"café".to_string()), "{names:?}");
+        assert!(names.contains(&"计算".to_string()), "{names:?}");
+        let rust = extract("rust", "pub fn café() {}\n");
+        assert_eq!(rust[0].name, "café");
+        let ts = extract("typescript", "export function größe_messen() {\n}\n");
+        assert_eq!(ts[0].name, "größe_messen");
+    }
+
+    #[test]
+    fn typed_languages_find_functions_and_methods() {
+        let c = "int cart_total(int x) {\n    return x;\n}\nint main(void) {\n    return cart_total(1);\n}\n";
+        let c_symbols = extract("c", c);
+        let names: Vec<&str> = c_symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"cart_total"), "{names:?}");
+        assert!(names.contains(&"main"), "{names:?}");
+
+        let java = "public class Cart {\n    public int total(int x) {\n        if (x > 0) {\n            return x;\n        }\n        return 0;\n    }\n}\n";
+        let symbols = extract("java", java);
+        let names: Vec<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"Cart"), "{names:?}");
+        let total = symbols.iter().find(|s| s.name == "total").expect("total");
+        assert_eq!(total.kind, "method");
+        assert!(!names.contains(&"if"), "{names:?}");
+        assert!(!names.contains(&"return"), "{names:?}");
+
+        let csharp = "public class Cart {\n    public int Total(int x) {\n        return x;\n    }\n    public Cart() {\n    }\n}\n";
+        let symbols = extract("csharp", csharp);
+        assert!(
+            symbols
+                .iter()
+                .any(|s| s.name == "Total" && s.kind == "method")
+        );
+
+        let cpp =
+            "int total(int x) const {\n    return x;\n}\nint main() {\n    return total(1);\n}\n";
+        let cpp_symbols = extract("cpp", cpp);
+        let names: Vec<&str> = cpp_symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"total"), "{names:?}");
+        assert!(names.contains(&"main"), "{names:?}");
+    }
+
+    #[test]
+    fn shared_function_kinds_cover_every_language() {
+        let fixtures: [(&str, &str, &str); 12] = [
+            ("rust", "pub fn used() {}\n", "used"),
+            ("typescript", "export function used() {\n}\n", "used"),
+            ("python", "def used():\n    pass\n", "used"),
+            ("ruby", "def used\n  1\nend\n", "used"),
+            ("go", "func Used() {\n}\n", "Used"),
+            (
+                "java",
+                "public class C {\n  public int used() {\n    return 1;\n  }\n}\n",
+                "used",
+            ),
+            (
+                "csharp",
+                "public class C {\n  public int Used() {\n    return 1;\n  }\n}\n",
+                "Used",
+            ),
+            ("cpp", "int used() {\n  return 1;\n}\n", "used"),
+            ("c", "int used(void) {\n  return 1;\n}\n", "used"),
+            ("kotlin", "fun used(): Int {\n  return 1\n}\n", "used"),
+            ("swift", "func used() -> Int {\n  return 1\n}\n", "used"),
+            ("php", "function used() {\n  return 1;\n}\n", "used"),
+        ];
+        for (language, source, name) in fixtures {
+            let symbols = extract(language, source);
+            let symbol = symbols
+                .iter()
+                .find(|symbol| symbol.name == name)
+                .unwrap_or_else(|| panic!("{language}: {name} missing from {symbols:?}"));
+            assert!(
+                is_function_kind(symbol.kind),
+                "{language}: kind {:?} is missing from FUNCTION_KINDS",
+                symbol.kind
+            );
+        }
     }
 }

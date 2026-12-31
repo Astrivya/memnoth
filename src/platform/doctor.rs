@@ -2088,6 +2088,8 @@ mod checks_tests {
             built_at_ms: 0,
             stale_files,
             truncated,
+            skipped_oversized_files: 0,
+            skipped_oversized: Vec::new(),
             wrong_root,
             languages: Vec::new(),
             embed_model: None,
