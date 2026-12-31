@@ -47,6 +47,11 @@ pub fn run_batch(ctx: &AppContext, args: &BatchCmdArgs) -> Result<Outcome, Error
         .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
     // The batch board is the CLI's board: a worker claim must be visible to
     // `mn team presence`, or the lock the worker holds is a private comment.
+    if args.command.is_empty() {
+        return Err(ErrorOutcome::usage("mn batch needs a command")
+            .with_fix("pass --command \"cargo test\""));
+    }
+
     let room = ctx.coord_path();
     let results = runtime
         .block_on(execute_batch(&repo_root, config, Some(&room)))
@@ -58,7 +63,14 @@ pub fn run_batch(ctx: &AppContext, args: &BatchCmdArgs) -> Result<Outcome, Error
     let data = serde_json::to_value(&results)
         .context("serialize batch results")
         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-    Ok(Outcome::new("batch", render_batch_text(&results), data))
+    let mut outcome = Outcome::new("batch", render_batch_text(&results), data);
+    if results
+        .iter()
+        .any(|r| !worker_succeeded(r.exit_code, &r.error))
+    {
+        outcome.exit_code = 1;
+    }
+    Ok(outcome)
 }
 
 /// `mn batch` — the top-level verb.
@@ -88,11 +100,19 @@ pub fn run_parallel(ctx: &AppContext, args: &ParallelArgs) -> Result<Outcome, Er
     let data = serde_json::to_value(&results)
         .context("serialize parallel results")
         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-    Ok(Outcome::new(
-        "parallel",
-        render_parallel_text(&results),
-        data,
-    ))
+    let mut outcome = Outcome::new("parallel", render_parallel_text(&results), data);
+    if results
+        .iter()
+        .any(|r| !worker_succeeded(r.exit_code, &r.error))
+    {
+        outcome.exit_code = 1;
+    }
+    Ok(outcome)
+}
+
+/// A worker succeeded only when it exited 0 and did not fail to start.
+fn worker_succeeded(exit_code: Option<i32>, error: &Option<String>) -> bool {
+    exit_code == Some(0) && error.is_none()
 }
 
 fn get_repo_root(ctx: &AppContext) -> Result<PathBuf> {
