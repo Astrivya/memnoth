@@ -104,7 +104,7 @@ async fn stdio_supports_legacy_initialize_and_legacy_tools_list() {
     responses.read_line(&mut line).await.unwrap();
     let listed: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(listed["id"], 2);
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 32);
     assert!(listed["result"].get("resultType").is_none());
     assert!(listed["result"].get("_meta").is_none());
     assert!(listed["result"].get("ttlMs").is_none());
@@ -181,11 +181,11 @@ async fn legacy_stdio_lifecycle_keeps_the_profile_tool_boundary() {
 }
 
 #[test]
-fn tools_list_full_surface_has_53() {
+fn tools_list_full_surface_has_61() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(2, "tools/list", json!({}))).unwrap();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 53);
+    assert_eq!(tools.len(), 61);
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn coord_task_dependency_complete_and_release_tools_work() {
 #[test]
 fn schemas_declare_required_and_descriptions() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 47);
+    assert_eq!(defs.len(), 55);
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         let s = &def["inputSchema"];
@@ -340,7 +340,7 @@ fn kg_index_advertises_the_embed_opt_out() {
 #[test]
 fn annotations_classify_all_tools() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 47);
+    assert_eq!(defs.len(), 55);
     let mut read_only = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap().to_string();
@@ -366,6 +366,10 @@ fn annotations_classify_all_tools() {
     assert_eq!(
         read_only,
         vec![
+            "context_explain",
+            "context_pack",
+            "context_search",
+            "context_stale",
             "coord_inbox",
             "coord_status",
             "coord_task_list",
@@ -401,9 +405,17 @@ fn annotations_classify_all_tools() {
         defs.iter().find(|d| d["name"] == "mem_ingest").unwrap()["annotations"]["openWorldHint"],
         json!(true)
     );
-    // The destructive quartet closes or replaces vault state, so a host
+    // The destructive family closes or replaces vault state, so a host
     // gating on destructiveHint has to see it before the call runs.
-    for name in ["mem_forget", "mem_merge", "mem_supersede", "mem_ingest"] {
+    for name in [
+        "mem_forget",
+        "mem_merge",
+        "mem_supersede",
+        "mem_ingest",
+        "context_correct",
+        "context_supersede",
+        "context_forget",
+    ] {
         let a = &defs.iter().find(|d| d["name"] == name).unwrap()["annotations"];
         assert_eq!(a["destructiveHint"], json!(true), "{name} is destructive");
         assert_eq!(a["readOnlyHint"], json!(false), "{name} is not read-only");
@@ -841,10 +853,10 @@ fn profile_filters_tool_list() {
             .len()
     };
     assert_eq!(count(Profile::Micro), 6);
-    assert_eq!(count(Profile::Memory), 24);
-    assert_eq!(count(Profile::Code), 22);
+    assert_eq!(count(Profile::Memory), 32);
+    assert_eq!(count(Profile::Code), 26);
     assert_eq!(count(Profile::Coord), 16);
-    assert_eq!(count(Profile::Full), 53);
+    assert_eq!(count(Profile::Full), 61);
 }
 
 /// The moat, asserted by name — with the docstring's own reason in the
@@ -1051,8 +1063,8 @@ fn profile_membership_is_a_pure_function_of_metadata() {
 fn memory_profile_stays_within_a_defensible_size() {
     let names = Profile::Memory.tool_names();
     assert!(
-        names.len() <= 24,
-        "Profile::Memory exposes {} tools, over the 24-tool ceiling.\n\
+        names.len() <= 32,
+        "Profile::Memory exposes {} tools, over the 32-tool ceiling.\n\
              Profiles exist to cut context tax, which memorix markets explicitly: it ships micro \
              9 / lite 20, codegraph advertises one tool, codebase-memory-mcp ships scout 7 / \
              analysis 11. A host that wanted everything would load `full`.\n\

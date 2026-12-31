@@ -548,6 +548,9 @@ fn schema_lint_annotations_present_and_destructive_set_pinned() {
         destructive,
         vec![
             "agent_session_close".to_string(),
+            "context_correct".to_string(),
+            "context_forget".to_string(),
+            "context_supersede".to_string(),
             "coord_leave".to_string(),
             "coord_release".to_string(),
             "mem_forget".to_string(),
@@ -758,6 +761,16 @@ fn schema_lint_enums_wellformed_and_rerank_parser_gap_pinned() {
     assert_eq!(
         enums,
         vec![
+            (
+                "context_pack".to_string(),
+                "scope".to_string(),
+                vec!["all".to_string(), "vault".to_string(), "code".to_string(),],
+            ),
+            (
+                "context_search".to_string(),
+                "scope".to_string(),
+                vec!["all".to_string(), "vault".to_string(), "code".to_string(),],
+            ),
             (
                 "kg_why".to_string(),
                 "direction".to_string(),

@@ -1,6 +1,375 @@
 [
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Correct a belief or fact without destroying history: closes a specific observation and records its corrected replacement, or revises the entity summary/name/confidence through the temporal engine, recording the reason and provenance. Prefer this when a fact was wrong; use context_supersede for a reframing/rename.",
+    "inputSchema": {
+      "properties": {
+        "author": {
+          "description": "Who is correcting this",
+          "type": "string"
+        },
+        "confidence": {
+          "description": "Revised confidence 0..1",
+          "type": "number"
+        },
+        "content": {
+          "description": "Corrected fact text; with observation_id it replaces that fact, without it appends a correction fact",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Kind for the correction fact (default correction; observation replacement keeps the old kind)",
+          "type": "string"
+        },
+        "name": {
+          "description": "Current entity name to correct",
+          "type": "string"
+        },
+        "new_name": {
+          "description": "Rename the entity via temporal supersession",
+          "type": "string"
+        },
+        "observation_id": {
+          "description": "Specific observation id to close and replace (requires content)",
+          "type": "integer"
+        },
+        "path": {
+          "description": "Alternate source naming for the correction",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the belief is being corrected; journaled with the change",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Scope label for the correction provenance (default existing or workspace)",
+          "type": "string"
+        },
+        "source": {
+          "description": "Source of the correction",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Revised entity summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "context_correct"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Explain one belief/fact or code symbol with provenance, sources, citations and why: for a vault belief returns its entity state, current facts with author/source/date/observation ids, history summary and relations; for a symbol returns definitions, snippets, callers/references and related vault beliefs. Accepts name, symbol or a numeric entity id.",
+    "inputSchema": {
+      "properties": {
+        "as_of": {
+          "description": "Vault instant to explain: epoch ms, YYYY-MM-DD, or RFC3339",
+          "type": "string"
+        },
+        "id": {
+          "description": "Numeric vault entity id to explain",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Belief/entity name (falls back to a symbol of that name when no belief exists)",
+          "type": "string"
+        },
+        "symbol": {
+          "description": "Force a code symbol explanation for this name or qname",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "context_explain"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Retract a belief with a journaled reason and no successor. Requires a reason, never silently deletes rows: the entity and its facts remain readable as of earlier instants and in contradiction/history views while current search stops returning them. Use dry_run to preview exactly what would be retracted.",
+    "inputSchema": {
+      "properties": {
+        "dry_run": {
+          "description": "Preview the target and facts without changing the vault (default false)",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Current entity name to retract",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is no longer believed; journaled and surfaced by contradiction queries",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "context_forget"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Build a token-budgeted, cited context bundle for a task or query from vault beliefs/facts plus code symbols. Candidates are ranked across both sources, packed deterministically until the token budget is spent, and returned with citations, provenance, token accounting, omitted items and exact source counts. Never exceeds budget_tokens.",
+    "inputSchema": {
+      "properties": {
+        "as_of": {
+          "description": "Vault time-travel instant: epoch ms, YYYY-MM-DD, or RFC3339",
+          "type": "string"
+        },
+        "budget_tokens": {
+          "description": "Maximum bundle token budget (default 1200, clamped to 32..20000)",
+          "type": "integer"
+        },
+        "limit": {
+          "description": "Maximum candidate items considered before packing (default 20, clamped to 50)",
+          "type": "integer"
+        },
+        "scope": {
+          "description": "Which source to draw from (default all)",
+          "enum": [
+            "all",
+            "vault",
+            "code"
+          ],
+          "type": "string"
+        },
+        "task": {
+          "description": "Task description or query the bundle should support",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "name": "context_pack"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Record a belief/fact/decision/lesson/gotcha/correction in the vault with explicit scope, provenance and confidence. Reuses an existing entity by name or creates one; carries the existing write policy and read-only/approval gates. Returns stable entity/observation ids and a citation. Existing fact tools keep working.",
+    "inputSchema": {
+      "properties": {
+        "author": {
+          "description": "Who recorded this; defaults to handshake client identity then environment identity",
+          "type": "string"
+        },
+        "confidence": {
+          "description": "Confidence 0..1 (default 0.9)",
+          "type": "number"
+        },
+        "content": {
+          "description": "The belief/fact/decision/lesson/gotcha/correction text to store",
+          "type": "string"
+        },
+        "entity_kind": {
+          "description": "Entity kind when the entity must be created (concept, decision, project, file, symbol, ...; default derived from kind)",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Observation kind: fact, decision, lesson, gotcha, correction, belief (default fact)",
+          "type": "string"
+        },
+        "name": {
+          "description": "Entity the fact is about (created if absent; derived from content when omitted)",
+          "type": "string"
+        },
+        "path": {
+          "description": "Alternate source naming: stored as the fact source when source is omitted",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Optional reason stored with provenance",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Scope label stored with provenance, e.g. project, team, user, workspace (default workspace)",
+          "type": "string"
+        },
+        "source": {
+          "description": "Where this came from (path or URL); defaults to mcp:<client>",
+          "type": "string"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "name": "context_remember"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Unified search over vault beliefs/facts and code symbols in one cited result set. Each hit carries a stable id, source, type/kind, provenance (author, source, commit, scope, recorded_at) and a citation; vault hits expose observation ids and temporal fields, code hits expose path/line/snippet. Use scope=vault|code|all, type to filter fact/entity/symbol kinds, belief_scope to filter recorded scope labels, and as_of for vault time travel.",
+    "inputSchema": {
+      "properties": {
+        "as_of": {
+          "description": "Vault time-travel instant: epoch ms, YYYY-MM-DD, or RFC3339 (code results stay current)",
+          "type": "string"
+        },
+        "belief_scope": {
+          "description": "Keep only vault facts recorded with this scope label",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum unified results (default 10, clamped to 50)",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Search text matched against vault beliefs/facts and code symbol names",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Which source to search (default all)",
+          "enum": [
+            "all",
+            "vault",
+            "code"
+          ],
+          "type": "string"
+        },
+        "text_chars": {
+          "description": "Characters of fact text/snippet to include per hit (default 1200)",
+          "type": "integer"
+        },
+        "type": {
+          "description": "Filter: vault entity/fact kind (fact, decision, lesson, gotcha, correction, ...) or code symbol kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "context_search"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List current beliefs whose evidence links no longer resolve: file paths mentioned in prompts/provenance/entity links that do not exist in the workspace, or symbols (kind=symbol entities, provenance symbol links, backticked code names) that no longer resolve in the code graph. Read-only and non-mutating; reports file_links_checked, symbol_links_checked and unverified links honestly when no graph is indexed.",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "description": "Maximum stale rows returned (default 100, clamped to 500)",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Restrict the audit to entities whose name contains this substring",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Restrict to facts recorded with this scope label",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "context_stale"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Supersede an entity through time: closes the current revision, opens its successor with the new name/summary/confidence, moves live facts/edges and journals the reason. History remains readable at earlier instants and by either name. Use for renames/reframings; use context_correct for a wrong fact.",
+    "inputSchema": {
+      "properties": {
+        "author": {
+          "description": "Who recorded this revision",
+          "type": "string"
+        },
+        "confidence": {
+          "description": "New confidence 0..1 for the successor",
+          "type": "number"
+        },
+        "content": {
+          "description": "Optional new fact to record on the successor with the change reason",
+          "type": "string"
+        },
+        "name": {
+          "description": "Current entity name to supersede",
+          "type": "string"
+        },
+        "new_name": {
+          "description": "New name for the successor (omit to keep the name)",
+          "type": "string"
+        },
+        "path": {
+          "description": "Alternate source naming for this revision",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the belief changed; journaled and returned by history queries",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Scope label for an optional content fact",
+          "type": "string"
+        },
+        "source": {
+          "description": "Source of this revision",
+          "type": "string"
+        },
+        "summary": {
+          "description": "New summary for the successor",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "context_supersede"
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
@@ -179,7 +548,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Symbol search over the code graph: qname, kind, file, start line, signature. Uses FTS+vector hybrid RRF when embeddings are available (vector_ranked=true), plain FTS otherwise. Use when you want a compact ranked list of matching symbols BEFORE deciding what to read in full (kg_explore returns sources; kg_search returns the index).",
+    "description": "Symbol search over the code graph: qname, kind, file, start line, signature. Uses FTS+vector hybrid RRF when embeddings are available (vector_ranked=true), plain FTS otherwise. Use when you want a compact ranked list of matching symbols BEFORE deciding what to read in full.",
     "inputSchema": {
       "properties": {
         "hybrid": {
@@ -336,7 +705,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Resolution residue. From a `memnoth kg` graph this answers supported=false: the graph records where a name appears, not what it binds to, so an unresolved mention is indistinguishable from one never seen. `kg_impact` lists each mention with its source line.",
+    "description": "Resolution residue. From a `memnoth kg` graph this answers supported=false: the graph records where a name appears, not what it binds to, so an unresolved mention is indistinguishable from one never seen. The impact walk lists each mention with its source line when that tool is available.",
     "inputSchema": {
       "properties": {
         "status": {
@@ -711,7 +1080,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Search every source in ONE call: memory entities (mem_search core), atomic facts (mem_find_facts core), code symbols (kg_search FTS core) and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
+    "description": "Search every source in ONE call: memory entities, atomic facts, code symbols and workspace file names (bounded shallow walk). Each section carries its hits in that section's existing shape plus `truncated`, `has_more` and a ready-to-run `next_step`. `warnings[]` names cross-source disagreement instead of letting the sources contradict each other silently — e.g. memory describing something no code or file in the served workspace matches. Top level echoes the query and the normalized served workspace.",
     "inputSchema": {
       "properties": {
         "kinds": {

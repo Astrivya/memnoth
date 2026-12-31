@@ -24,8 +24,8 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth defines 63 tools in `TOOL_PROFILES`. `tools/list` advertises 53 by
-//! default or 55 with `MEMNOTH_WEB_RESEARCH=1`: the two egress tools need that
+//! memnoth defines 71 tools in `TOOL_PROFILES`. `tools/list` advertises 61 by
+//! default or 63 with `MEMNOTH_WEB_RESEARCH=1`: the two egress tools need that
 //! opt-in, and 9 secondary KG tools are reached through `kg_more`, so
 //! "defined" and "advertised" are different counts. The HTTP transport adds 6
 //! agent-mode tools, across 6 profiles:
@@ -33,10 +33,10 @@
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
 //! | `micro` | 6 | Minimal context (coding agents) |
-//! | `memory` | 24 | Memory-focused workflows, incl. the temporal quartet |
-//! | `code` | 24 | Code intelligence: KG navigation + fs/git toolbox |
+//! | `memory` | 32 | Memory + unified context: vault, temporal quartet, context_* |
+//! | `code` | 28 | Code intelligence: KG navigation, fs/git and context_* reads |
 //! | `coord` | 16 | Multi-agent coordination |
-//! | `full` | 55 | Complete feature set |
+//! | `full` | 63 | Complete feature set |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -46,11 +46,12 @@
 //!
 //! # Key Tools
 //!
-//! - `mem_search` — Hybrid FTS+graph search over the memory vault
-//! - `mem_add_fact` — Store facts with auto-entity creation
-//! - `kg_impact` — Blast radius analysis for code changes
-//! - `kg_explore` — One-call symbol discovery with source snippets
-//! - `coord_claim` — Path locking for multi-agent workflows
+//! - `context_search` — One cited search over vault beliefs/facts + code symbols
+//! - `context_remember` — Record a belief with scope, provenance and confidence
+//! - `context_explain` — Provenance and source chain for a belief or symbol
+//! - `context_pack` — Token-budgeted, cited context bundle for a task
+//! - `context_stale` — Beliefs whose linked files vanished or symbols stopped resolving
+//! - `mem_search` / `mem_add_fact` / `kg_impact` / `kg_explore` — legacy names kept working
 
 use anyhow::{Context, Result, bail};
 use memnoth_capability::{
@@ -70,6 +71,8 @@ mod cli_graph;
 // The `tools/list` projection, so the two anti-drift rules (membership from the
 // shared table, stable order) live in one file rather than in the middle of the
 // dispatcher.
+/// Unified context model: canonical `context_*` tools over vault + code graph.
+mod context;
 mod kg_more;
 mod visible;
 // Opt-in web research (egress): `web_search` / `web_fetch`. Defined and
@@ -224,6 +227,70 @@ macro_rules! tool_def {
     };
 }
 // ── vault surface ────────────────────────────────────────────────────────
+tool_def!(
+    TOOL_CONTEXT_SEARCH,
+    "context_search",
+    "Unified cited search over vault beliefs/facts and the code graph",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_REMEMBER,
+    "context_remember",
+    "Record a belief/fact/decision/lesson/gotcha/correction with provenance",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_CORRECT,
+    "context_correct",
+    "Correct a belief or fact while keeping history readable",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_SUPERSEDE,
+    "context_supersede",
+    "Supersede an entity through time",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_FORGET,
+    "context_forget",
+    "Retract a belief with a journaled reason",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_EXPLAIN,
+    "context_explain",
+    "Explain a belief/fact or symbol with provenance and why",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_PACK,
+    "context_pack",
+    "Token-budgeted cited context bundle for a task or query",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_STALE,
+    "context_stale",
+    "Beliefs whose linked files or symbols no longer resolve",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
 tool_def!(
     TOOL_MEM_SEARCH,
     "mem_search",

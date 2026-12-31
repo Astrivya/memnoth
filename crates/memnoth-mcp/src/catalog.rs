@@ -17,6 +17,282 @@ use crate::{
 pub(crate) fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
+            "context_search",
+            "Unified search over vault beliefs/facts and code symbols in one cited result set. Each hit carries a stable id, source, type/kind, provenance (author, source, commit, scope, recorded_at) and a citation; vault hits expose observation ids and temporal fields, code hits expose path/line/snippet. Use scope=vault|code|all, type to filter fact/entity/symbol kinds, belief_scope to filter recorded scope labels, and as_of for vault time travel.",
+            &[
+                req(
+                    "query",
+                    "string",
+                    "Search text matched against vault beliefs/facts and code symbol names",
+                ),
+                one_of(
+                    "scope",
+                    "string",
+                    "Which source to search (default all)",
+                    &["all", "vault", "code"],
+                ),
+                opt(
+                    "type",
+                    "string",
+                    "Filter: vault entity/fact kind (fact, decision, lesson, gotcha, correction, ...) or code symbol kind",
+                ),
+                opt(
+                    "belief_scope",
+                    "string",
+                    "Keep only vault facts recorded with this scope label",
+                ),
+                opt(
+                    "as_of",
+                    "string",
+                    "Vault time-travel instant: epoch ms, YYYY-MM-DD, or RFC3339 (code results stay current)",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Maximum unified results (default 10, clamped to 50)",
+                ),
+                opt(
+                    "text_chars",
+                    "integer",
+                    "Characters of fact text/snippet to include per hit (default 1200)",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
+            "context_remember",
+            "Record a belief/fact/decision/lesson/gotcha/correction in the vault with explicit scope, provenance and confidence. Reuses an existing entity by name or creates one; carries the existing write policy and read-only/approval gates. Returns stable entity/observation ids and a citation. Existing fact tools keep working.",
+            &[
+                req(
+                    "content",
+                    "string",
+                    "The belief/fact/decision/lesson/gotcha/correction text to store",
+                ),
+                opt(
+                    "name",
+                    "string",
+                    "Entity the fact is about (created if absent; derived from content when omitted)",
+                ),
+                opt(
+                    "kind",
+                    "string",
+                    "Observation kind: fact, decision, lesson, gotcha, correction, belief (default fact)",
+                ),
+                opt(
+                    "entity_kind",
+                    "string",
+                    "Entity kind when the entity must be created (concept, decision, project, file, symbol, ...; default derived from kind)",
+                ),
+                opt(
+                    "scope",
+                    "string",
+                    "Scope label stored with provenance, e.g. project, team, user, workspace (default workspace)",
+                ),
+                opt("confidence", "number", "Confidence 0..1 (default 0.9)"),
+                opt(
+                    "author",
+                    "string",
+                    "Who recorded this; defaults to handshake client identity then environment identity",
+                ),
+                opt(
+                    "source",
+                    "string",
+                    "Where this came from (path or URL); defaults to mcp:<client>",
+                ),
+                opt(
+                    "path",
+                    "string",
+                    "Alternate source naming: stored as the fact source when source is omitted",
+                ),
+                opt("reason", "string", "Optional reason stored with provenance"),
+            ],
+            WRITE,
+        ),
+        tool(
+            "context_correct",
+            "Correct a belief or fact without destroying history: closes a specific observation and records its corrected replacement, or revises the entity summary/name/confidence through the temporal engine, recording the reason and provenance. Prefer this when a fact was wrong; use context_supersede for a reframing/rename.",
+            &[
+                req("name", "string", "Current entity name to correct"),
+                req(
+                    "reason",
+                    "string",
+                    "Why the belief is being corrected; journaled with the change",
+                ),
+                opt(
+                    "content",
+                    "string",
+                    "Corrected fact text; with observation_id it replaces that fact, without it appends a correction fact",
+                ),
+                opt(
+                    "observation_id",
+                    "integer",
+                    "Specific observation id to close and replace (requires content)",
+                ),
+                opt(
+                    "kind",
+                    "string",
+                    "Kind for the correction fact (default correction; observation replacement keeps the old kind)",
+                ),
+                opt(
+                    "new_name",
+                    "string",
+                    "Rename the entity via temporal supersession",
+                ),
+                opt("summary", "string", "Revised entity summary"),
+                opt("confidence", "number", "Revised confidence 0..1"),
+                opt(
+                    "scope",
+                    "string",
+                    "Scope label for the correction provenance (default existing or workspace)",
+                ),
+                opt("author", "string", "Who is correcting this"),
+                opt("source", "string", "Source of the correction"),
+                opt(
+                    "path",
+                    "string",
+                    "Alternate source naming for the correction",
+                ),
+            ],
+            DESTRUCTIVE,
+        ),
+        tool(
+            "context_supersede",
+            "Supersede an entity through time: closes the current revision, opens its successor with the new name/summary/confidence, moves live facts/edges and journals the reason. History remains readable at earlier instants and by either name. Use for renames/reframings; use context_correct for a wrong fact.",
+            &[
+                req("name", "string", "Current entity name to supersede"),
+                req(
+                    "reason",
+                    "string",
+                    "Why the belief changed; journaled and returned by history queries",
+                ),
+                opt(
+                    "new_name",
+                    "string",
+                    "New name for the successor (omit to keep the name)",
+                ),
+                opt("summary", "string", "New summary for the successor"),
+                opt(
+                    "confidence",
+                    "number",
+                    "New confidence 0..1 for the successor",
+                ),
+                opt(
+                    "content",
+                    "string",
+                    "Optional new fact to record on the successor with the change reason",
+                ),
+                opt(
+                    "scope",
+                    "string",
+                    "Scope label for an optional content fact",
+                ),
+                opt("author", "string", "Who recorded this revision"),
+                opt("source", "string", "Source of this revision"),
+                opt(
+                    "path",
+                    "string",
+                    "Alternate source naming for this revision",
+                ),
+            ],
+            DESTRUCTIVE,
+        ),
+        tool(
+            "context_forget",
+            "Retract a belief with a journaled reason and no successor. Requires a reason, never silently deletes rows: the entity and its facts remain readable as of earlier instants and in contradiction/history views while current search stops returning them. Use dry_run to preview exactly what would be retracted.",
+            &[
+                req("name", "string", "Current entity name to retract"),
+                req(
+                    "reason",
+                    "string",
+                    "Why it is no longer believed; journaled and surfaced by contradiction queries",
+                ),
+                opt(
+                    "dry_run",
+                    "boolean",
+                    "Preview the target and facts without changing the vault (default false)",
+                ),
+            ],
+            DESTRUCTIVE,
+        ),
+        tool(
+            "context_explain",
+            "Explain one belief/fact or code symbol with provenance, sources, citations and why: for a vault belief returns its entity state, current facts with author/source/date/observation ids, history summary and relations; for a symbol returns definitions, snippets, callers/references and related vault beliefs. Accepts name, symbol or a numeric entity id.",
+            &[
+                opt(
+                    "name",
+                    "string",
+                    "Belief/entity name (falls back to a symbol of that name when no belief exists)",
+                ),
+                opt(
+                    "symbol",
+                    "string",
+                    "Force a code symbol explanation for this name or qname",
+                ),
+                opt("id", "integer", "Numeric vault entity id to explain"),
+                opt(
+                    "as_of",
+                    "string",
+                    "Vault instant to explain: epoch ms, YYYY-MM-DD, or RFC3339",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
+            "context_pack",
+            "Build a token-budgeted, cited context bundle for a task or query from vault beliefs/facts plus code symbols. Candidates are ranked across both sources, packed deterministically until the token budget is spent, and returned with citations, provenance, token accounting, omitted items and exact source counts. Never exceeds budget_tokens.",
+            &[
+                req(
+                    "task",
+                    "string",
+                    "Task description or query the bundle should support",
+                ),
+                opt(
+                    "budget_tokens",
+                    "integer",
+                    "Maximum bundle token budget (default 1200, clamped to 32..20000)",
+                ),
+                one_of(
+                    "scope",
+                    "string",
+                    "Which source to draw from (default all)",
+                    &["all", "vault", "code"],
+                ),
+                opt(
+                    "as_of",
+                    "string",
+                    "Vault time-travel instant: epoch ms, YYYY-MM-DD, or RFC3339",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Maximum candidate items considered before packing (default 20, clamped to 50)",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
+            "context_stale",
+            "List current beliefs whose evidence links no longer resolve: file paths mentioned in prompts/provenance/entity links that do not exist in the workspace, or symbols (kind=symbol entities, provenance symbol links, backticked code names) that no longer resolve in the code graph. Read-only and non-mutating; reports file_links_checked, symbol_links_checked and unverified links honestly when no graph is indexed.",
+            &[
+                opt(
+                    "name",
+                    "string",
+                    "Restrict the audit to entities whose name contains this substring",
+                ),
+                opt(
+                    "scope",
+                    "string",
+                    "Restrict to facts recorded with this scope label",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Maximum stale rows returned (default 100, clamped to 500)",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
             "mem_search",
             "Search the memory vault by relevance: ranked entities with the best-matching fact text for each hit",
             &[

@@ -69,8 +69,15 @@ pub const APPROVAL_ENV: &str = "MEMNOTH_MCP_WRITE_APPROVAL";
 /// One entry, and it is a fact rather than a policy knob: expanding this list
 /// expands how many of a user's actions can be interrupted, so it should grow
 /// only when a write is bulk and irreversible.
-pub const CONFIRMED_WRITE_TOOLS: &[&str] =
-    &["mem_ingest", "mem_merge", "mem_supersede", "mem_forget"];
+pub const CONFIRMED_WRITE_TOOLS: &[&str] = &[
+    "mem_ingest",
+    "mem_merge",
+    "mem_supersede",
+    "mem_forget",
+    "context_correct",
+    "context_supersede",
+    "context_forget",
+];
 
 /// How many nonces we remember for single-use enforcement. Bounded so a
 /// long-lived server cannot grow without limit; at 15-minute TTLs and human

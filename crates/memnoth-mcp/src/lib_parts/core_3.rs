@@ -68,6 +68,14 @@ fn tools_call(
     } else {
         name
     };
+    // Unified-context backward-compatible aliases: the stale audit is named
+    // `context_stale` canonically, but callers may reach it by the older
+    // vault/kg spelling in every profile that exposes the canonical name.
+    let name = match name {
+        "vault_stale" | "kg_stale" => "context_stale",
+        "context_recall" => "context_search",
+        other => other,
+    };
     // Web research is network egress, not a local read. Opt-in is checked
     // before the profile gate so a direct call cannot browse just because it
     // guessed a name that `tools/list` is hiding. The memory profile is also
