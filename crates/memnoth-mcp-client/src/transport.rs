@@ -519,9 +519,25 @@ impl Drop for StdioTransport {
 
 // ---------------------------------------------------------------- Streamable HTTP
 
-/// One POST per message, with a JSON or SSE reply. Stateless: no session id
-/// is issued or sent; the named revision travels in the
-/// `MCP-Protocol-Version` header on every request.
+/// The header naming the session a lifecycle-era server opened for us.
+const SESSION_HEADER: &str = "mcp-session-id";
+
+/// The most closing a session may delay a client that is done with it.
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A session a server opened in its `initialize` reply.
+struct HttpSession {
+    /// Whoever holds this id can act in the session, so it is marked
+    /// sensitive and never put in an error.
+    id: reqwest::header::HeaderValue,
+    /// The request that opened it, sent again if the server ends it.
+    initialize: Value,
+}
+
+/// One POST per message, with a JSON or SSE reply. The named revision travels
+/// in the `MCP-Protocol-Version` header on every request. A server that
+/// assigns a session id gets it back on every later request; one that does
+/// not is spoken to without a session.
 pub struct HttpTransport {
     client: reqwest::blocking::Client,
     url: String,
@@ -532,6 +548,7 @@ pub struct HttpTransport {
     token_env: Option<String>,
     /// Version negotiated by `initialize`, or the stateless revision by default.
     protocol_version: String,
+    session: Option<HttpSession>,
     /// Id-less frames carried beside a reply on its event stream, awaiting
     /// classification by the client (see `StdioTransport::pending`).
     pending: VecDeque<Value>,
@@ -556,6 +573,7 @@ impl HttpTransport {
             headers,
             token_env,
             protocol_version: crate::protocol::PROTOCOL_VERSION.to_string(),
+            session: None,
             pending: VecDeque::new(),
         })
     }
@@ -613,7 +631,47 @@ impl HttpTransport {
                 reqwest::header::HeaderValue::from_static("1"),
             );
         }
+        if let Some(session) = &self.session {
+            map.insert(
+                reqwest::header::HeaderName::from_static(SESSION_HEADER),
+                session.id.clone(),
+            );
+        }
         Ok(map)
+    }
+
+    /// Keep the session a successful `initialize` reply opened, if it did.
+    fn remember_session(&mut self, initialize: &Value, response: &reqwest::blocking::Response) {
+        self.session = response
+            .status()
+            .is_success()
+            .then(|| response.headers().get(SESSION_HEADER))
+            .flatten()
+            .map(|id| {
+                let mut id = id.clone();
+                id.set_sensitive(true);
+                HttpSession {
+                    id,
+                    initialize: initialize.clone(),
+                }
+            });
+    }
+
+    /// Repeat the handshake after the server ended our session.
+    fn renew_session(&mut self, timeout: Duration) -> Result<()> {
+        let Some(ended) = self.session.take() else {
+            return Ok(());
+        };
+        let response = self.post(&ended.initialize, timeout)?;
+        if !response.status().is_success() {
+            bail!(
+                "`{}` ended the session and answered {} to a new one",
+                self.label,
+                response.status()
+            );
+        }
+        self.remember_session(&ended.initialize, &response);
+        self.notify(&crate::protocol::initialized(), timeout)
     }
 
     fn post(&mut self, message: &Value, timeout: Duration) -> Result<reqwest::blocking::Response> {
@@ -633,7 +691,17 @@ impl HttpTransport {
 impl Transport for HttpTransport {
     fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value> {
         let id = reply_id(message)?;
+        let started = Instant::now();
         let mut response = self.post(message, timeout)?;
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            self.remember_session(message, &response);
+        } else if response.status() == reqwest::StatusCode::NOT_FOUND && self.session.is_some() {
+            // The spec's answer for a session the server has ended. It refused
+            // the request without running it, so sending it once more in a new
+            // session cannot apply a change twice.
+            self.renew_session(timeout.saturating_sub(started.elapsed()))?;
+            response = self.post(message, timeout.saturating_sub(started.elapsed()))?;
+        }
         let status = response.status();
         let content_type = match response.headers().get("content-type") {
             Some(value) => match value.to_str() {
@@ -708,6 +776,23 @@ impl Transport for HttpTransport {
 
     fn describe(&self) -> String {
         format!("http:{}", self.url)
+    }
+}
+
+impl Drop for HttpTransport {
+    fn drop(&mut self) {
+        // Tell the server it can free the session. Best effort: it may already
+        // have ended it, or not support closing.
+        if self.session.is_some()
+            && let Ok(headers) = self.request_headers()
+        {
+            let _ = self
+                .client
+                .delete(&self.url)
+                .timeout(SESSION_CLOSE_TIMEOUT)
+                .headers(headers)
+                .send();
+        }
     }
 }
 
@@ -796,6 +881,118 @@ mod tests {
         assert!(
             refused.contains("cannot hold"),
             "a probe-only transport refuses to open a held stream: {refused}"
+        );
+    }
+
+    /// What a fake session server saw: the method (or `DELETE`) and the
+    /// session id sent with it.
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// An HTTP MCP server that opens sessions `s1`, `s2`, ... It refuses a
+    /// request without one, and answers 404 for one that ended. The first
+    /// `tools/call` ends the session after it was answered.
+    fn session_server() -> (String, Seen) {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let (mut opened, mut live, mut calls) = (0, String::new(), 0);
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut verb, mut length, mut session) = (String::new(), 0, String::new());
+                stream.read_line(&mut verb).unwrap();
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    let Some((name, value)) = line.trim().split_once(':') else {
+                        break;
+                    };
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        SESSION_HEADER => session = value.trim().to_string(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                let message: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = message["method"].as_str().unwrap_or("DELETE").to_string();
+                log.lock().unwrap().push((method.clone(), session.clone()));
+
+                let result = match method.as_str() {
+                    "initialize" => {
+                        opened += 1;
+                        live = format!("s{opened}");
+                        serde_json::json!({ "protocolVersion": "2025-06-18" })
+                    }
+                    "tools/list" => serde_json::json!({ "tools": [{ "name": "add" }] }),
+                    _ => serde_json::json!({ "content": [{ "type": "text", "text": "done" }] }),
+                };
+                let status = match method.as_str() {
+                    "initialize" => "200 OK",
+                    _ if session.is_empty() => "400 Bad Request",
+                    _ if session != live => "404 Not Found",
+                    _ => "200 OK",
+                };
+                if method == "tools/call" && status == "200 OK" {
+                    calls += 1;
+                    if calls == 1 {
+                        live = "ended".to_string();
+                    }
+                }
+                let opened_header = match method.as_str() {
+                    "initialize" => format!("Mcp-Session-Id: {live}\r\n"),
+                    _ => String::new(),
+                };
+                let reply =
+                    serde_json::json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })
+                        .to_string();
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{opened_header}\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn an_http_session_is_kept_renewed_and_closed() {
+        let (url, seen) = session_server();
+        let transport = HttpTransport::new(url, BTreeMap::new(), None).unwrap();
+        let mut client =
+            crate::Client::connect(Box::new(transport), Duration::from_secs(5)).unwrap();
+        for _ in 0..2 {
+            let outcome = client.call("add", serde_json::json!({})).unwrap();
+            assert_eq!(outcome.text(), "done");
+        }
+        drop(client);
+
+        let seen = seen.lock().unwrap();
+        let seen: Vec<(&str, &str)> = seen
+            .iter()
+            .map(|(method, session)| (method.as_str(), session.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("server/discover", ""),
+                ("initialize", ""),
+                ("notifications/initialized", "s1"),
+                ("tools/list", "s1"),
+                ("tools/call", "s1"),
+                // The server ended s1: refused, reopened, sent once more.
+                ("tools/call", "s1"),
+                ("initialize", ""),
+                ("notifications/initialized", "s2"),
+                ("tools/call", "s2"),
+                ("DELETE", "s2"),
+            ]
         );
     }
 }
