@@ -181,17 +181,106 @@ async fn legacy_stdio_lifecycle_keeps_the_profile_tool_boundary() {
 }
 
 #[test]
-fn tools_list_full_surface_has_51() {
+fn tools_list_full_surface_has_53() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(2, "tools/list", json!({}))).unwrap();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 51);
+    assert_eq!(tools.len(), 53);
+}
+
+#[test]
+fn coord_task_dependency_complete_and_release_tools_work() {
+    let (e, c) = setup();
+    let a = join_session(&e, &c, 1, "a");
+    let b = join_session(&e, &c, 2, "b");
+    let first = call_tool(&e, &c, 3, "coord_task_create", json!({"title": "first"}))["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = call_tool(
+        &e,
+        &c,
+        4,
+        "coord_task_create",
+        json!({"title": "second", "depends_on": first}),
+    )["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let blocked = handle_message(
+        &e,
+        &c,
+        rpc(
+            5,
+            "tools/call",
+            json!({
+                "name": "coord_task_claim",
+                "arguments": {"task_id": second, "session_id": b}
+            }),
+        ),
+    )
+    .unwrap();
+    assert_eq!(blocked["result"]["isError"], json!(true), "{blocked}");
+
+    call_tool(
+        &e,
+        &c,
+        6,
+        "coord_task_claim",
+        json!({"task_id": first, "session_id": a}),
+    );
+    // Another session cannot complete the task it does not hold.
+    let refused = handle_message(
+        &e,
+        &c,
+        rpc(
+            7,
+            "tools/call",
+            json!({
+                "name": "coord_task_complete",
+                "arguments": {"task_id": first, "session_id": b}
+            }),
+        ),
+    )
+    .unwrap();
+    assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
+    call_tool(
+        &e,
+        &c,
+        8,
+        "coord_task_complete",
+        json!({"task_id": first, "session_id": a}),
+    );
+    call_tool(
+        &e,
+        &c,
+        9,
+        "coord_task_claim",
+        json!({"task_id": second, "session_id": b}),
+    );
+    call_tool(
+        &e,
+        &c,
+        10,
+        "coord_task_release",
+        json!({"task_id": second, "session_id": b}),
+    );
+    let tasks = call_tool(&e, &c, 11, "coord_task_list", json!({}));
+    let row = tasks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(second))
+        .unwrap();
+    assert_eq!(row["status"], json!("Pending"));
+    assert_eq!(row["claimed_by"], Value::Null);
 }
 
 #[test]
 fn schemas_declare_required_and_descriptions() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 45);
+    assert_eq!(defs.len(), 47);
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         let s = &def["inputSchema"];
@@ -251,7 +340,7 @@ fn kg_index_advertises_the_embed_opt_out() {
 #[test]
 fn annotations_classify_all_tools() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 45);
+    assert_eq!(defs.len(), 47);
     let mut read_only = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap().to_string();
@@ -754,8 +843,8 @@ fn profile_filters_tool_list() {
     assert_eq!(count(Profile::Micro), 6);
     assert_eq!(count(Profile::Memory), 24);
     assert_eq!(count(Profile::Code), 22);
-    assert_eq!(count(Profile::Coord), 14);
-    assert_eq!(count(Profile::Full), 51);
+    assert_eq!(count(Profile::Coord), 16);
+    assert_eq!(count(Profile::Full), 53);
 }
 
 /// The moat, asserted by name — with the docstring's own reason in the

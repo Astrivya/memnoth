@@ -110,24 +110,50 @@ pub fn run(ctx: &AppContext, symbol: &str, at: Option<&str>) -> Result<Outcome, 
                     "  {name:<28} [{kind}] {confidence:.2}  {}\n",
                     ellipsize(summary, 96)
                 ));
-                if let Some(facts) = entity.get("facts").and_then(Value::as_array) {
-                    for fact in facts {
-                        let content = fact.get("content").and_then(Value::as_str).unwrap_or("");
-                        let kind = fact.get("kind").and_then(Value::as_str).unwrap_or("fact");
-                        let author = fact
-                            .get("provenance")
-                            .and_then(|p| p.get("user").and_then(Value::as_str))
-                            .unwrap_or("unknown");
-                        let recorded = fact.get("recorded_at").and_then(Value::as_i64);
-                        let date = recorded.map(rfc3339).unwrap_or_else(|| rfc3339(instant));
-                        text.push_str(&format!(
-                            "    [{kind}] {}\n      source: {}\n      date:   {}\n      author: {}\n",
-                            ellipsize(content, 120),
-                            content,
-                            date,
-                            author
-                        ));
-                    }
+                let entity_facts: Vec<&Value> = asof_data
+                    .get("facts")
+                    .and_then(Value::as_array)
+                    .map(|all| {
+                        all.iter()
+                            .filter(|fact| {
+                                fact.get("entity_id").and_then(Value::as_i64)
+                                    == entity.get("id").and_then(Value::as_i64)
+                            })
+                            .collect()
+                    })
+                    .filter(|facts: &Vec<&Value>| !facts.is_empty())
+                    .or_else(|| {
+                        entity
+                            .get("facts")
+                            .and_then(Value::as_array)
+                            .map(|facts| facts.iter().collect())
+                    })
+                    .unwrap_or_default();
+                for fact in entity_facts {
+                    let content = fact.get("content").and_then(Value::as_str).unwrap_or("");
+                    let kind = fact.get("kind").and_then(Value::as_str).unwrap_or("fact");
+                    let author = fact
+                        .get("provenance")
+                        .and_then(|p| p.get("user").and_then(Value::as_str))
+                        .unwrap_or("unknown");
+                    let source = fact
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            fact.get("provenance")
+                                .and_then(|p| p.get("source"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("unknown");
+                    let recorded = fact.get("recorded_at").and_then(Value::as_i64);
+                    let date = recorded.map(rfc3339).unwrap_or_else(|| rfc3339(instant));
+                    text.push_str(&format!(
+                        "    [{kind}] {}\n      source: {}\n      date:   {}\n      author: {}\n",
+                        ellipsize(content, 120),
+                        source,
+                        date,
+                        author
+                    ));
                 }
             }
         }

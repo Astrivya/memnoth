@@ -135,6 +135,10 @@ fn run_engine_job(
         .tracked
         .as_ref()
         .is_none_or(|(_, entry)| entry.commit() == Commit::Write);
+    // Release the id before waking the response writer: the client may issue
+    // its next request reusing the id as soon as it reads this answer, while
+    // this function would otherwise still be unwinding with the guard held.
+    drop(_cleanup);
     if committed {
         let _ = job.answer.send(answer);
     }
@@ -202,6 +206,7 @@ fn spawn_vault_job(
         let committed = tracked
             .as_ref()
             .is_none_or(|(_, entry)| entry.commit() == Commit::Write);
+        drop(_cleanup);
         if committed {
             let _ = answer.send(reply);
         }

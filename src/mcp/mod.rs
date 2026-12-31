@@ -481,7 +481,8 @@ pub fn serve(
     profile: Option<Profile>,
 ) -> Result<()> {
     let binary = require_server(ctx)?;
-    if profile == Some(Profile::Agent) && !http {
+    let profile = resolve_profile(ctx, profile)?;
+    if profile == Profile::Agent && !http {
         bail!("the agent profile needs the HTTP transport; use `memnoth mcp serve --http`");
     }
     // One vault, named here, resolved to an absolute path once. The child is
@@ -509,9 +510,7 @@ pub fn serve(
     // The child resolves state under the same home this invocation did, even
     // when the host launched us with a bare environment.
     command.env("MEMNOTH_HOME", ctx.home.display().to_string());
-    if let Some(profile) = profile {
-        command.env("MEMNOTH_MCP_PROFILE", profile.name());
-    }
+    command.env("MEMNOTH_MCP_PROFILE", profile.name());
     let child = command
         .spawn()
         .with_context(|| format!("cannot start the MCP server at {}", binary.display()))?;
@@ -672,8 +671,12 @@ const READ_ONLY_REFUSED_TOOLS: &[&str] = &[
     "coord_send",
     "coord_task_claim",
     "coord_task_create",
-    "kg_index",
 ];
+
+/// Writes the server deliberately allows while read-only (its own
+/// `READ_ONLY_EXEMPT_TOOLS`): `kg_index` only rebuilds the disposable code
+/// graph cache. A host deny list must not hide it and a test probe may call it.
+const READ_ONLY_ALLOWED_WRITES: &[&str] = &["kg_index"];
 
 /// The refused-while-read-only tools one profile advertises, in the sorted
 /// order [`advertised_names`] already returns.
@@ -725,23 +728,32 @@ fn advertised_names(profile: Profile, web_enabled: bool) -> Vec<String> {
     names
 }
 
+const ADVERTISED_PROFILES: [Profile; 5] = [
+    Profile::Micro,
+    Profile::Memory,
+    Profile::Coord,
+    Profile::Code,
+    Profile::Full,
+];
+
 fn advertised_profile_names() -> Vec<(String, Vec<String>)> {
     let web_enabled = web_research_enabled();
-    [
-        Profile::Micro,
-        Profile::Memory,
-        Profile::Coord,
-        Profile::Code,
-        Profile::Full,
-    ]
-    .into_iter()
-    .map(|profile| {
-        (
-            profile.name().to_string(),
-            advertised_names(profile, web_enabled),
-        )
-    })
-    .collect()
+    ADVERTISED_PROFILES
+        .into_iter()
+        .map(|profile| {
+            (
+                profile.name().to_string(),
+                advertised_names(profile, web_enabled),
+            )
+        })
+        .collect()
+}
+
+/// The tool count reported for one profile. It uses the same advertised-name
+/// projection as the per-profile table, so the `profile:` line agrees with
+/// `tools/list` after the KG collapse and web-research opt-out.
+fn advertised_tool_count(profile: Profile) -> usize {
+    advertised_names(profile, web_research_enabled()).len()
 }
 
 pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
@@ -789,7 +801,7 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
         url: ctx.mcp_url(),
         profile: profile.name().to_string(),
         profile_source,
-        profile_tools: profile.tool_names().len(),
+        profile_tools: advertised_tool_count(profile),
         server: server.map(|path| path.display().to_string()),
         server_ok,
         server_detail,
@@ -2137,15 +2149,10 @@ fn add_all(
         dry_run,
         home,
     } = options;
-    // A team vault is shared coordination state, so its local default is
-    // the coord profile; a personal local registration defaults to memory.
-    let profile = profile.unwrap_or(if local && team.is_some() {
-        Profile::Coord
-    } else if local {
-        Profile::Memory
-    } else {
-        Profile::Full
-    });
+    // Explicit flag wins; then a saved `mcp profile set` choice (or
+    // MEMNOTH_MCP_PROFILE); then the registration's own default: team local is
+    // coord, personal local is memory, hosted is full.
+    let profile = registration_profile(ctx, profile, local, team.is_some())?;
     if local && profile == Profile::Agent {
         bail!(
             "the agent profile needs the HTTP transport; `--local --profile agent` cannot register a stdio server — use `--profile memory` locally or drop `--local` for the hosted endpoint"
@@ -3641,7 +3648,7 @@ pub fn call(
                     .map(|candidate| candidate.read_only_hint)
             })
             .flatten();
-        if hint == Some(false) {
+        if hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&tool) {
             bail!(
                 "tool `{tool}` is mutating (readOnlyHint=false) and the registered server is read-only; refusing to call it. Pass --allow-writes to allow writes for this call (the read-only flag is dropped for the probe)"
             );
@@ -4282,7 +4289,7 @@ pub fn test(
             .iter()
             .find(|(name, _, _)| name == &tool_name)
             .and_then(|(_, _, hint)| *hint);
-        if hint == Some(false) {
+        if hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&tool_name.as_str()) {
             return Ok(TestReport {
                 tools_list_ok: true,
                 tool_count,
@@ -4325,7 +4332,9 @@ pub fn test(
     let expected_denial = if read_only {
         advertised
             .iter()
-            .find(|(_, _, hint)| *hint == Some(false))
+            .find(|(name, _, hint)| {
+                *hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&name.as_str())
+            })
             .map(|(denial_tool, _, _)| {
                 let tool = denial_tool.clone();
                 match client.call(&tool, json!({})) {
@@ -4634,7 +4643,9 @@ pub fn test_registered_client(
     let expected_denial = if read_only {
         advertised
             .iter()
-            .find(|(_, _, hint)| *hint == Some(false))
+            .find(|(name, _, hint)| {
+                *hint == Some(false) && !READ_ONLY_ALLOWED_WRITES.contains(&name.as_str())
+            })
             .map(|(denial_tool, _, _)| {
                 let tool = denial_tool.clone();
                 match client.call(&tool, json!({})) {
@@ -6327,6 +6338,28 @@ pub fn profile_show(ctx: &AppContext) -> Result<ProfileShowReport> {
     })
 }
 
+fn registration_profile(
+    ctx: &AppContext,
+    explicit: Option<Profile>,
+    local: bool,
+    team: bool,
+) -> Result<Profile> {
+    if let Some(profile) = explicit {
+        return Ok(profile);
+    }
+    let saved = ctx.config.profile.is_some() || std::env::var_os("MEMNOTH_MCP_PROFILE").is_some();
+    if saved {
+        return resolve_profile(ctx, None);
+    }
+    Ok(if local && team {
+        Profile::Coord
+    } else if local {
+        Profile::Memory
+    } else {
+        Profile::Full
+    })
+}
+
 /// `memnoth mcp profile set` - persist the profile every client reads.
 pub fn profile_set(ctx: &AppContext, profile_name: &str) -> Result<ProfileSetReport> {
     let profile = Profile::from_name(profile_name).with_context(|| {
@@ -6595,7 +6628,7 @@ fn stop_mcp_server(path: &Path, force: bool) -> Result<(bool, String)> {
         return Ok((
             false,
             format!(
-                "recorded PID {pid} is still running after {} (exit {}); host cannot relaunch yet",
+                "recorded PID {pid} is still running after {} (exit {}); try `memnoth mcp restart --force`",
                 kill_program(),
                 output
                     .status
@@ -6609,7 +6642,7 @@ fn stop_mcp_server(path: &Path, force: bool) -> Result<(bool, String)> {
     Ok((
         true,
         format!(
-            "stopped recorded MCP server PID {pid} with {}; host should relaunch",
+            "stopped recorded MCP server PID {pid} with {}; stdio hosts relaunch it, run `memnoth mcp serve --http` again for an HTTP server",
             kill_program()
         ),
     ))
@@ -7085,6 +7118,18 @@ mod tests {
     }
 
     #[test]
+    fn doctor_profile_count_uses_the_advertised_tool_projection() {
+        for (name, tools) in advertised_profile_names() {
+            let profile = Profile::from_name(&name).expect("advertised profile name parses");
+            assert_eq!(
+                advertised_tool_count(profile),
+                tools.len(),
+                "the profile line must match the published count for {name}"
+            );
+        }
+    }
+
+    #[test]
     fn a_read_only_probe_never_chooses_a_known_mutating_tool() {
         let advertised = vec![
             ("mem_add_fact".to_string(), true, Some(false)),
@@ -7333,7 +7378,11 @@ mod tests {
     fn read_only_disabled_tools_match_the_profile_and_never_name_a_serving_tool() {
         let memory = read_only_disabled_tools(Profile::Memory);
         assert!(memory.contains(&"mem_add_fact".to_string()), "{memory:?}");
-        assert!(memory.contains(&"kg_index".to_string()), "{memory:?}");
+        assert!(
+            !memory.contains(&"kg_index".to_string()),
+            "kg_index is exempt from read-only refusal on the server: {memory:?}"
+        );
+        assert!(READ_ONLY_ALLOWED_WRITES.contains(&"kg_index"));
         assert_eq!(
             read_only_disabled_tools(Profile::Micro),
             vec!["mem_add_fact".to_string()],
@@ -7352,7 +7401,14 @@ mod tests {
             Profile::Full,
         ] {
             let disabled = read_only_disabled_tools(profile);
-            for serving in ["mem_search", "mem_find_facts", "think", "kg_explore", "now"] {
+            for serving in [
+                "mem_search",
+                "mem_find_facts",
+                "think",
+                "kg_explore",
+                "kg_index",
+                "now",
+            ] {
                 assert!(
                     !disabled.iter().any(|name| name == serving),
                     "{profile:?} must not deny {serving}: {disabled:?}"

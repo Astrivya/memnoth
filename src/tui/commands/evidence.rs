@@ -129,19 +129,33 @@ fn belief_page(input: &EvidenceInput) -> Value {
             json!([]),
         ),
         Some(data) => {
-            let facts: Vec<&Value> = data
-                .get("entities")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .flat_map(|entity| {
-                    entity
-                        .get("facts")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                })
-                .collect();
+            let entities = data.get("entities").and_then(Value::as_array);
+            let facts: Vec<&Value> = match entities {
+                Some(entities) if !entities.is_empty() => {
+                    if let Some(all) = data.get("facts").and_then(Value::as_array) {
+                        all.iter()
+                            .filter(|fact| {
+                                entities.iter().any(|entity| {
+                                    entity.get("id").and_then(Value::as_i64)
+                                        == fact.get("entity_id").and_then(Value::as_i64)
+                                })
+                            })
+                            .collect()
+                    } else {
+                        entities
+                            .iter()
+                            .flat_map(|entity| {
+                                entity
+                                    .get("facts")
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                            })
+                            .collect()
+                    }
+                }
+                _ => Vec::new(),
+            };
             if facts.is_empty() {
                 return page(
                     "belief",
@@ -637,6 +651,34 @@ mod tests {
         assert_eq!(ids, PAGE_IDS);
         assert_eq!(document["links"].as_array().map(Vec::len), Some(4));
         assert_eq!(document["fence"].as_array().map(Vec::len), Some(10));
+    }
+
+    #[test]
+    fn belief_page_reads_top_level_facts_for_the_matching_entity() {
+        let document = compose(EvidenceInput {
+            subject: "Database".to_string(),
+            belief: Some(json!({
+                "entities": [{"id": 7, "name": "Database", "kind": "concept", "confidence": 0.9, "summary": "Postgres 16"}],
+                "facts": [
+                    {"entity_id": 7, "content": "Postgres 16", "kind": "fact", "provenance": {"user": "asha", "source": "docs/db.md"}, "recorded_at": 10},
+                    {"entity_id": 7, "content": "Backups run at 02:00", "kind": "fact", "provenance": {"user": "asha", "source": "docs/db.md"}, "recorded_at": 20},
+                    {"entity_id": 99, "content": "Other entity fact", "kind": "fact"}
+                ]
+            })),
+            ..Default::default()
+        });
+        let belief = &document["pages"][0];
+        assert_eq!(belief["state"], json!("measured"), "{belief}");
+        let rows = belief["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2, "{belief}");
+        assert!(
+            rows.iter()
+                .any(|row| row["label"] == json!("Backups run at 02:00"))
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row["label"] != json!("Other entity fact"))
+        );
     }
 
     #[test]

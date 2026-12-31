@@ -466,19 +466,11 @@ pub(crate) fn think(args: &Value) -> Value {
 // filesystem (bounded)
 // -------------------------------------------------------------------------
 
-fn resolve(path: &str) -> Result<std::path::PathBuf> {
-    let p = Path::new(path);
-    if p.is_absolute() {
-        Ok(p.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(p))
-    }
-}
-
-pub(crate) fn fs_list(args: &Value, served_workspace: &str) -> Result<Value> {
+pub(crate) fn fs_list(args: &Value, vault: Option<&Path>) -> Result<Value> {
     let path = arg_str(args, "path")?;
     let depth = arg_usize(args, "depth", 0).min(4);
-    let root = resolve(&path)?;
+    let workspace = crate::kg_tools::confined_workspace_root(vault)?;
+    let root = crate::kg_tools::resolve_workspace_path(&workspace, &path)?;
     let mut entries: Vec<Value> = Vec::new();
     let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root, 0)];
     while let Some((dir, d)) = stack.pop() {
@@ -506,18 +498,19 @@ pub(crate) fn fs_list(args: &Value, served_workspace: &str) -> Result<Value> {
             }
         }
     }
-    let mut out = json!({ "entries": entries, "count": entries.len() });
-    if !served_workspace.is_empty() {
-        out["workspace"] = json!(served_workspace);
-    }
-    Ok(out)
+    Ok(json!({
+        "entries": entries,
+        "count": entries.len(),
+        "workspace": crate::kg_tools::display_path(&workspace),
+    }))
 }
 
-pub(crate) fn fs_read(args: &Value) -> Result<Value> {
+pub(crate) fn fs_read(args: &Value, vault: Option<&Path>) -> Result<Value> {
     let path = arg_str(args, "path")?;
     let start = arg_usize(args, "start_line", 0);
     let max_lines = arg_usize(args, "max_lines", 2000).min(2000);
-    let root = resolve(&path)?;
+    let workspace = crate::kg_tools::confined_workspace_root(vault)?;
+    let root = crate::kg_tools::resolve_workspace_path(&workspace, &path)?;
     let bytes = std::fs::read(&root).with_context(|| format!("read {}", root.display()))?;
     if bytes.len() > 120 * 1024 {
         return Ok(json!({
@@ -544,9 +537,28 @@ pub(crate) fn fs_read(args: &Value) -> Result<Value> {
 // git (read-only, bounded)
 // -------------------------------------------------------------------------
 
-fn git(args: &[&str]) -> Result<String> {
+/// A git pathspec must stay relative to the trusted workspace and cannot be an
+/// option (`--` is always inserted before it) or climb with `..`.
+fn safe_git_path(path: &str) -> Result<()> {
+    use std::path::Component;
+    let parsed = Path::new(path);
+    if parsed.is_absolute()
+        || parsed.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        anyhow::bail!("git path `{path}` escapes the MCP server's trusted workspace");
+    }
+    Ok(())
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("git")
         .args(args)
+        .current_dir(root)
         .output()
         .context("failed to run git (is it on PATH?)")?;
     if !out.status.success() {
@@ -556,26 +568,69 @@ fn git(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-pub(crate) fn git_status() -> Result<Value> {
-    let short = git(&["status", "--short", "--branch"])?;
+pub(crate) fn git_status(vault: Option<&Path>) -> Result<Value> {
+    let root = crate::kg_tools::confined_workspace_root(vault)?;
+    let short = git(&root, &["status", "--short", "--branch"])?;
     let lines: Vec<String> = short.lines().map(|l| l.to_string()).collect();
     Ok(json!({ "status": lines }))
 }
 
-pub(crate) fn git_diff(args: &Value) -> Result<Value> {
+fn git_diff_args(staged: bool, path: Option<&str>) -> Vec<String> {
+    let mut cmd: Vec<String> = vec!["diff".into(), "--no-ext-diff".into(), "--unified=3".into()];
+    if staged {
+        cmd.push("--cached".into());
+    } else {
+        cmd.push("HEAD".into());
+    }
+    if let Some(p) = path {
+        cmd.push("--".into());
+        cmd.push(p.into());
+    }
+    cmd
+}
+
+pub(crate) fn git_diff(args: &Value, vault: Option<&Path>) -> Result<Value> {
+    let root = crate::kg_tools::confined_workspace_root(vault)?;
     let path = args.get("path").and_then(|v| v.as_str());
+    if let Some(p) = path {
+        safe_git_path(p)?;
+    }
     let staged = args
         .get("staged")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut cmd: Vec<&str> = vec!["diff", "--no-ext-diff", "--unified=3"];
-    if staged {
-        cmd.push("--cached");
-    }
-    if let Some(p) = path {
-        cmd.push(p);
-    }
-    let out = git(&cmd)?;
+    let run = |args: &[String]| -> Result<String> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        git(&root, &refs)
+    };
+    let out = if staged {
+        run(&git_diff_args(true, path))?
+    } else {
+        match run(&git_diff_args(false, path)) {
+            Ok(out) => out,
+            Err(_) => {
+                // Unborn HEAD (a new repository with no commits): show the
+                // staged changes against the empty tree plus any unstaged
+                // changes against the index.
+                let cached = run(&git_diff_args(true, path))?;
+                let mut unstaged = vec![
+                    "diff".to_string(),
+                    "--no-ext-diff".to_string(),
+                    "--unified=3".to_string(),
+                ];
+                if let Some(p) = path {
+                    unstaged.push("--".to_string());
+                    unstaged.push(p.to_string());
+                }
+                let worktree = run(&unstaged).unwrap_or_default();
+                if cached.is_empty() || worktree.is_empty() || cached.ends_with('\n') {
+                    format!("{cached}{worktree}")
+                } else {
+                    format!("{cached}\n{worktree}")
+                }
+            }
+        }
+    };
     let lines: Vec<&str> = out.lines().take(8000).collect();
     Ok(json!({
         "diff": lines.join("\n"),
@@ -583,9 +638,13 @@ pub(crate) fn git_diff(args: &Value) -> Result<Value> {
     }))
 }
 
-pub(crate) fn git_log(args: &Value) -> Result<Value> {
+pub(crate) fn git_log(args: &Value, vault: Option<&Path>) -> Result<Value> {
+    let root = crate::kg_tools::confined_workspace_root(vault)?;
     let n = arg_usize(args, "n", 20).min(50);
     let path = args.get("path").and_then(|v| v.as_str());
+    if let Some(p) = path {
+        safe_git_path(p)?;
+    }
     let mut cmd: Vec<String> = vec![
         "log".into(),
         format!("--max-count={n}"),
@@ -597,7 +656,7 @@ pub(crate) fn git_log(args: &Value) -> Result<Value> {
         cmd.push(p.into());
     }
     let cmd_refs: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
-    let out = git(&cmd_refs)?;
+    let out = git(&root, &cmd_refs)?;
     let commits: Vec<Value> = out
         .lines()
         .map(|l| {
@@ -700,7 +759,8 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
                     "has_more": false,
                     "unattributed_facts": 0,
                     "next_step": format!(
-                        "{asked:?} is ambiguous; call vault_history with one exact candidate name from `candidates`"
+                        "{} is ambiguous; call vault_history with one exact candidate name from `candidates`",
+                        crate::json_quoted(&asked)
                     ),
                 }));
             }
@@ -715,7 +775,9 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
                     "has_more": false,
                     "unattributed_facts": 0,
                     "next_step": format!(
-                        "no entity matches {asked:?}; call mem_search {{\"query\": {asked:?}}} to find the right name"
+                        "no entity matches {}; call mem_search {{\"query\": {}}} to find the right name",
+                        crate::json_quoted(&asked),
+                        crate::json_quoted(&asked)
                     ),
                 }));
             }
@@ -779,7 +841,8 @@ pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value
     result["has_more"] = json!(has_more);
     result["next_step"] = json!(if has_more {
         format!(
-            "vault_history {{\"name\": {name:?}, \"limit\": {limit}, \"offset\": {}}}",
+            "vault_history {{\"name\": {}, \"limit\": {limit}, \"offset\": {}}}",
+            crate::json_quoted(&name),
             offset + returned
         )
     } else {
@@ -820,7 +883,7 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
     for id in &ids {
         let row = conn
             .query_row(
-                "SELECT id, name, canonical_name, valid_from, valid_to \
+                "SELECT id, name, canonical_name, valid_from, valid_to, summary \
                    FROM entities WHERE id = ?1 AND valid_from <= ?2 \
                      AND (valid_to IS NULL OR valid_to > ?2) \
                      AND (invalid_at IS NULL OR invalid_at > ?2)",
@@ -832,6 +895,7 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
                         "canonical_name": r.get::<_, Option<String>>(2)?,
                         "valid_from": r.get::<_, i64>(3)?,
                         "valid_to": r.get::<_, Option<i64>>(4)?,
+                        "summary": r.get::<_, Option<String>>(5)?,
                     }))
                 },
             )
@@ -1290,7 +1354,7 @@ fn push_check(checks: &mut Vec<Value>, name: &str, ok: bool, detail: String) {
 /// that need the commit say so instead of disappearing from the report — a
 /// report listing only what it checked reads as a report where all passed.
 pub(crate) fn evidence_receipt_verify(args: &Value, workspace: Option<&Path>) -> Result<Value> {
-    let wanted = args
+    let mut wanted = args
         .get("commit")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1312,10 +1376,21 @@ pub(crate) fn evidence_receipt_verify(args: &Value, workspace: Option<&Path>) ->
     } else {
         let root = workspace.ok_or_else(|| {
             anyhow::anyhow!(
-                "no vault path is bound to this server; pass `receipt` explicitly to verify a \
+                "no workspace is bound to this server; pass `receipt` explicitly to verify a \
                  caller-supplied document"
             )
         })?;
+        // Receipts are named by the full commit id, even for `HEAD` or a short
+        // hash, so resolve through git before building the path.
+        if let Ok(resolved) = git_text(
+            root,
+            &["rev-parse", "--verify", &format!("{wanted}^{{commit}}")],
+        ) {
+            let resolved = resolved.trim();
+            if !resolved.is_empty() {
+                wanted = resolved.to_string();
+            }
+        }
         let path = root
             .join(".memnoth")
             .join("receipts")
@@ -1799,6 +1874,32 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("mn-receipt/1")
+        );
+    }
+
+    #[test]
+    fn git_diff_default_compares_head_and_staged_uses_cache() {
+        let default = git_diff_args(false, None).join(" ");
+        assert!(default.ends_with(" HEAD"), "{default}");
+        assert!(!default.contains("--cached"), "{default}");
+        let staged = git_diff_args(true, Some("a.py")).join(" ");
+        assert!(staged.contains("--cached"), "{staged}");
+        assert!(!staged.contains("HEAD"), "{staged}");
+        assert!(staged.ends_with(" -- a.py"), "{staged}");
+    }
+
+    #[test]
+    fn git_path_arguments_cannot_escape_or_inject_options() {
+        assert!(safe_git_path("src/lib.rs").is_ok());
+        assert!(safe_git_path("a.py").is_ok());
+        assert!(safe_git_path("../outside").is_err());
+        assert!(safe_git_path("src/../../outside").is_err());
+        assert!(safe_git_path("/etc/passwd").is_err());
+        assert!(safe_git_path("--output=/tmp/leak").is_ok());
+        let args = git_diff_args(false, Some("--output=/tmp/leak")).join(" ");
+        assert!(
+            args.contains(" -- --output=/tmp/leak"),
+            "a leading-dash path must be placed after `--`: {args}"
         );
     }
 }

@@ -152,6 +152,11 @@ fn tools_call(
 
     run_via_registry(&MCP_REGISTRY, name, &args, engine, coord, vault, profile)
 }
+/// Quote a string as a JSON literal for a ready-to-run `next_step` call.
+/// Rust's `{:?}` escapes non-ASCII as `\u{...}`, which JSON rejects.
+pub(crate) fn json_quoted(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
 pub(crate) fn arg_str(args: &Value, key: &str) -> Result<String> {
     match args.get(key) {
         Some(Value::String(s)) => Ok(s.clone()),

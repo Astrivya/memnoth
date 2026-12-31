@@ -18,3 +18,10 @@ retries = 2
 [[profile.default.overrides]]
 filter = "test(vault::sync_cloud_tests::pull_walks_past_the_old_five_thousand_cap_and_counts_retracted_rows)"
 retries = 2
+
+# The fake language server launches this test binary and waits for a handshake;
+# a loaded shared runner can take longer than the timeout. Retry in a fresh
+# process so a scheduling stall does not fail an unrelated change.
+[[profile.default.overrides]]
+filter = "binary(lsp_diag_integration)"
+retries = 2

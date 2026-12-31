@@ -478,6 +478,14 @@ impl Coord {
     /// Claims go with the session. Leaving a claim behind would keep a path
     /// locked for an owner that is gone until the TTL expired.
     pub fn leave(&self, session_id: &str) -> Result<()> {
+        // Unfinished tasks return to the board so another session can claim
+        // them; completed tasks keep their claimant as history.
+        self.conn.execute(
+            "UPDATE coord_tasks
+             SET claimed_by = NULL, status = 'pending', updated_at = ?2
+             WHERE claimed_by = ?1 AND status != 'done'",
+            params![session_id, now_ms()],
+        )?;
         self.conn.execute(
             "DELETE FROM coord_claims WHERE session_id = ?1",
             params![session_id],
@@ -694,6 +702,16 @@ impl Coord {
         if title.trim().is_empty() {
             bail!("a task needs a title");
         }
+        if let Some(dependency) = depends_on {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM coord_tasks WHERE id = ?1)",
+                params![dependency],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                bail!("depends_on task {dependency} not found");
+            }
+        }
         let id = Uuid::new_v4().to_string();
         self.conn.execute(
             "INSERT INTO coord_tasks (id, title, description, status, depends_on, updated_at)
@@ -736,31 +754,95 @@ impl Coord {
     /// names the holder instead of silently reassigning the work.
     pub fn task_claim(&self, task_id: &str, session_id: &str) -> Result<()> {
         let now = now_ms();
-        let current: Option<Option<String>> = self
-            .conn
-            .query_row(
-                "SELECT claimed_by FROM coord_tasks WHERE id = ?1",
-                params![task_id],
-                |row| row.get(0),
-            )
-            .ok();
-        let Some(claimed_by) = current else {
-            bail!("task {task_id} not found");
-        };
-        if let Some(holder) = claimed_by
-            && holder != session_id
-        {
-            bail!("task {task_id} is already claimed by {holder}");
-        }
+        // One conditional write: the read and update cannot interleave between
+        // sessions, so exactly one concurrent claim wins.
         let changed = self.conn.execute(
             "UPDATE coord_tasks SET claimed_by = ?1, status = 'in_progress', updated_at = ?2
-             WHERE id = ?3",
+             WHERE id = ?3 AND (claimed_by IS NULL OR claimed_by = ?1)
+               AND status != 'done'
+               AND (depends_on IS NULL OR EXISTS (
+                   SELECT 1 FROM coord_tasks dep
+                   WHERE dep.id = coord_tasks.depends_on AND dep.status = 'done'
+               ))",
             params![session_id, now, task_id],
         )?;
-        if changed == 0 {
-            bail!("task {task_id} not found");
+        if changed > 0 {
+            return Ok(());
         }
-        Ok(())
+        let current: Result<(Option<String>, String, Option<String>), rusqlite::Error> =
+            self.conn.query_row(
+                "SELECT claimed_by, status, depends_on FROM coord_tasks WHERE id = ?1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            );
+        match current {
+            Ok((Some(holder), _, _)) if holder != session_id => {
+                bail!("task {task_id} is already claimed by {holder}")
+            }
+            Ok((_, status, _)) if status == "done" => bail!("task {task_id} is already done"),
+            Ok((_, _, Some(dependency))) => {
+                let dependency_status: Result<Option<String>, rusqlite::Error> =
+                    self.conn.query_row(
+                        "SELECT status FROM coord_tasks WHERE id = ?1",
+                        params![dependency],
+                        |row| row.get(0),
+                    );
+                match dependency_status {
+                    Ok(Some(status)) => {
+                        bail!("task {task_id} is blocked by dependency {dependency} ({status})")
+                    }
+                    _ => bail!("task {task_id} depends on missing task {dependency}"),
+                }
+            }
+            Ok((None, _, None)) => bail!("task {task_id} could not be claimed"),
+            Ok((Some(_), _, None)) => bail!("task {task_id} could not be claimed"),
+            Err(rusqlite::Error::QueryReturnedNoRows) => bail!("task {task_id} not found"),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Complete a task this session holds. Another session's task is refused.
+    pub fn task_complete(&self, task_id: &str, session_id: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE coord_tasks SET status = 'done', updated_at = ?3
+             WHERE id = ?1 AND claimed_by = ?2",
+            params![task_id, session_id, now_ms()],
+        )?;
+        if changed > 0 {
+            return Ok(());
+        }
+        self.task_owner_error(task_id, session_id, "complete")
+    }
+
+    /// Release a task this session holds back to `pending`. Another session's
+    /// task is refused.
+    pub fn task_release(&self, task_id: &str, session_id: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE coord_tasks SET claimed_by = NULL, status = 'pending', updated_at = ?3
+             WHERE id = ?1 AND claimed_by = ?2 AND status != 'done'",
+            params![task_id, session_id, now_ms()],
+        )?;
+        if changed > 0 {
+            return Ok(());
+        }
+        self.task_owner_error(task_id, session_id, "release")
+    }
+
+    fn task_owner_error(&self, task_id: &str, session_id: &str, action: &str) -> Result<()> {
+        let current: Result<Option<String>, rusqlite::Error> = self.conn.query_row(
+            "SELECT claimed_by FROM coord_tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        );
+        match current {
+            Ok(Some(holder)) if holder == session_id => {
+                bail!("task {task_id} cannot be {action}d by {session_id}")
+            }
+            Ok(Some(holder)) => bail!("task {task_id} is claimed by {holder}, not {session_id}"),
+            Ok(None) => bail!("task {task_id} is not claimed; cannot {action} it"),
+            Err(rusqlite::Error::QueryReturnedNoRows) => bail!("task {task_id} not found"),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Set a task's status.
@@ -1160,6 +1242,122 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, TaskStatus::InProgress);
         assert_eq!(row.claimed_by.as_deref(), Some(a.as_str()));
+    }
+
+    #[test]
+    fn task_dependencies_completion_release_and_leave_work() {
+        let coord = Coord::open_in_memory().unwrap();
+        let a = coord.join("a", 1, "/w").unwrap();
+        let b = coord.join("b", 2, "/w").unwrap();
+
+        assert!(
+            coord
+                .task_create("bad dep", "", Some("missing-task"))
+                .is_err()
+        );
+        let first = coord.task_create("first", "", None).unwrap();
+        let second = coord.task_create("second", "", Some(&first)).unwrap();
+
+        // Dependent cannot be claimed before the dependency is done.
+        let blocked = coord.task_claim(&second, &b).unwrap_err().to_string();
+        assert!(blocked.contains("blocked by dependency"), "{blocked}");
+
+        coord.task_claim(&first, &a).unwrap();
+        // Only the claiming session can complete or release its own task.
+        assert!(coord.task_complete(&first, &b).is_err());
+        assert!(coord.task_release(&first, &b).is_err());
+        assert!(coord.task_complete(&first, &a).is_ok());
+        assert_eq!(
+            coord
+                .task_list()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == first)
+                .unwrap()
+                .status,
+            TaskStatus::Done
+        );
+
+        // Now the dependent can be claimed, released, claimed again, and
+        // released when its holder leaves.
+        coord.task_claim(&second, &b).unwrap();
+        coord.task_release(&second, &b).unwrap();
+        let released = coord
+            .task_list()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == second)
+            .unwrap();
+        assert_eq!(released.status, TaskStatus::Pending);
+        assert_eq!(released.claimed_by, None);
+
+        coord.task_claim(&second, &b).unwrap();
+        coord.leave(&b).unwrap();
+        let after_leave = coord
+            .task_list()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == second)
+            .unwrap();
+        assert_eq!(after_leave.status, TaskStatus::Pending);
+        assert_eq!(after_leave.claimed_by, None);
+        coord.task_claim(&second, &a).unwrap();
+    }
+
+    #[test]
+    fn concurrent_task_claims_have_exactly_one_winner() {
+        let path = std::env::temp_dir().join(format!(
+            "memnoth-coord-claim-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let setup = Coord::open(&path).unwrap();
+        let a = setup.join("a", 1, "/w").unwrap();
+        let b = setup.join("b", 2, "/w").unwrap();
+        let t = setup.task_create("race", "one winner", None).unwrap();
+        drop(setup);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|session| {
+                let path = path.clone();
+                let task = t.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let coord = Coord::open(&path).unwrap();
+                    barrier.wait();
+                    coord.task_claim(&task, &session)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "one session claims the task: {results:?}"
+        );
+        let failure = results
+            .iter()
+            .find_map(|result| result.as_ref().err())
+            .expect("one refusal")
+            .to_string();
+        assert!(failure.contains("already claimed"), "{failure}");
+        let row = Coord::open(&path)
+            .unwrap()
+            .task_list()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == t)
+            .unwrap();
+        assert!(
+            row.claimed_by.as_deref() == Some(a.as_str())
+                || row.claimed_by.as_deref() == Some(b.as_str())
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

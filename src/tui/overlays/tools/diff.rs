@@ -43,6 +43,33 @@ impl DiffOverlay {
         }
     }
 
+    /// Open the current workspace's uncommitted Git changes.
+    ///
+    /// Pending edits do not exist in the TUI yet; the honest available view is
+    /// the working tree's diff against `HEAD` (or the index on an unborn branch).
+    pub fn from_workspace(root: &std::path::Path) -> Self {
+        let diff = |args: &[&str]| -> Option<String> {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).to_string())
+        };
+        let text = diff(&["diff", "--no-ext-diff", "--unified=3", "HEAD"])
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| diff(&["diff", "--no-ext-diff", "--unified=3", "--cached"]));
+        let mut overlay = Self::new();
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            overlay.load_diff(text, "working tree".to_string());
+        }
+        overlay
+    }
+
     /// Load a diff from unified diff text.
     pub fn load_diff(&mut self, diff: String, file_path: String) {
         self.diff_text = diff;
@@ -282,7 +309,7 @@ impl Overlay for DiffOverlay {
 
         // Header
         let header_text = if self.file_path.is_empty() {
-            "No diff loaded"
+            "No pending edits or uncommitted changes to review"
         } else {
             &self.file_path
         };
@@ -758,6 +785,58 @@ impl Overlay for StagedDiffOverlay {
             ("?", "Show help"),
             ("Esc", "Close overlay"),
         ]
+    }
+}
+
+#[cfg(test)]
+mod workspace_diff_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn from_workspace_loads_uncommitted_git_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(dir.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        std::fs::write(dir.path().join("a.txt"), "after\n").unwrap();
+
+        let overlay = DiffOverlay::from_workspace(dir.path());
+        assert!(
+            overlay.diff_text.contains("+after"),
+            "diff must show the uncommitted change: {:?}",
+            overlay.diff_text
+        );
+        assert_eq!(overlay.file_path, "working tree");
+    }
+
+    #[test]
+    fn from_workspace_outside_git_is_empty_and_explains_in_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = DiffOverlay::from_workspace(dir.path());
+        assert!(overlay.diff_text.is_empty());
+        assert!(overlay.file_path.is_empty());
     }
 }
 

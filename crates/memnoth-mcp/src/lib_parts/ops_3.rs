@@ -92,7 +92,7 @@ fn resource_list(
         out.push(json_resource(
             "memnoth://guide".into(),
             "Agent guide",
-            "Task recipes: concept→mem_search→vault_history, code→kg_search→kg_explore, trust→memnoth_status, write→mem_add_fact with source/author, freshness→memnoth_status stale names",
+            "Task recipes for the active profile: concept, code, trust, write and freshness workflows",
         ));
     }
     let mut next = None;
@@ -138,6 +138,7 @@ fn resource_list(
 fn resources_read(
     engine: &MemoryEngine,
     coord: &Coord,
+    profile: Profile,
     params: &Value,
     vault: Option<&Path>,
 ) -> std::result::Result<(Value, i64), Value> {
@@ -151,7 +152,7 @@ fn resources_read(
     if uri == "memnoth://guide" {
         return Ok((
             json!({
-                "contents": [{"uri": uri, "mimeType": "text/markdown", "text": GUIDE_MARKDOWN}],
+                "contents": [{"uri": uri, "mimeType": "text/markdown", "text": guide_markdown(profile)}],
             }),
             READ_CACHE_TTL_MS,
         ));

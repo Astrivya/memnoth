@@ -305,6 +305,61 @@ fn the_projection_has_no_duplicate_verb() {
     assert_eq!(before, keys.len(), "a verb appears twice in the projection");
 }
 
+/// A palette row must not land on a handler that answers "not wired": scan
+/// the command handlers for `not_wired(` and require every offered row with
+/// that name to be intercepted by the session loop before dispatch.
+#[test]
+fn palette_never_offers_a_not_wired_handler() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let commands_dir = root.join("src/tui/commands");
+    let turn_2 = std::fs::read_to_string(root.join("src/tui/turn_2.rs")).unwrap();
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&commands_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let module = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+        if module == "mod" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        if !text.contains("not_wired(") {
+            continue;
+        }
+        checked += 1;
+        let pascal: String = module
+            .split('_')
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect();
+        for row in rows() {
+            let head = row
+                .command
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if head.eq_ignore_ascii_case(module) {
+                assert!(
+                    turn_2.contains(&format!("Parsed::Run(Verb::{pascal}(")),
+                    "palette row {} routes to a not_wired handler and is not intercepted",
+                    row.command
+                );
+            }
+        }
+    }
+    assert!(
+        checked > 0,
+        "the scan found no not_wired handlers; update the guard if they moved"
+    );
+}
+
 #[test]
 fn building_the_projection_does_not_re_enter_it() {
     // The shortest path a fresh app takes: the slash menu asks for every

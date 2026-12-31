@@ -506,8 +506,11 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                     .first()
                     .and_then(|hit| hit["name"].as_str().map(str::to_owned));
                 let next_step = match &memory_top {
-                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
-                    None => format!("mem_search {{\"query\": {query:?}}} with different terms"),
+                    Some(name) => format!("vault_history {{\"name\": {}}}", json_quoted(name)),
+                    None => format!(
+                        "mem_search {{\"query\": {}}} with different terms",
+                        json_quoted(&query)
+                    ),
                 };
                 sections.push(search_section("memory", hits, has_more, next_step));
             }
@@ -516,7 +519,7 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                     "memory",
                     Vec::new(),
                     false,
-                    format!("mem_search {{\"query\": {query:?}}}"),
+                    format!("mem_search {{\"query\": {}}}", json_quoted(&query)),
                 );
                 section["error"] = json!(error.to_string());
                 sections.push(section);
@@ -543,10 +546,11 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                     }));
                 }
                 let next_step = match &facts_top_entity {
-                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    Some(name) => format!("vault_history {{\"name\": {}}}", json_quoted(name)),
                     None => {
                         format!(
-                            "mem_find_facts {{\"query\": {query:?}, \"limit\": {}}}",
+                            "mem_find_facts {{\"query\": {}, \"limit\": {}}}",
+                            json_quoted(&query),
                             limit + 5
                         )
                     }
@@ -558,7 +562,7 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                     "facts",
                     Vec::new(),
                     false,
-                    format!("mem_find_facts {{\"query\": {query:?}}}"),
+                    format!("mem_find_facts {{\"query\": {}}}", json_quoted(&query)),
                 );
                 section["error"] = json!(error.to_string());
                 sections.push(section);
@@ -586,9 +590,12 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                     "kg_index for this workspace, then retry kg_search".to_string()
                 } else {
                     match &code_top {
-                        Some(name) => format!("kg_explore {{\"query\": {name:?}}}"),
+                        Some(name) => format!("kg_explore {{\"query\": {}}}", json_quoted(name)),
                         None => {
-                            format!("kg_search {{\"query\": {query:?}}} with different terms")
+                            format!(
+                                "kg_search {{\"query\": {}}} with different terms",
+                                json_quoted(&query)
+                            )
                         }
                     }
                 };
@@ -675,9 +682,9 @@ fn search_all(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Resu
                     Some(hit) => {
                         let path = hit["path"].as_str().unwrap_or_default();
                         if hit["kind"] == json!("dir") {
-                            format!("fs_list {{\"path\": {path:?}}}")
+                            format!("fs_list {{\"path\": {}}}", json_quoted(path))
                         } else {
-                            format!("fs_read {{\"path\": {path:?}}}")
+                            format!("fs_read {{\"path\": {}}}", json_quoted(path))
                         }
                     }
                     None => "fs_list {\"path\": \".\"} at the served workspace root".to_string(),

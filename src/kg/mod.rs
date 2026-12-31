@@ -689,6 +689,9 @@ fn index_at(
             version != store::SCHEMA_VERSION || root.as_deref() != Some(root_label.as_str())
         });
 
+    if graph_path.starts_with(crate::context::project_state_dir(root)) {
+        crate::context::ensure_graph_ignored(root);
+    }
     let mut graph = Graph::open(graph_path)?;
     if rebuild {
         graph.clear()?;

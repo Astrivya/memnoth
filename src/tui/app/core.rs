@@ -563,6 +563,7 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 pub fn combined_search_answer(
     vault: &Result<Value, String>,
     graph: &Result<Value, String>,
+    graph_built: bool,
 ) -> String {
     let mut parts = Vec::new();
     let mut counts = Vec::new();
@@ -594,10 +595,16 @@ pub fn combined_search_answer(
     }
 
     if counts.len() == 2 && counts.iter().all(|count| *count == 0) {
-        return "Nothing in the vault or the code graph matches that.\n\
-                Build the graph with `memnoth kg index`, or record what you know with\n\
-                `memnoth vault remember <name> <fact…>`."
-            .to_string();
+        return if graph_built {
+            "Nothing in the vault or the code graph matches that.\n\
+             Record what you know with `memnoth vault remember <name> <fact…>`."
+                .to_string()
+        } else {
+            "Nothing in the vault or the code graph matches that.\n\
+             Build the graph with `memnoth kg index`, or record what you know with\n\
+             `memnoth vault remember <name> <fact…>`."
+                .to_string()
+        };
     }
 
     parts.join("\n\n")

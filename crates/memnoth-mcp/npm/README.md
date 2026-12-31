@@ -244,9 +244,9 @@ The `--version` flag works completely offline without spawning the binary.
 |---|---|---|
 | `memory` | 24 | The vault, the temporal quartet (`vault_history`, `vault_asof`, `vault_contradictions`, `vault_top`), the invariant gate (`vault_invariants`), vault hygiene (`mem_duplicates`), index health, composite status (`memnoth_status`) and cross-source search (`search_all`) |
 | `code` | 24 | Code-graph navigation, the filesystem/git toolbox, local receipt verification, composite status and cross-source search |
-| `coord` | 14 | Multi-agent claims, tasks, messaging |
+| `coord` | 16 | Multi-agent claims, tasks, messaging |
 | `micro` | 6 | Smallest useful set |
-| `full` | 53 | Everything |
+| `full` | 55 | Everything |
 
 A tool you expected but cannot see is a profile setting, not a missing
 capability — the server reports the active profile and its tool count in the

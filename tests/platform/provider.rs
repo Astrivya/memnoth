@@ -367,7 +367,11 @@ fn a_turn_that_runs_out_of_rounds_keeps_what_the_model_said() {
     .expect("a model that spoke still produced an answer");
     assert!(answer.text.contains("half an answer"), "{}", answer.text);
     assert!(answer.text.contains("tool rounds"), "{}", answer.text);
-    assert_eq!(tools.calls.len(), memnoth::provider::MAX_ROUNDS);
+    assert_eq!(
+        tools.calls.len(),
+        1,
+        "identical read-only calls are memoised within a turn"
+    );
     mock.finish().join().expect("mock server");
 }
 
@@ -423,7 +427,11 @@ fn a_turn_out_of_rounds_asks_once_more_without_tools_and_answers() {
         answer.text
     );
     assert!(answer.text.contains("tool rounds"), "{}", answer.text);
-    assert_eq!(tools.calls.len(), memnoth::provider::MAX_ROUNDS);
+    assert_eq!(
+        tools.calls.len(),
+        1,
+        "identical read-only calls are memoised within a turn"
+    );
 
     let requests = mock.requests();
     let last = requests.last().expect("the final request");
@@ -480,7 +488,11 @@ fn a_turn_that_never_stops_calling_tools_is_stopped_and_says_so() {
         "the evidence summary names real calls: {}",
         answer.text
     );
-    assert_eq!(tools.calls.len(), memnoth::provider::MAX_ROUNDS);
+    assert_eq!(
+        tools.calls.len(),
+        1,
+        "identical read-only calls are memoised within a turn"
+    );
     assert!(
         answer.text.contains("final synthesis request failed"),
         "a failed final request is named, not swallowed: {}",
@@ -626,7 +638,11 @@ fn duplicate_and_empty_call_ids_are_normalized_across_echo_results_and_events() 
     )
     .expect("the turn completes");
     assert_eq!(answer.text, "done looking");
-    assert_eq!(tools.calls.len(), 3);
+    assert_eq!(
+        tools.calls.len(),
+        1,
+        "duplicate identical calls in one round execute once"
+    );
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);

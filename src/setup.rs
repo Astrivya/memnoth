@@ -382,7 +382,7 @@ fn run_mcp_step(ctx: &AppContext, state: &mut SetupState) -> Result<()> {
         return Ok(());
     }
 
-    if state.yes || confirm_simple("Start MCP server now? (runs in foreground, Ctrl-C to stop)") {
+    if !state.yes && confirm_simple("Start MCP server now? (runs in foreground, Ctrl-C to stop)") {
         state.print_progress(Step::Mcp, "starting MCP server...");
         // We can't actually run the server in the background from here
         // Just inform the user how to start it

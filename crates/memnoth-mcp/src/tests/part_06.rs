@@ -202,6 +202,80 @@ fn golden_hostel_scenario_status_search_all_and_explore_fallbacks() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+#[test]
+fn mem_add_fact_refuses_empty_names_and_facts() {
+    let (engine, coord) = setup();
+    for (entity_name, content) in [("   ", "y"), ("Real", ""), ("Real", "   ")] {
+        let reply = handle_message(
+            &engine,
+            &coord,
+            rpc(
+                1,
+                "tools/call",
+                json!({
+                    "name": "mem_add_fact",
+                    "arguments": {"entity_name": entity_name, "content": content},
+                }),
+            ),
+        )
+        .expect("mem_add_fact must answer");
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "empty value must be refused: entity_name={entity_name:?} content={content:?} reply={reply}"
+        );
+    }
+    assert_eq!(
+        engine.stats().unwrap().entities_total,
+        0,
+        "refused calls must store nothing"
+    );
+}
+
+#[test]
+fn next_step_arguments_are_valid_json_for_non_ascii_names() {
+    let (engine, coord) = setup();
+    let now = memnoth_engine::now_ms();
+    let name = "नमस्ते plan";
+    let entity = engine
+        .add_entity(EntityKind::Other, name, 1.0, now)
+        .unwrap();
+    engine
+        .add_observation(entity, "plan details", "fact", 1.0, now)
+        .unwrap();
+    let reply = handle_message(
+        &engine,
+        &coord,
+        rpc(
+            1,
+            "tools/call",
+            json!({"name": "search_all", "arguments": {"query": "plan"}}),
+        ),
+    )
+    .expect("search_all must answer");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("search_all text");
+    let out: Value = serde_json::from_str(text).expect("search_all JSON");
+    let memory = out["sections"]
+        .as_array()
+        .expect("sections")
+        .iter()
+        .find(|section| section["kind"] == json!("memory"))
+        .expect("memory section");
+    let step = memory["next_step"].as_str().expect("next_step");
+    assert!(
+        !step.contains("\\u{"),
+        "Rust debug escaping leaked into next_step: {step}"
+    );
+    let args = step
+        .strip_prefix("vault_history ")
+        .expect("vault_history call");
+    let parsed: Value = serde_json::from_str(args)
+        .unwrap_or_else(|error| panic!("invalid args in {step:?}: {error}"));
+    assert_eq!(parsed["name"], json!(name));
+}
+
 /// `mem_related` walks edges both ways and lists each one once, cycles included.
 #[test]
 fn mem_related_finds_incoming_edges_and_never_repeats_one() {

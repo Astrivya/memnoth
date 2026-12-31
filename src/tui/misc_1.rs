@@ -535,9 +535,120 @@ fn local_search(
     .map(|outcome| outcome.data)
     .map_err(|error| format!("{error:#}"));
 
-    let answer = combined_search_answer(&vault, &graph);
+    let empty = |result: &Result<serde_json::Value, String>| {
+        result
+            .as_ref()
+            .is_ok_and(|data| data["count"].as_u64().unwrap_or(0) == 0)
+    };
+    let (vault, graph) = if empty(&vault) && empty(&graph) {
+        relaxed_local_search(ctx, words, vault, graph)
+    } else {
+        (vault, graph)
+    };
+
+    let answer = combined_search_answer(&vault, &graph, ctx.graph_path.is_file());
     app.push(EntryRole::Answer, answer.clone());
     persist(app, store, session, prompt, &answer);
+}
+
+/// When a full question matches nothing, search its meaningful words one at a
+/// time and merge the hits. Keeps the original results on any query error.
+fn relaxed_local_search(
+    ctx: &AppContext,
+    words: &[String],
+    vault: Result<serde_json::Value, String>,
+    graph: Result<serde_json::Value, String>,
+) -> (
+    Result<serde_json::Value, String>,
+    Result<serde_json::Value, String>,
+) {
+    const STOPWORDS: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "by", "call", "called", "calls", "can", "did",
+        "define", "defined", "do", "does", "for", "from", "how", "i", "in", "is", "it", "me", "my",
+        "of", "on", "or", "our", "that", "the", "this", "to", "use", "used", "uses", "using", "was",
+        "we", "were", "what", "when", "where", "which", "who", "why", "with", "you", "your",
+    ];
+    let mut terms: Vec<String> = Vec::new();
+    for word in words {
+        let cleaned = word
+            .trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+            .to_lowercase();
+        if cleaned.len() >= 2
+            && !STOPWORDS.contains(&cleaned.as_str())
+            && !terms.contains(&cleaned)
+        {
+            terms.push(cleaned);
+        }
+    }
+    if terms.is_empty() {
+        return (vault, graph);
+    }
+
+    let mut vault_hits: Vec<serde_json::Value> = Vec::new();
+    let mut graph_hits: Vec<serde_json::Value> = Vec::new();
+    for term in &terms {
+        if let Ok(outcome) = crate::commands::execute(
+            ctx,
+            &Verb::Vault(VaultArgs {
+                action: VaultCommand::Recall {
+                    query: vec![term.clone()],
+                    limit: 8,
+                    at: None,
+                },
+            }),
+        ) && let Some(hits) = outcome.data["hits"].as_array()
+        {
+            for hit in hits {
+                if !vault_hits
+                    .iter()
+                    .any(|seen| seen["name"] == hit["name"] && seen["summary"] == hit["summary"])
+                {
+                    vault_hits.push(hit.clone());
+                }
+            }
+        }
+        if let Ok(outcome) = crate::commands::execute(
+            ctx,
+            &Verb::Kg(KgArgs {
+                action: KgCommand::Search {
+                    query: vec![term.clone()],
+                    limit: 8,
+                },
+            }),
+        ) && let Some(hits) = outcome.data["hits"].as_array()
+        {
+            for hit in hits {
+                if !graph_hits.iter().any(|seen| {
+                    seen["name"] == hit["name"]
+                        && seen["path"] == hit["path"]
+                        && seen["line"] == hit["line"]
+                }) {
+                    graph_hits.push(hit.clone());
+                }
+            }
+        }
+    }
+    let vault = if vault_hits.is_empty() {
+        vault
+    } else {
+        let count = vault_hits.len();
+        Ok(serde_json::json!({
+            "query": words.join(" "),
+            "hits": vault_hits,
+            "count": count,
+        }))
+    };
+    let graph = if graph_hits.is_empty() {
+        graph
+    } else {
+        let count = graph_hits.len();
+        Ok(serde_json::json!({
+            "query": words.join(" "),
+            "hits": graph_hits,
+            "count": count,
+        }))
+    };
+    (vault, graph)
 }
 /// Write the exchange, and report a failed write without losing the answer that
 /// was already on screen.

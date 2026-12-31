@@ -87,17 +87,14 @@ pub fn run(ctx: &AppContext, args: &crate::cli::SetupArgs) -> Result<Outcome> {
     let final_state = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let verdict = if final_state.last_verdict.is_empty() {
-        "no changes".to_string()
-    } else {
-        final_state.last_verdict.clone()
-    };
+    let verdict = closing_verdict(&final_state);
     let text =
         format!("setup console closed\n\nurl: {url}\nverdict: {verdict}\n\nnext: mn mcp doctor\n");
     let data = json!({
         "url": url,
         "port": port,
         "verdict": verdict,
+        "clients_written": final_state.written,
         "non_interactive": !wizard::stdin_is_terminal() || args.yes,
     });
     Ok(Outcome::new("setup", text, data))
@@ -176,6 +173,20 @@ struct State {
     rows: Vec<wizard::HostRow>,
     log: Vec<String>,
     last_verdict: String,
+    /// Clients whose config this session actually wrote, kept across later dry
+    /// runs and Clear selection so the closing summary cannot deny the writes.
+    written: Vec<String>,
+}
+
+fn closing_verdict(state: &State) -> String {
+    if !state.written.is_empty() {
+        return format!("registered: {}", state.written.join(", "));
+    }
+    if state.last_verdict.is_empty() {
+        "no changes".to_string()
+    } else {
+        state.last_verdict.clone()
+    }
 }
 
 impl State {
@@ -191,7 +202,16 @@ impl State {
             rows,
             log: Vec::new(),
             last_verdict: String::new(),
+            written: Vec::new(),
         })
+    }
+
+    fn note_written(&mut self, report: &wizard::WizardReport) {
+        for result in &report.results {
+            if result.verdict != "not configured" && !self.written.contains(&result.client) {
+                self.written.push(result.client.clone());
+            }
+        }
     }
 
     fn push_log(&mut self, line: &str) {
@@ -239,6 +259,9 @@ impl State {
             .collect();
         let report =
             wizard::apply_selected(&self.ctx, Some(self.home.clone()), &selected, dry_run)?;
+        if !dry_run {
+            self.note_written(&report);
+        }
         self.last_verdict = report.verdict.clone();
         self.push_log(&format!(
             "apply dry_run={dry_run} selected={} verdict={}",
@@ -416,6 +439,9 @@ fn port_is_valid(tail: &str) -> bool {
 /// between requests.
 fn handle_connection(stream: TcpStream, state: &Mutex<State>, shutdown: &AtomicBool) {
     let mut stream = stream;
+    // The accept loop is non-blocking; on Windows the accepted socket
+    // inherits that mode, which turns a not-yet-arrived body into WouldBlock.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let response = match read_request(&mut stream) {
@@ -610,17 +636,23 @@ fn page_html() -> String {
 (function(){
   "use strict";
   var rows=[];
+  var hostsRendered=false;
+  var clientLog=[];
   function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
   function byId(id){return document.getElementById(id);}
   function render(s){
     rows=s.rows||[];
-    byId("hosts").innerHTML=rows.map(function(row,i){
-      return '<label class="card"><input type="checkbox" data-i="'+i+'"'+(row.selected?" checked":"")+'>'+
-        '<span class="body"><span class="name">'+esc(row.name)+'</span>'+
-        '<span class="badge'+(row.detected?" det":"")+'">'+(row.detected?"detected":"not detected")+'</span>'+
-        '<span class="path">'+esc(row.path)+'</span></span></label>';
-    }).join("");
-    byId("log").textContent=(s.log||[]).join("\n");
+    if(!hostsRendered){
+      byId("hosts").innerHTML=rows.map(function(row,i){
+        return '<label class="card"><input type="checkbox" data-i="'+i+'"'+(row.selected?" checked":"")+'>'+
+          '<span class="body"><span class="name">'+esc(row.name)+'</span>'+
+          '<span class="badge'+(row.detected?" det":"")+'">'+(row.detected?"detected":"not detected")+'</span>'+
+          '<span class="path">'+esc(row.path)+'</span></span></label>';
+      }).join("");
+      hostsRendered=true;
+    }
+    var lines=(s.log||[]).concat(clientLog);
+    byId("log").textContent=lines.join("\n");
   }
   function refresh(){
     fetch("/api/state",{cache:"no-store"}).then(function(r){return r.ok?r.json():null;}).then(function(s){if(s)render(s);}).catch(function(){});
@@ -633,10 +665,11 @@ fn page_html() -> String {
     fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload||{})})
       .then(function(r){return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,data:d};});})
       .then(function(out){
-        if(!out.ok){var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: "+esc(out.data.error||"request failed");return;}
-        if(out.data&&out.data.verdict){var p=byId("log");p.textContent+=(p.textContent?"\n":"")+"verdict: "+esc(out.data.verdict);}
+        if(!out.ok){clientLog.push("error: "+(out.data.error||"request failed"));var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: "+(out.data.error||"request failed");return;}
+        if(out.data&&out.data.verdict){clientLog.push("verdict: "+out.data.verdict);var p=byId("log");p.textContent+=(p.textContent?"\n":"")+"verdict: "+out.data.verdict;}
+        if(path==="/api/clear"){hostsRendered=false;clientLog=[];}
         refresh();
-      }).catch(function(){});
+      }).catch(function(){clientLog.push("error: request did not reach the console");var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: request did not reach the console";});
   }
   byId("apply").onclick=function(){post("/api/apply",{names:selected(),dry_run:false});};
   byId("dry").onclick=function(){post("/api/apply",{names:selected(),dry_run:true});};
@@ -889,6 +922,67 @@ mod tests {
         let body = String::from_utf8(response.body).expect("json body");
         assert!(!body.contains(secret), "{body}");
         assert!(body.contains("[REDACTED]"), "{body}");
+    }
+
+    #[test]
+    fn accepted_socket_waits_for_a_body_sent_after_a_pause() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path());
+        fake_hosts(dir.path());
+        let state = Arc::new(Mutex::new(State::new(test_ctx(dir.path())).expect("state")));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = {
+            let state = state.clone();
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, &state, &shutdown);
+            })
+        };
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let body = r#"{"names":[],"dry_run":true}"#;
+        let headers = format!(
+            "POST /api/apply HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(headers.as_bytes()).expect("headers");
+        client.flush().expect("flush headers");
+        std::thread::sleep(POLL_INTERVAL + Duration::from_millis(150));
+        client.write_all(body.as_bytes()).expect("body");
+        client.flush().expect("flush body");
+        let mut response = String::new();
+        client.read_to_string(&mut response).expect("read response");
+        server.join().expect("server thread");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"dry_run\":true"), "{response}");
+    }
+
+    #[test]
+    fn closing_verdict_keeps_clients_written_before_dry_run_and_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set(dir.path());
+        fake_hosts(dir.path());
+        let mut state = State::new(test_ctx(dir.path())).expect("state");
+        let report = wizard::WizardReport {
+            dry_run: false,
+            selected: vec!["claude".to_string()],
+            results: vec![wizard::HostResult {
+                client: "claude".to_string(),
+                path: dir.path().join(".claude.json").display().to_string(),
+                verdict: "needs restart".to_string(),
+                detail: "written".to_string(),
+                proof: false,
+            }],
+            verdict: "needs restart".to_string(),
+            server_detail: String::new(),
+        };
+        state.note_written(&report);
+        state.apply(&["claude".to_string()], true).ok();
+        state.clear();
+        assert_eq!(state.written, ["claude"]);
+        assert_eq!(closing_verdict(&state), "registered: claude");
     }
 
     #[test]

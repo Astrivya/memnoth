@@ -34,14 +34,8 @@ fn checkpoint(ctx: &AppContext, name: Option<&str>) -> Result<Outcome> {
         .unwrap_or_else(|| "not a git repository".to_string());
 
     let text = format!(
-        "checkpoint {} \"{}\" — {} ({} messages)\n  snapshot: {}\n  code: {}\n  /undo restores it as {}-rewind; /redo moves forward",
-        checkpoint.seq,
-        checkpoint.name,
-        session,
-        checkpoint.messages,
-        checkpoint.snapshot,
-        code,
-        session
+        "checkpoint {} \"{}\" — {} ({} messages)\n  snapshot: {}\n  code: {code} (commit id only; uncommitted files are not snapshotted)\n  /undo restores the conversation as {}-rewind (files are not restored); /redo moves forward",
+        checkpoint.seq, checkpoint.name, session, checkpoint.messages, checkpoint.snapshot, session
     );
 
     Ok(Outcome::new(

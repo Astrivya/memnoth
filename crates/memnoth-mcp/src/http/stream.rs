@@ -568,6 +568,9 @@ async fn run_request(
             let committed = entry_for_work
                 .as_ref()
                 .is_none_or(|entry| entry.commit() == Commit::Write);
+            // Release the id before the response writer wakes, so a client
+            // reusing it for its next request is not refused as a duplicate.
+            drop(_cleanup);
             if committed { Some(answer) } else { None }
         })
     } else if let Some((engine, coord, vault)) = tenant {

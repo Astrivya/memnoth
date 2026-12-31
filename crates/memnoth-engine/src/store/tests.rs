@@ -172,6 +172,63 @@ fn fts_search_respects_temporal_filter() {
 }
 
 #[test]
+fn observation_search_hides_forgotten_entities_and_keeps_history() {
+    let eng = MemoryEngine::open_in_memory().unwrap();
+    let entity = eng
+        .add_entity(EntityKind::Concept, "Old API", 1.0, T0)
+        .unwrap();
+    eng.add_observation(entity, "orders are stored in legacydb", "fact", 1.0, T0)
+        .unwrap();
+
+    assert_eq!(
+        eng.search_observations("legacydb", 10, T0 + 1)
+            .unwrap()
+            .len(),
+        1,
+        "the current belief is searchable before it is forgotten"
+    );
+
+    eng.revoke_entity(entity, "retired", T0 + DAY).unwrap();
+
+    assert!(
+        eng.search_observations("legacydb", 10, T0 + DAY + 1)
+            .unwrap()
+            .is_empty(),
+        "a forgotten entity's facts must not appear at the current instant"
+    );
+    assert_eq!(
+        eng.search_observations("legacydb", 10, T0 + 1)
+            .unwrap()
+            .len(),
+        1,
+        "as-of before the forgetting still reconstructs the old belief"
+    );
+}
+
+#[test]
+fn observation_search_counts_a_corrected_fact_once() {
+    let eng = MemoryEngine::open_in_memory().unwrap();
+    let entity = eng
+        .add_entity(EntityKind::Concept, "Orders API", 1.0, T0)
+        .unwrap();
+    eng.ingest_observation_idempotent(entity, "orders are stored in ordersdb", "fact", 1.0, T0)
+        .unwrap();
+
+    eng.mem_supersede("Orders API", None, None, None, "correction", T0 + DAY)
+        .unwrap();
+
+    let after = eng
+        .search_observations("ordersdb", 10, T0 + DAY + 1)
+        .unwrap();
+    assert_eq!(
+        after.len(),
+        1,
+        "the corrected fact is returned once, from the live revision: {after:?}"
+    );
+    assert_eq!(after[0].0.entity_id, entity + 1);
+}
+
+#[test]
 fn fts_query_is_injection_safe() {
     // inner quotes are doubled so tokens stay inert
     assert_eq!(

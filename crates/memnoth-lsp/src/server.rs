@@ -22,7 +22,7 @@ use crate::protocol::{
     Position, Range, RpcMessage, TextDocumentIdentifier, TextDocumentPositionParams, TextEdit,
     WorkspaceEdit,
 };
-use crate::{decode_frame, encode_frame};
+use crate::{Frame, decode_frame, encode_frame};
 
 /// A symbol row read out of the graph store.
 #[derive(Debug, Clone)]
@@ -76,15 +76,21 @@ impl LspServer {
         let mut pending: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            if let Some((body, consumed)) = decode_frame(&pending) {
-                pending.drain(..consumed);
-                let msg: RpcMessage = serde_json::from_str(&body)?;
-                if let Some(reply) = self.handle(&msg) {
-                    let body = serde_json::to_string(&reply)?;
-                    write.write_all(&encode_frame(&body))?;
-                    write.flush()?;
+            match decode_frame(&pending) {
+                Frame::Complete { body, consumed } => {
+                    pending.drain(..consumed);
+                    let msg: RpcMessage = serde_json::from_str(&body)?;
+                    if let Some(reply) = self.handle(&msg) {
+                        let body = serde_json::to_string(&reply)?;
+                        write.write_all(&encode_frame(&body))?;
+                        write.flush()?;
+                    }
+                    continue;
                 }
-                continue;
+                Frame::Malformed(reason) => {
+                    anyhow::bail!("malformed LSP frame: {reason}");
+                }
+                Frame::NeedMore => {}
             }
             let n = read.read(&mut chunk)?;
             if n == 0 {

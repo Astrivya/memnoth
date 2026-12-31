@@ -133,7 +133,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         let method = if relaxed {
@@ -148,7 +148,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         (items, format!("{base_ranking} (cross-encoder unavailable)"))
@@ -161,7 +161,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         (items, method)
@@ -171,7 +171,7 @@ fn mcp_registry() -> Registry {
                             .into_iter()
                             .map(|(e, score)| {
                                 note_access(surface.engine(), e.id, now);
-                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                                json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                             })
                             .collect();
                         let reason = if llm::client().is_some() {
@@ -188,7 +188,7 @@ fn mcp_registry() -> Registry {
                     .into_iter()
                     .map(|(e, score)| {
                         note_access(surface.engine(), e.id, now);
-                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                     })
                     .collect();
                 let method = if relaxed {
@@ -205,7 +205,7 @@ fn mcp_registry() -> Registry {
                     .into_iter()
                     .map(|(e, score)| {
                         note_access(surface.engine(), e.id, now);
-                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "score": score})
+                        json!({"id": e.id, "name": e.name, "kind": e.kind.as_str(), "summary": e.summary, "score": score})
                     })
                     .collect();
                 (items, base_ranking)
@@ -243,7 +243,9 @@ fn mcp_registry() -> Registry {
                 .map(str::to_owned);
             let next_step = if has_more {
                 match &top_name {
-                    Some(name) => format!("vault_history {{\"name\": {name:?}}}"),
+                    Some(name) => {
+                        format!("vault_history {{\"name\": {}}}", json_quoted(name))
+                    }
                     None => String::new(),
                 }
             } else {
@@ -265,7 +267,13 @@ fn mcp_registry() -> Registry {
         def: &TOOL_MEM_ADD_FACT,
         call: |args, surface| {
             let entity_name = arg_str(args, "entity_name")?;
+            if entity_name.trim().is_empty() {
+                anyhow::bail!("entity_name must not be empty");
+            }
             let content = arg_str(args, "content")?;
+            if content.trim().is_empty() {
+                anyhow::bail!("content must not be empty");
+            }
             let kind = args
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -570,7 +578,10 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_EVIDENCE_RECEIPT_VERIFY,
-        call: |args, surface| tools_agent::evidence_receipt_verify(args, surface.workspace()),
+        call: |args, surface| {
+            let workspace = served_workspace_root(surface.workspace());
+            tools_agent::evidence_receipt_verify(args, workspace.as_deref())
+        },
     });
 
     registry.add(McpTool {
@@ -604,29 +615,27 @@ fn mcp_registry() -> Registry {
 
     registry.add(McpTool {
         def: &TOOL_FS_LIST,
-        call: |args, surface| {
-            tools_agent::fs_list(args, &served_workspace_display(surface.workspace()))
-        },
+        call: |args, surface| tools_agent::fs_list(args, surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_FS_READ,
-        call: |args, _surface| tools_agent::fs_read(args),
+        call: |args, surface| tools_agent::fs_read(args, surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_GIT_STATUS,
-        call: |_args, _surface| tools_agent::git_status(),
+        call: |_args, surface| tools_agent::git_status(surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_GIT_DIFF,
-        call: |args, _surface| tools_agent::git_diff(args),
+        call: |args, surface| tools_agent::git_diff(args, surface.workspace()),
     });
 
     registry.add(McpTool {
         def: &TOOL_GIT_LOG,
-        call: |args, _surface| tools_agent::git_log(args),
+        call: |args, surface| tools_agent::git_log(args, surface.workspace()),
     });
 
     // ── opt-in web research (egress) ─────────────────────────────────────
@@ -746,6 +755,26 @@ fn mcp_registry() -> Registry {
         call: |_args, surface| {
             let tasks: Vec<TaskRow> = surface.coord().task_list()?;
             Ok(serde_json::to_value(tasks)?)
+        },
+    });
+
+    registry.add(McpTool {
+        def: &TOOL_COORD_TASK_COMPLETE,
+        call: |args, surface| {
+            surface
+                .coord()
+                .task_complete(&arg_str(args, "task_id")?, &arg_str(args, "session_id")?)?;
+            Ok(json!({"ok": true}))
+        },
+    });
+
+    registry.add(McpTool {
+        def: &TOOL_COORD_TASK_RELEASE,
+        call: |args, surface| {
+            surface
+                .coord()
+                .task_release(&arg_str(args, "task_id")?, &arg_str(args, "session_id")?)?;
+            Ok(json!({"ok": true}))
         },
     });
 

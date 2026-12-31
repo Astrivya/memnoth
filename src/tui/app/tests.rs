@@ -683,6 +683,48 @@ fn remember_accepts_a_bare_kind_flag_and_keeps_the_rest_as_the_fact() {
 }
 
 #[test]
+fn vault_remember_accepts_quoted_names_and_double_dash() {
+    for line in [
+        "/vault remember Big Cafe -- opens at 9",
+        "/vault remember \"Big Cafe\" opens at 9",
+    ] {
+        let Parsed::Run(Verb::Vault(VaultArgs {
+            action: VaultCommand::Remember { name, text, .. },
+        })) = parse_line(line)
+        else {
+            panic!("expected remember for {line:?}");
+        };
+        assert_eq!(name, "Big Cafe", "{line:?}");
+        assert_eq!(text.join(" "), "opens at 9", "{line:?}");
+    }
+}
+
+#[test]
+fn vault_name_commands_accept_quoted_names() {
+    let Parsed::Run(Verb::Vault(VaultArgs {
+        action: VaultCommand::History { name },
+    })) = parse_line("/vault history \"Big Cafe\"")
+    else {
+        panic!("expected history");
+    };
+    assert_eq!(name, "Big Cafe");
+    let Parsed::Run(Verb::Vault(VaultArgs {
+        action: VaultCommand::Forget { name, .. },
+    })) = parse_line("/vault forget \"Big Cafe\" --apply")
+    else {
+        panic!("expected forget");
+    };
+    assert_eq!(name, "Big Cafe");
+    let Parsed::Run(Verb::Vault(VaultArgs {
+        action: VaultCommand::AsOf { name, .. },
+    })) = parse_line("/vault asof --name \"Big Cafe\"")
+    else {
+        panic!("expected asof");
+    };
+    assert_eq!(name.as_deref(), Some("Big Cafe"));
+}
+
+#[test]
 fn remember_refuses_a_line_with_no_fact() {
     assert!(matches!(
         parse_line("/vault remember auth --kind decision"),
@@ -2455,9 +2497,18 @@ fn an_empty_combined_search_says_what_to_do_next() {
     let answer = combined_search_answer(
         &Ok(serde_json::json!({"count": 0})),
         &Ok(serde_json::json!({"count": 0})),
+        false,
     );
     assert!(answer.contains("kg index"));
     assert!(answer.contains("vault remember"));
+
+    let built = combined_search_answer(
+        &Ok(serde_json::json!({"count": 0})),
+        &Ok(serde_json::json!({"count": 0})),
+        true,
+    );
+    assert!(!built.contains("kg index"), "{built}");
+    assert!(built.contains("vault remember"), "{built}");
 }
 
 fn mention_workspace() -> tempfile::TempDir {

@@ -11,11 +11,13 @@
 //! * **No prompt, no hang.** With no argument and a terminal on stdin, the verb
 //!   refuses and names the three forms. It only reads stdin when it is a pipe,
 //!   so a script with a closed stdin gets a typed usage error rather than a wait.
-//! * **No approver, no writes.** Only the read-only tools are offered
+//! * **No approver, no tool writes.** Only the read-only tools are offered
 //!   (`READ_ONLY_TOOLS`) and the toolbox refuses every write when nobody can
 //!   approve it, so an unattended `ask` can read the vault and the graph but
-//!   cannot record a belief or edit a file — and there is no `ask_user` to
-//!   ask with, so the prompt tells the model to state its assumptions.
+//!   cannot edit a file from a tool call — and there is no `ask_user` to ask
+//!   with, so the prompt tells the model to state its assumptions. After the
+//!   answer resolves, `ask` records it in the vault as a decision belief
+//!   (unless `--no-store` is passed) so the answer stays reusable.
 
 use std::io::{IsTerminal, Read};
 
@@ -147,6 +149,7 @@ pub fn render_ask_gate_text(allowed: bool, reason: &str) -> String {
 pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
     let format = format_of(ctx, args)?;
     let prompt = read_prompt(args)?;
+    let original_prompt = prompt.clone();
 
     let settings = provider::Settings::load(&ctx.config).map_err(|error| {
         ErrorOutcome::usage(format!("model config: {error:#}"))
@@ -204,6 +207,11 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
         outcome
     })?;
 
+    let stored = if args.no_store {
+        None
+    } else {
+        store_answer(ctx, &original_prompt, &answer.text)
+    };
     let data = json!({
         "text": answer.text,
         "model": settings.model,
@@ -214,6 +222,7 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
         },
         "rounds": answer.rounds,
         "truncated": answer.truncated,
+        "stored": stored,
     });
 
     let text = match format {
@@ -231,6 +240,80 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
     };
 
     Ok(Outcome::new("ask", text, data))
+}
+
+/// Persist the resolved answer as a decision belief, best-effort. The question
+/// names the entity and the answer is its first decision fact, with provenance
+/// carrying the original question as the reason.
+fn store_answer(ctx: &AppContext, prompt: &str, answer: &str) -> Option<serde_json::Value> {
+    let content = answer.trim();
+    if content.is_empty() {
+        return None;
+    }
+    let engine = ctx.open_vault().ok()?;
+    let now = memnoth_engine::now_ms();
+    let name: String = prompt
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("mn ask")
+        .chars()
+        .take(120)
+        .collect();
+    let name = if name.trim().is_empty() {
+        "mn ask".to_string()
+    } else {
+        name
+    };
+    let summary: String = content
+        .lines()
+        .next()
+        .unwrap_or(content)
+        .chars()
+        .take(120)
+        .collect();
+    let existing = engine
+        .find_entities_by_name(&name, now)
+        .ok()?
+        .into_iter()
+        .next();
+    let entity_id = match existing {
+        Some(entity) => entity.id,
+        None => engine
+            .add_entity_full(
+                memnoth_engine::EntityKind::Decision,
+                &name,
+                Some(&summary),
+                0.9,
+                now,
+                None,
+                "{}",
+            )
+            .ok()?,
+    };
+    let provenance = json!({
+        "agent": "ask",
+        "source": "mn ask",
+        "reason": format!("answer to: {}", prompt.trim()),
+    })
+    .to_string();
+    let observation_id = engine
+        .ingest_observation_attributed(
+            entity_id,
+            content,
+            "decision",
+            0.9,
+            now,
+            &provenance,
+            Some(now),
+        )
+        .ok()?;
+    Some(json!({
+        "entity": name,
+        "entity_id": entity_id,
+        "observation_id": observation_id,
+        "kind": "decision",
+    }))
 }
 
 /// `--json` is the shared envelope switch and wins over the format, except for
@@ -373,6 +456,7 @@ mod tests {
             words: words.iter().map(|word| word.to_string()).collect(),
             prompt: flag.map(str::to_string),
             output_format: "text".into(),
+            no_store: false,
         }
     }
 

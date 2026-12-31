@@ -282,14 +282,18 @@ impl MemoryEngine {
         }
 
         let entity_kind = EntityKind::from_label(&proposal.entity_kind);
+        let valid_from = proposal.effective_at.unwrap_or(now);
         let entity_id = match self
             .find_entities_by_name(&proposal.entity_name, now)?
             .first()
         {
             Some(entity) => entity.id,
-            None => {
-                self.add_entity(entity_kind, &proposal.entity_name, proposal.confidence, now)?
-            }
+            None => self.add_entity(
+                entity_kind,
+                &proposal.entity_name,
+                proposal.confidence,
+                valid_from,
+            )?,
         };
 
         // The proposer keeps their attribution; acceptance is added beside it,
@@ -310,7 +314,8 @@ impl MemoryEngine {
         // acceptance time is when a person let it in and stays in `recorded_at`.
         // When no effective time was proposed, acceptance time remains the
         // valid_from, preserving the pre-MOAT-04 behaviour.
-        let valid_from = proposal.effective_at.unwrap_or(now);
+        // The entity uses the same valid_from so a past-effective proposal is
+        // visible to searches at that effective instant too.
         // One transaction covers the observation, the proposal status and the
         // decision that explains them. The two `self` writes below go through
         // the same connection the unchecked transaction owns, so they are part

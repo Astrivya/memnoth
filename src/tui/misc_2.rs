@@ -235,18 +235,8 @@ fn vault_fact(ctx: &AppContext) -> Fact {
     // (mtime, length) changes on every write, which is exactly when the
     // counts can have changed — an unchanged file serves the last fact.
     fn stamp(ctx: &AppContext) -> Option<VaultFactKey> {
-        let meta = std::fs::metadata(&ctx.vault_path).ok()?;
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| {
-                d.as_secs()
-                    .wrapping_mul(1_000_000_000)
-                    .wrapping_add(d.subsec_nanos() as u64)
-            })
-            .unwrap_or(0);
-        Some((mtime_ns, meta.len() as u128, ctx.vault_path.clone()))
+        database_stamp(&ctx.vault_path)
+            .map(|(mtime_ns, len)| (mtime_ns, len, ctx.vault_path.clone()))
     }
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(VaultFactKey, Fact)>>> =
         std::sync::OnceLock::new();
@@ -627,16 +617,29 @@ fn context_sources(ctx: &AppContext) -> String {
 
     out
 }
-/// File identity for the cached vault/coordination pane: mtime plus length.
-fn context_stamp(path: &Path) -> Option<(i64, u128)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos() as i64)
-        .unwrap_or(0);
-    Some((mtime, metadata.len() as u128))
+/// File identity for a SQLite database and its WAL/SHM sidecars.
+///
+/// A write can land only in `-wal` until a checkpoint touches the main file,
+/// so the main file's mtime/length alone stays unchanged while the counts move.
+fn database_stamp(path: &Path) -> Option<(i64, u128)> {
+    let mut found = false;
+    let mut latest_mtime = 0i64;
+    let mut total_len = 0u128;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        found = true;
+        total_len = total_len.saturating_add(metadata.len() as u128);
+        if let Ok(modified) = metadata.modified()
+            && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            latest_mtime = latest_mtime.max(duration.as_nanos().min(i64::MAX as u128) as i64);
+        }
+    }
+    found.then_some((latest_mtime, total_len))
 }
 /// The pane's vault and coordination sections, cached by both files'
 /// identity. Opening the vault and reading its brain feed used to happen on
@@ -653,8 +656,8 @@ fn context_sources_cached(ctx: &AppContext) -> String {
         std::sync::OnceLock::new();
     let coord_path = ctx.coord_path();
     let key: Key = (
-        context_stamp(&ctx.vault_path),
-        context_stamp(&coord_path),
+        database_stamp(&ctx.vault_path),
+        database_stamp(&coord_path),
         ctx.vault_path.clone(),
         coord_path,
     );

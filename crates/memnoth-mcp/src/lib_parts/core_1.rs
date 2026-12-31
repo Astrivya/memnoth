@@ -369,7 +369,7 @@ where
                 };
                 match msg.get("method").and_then(Value::as_str) {
                     Some("initialize") => {
-                        if let Some(resp) = legacy_initialize(&msg) {
+                        if let Some(resp) = legacy_initialize(&msg, profile) {
                             legacy = resp.get("result").is_some();
                             write_line(&mut stdout, &resp).await?;
                             // First connect to a fresh repo: build its graph in the

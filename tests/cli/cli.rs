@@ -143,6 +143,49 @@ fn version_and_help_exit_zero() {
 }
 
 #[test]
+fn completion_show_refuses_an_unknown_shell() {
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(&["completion", "show", "--shell", "tcsh"]);
+    assert_eq!(run.code(), 2);
+    assert!(run.text().is_empty(), "no script on stdout: {}", run.text());
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(stderr.contains("unsupported shell"), "{stderr}");
+    assert!(
+        stderr.contains("bash, zsh, fish, powershell, elvish"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn session_start_refuses_overwrite_and_missing_resume() {
+    let sandbox = Sandbox::new();
+    let started = sandbox.run(&["session", "start", "--name", "demo", "--json"]);
+    assert_eq!(started.code(), 0, "{}", started.text());
+    let path = sandbox.home().join("sessions").join("demo.jsonl");
+    let before = std::fs::read(&path).unwrap();
+
+    let again = sandbox.run(&["session", "start", "--name", "demo", "--json"]);
+    assert_ne!(again.code(), 0);
+    assert!(again.text().is_empty(), "{}", again.text());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let missing = sandbox.run(&["session", "start", "--resume", "typo", "--json"]);
+    assert_ne!(missing.code(), 0);
+    assert!(
+        !sandbox.home().join("sessions").join("typo.jsonl").exists(),
+        "a missing resume target must not create a session"
+    );
+
+    let resumed = sandbox.run(&[
+        "session", "start", "--resume", "demo", "--model", "second", "--json",
+    ]);
+    assert_eq!(resumed.code(), 0, "{}", resumed.text());
+    let value = resumed.json();
+    assert_eq!(value["data"]["resumed"], true);
+    assert_eq!(value["data"]["model"], "second");
+}
+
+#[test]
 fn vault_init_is_idempotent_and_reports_the_real_path() {
     let sandbox = Sandbox::new();
     sandbox.init();

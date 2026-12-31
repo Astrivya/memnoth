@@ -143,7 +143,11 @@ fn validate_key(key: &str) -> Result<&ConfigKey> {
 }
 
 /// Get the effective value of a config key, considering env vars and defaults.
-fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
+fn get_effective_value(
+    config: &Config,
+    key: &str,
+    resolved_vault: Option<&std::path::Path>,
+) -> (Value, &'static str) {
     match key {
         "ui.onboarded" => {
             let stored = config.ui.as_ref().and_then(|ui| ui.onboarded);
@@ -268,16 +272,17 @@ fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
             } else if let Some(v) = config.vault.clone() {
                 (json!(v), "config")
             } else {
-                // The same home directory the rest of the binary resolves, read
-                // here because this view answers from the loaded config alone.
-                let home = std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_default();
-                (
-                    json!(home.join("vault.db").to_string_lossy().to_string()),
-                    "default",
-                )
+                // Use the path AppContext already resolved: it honours
+                // MEMNOTH_HOME, the namespace and an opted-in project-local
+                // vault, so `config get vault` agrees with `vault status`.
+                let path = resolved_vault
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| {
+                        crate::context::memnoth_home()
+                            .map(|home| home.join("vault.db"))
+                            .unwrap_or_default()
+                    });
+                (json!(path.to_string_lossy().to_string()), "default")
             }
         }
         "provider.kind" => {
@@ -458,7 +463,7 @@ pub fn explain(
                 .with_fix("run `mn config list` to see the keys this build knows")
         })?;
 
-    let (value, source) = get_effective_value(&ctx.config, key_info.key);
+    let (value, source) = get_effective_value(&ctx.config, key_info.key, Some(&ctx.vault_path));
     let file_value = get_config_file_value(&ctx.config, key_info.key);
     let env_var = env_var_for(key_info.key);
     let config_path = ctx.config_path.to_string_lossy().to_string();
@@ -516,7 +521,7 @@ pub fn explain(
 pub fn get(ctx: &crate::context::AppContext, args: &crate::cli::ConfigGetArgs) -> Result<Outcome> {
     let key_info = validate_key(&args.key)?;
 
-    let (value, source) = get_effective_value(&ctx.config, &args.key);
+    let (value, source) = get_effective_value(&ctx.config, &args.key, Some(&ctx.vault_path));
     let config_file_value = get_config_file_value(&ctx.config, &args.key);
 
     let data = json!({
@@ -818,7 +823,7 @@ pub fn list(
     let mut entries = Vec::new();
 
     for key_info in CONFIG_KEYS {
-        let (value, source) = get_effective_value(&ctx.config, key_info.key);
+        let (value, source) = get_effective_value(&ctx.config, key_info.key, Some(&ctx.vault_path));
         let config_file_value = get_config_file_value(&ctx.config, key_info.key);
 
         entries.push(json!({
@@ -1043,18 +1048,30 @@ mod tests {
             ..Default::default()
         };
 
-        let (value, source) = get_effective_value(&config, "mcp_url");
+        let (value, source) = get_effective_value(&config, "mcp_url", None);
         assert_eq!(value, "http://custom:8788/mcp");
         assert_eq!(source, "config");
 
-        let (value, source) = get_effective_value(&config, "profile");
+        let (value, source) = get_effective_value(&config, "profile", None);
         assert_eq!(value, "code");
         assert_eq!(source, "config");
 
         let config = Config::default();
-        let (value, source) = get_effective_value(&config, "mcp_url");
+        let (value, source) = get_effective_value(&config, "mcp_url", None);
         assert_eq!(value, crate::DEFAULT_MCP_URL);
         assert_eq!(source, "default");
+    }
+
+    #[test]
+    fn default_vault_uses_the_context_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = scratch_context(dir.path());
+        ctx.vault_path = dir.path().join(".memnoth").join("vault.db");
+        if std::env::var_os("MEMNOTH_VAULT").is_none() {
+            let (value, source) = get_effective_value(&ctx.config, "vault", Some(&ctx.vault_path));
+            assert_eq!(source, "default");
+            assert_eq!(value, json!(ctx.vault_path.to_string_lossy().to_string()));
+        }
     }
 
     #[test]
@@ -1093,13 +1110,13 @@ mod tests {
     #[test]
     fn update_policy_keys_show_defaults_and_round_trip_through_set() {
         let default = Config::default();
-        let (value, source) = get_effective_value(&default, "update.channel");
+        let (value, source) = get_effective_value(&default, "update.channel", None);
         assert_eq!(value, "stable");
         assert_eq!(source, "default");
-        let (value, source) = get_effective_value(&default, "update.auto_apply");
+        let (value, source) = get_effective_value(&default, "update.auto_apply", None);
         assert_eq!(value, false);
         assert_eq!(source, "default");
-        let (value, source) = get_effective_value(&default, "update.pin_version");
+        let (value, source) = get_effective_value(&default, "update.pin_version", None);
         assert_eq!(value, Value::Null);
         assert_eq!(source, "default");
         assert_eq!(get_config_file_value(&default, "update.channel"), None);
@@ -1128,7 +1145,7 @@ mod tests {
         assert_eq!(policy.pin_version.as_deref(), Some("0.2.0"));
         assert!(policy.auto_apply_enabled());
 
-        let (value, source) = get_effective_value(&saved, "update.channel");
+        let (value, source) = get_effective_value(&saved, "update.channel", None);
         assert_eq!(value, "beta");
         assert_eq!(source, "config");
         assert_eq!(

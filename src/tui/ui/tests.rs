@@ -462,13 +462,19 @@ fn a_frame_stays_inside_the_perf_budget() {
     terminal
         .draw(|frame| draw(frame, &mut app))
         .expect("warm draw");
-    let started = std::time::Instant::now();
-    for _ in 0..100 {
-        terminal
-            .draw(|frame| draw(frame, &mut app))
-            .expect("draw must not fail");
+    // Take the best of three batches: a single descheduling stall on a shared
+    // CI runner must not turn a fast draw into a false failure. A real
+    // regression slows every batch, so the budget still catches it.
+    let mut per_frame_ms = f64::MAX;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            terminal
+                .draw(|frame| draw(frame, &mut app))
+                .expect("draw must not fail");
+        }
+        per_frame_ms = per_frame_ms.min(started.elapsed().as_secs_f64() * 10.0);
     }
-    let per_frame_ms = started.elapsed().as_secs_f64() * 10.0;
     assert!(
         per_frame_ms < 25.0,
         "mean frame {per_frame_ms:.2} ms exceeds the 25 ms debug budget"

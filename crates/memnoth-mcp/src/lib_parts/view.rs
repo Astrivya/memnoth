@@ -95,7 +95,7 @@ pub(crate) fn handle_message_for_profile(
                     // Agent playbook: MCP clients surface this in the system
                     // prompt, steering the agent to explore-first behavior
                     // before it sees individual tool descriptions.
-                    "instructions": SERVER_INSTRUCTIONS,
+                    "instructions": server_instructions(profile),
                 }),
                 cache_ttl(CacheKind::Definitions),
             ))
@@ -277,7 +277,8 @@ pub(crate) fn handle_message_for_profile(
             cache_ttl(CacheKind::Definitions),
         )),
         "resources/read" => {
-            resources_read(engine, coord, &params, vault).map(|(read, ttl)| cacheable(read, ttl))
+            resources_read(engine, coord, profile, &params, vault)
+                .map(|(read, ttl)| cacheable(read, ttl))
         }
         // Tasks extension (`io.modelcontextprotocol/tasks`). Clients poll with
         // `tasks/get`; we never push `notifications/tasks`, which the extension

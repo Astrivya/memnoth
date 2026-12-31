@@ -1571,6 +1571,67 @@ impl FailureGuard {
     }
 }
 
+/// One failed call's model-visible result, kept so an identical retry does not
+/// re-run the tool.
+#[derive(Debug, Clone)]
+struct CachedToolFailure {
+    output: String,
+    error: String,
+}
+
+/// Per-turn memo of exact tool calls, keyed by [`call_signature`].
+///
+/// Two kinds of repetition are pointless inside one turn:
+///
+/// * A successful read-only call whose identical arguments are asked for again
+///   while no state-changing tool has run since returns the memoized output
+///   instead of reading/searching the same thing twice.
+/// * A failed call (including a non-zero `run_command`) whose identical
+///   arguments are asked for again while no state-changing tool has run since
+///   returns the cached error instead of replaying a call known to fail.
+///
+/// Any call outside the read-only set invalidates both maps before it runs,
+/// because it may have changed files, the code graph, the vault or a service.
+/// A successful call also clears its own cached failure, so a fixed command is
+/// never blocked by an old error.
+#[derive(Debug, Default)]
+struct ToolCallCache {
+    readonly_results: BTreeMap<String, String>,
+    failures: BTreeMap<String, CachedToolFailure>,
+}
+
+impl ToolCallCache {
+    fn contains(&self, signature: &str) -> bool {
+        self.readonly_results.contains_key(signature) || self.failures.contains_key(signature)
+    }
+
+    fn result(&self, signature: &str) -> Option<&str> {
+        self.readonly_results.get(signature).map(String::as_str)
+    }
+
+    fn failure(&self, signature: &str) -> Option<&CachedToolFailure> {
+        self.failures.get(signature)
+    }
+
+    fn remember_result(&mut self, signature: String, output: String) {
+        self.readonly_results.insert(signature, output);
+    }
+
+    fn remember_failure(&mut self, signature: String, output: String, error: String) {
+        self.failures
+            .insert(signature, CachedToolFailure { output, error });
+    }
+
+    fn clear_failure(&mut self, signature: &str) {
+        self.failures.remove(signature);
+    }
+
+    fn invalidate(&mut self) {
+        self.readonly_results.clear();
+        self.failures.clear();
+    }
+}
+
 fn note_tool_failure(
     guard: &mut FailureGuard,
     notes: &mut Vec<String>,
@@ -7065,6 +7126,9 @@ pub(crate) fn run_turn_attached_activatable(
     // results with a non-zero exit code; three failures of the same tool while
     // no call succeeds remove that tool from the wire for the rest of the turn.
     let mut failure_guard = FailureGuard::new();
+    // Exact-call memo: repeated read-only successes and repeated failures are
+    // answered from this turn's evidence instead of re-running the tool.
+    let mut tool_cache = ToolCallCache::default();
     let mut guard_notes: Vec<String> = Vec::new();
     let max_rounds = limits.rounds();
     // Bytes sent and received, for a provider that reports no usage.
@@ -7289,9 +7353,18 @@ pub(crate) fn run_turn_attached_activatable(
                             allowed.iter().any(|tool| tool == &candidate.name)
                         })
                         && tools.can_parallel_call(&candidate.name, &candidate.input)
+                        && !tool_cache.contains(&call_signature(&candidate.name, &candidate.input))
                 };
                 let mut end = call_index;
-                while end < call_count && end - call_index < 8 && eligible(end) {
+                let mut batch_signatures: BTreeSet<String> = BTreeSet::new();
+                while end < call_count
+                    && end - call_index < 8
+                    && eligible(end)
+                    && batch_signatures.insert(call_signature(
+                        &step.calls[end].name,
+                        &step.calls[end].input,
+                    ))
+                {
                     end += 1;
                 }
                 if end - call_index >= 2 {
@@ -7403,48 +7476,87 @@ pub(crate) fn run_turn_attached_activatable(
                     Some("tool blocked after repeated identical failures".to_string()),
                 )
             } else {
-                let result = match parallel_results.remove(&call_index) {
-                    Some(result) => result,
-                    None => tools.call(&call.name, &call.input),
-                };
-                let failure = match &result {
-                    Ok(text) => tool_output_failure(&call.name, text),
-                    Err(error) => Some(format!("{error:#}")),
-                };
-                match result {
-                    Ok(text) => {
-                        if let Some(error) = failure {
+                let signature = call_signature(&call.name, &call.input);
+                if let Some(cached) = tool_cache.failure(&signature).cloned() {
+                    guard_notes.push(format!(
+                        "`{}` was not re-run: the identical call already failed earlier this \
+                         turn with the same error.",
+                        call.name
+                    ));
+                    note_tool_failure(
+                        &mut failure_guard,
+                        &mut guard_notes,
+                        &mut conversation,
+                        &call.name,
+                        &call.input,
+                        &cached.error,
+                    );
+                    recovery.note_failure(&call.name);
+                    (cached.output, Some(cached.error))
+                } else if let Some(cached) = tool_cache.result(&signature).map(str::to_string) {
+                    failure_guard.succeeded();
+                    recovery.note_success(&call.name);
+                    guard_notes.push(format!(
+                        "The identical `{}` call already succeeded this turn; its earlier \
+                         result was re-used instead of running it again.",
+                        call.name
+                    ));
+                    (cached, None)
+                } else {
+                    let read_only = is_parallel_read_only_tool(&call.name);
+                    if !read_only {
+                        tool_cache.invalidate();
+                    }
+                    let result = match parallel_results.remove(&call_index) {
+                        Some(result) => result,
+                        None => tools.call(&call.name, &call.input),
+                    };
+                    let failure = match &result {
+                        Ok(text) => tool_output_failure(&call.name, text),
+                        Err(error) => Some(format!("{error:#}")),
+                    };
+                    match result {
+                        Ok(text) => {
+                            if let Some(error) = failure {
+                                tool_cache.remember_failure(signature, text.clone(), error.clone());
+                                note_tool_failure(
+                                    &mut failure_guard,
+                                    &mut guard_notes,
+                                    &mut conversation,
+                                    &call.name,
+                                    &call.input,
+                                    &error,
+                                );
+                                recovery.note_failure(&call.name);
+                                (text, Some(error))
+                            } else {
+                                tool_cache.clear_failure(&signature);
+                                if read_only {
+                                    tool_cache.remember_result(signature, text.clone());
+                                }
+                                failure_guard.succeeded();
+                                recovery.note_success(&call.name);
+                                (text, None)
+                            }
+                        }
+                        // A failing tool is information, not a dead turn: the model
+                        // can report it or try a narrower query. Repeated failures
+                        // with the same or different arguments are a loop.
+                        Err(_) => {
+                            let text = failure.unwrap_or_else(|| "tool failed".to_string());
+                            let output = format!("tool error: {text}");
+                            tool_cache.remember_failure(signature, output.clone(), text.clone());
                             note_tool_failure(
                                 &mut failure_guard,
                                 &mut guard_notes,
                                 &mut conversation,
                                 &call.name,
                                 &call.input,
-                                &error,
+                                &text,
                             );
                             recovery.note_failure(&call.name);
-                            (text, Some(error))
-                        } else {
-                            failure_guard.succeeded();
-                            recovery.note_success(&call.name);
-                            (text, None)
+                            (output, Some(text))
                         }
-                    }
-                    // A failing tool is information, not a dead turn: the model
-                    // can report it or try a narrower query. Repeated failures
-                    // with the same or different arguments are a loop.
-                    Err(_) => {
-                        let text = failure.unwrap_or_else(|| "tool failed".to_string());
-                        note_tool_failure(
-                            &mut failure_guard,
-                            &mut guard_notes,
-                            &mut conversation,
-                            &call.name,
-                            &call.input,
-                            &text,
-                        );
-                        recovery.note_failure(&call.name);
-                        (format!("tool error: {text}"), Some(text))
                     }
                 }
             };
@@ -12130,8 +12242,8 @@ mod tests {
         assert!(answer.text.contains("Here is what I found."), "{answer:?}");
         assert_eq!(
             tools.calls.len(),
-            3,
-            "the blocked fourth call was not replayed"
+            1,
+            "identical retries reuse the cached failure instead of re-running the tool"
         );
         let bodies = mock.bodies();
         assert!(bodies.len() >= 4, "{} requests", bodies.len());
@@ -12141,6 +12253,12 @@ mod tests {
                 .any(|body| body.to_string().contains("That call failed twice")),
             "the guard instruction reached the model"
         );
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("was not re-run")),
+            "the model is told the identical failed call was not replayed"
+        );
         let offered: Vec<&str> = bodies[3]["tools"]
             .as_array()
             .expect("the fourth request offers tools")
@@ -12148,6 +12266,191 @@ mod tests {
             .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
             .collect();
         assert!(!offered.contains(&"read_file"), "{offered:?}");
+    }
+
+    struct CountingTools {
+        calls: Vec<(String, String)>,
+        commands: usize,
+    }
+    impl CountingTools {
+        fn new() -> Self {
+            Self {
+                calls: Vec::new(),
+                commands: 0,
+            }
+        }
+        fn count(&self, name: &str) -> usize {
+            self.calls.iter().filter(|(tool, _)| tool == name).count()
+        }
+    }
+    impl Tools for CountingTools {
+        fn call(&mut self, name: &str, input: &Value) -> Result<String> {
+            self.calls.push((name.to_string(), input.to_string()));
+            match name {
+                "read_file" => Ok(format!(
+                    "contents of {}",
+                    input["path"].as_str().unwrap_or("")
+                )),
+                "edit_file" => Ok("edited".into()),
+                "run_command" => {
+                    self.commands += 1;
+                    if self.commands == 1 {
+                        Ok("$ python app.py\nexit 1\n--stderr--\nboom\n".into())
+                    } else {
+                        Ok("$ python app.py\nexit 0\n--stdout--\nok\n".into())
+                    }
+                }
+                other => bail!("unexpected tool {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn identical_read_only_call_is_reused_until_a_state_change() {
+        let mock = RepeatMock::start(vec![
+            scripted_tool_call("r1", "read_file", json!({ "path": "app.py" })),
+            scripted_tool_call("r2", "read_file", json!({ "path": "app.py" })),
+            scripted_tool_call(
+                "e1",
+                "edit_file",
+                json!({ "path": "app.py", "old": "a", "new": "b" }),
+            ),
+            scripted_tool_call("r3", "read_file", json!({ "path": "app.py" })),
+            scripted_stop_reply("done"),
+        ]);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = CountingTools::new();
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "read and edit app.py",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("the turn finishes");
+        assert!(answer.text.contains("done"), "{answer:?}");
+        assert_eq!(
+            tools.count("read_file"),
+            2,
+            "the duplicate read is reused and the read after the edit runs again: {:?}",
+            tools.calls
+        );
+        assert_eq!(tools.count("edit_file"), 1);
+        let bodies = mock.bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("result was re-used")),
+            "the model is told the repeated read was reused"
+        );
+        // The second request (cached read) has both the original result and
+        // the reuse note; the edit invalidates it so the last request carries
+        // fresh evidence rather than the stale cached body.
+        assert!(
+            bodies
+                .iter()
+                .filter(|body| body.to_string().contains("contents of app.py"))
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn duplicate_identical_calls_in_one_round_run_once() {
+        let args = json!({ "path": "app.py" }).to_string();
+        let double = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": args }
+                        },
+                        {
+                            "id": "c2",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": args }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        });
+        let mock = RepeatMock::start(vec![double, scripted_stop_reply("done")]);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = CountingTools::new();
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "read app.py once",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("the turn finishes");
+        assert!(answer.text.contains("done"), "{answer:?}");
+        assert_eq!(
+            tools.count("read_file"),
+            1,
+            "two identical calls in one round execute once: {:?}",
+            tools.calls
+        );
+    }
+
+    #[test]
+    fn a_mutating_call_invalidates_a_cached_failure() {
+        let command = json!({ "command": "python app.py" });
+        let mock = RepeatMock::start(vec![
+            scripted_tool_call("run-1", "run_command", command.clone()),
+            scripted_tool_call(
+                "edit",
+                "edit_file",
+                json!({ "path": "app.py", "old": "x", "new": "y" }),
+            ),
+            scripted_tool_call("run-2", "run_command", command),
+            scripted_stop_reply("done"),
+        ]);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = CountingTools::new();
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "fix and retry",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("the turn finishes");
+        assert!(answer.text.contains("done"), "{answer:?}");
+        assert_eq!(
+            tools.commands, 2,
+            "the edit invalidated the cached failure so the command really ran again"
+        );
+    }
+
+    #[test]
+    fn tool_call_cache_reuses_reads_and_failures_until_invalidated() {
+        let mut cache = ToolCallCache::default();
+        let sig = call_signature("read_file", &json!({ "path": "app.py" }));
+        cache.remember_result(sig.clone(), "body".into());
+        assert_eq!(cache.result(&sig), Some("body"));
+        assert!(cache.contains(&sig));
+        cache.remember_failure("run_command:{}".into(), "out".into(), "exit 1".into());
+        assert_eq!(cache.failure("run_command:{}").unwrap().error, "exit 1");
+        cache.invalidate();
+        assert!(!cache.contains(&sig));
+        assert!(cache.failure("run_command:{}").is_none());
+        cache.remember_failure("run_command:{}".into(), "out".into(), "exit 1".into());
+        cache.clear_failure("run_command:{}");
+        assert!(cache.failure("run_command:{}").is_none());
     }
 
     fn scripted_tool_call(id: &str, name: &str, args: Value) -> Value {

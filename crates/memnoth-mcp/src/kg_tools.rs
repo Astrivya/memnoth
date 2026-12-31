@@ -102,6 +102,58 @@ pub(crate) fn bind_trusted_workspace(args: &Value, vault: Option<&Path>) -> Resu
     Ok(bound)
 }
 
+/// The server-owned workspace root the filesystem and git tools are confined
+/// to. Resolution order matches [`crate::served_workspace_root`]: the frozen
+/// trusted root, a workspace-local vault, `MEMNOTH_MCP_WORKSPACE`, then the
+/// process cwd. The result is canonicalized and must be a directory; a caller
+/// never chooses this root.
+pub(crate) fn confined_workspace_root(vault: Option<&Path>) -> Result<PathBuf> {
+    let root = TRUSTED_WORKSPACE_ROOT
+        .get()
+        .cloned()
+        .or_else(|| crate::workspace_root_for_vault(vault))
+        .or_else(|| {
+            std::env::var("MEMNOTH_MCP_WORKSPACE")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| anyhow::anyhow!("no trusted MCP workspace root is available"))?;
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("resolving the trusted MCP workspace {}", root.display()))?;
+    if !root.is_dir() {
+        anyhow::bail!(
+            "the trusted MCP workspace is not a directory: {}",
+            root.display()
+        );
+    }
+    Ok(root)
+}
+
+/// Resolve a caller-supplied filesystem path inside `root`. Relative paths are
+/// rooted at the trusted workspace; absolute paths are accepted only when they
+/// resolve inside it. Canonicalization resolves `..` and symlinks, so neither
+/// can escape the workspace.
+pub(crate) fn resolve_workspace_path(root: &Path, raw: &str) -> Result<PathBuf> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let resolved = joined
+        .canonicalize()
+        .with_context(|| format!("resolving workspace path `{raw}`"))?;
+    if !resolved.starts_with(&root) {
+        anyhow::bail!("path `{raw}` escapes the MCP server's trusted workspace");
+    }
+    Ok(resolved)
+}
+
 use crate::{
     arg_str, arg_usize, cross_encoder, freshness_of, load_communities, referenced_staleness_notice,
     rerank_cross_encoder_symbols, stamped, workspace_root_for_vault,
@@ -1420,6 +1472,48 @@ mod tests {
     }
 
     #[test]
+    fn workspace_paths_cannot_escape_the_trusted_root() {
+        let temp = std::env::temp_dir().join(format!(
+            "memnoth-mcp-path-bound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = temp.join("workspace");
+        let outside = temp.join("outside");
+        let sibling = temp.join("workspace-sibling");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn inside() {}\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+
+        let inside = resolve_workspace_path(&root, "src/lib.rs").unwrap();
+        assert!(inside.starts_with(root.canonicalize().unwrap()));
+        assert_eq!(
+            resolve_workspace_path(&root, &inside.display().to_string()).unwrap(),
+            inside,
+            "an absolute path inside the root is accepted"
+        );
+        assert!(
+            resolve_workspace_path(&root, "../outside/secret.txt").is_err(),
+            "a relative traversal must be refused"
+        );
+        assert!(
+            resolve_workspace_path(&root, &outside.join("secret.txt").display().to_string())
+                .is_err(),
+            "an absolute path outside the root must be refused"
+        );
+        assert!(
+            resolve_workspace_path(&root, &sibling.display().to_string()).is_err(),
+            "a sibling prefix collision must not pass the boundary check"
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
     fn graph_calls_are_bound_to_the_vaults_workspace_and_reject_siblings() {
         let temp = std::env::temp_dir().join(format!(
             "memnoth-mcp-workspace-bound-{}-{}",
@@ -1964,7 +2058,7 @@ mod tests {
             (
                 "full catalogue",
                 all.clone(),
-                "45 tools [coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_create,coord_task_list,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,memnoth_status,search_all,web_fetch,web_search]: 29 read-only, 6 destructive".to_string(),
+                "47 tools [coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_complete,coord_task_create,coord_task_list,coord_task_release,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,memnoth_status,search_all,web_fetch,web_search]: 29 read-only, 6 destructive".to_string(),
             ),
         ];
         for (label, definitions, expected) in cases {

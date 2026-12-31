@@ -191,6 +191,42 @@ fn submit(
             });
             None
         }
+        Parsed::Run(Verb::Session(mut args)) => {
+            if let crate::cli::SessionCommand::Status(status) = &mut args.action {
+                if status.name.is_none() {
+                    status.name = Some(session.id.clone());
+                }
+                let saved = store
+                    .path(&session.id)
+                    .ok()
+                    .is_some_and(|path| path.exists());
+                if !saved {
+                    let user = session
+                        .messages
+                        .iter()
+                        .filter(|message| message.role == memnoth_session::Role::User)
+                        .count();
+                    let assistant = session
+                        .messages
+                        .iter()
+                        .filter(|message| message.role == memnoth_session::Role::Assistant)
+                        .count();
+                    let tool = session.messages.len().saturating_sub(user + assistant);
+                    app.push(
+                        EntryRole::Info,
+                        format!(
+                            "Session: {}\nModel: {}\nMessages: {} ({user} user, {assistant} assistant, {tool} tool)",
+                            session.id,
+                            session.model,
+                            session.messages.len()
+                        ),
+                    );
+                    return None;
+                }
+            }
+            run_verb(app, ctx, &line, Verb::Session(args));
+            None
+        }
         Parsed::Run(Verb::Compact(args)) => {
             start_compact(app, ctx, store, session, &line, args.focus.as_deref());
             None
@@ -450,7 +486,8 @@ fn submit(
             None
         }
         Parsed::DiffOverlay => {
-            open_overlay(app, crate::tui::overlays::OverlayKind::Diff);
+            let overlay = crate::tui::overlays::DiffOverlay::from_workspace(&ctx.root);
+            crate::tui::overlays::present(app, Box::new(overlay));
             None
         }
         Parsed::RewindOverlay => {

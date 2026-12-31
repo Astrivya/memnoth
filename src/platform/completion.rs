@@ -7,6 +7,20 @@ use std::path::PathBuf;
 
 pub use clap_complete::aot::Shell;
 
+/// Parse a shell name spelled on the command line. Unlike clap-complete's
+/// detection helpers this never guesses: an unknown value is `None`, so the
+/// caller can refuse it instead of silently falling back to bash.
+pub fn parse_shell(name: &str) -> Option<Shell> {
+    Some(match name {
+        "bash" => Shell::Bash,
+        "zsh" => Shell::Zsh,
+        "fish" => Shell::Fish,
+        "powershell" => Shell::PowerShell,
+        "elvish" => Shell::Elvish,
+        _ => return None,
+    })
+}
+
 /// Detect the user's current shell from the SHELL environment variable.
 pub fn detect_shell() -> Option<Shell> {
     Shell::from_env()
@@ -279,6 +293,18 @@ mod tests {
     fn test_detect_shell_from_env() {
         // This test just ensures the function exists and compiles
         let _ = detect_shell();
+    }
+
+    #[test]
+    fn parse_shell_rejects_unknown_names_instead_of_guessing() {
+        assert_eq!(parse_shell("bash"), Some(Shell::Bash));
+        assert_eq!(parse_shell("zsh"), Some(Shell::Zsh));
+        assert_eq!(parse_shell("fish"), Some(Shell::Fish));
+        assert_eq!(parse_shell("powershell"), Some(Shell::PowerShell));
+        assert_eq!(parse_shell("elvish"), Some(Shell::Elvish));
+        assert_eq!(parse_shell("tcsh"), None);
+        assert_eq!(parse_shell("zshh"), None);
+        assert_eq!(parse_shell("Bash"), None);
     }
 
     #[test]

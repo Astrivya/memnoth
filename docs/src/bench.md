@@ -23,6 +23,17 @@ mn bench
 └── interchange-conformance Memory interchange conformance
 ```
 
+## Ablation Matrix Honesty
+
+The 32-cell ablation matrix (memory, subagents, repo map, compute, cache) tracks
+each cell as `Pending`, `Running`, `Done`, `Failed` or `OutOfScope`. No
+scoreboard JSON is committed in this repository, so the default matrix marks all
+32 cells `OutOfScope` with a recorded reason (`OUT_OF_SCOPE_REASON`) rather than
+claiming they were measured. A live `mn bench run --ablation` commits only the
+full-pipeline cell it actually measured; the rest stay out of scope. `mn bench
+ablation` reports the done/pending/failed/out-of-scope counts and lists every
+pending, failed and out-of-scope cell with its reason.
+
 ## Deterministic Verify Lane Pattern
 
 Every lane follows the same structure:

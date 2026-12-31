@@ -111,7 +111,9 @@ impl CheckpointStore {
             dir.join(format!("{seq}.json")),
             serde_json::to_string_pretty(&checkpoint)?,
         )?;
-        self.set_cursor(session, seq)?;
+        // Cursor names the next checkpoint `/undo` will restore (one past the
+        // newest just written), so the first undo lands on this checkpoint.
+        self.set_cursor(session, seq + 1)?;
         Ok(checkpoint)
     }
 
@@ -276,7 +278,7 @@ mod tests {
         assert_eq!(checkpoint.messages, 4);
         assert_eq!(checkpoint.name, "before the rename");
         assert!(Path::new(&checkpoint.snapshot).is_file());
-        assert_eq!(store.cursor("payments"), Some(1));
+        assert_eq!(store.cursor("payments"), Some(2));
     }
 
     #[test]
@@ -296,7 +298,7 @@ mod tests {
         let rows = store.list("payments").unwrap();
         let seqs: Vec<usize> = rows.iter().map(|row| row.seq).collect();
         assert_eq!(seqs, vec![1, 2]);
-        assert_eq!(store.cursor("payments"), Some(2));
+        assert_eq!(store.cursor("payments"), Some(3));
     }
 
     #[test]

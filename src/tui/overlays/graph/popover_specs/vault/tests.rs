@@ -52,6 +52,39 @@ fn a_version_row_names_the_instant_it_began() {
 }
 
 #[test]
+fn a_closed_version_uses_its_end_time_and_formatted_dates() {
+    let data = json!({
+        "name": "Port",
+        "versions": [
+            { "entity_id": 2, "valid_from": 1_700_000_000_000i64,
+              "valid_to": 1_700_000_100_000i64, "via": "name" },
+            { "entity_id": 3, "valid_from": 1_700_000_200_000i64,
+              "valid_to": null, "via": "name" }
+        ]
+    });
+    let spec = spec("vault.history", &data).expect("a window");
+    let closed = &spec.rows[0].detail;
+    assert!(
+        !closed.contains("now"),
+        "closed version must show its end time: {closed}"
+    );
+    assert!(
+        !closed.contains("1700000000000"),
+        "raw millis must be formatted: {closed}"
+    );
+    assert!(
+        spec.rows[1].detail.contains("now"),
+        "{}",
+        spec.rows[1].detail
+    );
+    assert!(
+        !spec.rows[1].detail.contains("1700000002000"),
+        "raw millis must be formatted: {}",
+        spec.rows[1].detail
+    );
+}
+
+#[test]
 fn a_duplicate_group_offers_the_merge_line_the_verb_prints() {
     let data = json!({
         "groups": [{

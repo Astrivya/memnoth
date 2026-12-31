@@ -488,42 +488,40 @@ pub fn asof(
 
     let mut facts = Vec::new();
     for entity in &entities {
-        if let Some(known_ms) = known {
+        let rows = if let Some(known_ms) = known {
             // The second clock: what the vault had learned by `known_ms`, not
             // merely what was true at `instant`. Unrecorded facts are excluded
             // by the engine rather than guessed here.
-            let known_facts =
-                memnoth_engine::current_facts_known(&engine, entity.id, instant, known_ms)
-                    .map_err(|e| vault_failure("asof", "failed to read known facts", e))?;
-            for fact in known_facts {
-                facts.push(json!({
-                    "entity": entity.name,
-                    "entity_id": entity.id,
-                    "content": fact["fact"],
-                    "kind": fact["kind"],
-                    "confidence": fact["confidence"],
-                    "valid_from": fact["valid_from"],
-                    "valid_from_iso": rfc3339(fact["valid_from"].as_i64().unwrap_or(0)),
-                    "recorded_at": fact["date"],
-                }));
-            }
+            memnoth_engine::current_facts_known(&engine, entity.id, instant, known_ms)
+                .map_err(|e| vault_failure("asof", "failed to read known facts", e))?
         } else {
-            for observation in engine.observations_for(entity.id, instant).map_err(|e| {
-                ErrorOutcome::new(ExitCode::Unexpected, "failed to read observations")
-                    .with_cause(e.to_string())
-                    .with_fix("check vault integrity with `memnoth vault status`")
-                    .with_docs_url(crate::context::docs_url("vault/asof"))
-            })? {
-                facts.push(json!({
-                    "entity": entity.name,
-                    "entity_id": entity.id,
-                    "content": observation.content,
-                    "kind": observation.kind,
-                    "confidence": observation.confidence,
-                    "valid_from": observation.valid_from,
-                    "valid_from_iso": rfc3339(observation.valid_from),
-                }));
-            }
+            memnoth_engine::vault_history::current_facts(&engine, entity.id, instant).map_err(
+                |e| {
+                    ErrorOutcome::new(ExitCode::Unexpected, "failed to read observations")
+                        .with_cause(e.to_string())
+                        .with_fix("check vault integrity with `memnoth vault status`")
+                        .with_docs_url(crate::context::docs_url("vault/asof"))
+                },
+            )?
+        };
+        for fact in rows {
+            let valid_from = fact["valid_from"].as_i64().unwrap_or(0);
+            facts.push(json!({
+                "entity": entity.name,
+                "entity_id": entity.id,
+                "content": fact["fact"],
+                "kind": fact["kind"],
+                "confidence": fact["confidence"],
+                "valid_from": valid_from,
+                "valid_from_iso": rfc3339(valid_from),
+                "recorded_at": fact["date"],
+                "source": fact["source"],
+                "provenance": {
+                    "user": fact["author"],
+                    "agent": fact["agent"],
+                    "source": fact["source"],
+                },
+            }));
         }
     }
 
@@ -661,14 +659,15 @@ pub fn history(ctx: &AppContext, name: &str) -> Result<Outcome, ErrorOutcome> {
             // filled in with the agent or the OS user.
             if let Some(facts) = version.get("chain").and_then(Value::as_array) {
                 for fact in facts {
-                    let source = fact["fact"].as_str().unwrap_or("unknown");
+                    let fact_text = fact["fact"].as_str().unwrap_or("unknown");
+                    let source = fact["source"].as_str().unwrap_or("unknown");
                     let author = fact["author"].as_str().unwrap_or("unknown");
                     let date = fact["date"]
                         .as_i64()
                         .map(rfc3339)
                         .unwrap_or_else(|| rfc3339(from));
                     text.push_str(&format!(
-                        "      source: {source}\n        date:   {date}\n      author:   {author}\n",
+                        "      fact:   {fact_text}\n      source: {source}\n      date:   {date}\n      author: {author}\n",
                     ));
                 }
             }
@@ -834,6 +833,12 @@ pub fn remember(
     text: &[String],
     author: Option<&str>,
 ) -> Result<Outcome, ErrorOutcome> {
+    if name.trim().is_empty() {
+        return Err(ErrorOutcome::usage("the entity name is empty")
+            .with_cause("no entity name provided")
+            .with_fix("provide a non-empty entity name")
+            .with_docs_url(crate::context::docs_url("vault/remember")));
+    }
     let content = text.join(" ");
     let content = content.trim();
     if content.is_empty() {
@@ -867,8 +872,6 @@ pub fn remember(
             .with_fix("use concept, person, file, symbol, decision, project, tool, event or other")
             .with_docs_url(crate::context::docs_url("vault/remember"))
     })?;
-    let kind_value = entity_kind;
-
     let engine = ctx.open_vault().map_err(|e| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to open vault")
             .with_cause(e.to_string())
@@ -882,11 +885,23 @@ pub fn remember(
             .with_fix("check the entity name spelling")
             .with_docs_url(crate::context::docs_url("vault/remember"))
     })?;
-    let (mut entity_id, created) = match existing.first() {
+    // A brand-new entity takes its first fact as its summary in the same insert;
+    // creating then superseding at the same instant left a zero-length closed
+    // version that surfaced as a phantom contradiction.
+    let summary = ellipsize(content.lines().next().unwrap_or(content), 120);
+    let (entity_id, created) = match existing.first() {
         Some(entity) => (entity.id, false),
         None => (
             engine
-                .add_entity(entity_kind, name, confidence, now)
+                .add_entity_full(
+                    entity_kind,
+                    name,
+                    Some(&summary),
+                    confidence,
+                    now,
+                    None,
+                    "{}",
+                )
                 .map_err(|e| {
                     ErrorOutcome::new(ExitCode::Unexpected, "failed to create entity")
                         .with_cause(e.to_string())
@@ -896,39 +911,6 @@ pub fn remember(
             true,
         ),
     };
-    // A brand-new entity has no statement to show in recall: `add_entity`
-    // cannot take a summary, so the first fact becomes the entity's summary
-    // through the same supersede route the importer uses. An entity that
-    // already exists is never superseded here: superseding closes its row and
-    // leaves every belief already accepted on that closed version, so
-    // `asof --name` would answer with none of them. A summary derived from one
-    // remembered fact is not worth breaking the history of the facts already
-    // in the vault.
-    if created {
-        let summary = ellipsize(content.lines().next().unwrap_or(content), 120);
-        if !summary.trim().is_empty() {
-            // `supersede_entity` closes the row and opens the next version, so
-            // it *is* the new entity id: carrying the old one into the
-            // observation would file the fact against a closed version. The
-            // kind and name travel with it, or the version would read as a
-            // nameless stranger to `asof`.
-            entity_id = engine
-                .supersede_entity(
-                    entity_id,
-                    Some(kind_value),
-                    Some(name),
-                    Some(&summary),
-                    Some(confidence),
-                    "vault remember summary",
-                    now,
-                )
-                .map_err(|e| {
-                    ErrorOutcome::new(ExitCode::Unexpected, "failed to attach the entity summary")
-                        .with_cause(e.to_string())
-                        .with_docs_url(crate::context::docs_url("vault/remember"))
-                })?;
-        }
-    }
     // Provenance names the person, not just "the CLI". A shared vault whose
     // facts only say an agent wrote them cannot answer the first question a
     // team asks about a belief: who decided this.
@@ -2103,6 +2085,30 @@ pub fn correct(
                 .with_fix("check the parameters and try again")
                 .with_docs_url(crate::context::docs_url("vault/correct"))
         })?;
+    if let Some(text) = summary.map(str::trim).filter(|text| !text.is_empty()) {
+        let provenance = json!({
+            "agent": "cli",
+            "source": "vault.correct",
+            "reason": reason,
+        })
+        .to_string();
+        engine
+            .ingest_observation_attributed(
+                new_id,
+                text,
+                "fact",
+                confidence,
+                now,
+                &provenance,
+                Some(now),
+            )
+            .map_err(|e| {
+                ErrorOutcome::new(ExitCode::Unexpected, "failed to record corrected fact")
+                    .with_cause(e.to_string())
+                    .with_fix("check the parameters and try again")
+                    .with_docs_url(crate::context::docs_url("vault/correct"))
+            })?;
+    }
 
     let text = format!(
         "corrected\n  old     {name} (#{})\n  new     {new_name} (#{new_id})\n  kept    {facts_copied} fact(s), {relations_rewired} relation(s)\n  reason  {reason}\n\n`memnoth vault history {new_name}` shows the full chain; `memnoth vault asof --name {new_name}` returns the corrected belief.",
@@ -5123,6 +5129,55 @@ mod tests {
     }
 
     #[test]
+    fn history_prints_the_fact_and_its_source_under_separate_labels() {
+        let dir = temp("history-source");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        let engine = ctx.open_vault().unwrap();
+        let now = now_ms();
+        let entity = engine
+            .add_entity(memnoth_engine::EntityKind::Other, "Cache", 0.9, now)
+            .unwrap();
+        engine
+            .ingest_observation_attributed(
+                entity,
+                "TTL is ten minutes",
+                "fact",
+                0.9,
+                now,
+                r#"{"user":"asha","source":"docs/cache.md"}"#,
+                Some(now),
+            )
+            .unwrap();
+        drop(engine);
+        let text = history(&ctx, "Cache").unwrap().text;
+        assert!(text.contains("fact:   TTL is ten minutes"), "{text}");
+        assert!(text.contains("source: docs/cache.md"), "{text}");
+        assert!(text.contains("author: asha"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remember_refuses_empty_names_and_facts() {
+        let dir = temp("empty-values");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        for (name, fact) in [("", "valid fact"), ("   ", "valid fact"), ("Valid", "   ")] {
+            assert!(
+                remember(&ctx, name, "fact", None, "concept", &[fact.into()], None).is_err(),
+                "empty value must be refused: name={name:?} fact={fact:?}"
+            );
+        }
+        let engine = ctx.open_vault().unwrap();
+        assert_eq!(
+            engine.stats().unwrap().entities_total,
+            0,
+            "refused input must store nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_correction_keeps_the_beliefs_facts_and_edges() {
         let dir = temp("correct-keeps");
         let ctx = context(&dir);
@@ -5167,7 +5222,14 @@ mod tests {
             .map(|fact| fact.content)
             .collect();
         facts.sort();
-        assert_eq!(facts, vec!["retries failed charges 3 times", "uses Stripe"]);
+        assert_eq!(
+            facts,
+            vec![
+                "retries failed charges 3 times",
+                "uses Stripe",
+                "uses Stripe for cards"
+            ]
+        );
         let edges = engine.outgoing_relations(current.id, later).unwrap();
         assert!(
             edges
