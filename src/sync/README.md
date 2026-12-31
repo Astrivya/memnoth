@@ -11,7 +11,8 @@ sync/
 ├── sync_crypto.rs          Client-side crypto: Argon2id + XChaCha20 (1,264 lines)
 ├── event_sync.rs           Pure event-sourced sync (ALG18) (648 lines)
 ├── sync_conflicts.rs       Pure conflict layer (ALG18) (811 lines)
-└── sync_conflicts_verb.rs  CLI wiring: merge decision receipt (271 lines)
+├── sync_conflicts_verb.rs  CLI wiring: merge decision receipt (271 lines)
+└── sync_manifest.rs        Offline unified manifest, tombstones, conflicts, deep status
 ```
 
 ## Architecture
@@ -79,6 +80,23 @@ Epoch-keyed `PlaintextCache`: revocation advances an epoch, dropping/zeroizing p
 - Order by `[from, to)` validity
 - Surface `ConflictReason`: `DivergentText`, `OverlappingValidity`, `Concurrent`, `MissingEvent`
 - Require explicit `ReviewDecision` before a single `current` value exists
+
+## Offline Unified Manifest (`sync_manifest.rs`)
+
+- One deterministic `ProfileManifest` covers vault beliefs, graph snapshot
+  metadata, plans/goals, sessions and checkpoints. Object keys are sorted and
+  every artifact revision is `blake3` over (kind, id, canonical payload).
+- Local deletions record versioned `Tombstone`s in the manifest and the
+  encrypted manifest's `tombstones` list; restore/apply/replay suppress older
+  copies instead of resurrecting them.
+- Local and remote copies with different revisions are compared through their
+  `base` ancestry; divergent edits create a local `ConflictRecord` keeping both
+  versions. Resolve with `mn sync resolve --id <id> --strategy local|remote|keep-both`
+  (or `--all`). `mn sync conflicts` lists them.
+- Local scanning is per-source tolerant: a malformed session, goal, checkpoint
+  or unreadable graph/vault is reported as skipped while healthy items still
+  scan. `mn sync status --deep` / `mn sync doctor` report scope, last sync,
+  tombstone/conflict counts, skipped malformed files and per-kind coverage.
 
 ## Sync Queue
 

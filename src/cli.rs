@@ -5019,12 +5019,18 @@ pub struct SyncTopArgs {
 pub enum SyncTopCommand {
     /// Show the local cursor and whether sync is paused.
     Status(SyncStatusArgs),
+    /// Deep local sync diagnostics: coverage, tombstones, conflicts, skipped files.
+    Doctor(SyncDoctorArgs),
     /// Pull the newest manifest, then push this vault.
     Now(SyncNowArgs),
     /// Stop automatic sync; an explicit `now` still works.
     Pause(SyncPauseArgs),
     /// Restore this vault from the newest manifest.
     Restore(SyncRestoreArgs),
+    /// List recorded local/remote conflicts from offline sync.
+    Conflicts(SyncLocalConflictsArgs),
+    /// Resolve a recorded conflict explicitly (local, remote, keep-both).
+    Resolve(SyncResolveArgs),
 }
 
 /// Project/team scope flags shared by encrypted-sync verbs.
@@ -5045,6 +5051,50 @@ pub struct SyncScopeArgs {
 /// Arguments for `mn sync status`.
 #[derive(Debug, Args)]
 pub struct SyncStatusArgs {
+    /// Include unified coverage, tombstones, conflict and malformed-file detail.
+    #[arg(long)]
+    pub deep: bool,
+    #[command(flatten)]
+    pub scope: SyncScopeArgs,
+}
+
+/// Arguments for `mn sync doctor`.
+#[derive(Debug, Args)]
+pub struct SyncDoctorArgs {
+    #[command(flatten)]
+    pub scope: SyncScopeArgs,
+}
+
+/// Arguments for `mn sync conflicts`.
+#[derive(Debug, Args)]
+pub struct SyncLocalConflictsArgs {
+    /// Include resolved conflicts as well as pending ones.
+    #[arg(long)]
+    pub all: bool,
+    #[command(flatten)]
+    pub scope: SyncScopeArgs,
+}
+
+/// Explicit resolution strategy for `mn sync resolve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SyncResolveStrategy {
+    Local,
+    Remote,
+    KeepBoth,
+}
+
+/// Arguments for `mn sync resolve`.
+#[derive(Debug, Args)]
+pub struct SyncResolveArgs {
+    /// Artifact id of the pending conflict.
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+    /// Resolve every pending conflict with the chosen strategy.
+    #[arg(long, conflicts_with = "id")]
+    pub all: bool,
+    /// Resolution strategy: keep local, take remote, or keep both versions.
+    #[arg(long, value_enum, default_value_t = SyncResolveStrategy::KeepBoth)]
+    pub strategy: SyncResolveStrategy,
     #[command(flatten)]
     pub scope: SyncScopeArgs,
 }

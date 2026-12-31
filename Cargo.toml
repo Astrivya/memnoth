@@ -710,3 +710,7 @@ path = "tests/vault/vault_prune_fk.rs"
 [[test]]
 name = "vault_schema_v5"
 path = "tests/vault/vault_schema_v5.rs"
+
+[[test]]
+name = "offline_sync_v2"
+path = "tests/sync/offline_sync_v2.rs"
