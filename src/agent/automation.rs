@@ -139,7 +139,13 @@ fn ci(ctx: &AppContext, args: &CiArgs) -> Result<Outcome> {
     }
 }
 
+/// Marker that identifies the pre-commit hook this project owns.
+const MEMNOTH_PRE_COMMIT_MARKER: &str = "memnoth pre-commit hook";
+
 /// Generate pre-commit hook content for kg index.
+///
+/// A foreign pre-commit hook is preserved as `pre-commit.local` and run first,
+/// so installing this hook never disables the project's own checks.
 fn pre_commit_hook_content() -> String {
     r#"#!/bin/sh
 # memnoth pre-commit hook
@@ -147,6 +153,11 @@ fn pre_commit_hook_content() -> String {
 # To skip: git commit --no-verify
 
 # Pre-commit hook for memnoth code graph indexing
+
+hook_dir=$(dirname "$0")
+if [ -x "$hook_dir/pre-commit.local" ]; then
+    "$hook_dir/pre-commit.local" "$@" || exit $?
+fi
 
 # Check if memnoth is available
 if ! command -v mn >/dev/null 2>&1; then
@@ -376,22 +387,47 @@ fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
     }
 
     let hook_content = pre_commit_hook_content();
+    let pre_commit_local_path = hooks_dir.join("pre-commit.local");
 
-    // Keep an existing pre-commit hook, but continue installing the rest:
-    // `hooks install` must be idempotent, not stop at its first hook.
+    // Keep an existing pre-commit hook and run it first, like commit-msg. An
+    // existing foreign hook that would have to displace an earlier preserved
+    // copy refuses before anything is written, so install never loses one.
     let mut pre_commit_status = "installed";
+    let mut pre_commit_note: Option<String> = None;
     if pre_commit_path.exists() {
         let existing = fs::read_to_string(&pre_commit_path)
             .context("Failed to read existing pre-commit hook")?;
-        if existing.contains("memnoth kg index") && !args.force {
-            pre_commit_status = "already_installed";
-        } else if !args.force {
-            // Backup existing hook under a predictable name. `with_extension`
-            // on a file without an extension produces `pre-commit.pre-commit
-            // .backup`, which is not the name a person looks for.
-            let backup_path = hooks_dir.join("pre-commit.backup");
-            fs::copy(&pre_commit_path, &backup_path)
-                .context("Failed to backup existing pre-commit hook")?;
+        if existing.contains(MEMNOTH_PRE_COMMIT_MARKER) || existing.contains("memnoth kg index") {
+            if !args.force {
+                pre_commit_status = "already_installed";
+            }
+            if pre_commit_local_path.exists() {
+                pre_commit_note = Some(format!(
+                    "Existing pre-commit hook found; preserved as {} and chained",
+                    pre_commit_local_path.display()
+                ));
+            }
+        } else if pre_commit_local_path.exists() && !args.force {
+            let text = "A pre-commit hook and a preserved pre-commit.local both exist. Move one aside, or use --force to replace the preserved copy. Nothing was installed.";
+            let data = json!({
+                "installed": false,
+                "reason": "pre_commit_hook_conflict",
+                "pre_commit_hook_path": pre_commit_path.display().to_string(),
+                "preserved_hook_path": pre_commit_local_path.display().to_string(),
+            });
+            return Ok(Outcome::new("hooks.install", text, data));
+        } else {
+            if pre_commit_local_path.exists() {
+                fs::remove_file(&pre_commit_local_path)
+                    .context("Failed to replace the preserved pre-commit hook")?;
+            }
+            fs::rename(&pre_commit_path, &pre_commit_local_path)
+                .context("Failed to preserve the existing pre-commit hook")?;
+            pre_commit_status = "installed_chained";
+            pre_commit_note = Some(format!(
+                "Existing pre-commit hook found and chained; preserved as {}",
+                pre_commit_local_path.display()
+            ));
         }
     }
 
@@ -460,12 +496,17 @@ fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
             .context("Failed to write .pre-commit-hooks.yaml")?;
     }
 
+    let extra_note = pre_commit_note
+        .as_deref()
+        .map(|note| format!("\n{note}"))
+        .unwrap_or_default();
     let text = format!(
-        "Installed commit-msg hook at {} ({})\nInstalled pre-commit hook at {} ({})\nInstalled post-commit receipt hook at {}\nAlso wrote .pre-commit-hooks.yaml for pre-commit framework",
+        "Installed commit-msg hook at {} ({})\nInstalled pre-commit hook at {} ({}){}\nInstalled post-commit receipt hook at {}\nAlso wrote .pre-commit-hooks.yaml for pre-commit framework",
         commit_msg_path.display(),
         commit_msg_status,
         pre_commit_path.display(),
         pre_commit_status,
+        extra_note,
         post_commit_path.display()
     );
 
