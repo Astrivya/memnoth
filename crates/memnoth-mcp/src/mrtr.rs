@@ -135,6 +135,7 @@ pub trait LegacyElicit: Send + Sync {
 /// Called on every `tools/call`, including retries — which is the whole point:
 /// the retry is an ordinary, self-contained request, and this function is
 /// stateless apart from the nonce log.
+#[cfg(test)]
 pub fn decision(tool: &str, args: &Value, params: &Value, principal: Option<&str>) -> Decision {
     decision_with_legacy(tool, args, params, principal, None)
 }
