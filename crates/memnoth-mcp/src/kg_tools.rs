@@ -659,11 +659,11 @@ pub(crate) fn service_map_report(root: &Path) -> Value {
                     if let Some(ports) = service.get_mut("ports").and_then(Value::as_array_mut) {
                         ports.push(json!(port.trim()));
                     }
-                } else if service.contains_key("depends_on") && !port.contains('/') {
-                    if let Some(deps) = service.get_mut("depends_on").and_then(Value::as_array_mut)
-                    {
-                        deps.push(json!(port.trim()));
-                    }
+                } else if service.contains_key("depends_on")
+                    && !port.contains('/')
+                    && let Some(deps) = service.get_mut("depends_on").and_then(Value::as_array_mut)
+                {
+                    deps.push(json!(port.trim()));
                 }
             }
         }
@@ -1847,19 +1847,18 @@ mod tests {
     fn a_tool_with_no_data_behind_it_says_so_instead_of_returning_empties() {
         // "no services found" and "this build never looks for services" are
         // different answers, and only one of them is true.
-        for tool in ["kg_risk"] {
-            let answer = call(tool, &json!({})).expect("an unsupported tool still answers");
-            assert_eq!(answer["supported"], false, "{tool}: {answer}");
-            assert_eq!(answer["tool"], tool);
-            assert!(
-                answer["reason"].as_str().is_some_and(|r| !r.is_empty()),
-                "{tool} must say why: {answer}"
-            );
-            assert!(
-                answer["instead"].as_str().is_some(),
-                "{tool} must name what does work instead: {answer}"
-            );
-        }
+        let tool = "kg_risk";
+        let answer = call(tool, &json!({})).expect("an unsupported tool still answers");
+        assert_eq!(answer["supported"], false, "{tool}: {answer}");
+        assert_eq!(answer["tool"], tool);
+        assert!(
+            answer["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "{tool} must say why: {answer}"
+        );
+        assert!(
+            answer["instead"].as_str().is_some(),
+            "{tool} must name what does work instead: {answer}"
+        );
     }
 
     #[test]
