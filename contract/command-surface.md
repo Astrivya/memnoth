@@ -980,6 +980,66 @@ memnoth context stale
 
 ---
 
+### `memnoth context timeline`
+
+Show bi-temporal revisions, supersessions, corrections and forget state for one entity
+
+**Examples:**
+
+```bash
+memnoth context timeline RetryPolicy --limit 20
+```
+
+**Required arguments:**
+
+- `--target` (string) — Vault entity id, citation or name
+
+**Optional arguments:**
+
+- `--limit` (integer) — Maximum history entries to show (default: 50)
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
+### `memnoth context diff`
+
+Summarize changed files/symbols/call edges and vault belief changes since a git base or watermark
+
+**Examples:**
+
+```bash
+memnoth context diff --base origin/main
+```
+
+**Optional arguments:**
+
+- `--base` (string) — Git ref to diff against (defaults to HEAD) (default: "")
+- `--since-ms` (string) — Epoch milliseconds to compare against instead of git (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
+
+---
+
+### `memnoth context distill`
+
+Propose 1-5 candidate beliefs from a session transcript and workspace changes; dry run unless --apply
+
+**Examples:**
+
+```bash
+memnoth context distill --session main
+```
+
+**Optional arguments:**
+
+- `--session` (string) — Session name (defaults to most recent) (default: "")
+- `--apply` (bool) — Store the proposed items in the vault (default dry run) (default: false)
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `Session`
+
+---
+
 ## CONTEXT-ACCESS-AUDIT
 
 ### `memnoth context-access-audit`
@@ -1310,17 +1370,20 @@ memnoth goal
 
 ### `memnoth handoff`
 
-Bundle a session for transfer to another machine
+Build a portable task handoff packet, or bundle a session when no task is given
 
 **Examples:**
 
 ```bash
-memnoth handoff
+memnoth handoff retry backoff --budget 1200 --output handoff.md
 ```
 
 **Optional arguments:**
 
-- `--path` (string) — Where to write the bundle
+- `--task` (string) — Task to build a handoff packet for
+- `--budget` (integer) — Token budget for the handoff packet (default: 1200)
+- `--output` (string) — Write the Markdown packet to this path (default: "")
+- `--path` (string) — Where to write the session bundle (no task) (default: "")
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 

@@ -909,6 +909,146 @@ fn index_at(
 /// answer over two real indexes — never over the workspace graph, which
 /// describes the working tree at whatever revision is checked out. A
 /// revision that does not resolve is an error naming it, not an empty side.
+/// Compact excerpt of graph records touching a set of changed paths.
+///
+/// Used by `mn context diff`: symbols declared in the changed files, call
+/// edges with either end there, and references recorded in those files. Read
+/// only; returns `graph_available: false` (with a reason) when no usable graph
+/// exists instead of failing the whole diff.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeSymbol {
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub container: Option<String>,
+    pub exported: bool,
+    pub citation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeCallEdge {
+    pub caller: String,
+    pub caller_path: String,
+    pub caller_line: usize,
+    pub callee: String,
+    pub callee_path: String,
+    pub callee_line: usize,
+    pub line: usize,
+    pub citation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeReference {
+    pub name: String,
+    pub path: String,
+    pub line: usize,
+    pub container: Option<String>,
+    pub citation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeExcerpt {
+    pub graph_available: bool,
+    pub reason: Option<String>,
+    pub symbols: Vec<ChangeSymbol>,
+    pub call_edges: Vec<ChangeCallEdge>,
+    pub references: Vec<ChangeReference>,
+    pub truncated: bool,
+}
+
+/// Graph excerpt for `mn context diff` over `paths` (workspace-relative).
+pub fn change_excerpt(ctx: &AppContext, paths: &[String], limit: usize) -> ChangeExcerpt {
+    let limit = limit.clamp(1, 1000);
+    let empty = |reason: Option<String>| ChangeExcerpt {
+        graph_available: false,
+        reason,
+        symbols: Vec::new(),
+        call_edges: Vec::new(),
+        references: Vec::new(),
+        truncated: false,
+    };
+    if !ctx.graph_path.is_file() {
+        return empty(Some(format!(
+            "no code graph at {}; run `memnoth kg index` first",
+            ctx.graph_path.display()
+        )));
+    }
+    let graph = match Graph::open_readonly(&ctx.graph_path) {
+        Ok(graph) if graph.schema_present() => graph,
+        Ok(_) => {
+            return empty(Some(
+                "the graph was written by a different version; run `memnoth kg index --full`"
+                    .to_string(),
+            ));
+        }
+        Err(error) => return empty(Some(error.to_string())),
+    };
+    if paths.is_empty() {
+        return ChangeExcerpt {
+            graph_available: true,
+            reason: None,
+            symbols: Vec::new(),
+            call_edges: Vec::new(),
+            references: Vec::new(),
+            truncated: false,
+        };
+    }
+    let symbols = graph.symbols_in_paths(paths).unwrap_or_default();
+    let refs = graph.refs_in_paths(paths, limit).unwrap_or_default();
+    let calls = graph.call_edges_in_paths(paths, limit).unwrap_or_default();
+    let mut truncated = symbols.len() > limit || refs.len() >= limit || calls.len() >= limit;
+    let symbols: Vec<ChangeSymbol> = symbols
+        .into_iter()
+        .take(limit)
+        .map(|row| ChangeSymbol {
+            citation: format!("code://{}#L{}", row.path, row.line),
+            name: row.name,
+            kind: row.kind,
+            path: row.path,
+            line: row.line,
+            end_line: row.end_line,
+            container: row.container,
+            exported: row.exported,
+        })
+        .collect();
+    if symbols.len() < limit && (refs.len() >= limit || calls.len() >= limit) {
+        truncated = true;
+    }
+    let call_edges = calls
+        .into_iter()
+        .map(|row| ChangeCallEdge {
+            citation: format!("code://{}#L{}", row.caller_path, row.line),
+            caller: row.caller_name,
+            caller_path: row.caller_path,
+            caller_line: row.caller_line,
+            callee: row.callee_name,
+            callee_path: row.callee_path,
+            callee_line: row.callee_line,
+            line: row.line,
+        })
+        .collect();
+    let references = refs
+        .into_iter()
+        .map(|row| ChangeReference {
+            citation: format!("code://{}#L{}", row.path, row.line),
+            name: row.name,
+            path: row.path,
+            line: row.line,
+            container: row.container,
+        })
+        .collect();
+    ChangeExcerpt {
+        graph_available: true,
+        reason: None,
+        symbols,
+        call_edges,
+        references,
+        truncated,
+    }
+}
+
 pub fn semantic_diff_refs(ctx: &AppContext, base: &str, head: &str) -> Result<SemanticDiffReceipt> {
     let repo_root = git_toplevel(&ctx.root)?;
     let base_oid = resolve_revision(&repo_root, base)?;

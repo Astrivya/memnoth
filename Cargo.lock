@@ -2837,6 +2837,7 @@ dependencies = [
  "chrono",
  "memnoth-capability",
  "memnoth-codegraph",
+ "memnoth-context",
  "memnoth-coord",
  "memnoth-embedding",
  "memnoth-engine",

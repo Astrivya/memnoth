@@ -24,8 +24,8 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth defines 71 tools in `TOOL_PROFILES`. `tools/list` advertises 61 by
-//! default or 63 with `MEMNOTH_WEB_RESEARCH=1`: the two egress tools need that
+//! memnoth defines 72 tools in `TOOL_PROFILES`. `tools/list` advertises 62 by
+//! default or 64 with `MEMNOTH_WEB_RESEARCH=1`: the two egress tools need that
 //! opt-in, and 9 secondary KG tools are reached through `kg_more`, so
 //! "defined" and "advertised" are different counts. The HTTP transport adds 6
 //! agent-mode tools, across 6 profiles:
@@ -33,10 +33,10 @@
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
 //! | `micro` | 6 | Minimal context (coding agents) |
-//! | `memory` | 32 | Memory + unified context: vault, temporal quartet, context_* |
-//! | `code` | 28 | Code intelligence: KG navigation, fs/git and context_* reads |
+//! | `memory` | 33 | Memory + unified context: vault, temporal quartet, context_* |
+//! | `code` | 29 | Code intelligence: KG navigation, fs/git and context_* reads |
 //! | `coord` | 16 | Multi-agent coordination |
-//! | `full` | 63 | Complete feature set |
+//! | `full` | 64 | Complete feature set |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -50,7 +50,8 @@
 //! - `context_remember` — Record a belief with scope, provenance and confidence
 //! - `context_explain` — Provenance and source chain for a belief or symbol
 //! - `context_pack` — Token-budgeted, cited context bundle for a task
-//! - `context_stale` — Beliefs whose linked files vanished or symbols stopped resolving
+//! - `context_stale` - Beliefs whose linked files vanished or symbols stopped resolving
+//! - `context_handoff` - Portable, token-budgeted handoff packet for a task
 //! - `mem_search` / `mem_add_fact` / `kg_impact` / `kg_explore` — legacy names kept working
 
 use anyhow::{Context, Result, bail};
@@ -287,6 +288,14 @@ tool_def!(
     TOOL_CONTEXT_STALE,
     "context_stale",
     "Beliefs whose linked files or symbols no longer resolve",
+    Approval::ReadOnly,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_CONTEXT_HANDOFF,
+    "context_handoff",
+    "Portable task handoff packet: cited context, goal/plan, session summary, verify-next",
     Approval::ReadOnly,
     CostClass::Moderate,
     CacheClass::Session,

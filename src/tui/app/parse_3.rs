@@ -495,7 +495,7 @@ fn parse_remember(rest: &[String]) -> Parsed {
         },
     }))
 }
-const CONTEXT_USAGE: &str = "usage: /context <search <query>|remember <kind> <text>|explain <id-or-query>|pack <task>|stale>";
+const CONTEXT_USAGE: &str = "usage: /context <search <query>|remember <kind> <text>|explain <id-or-query>|pack <task>|stale|timeline <entity-or-id>|diff [--base REF] [--since-ms MS]|distill [--session NAME] [--apply]>";
 
 /// `/context search|remember|explain|pack|stale` — the same unified context
 /// verb the CLI exposes, built inline so the session parser and `mn context`
@@ -673,8 +673,60 @@ fn parse_context(args: &[String]) -> Parsed {
                 },
             }))
         }
+        "timeline" => {
+            let (flags, positional) = split_flags(rest);
+            let Some(target) = positional.first() else {
+                return Parsed::Usage(
+                    "usage: /context timeline <entity-or-id> [--limit N]".to_string(),
+                );
+            };
+            let limit = match flags.get("limit") {
+                Some(value) => match value.parse() {
+                    Ok(limit) => limit,
+                    Err(_) => {
+                        return Parsed::Usage("--limit must be a whole number".to_string());
+                    }
+                },
+                None => 50,
+            };
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Timeline {
+                    target: target.clone(),
+                    limit,
+                },
+            }))
+        }
+        "diff" => {
+            let (flags, _) = split_flags(rest);
+            let since_ms = match flags.get("since-ms").or_else(|| flags.get("since_ms")) {
+                Some(value) => match value.parse() {
+                    Ok(ms) => Some(ms),
+                    Err(_) => {
+                        return Parsed::Usage(
+                            "--since-ms must be an epoch millisecond timestamp".to_string(),
+                        );
+                    }
+                },
+                None => None,
+            };
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Diff {
+                    base: flags.get("base").cloned(),
+                    since_ms,
+                },
+            }))
+        }
+        "distill" => {
+            let (flags, _) = split_flags(rest);
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Distill {
+                    session: flags.get("session").cloned(),
+                    apply: flags.contains_key("apply"),
+                },
+            }))
+        }
         other => Parsed::Unknown(format!(
-            "unknown context subcommand {other:?} — use search, remember, explain, pack or stale"
+            "unknown context subcommand {other:?} - use search, remember, explain, pack, stale, timeline, diff or distill"
         )),
     }
 }

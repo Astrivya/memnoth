@@ -293,6 +293,40 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             READ_ONLY,
         ),
         tool(
+            "context_handoff",
+            "Build a portable, token-budgeted task handoff packet: cited vault beliefs and code-graph hits from context_pack, the active goal/plan and recent session/checkpoint summary when local state is available, and an explicit open-questions/verify-next section. Deterministic Markdown and JSON, redacted, never exceeds budget_tokens. Read-only.",
+            &[
+                req("task", "string", "Task the next agent is continuing"),
+                opt(
+                    "budget_tokens",
+                    "integer",
+                    "Maximum packet token budget (default 1200, clamped to 32..20000)",
+                ),
+                opt(
+                    "scope",
+                    "string",
+                    "Which source to pack: all, vault or code (default all)",
+                ),
+                opt("type", "string", "Restrict to one belief or symbol type"),
+                opt(
+                    "as_of",
+                    "string",
+                    "Vault time-travel instant: epoch ms, YYYY-MM-DD, or RFC3339",
+                ),
+                opt(
+                    "session",
+                    "string",
+                    "Session name for goal/plan/session lookup (default latest)",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Maximum context candidates considered (default 20, clamped to 50)",
+                ),
+            ],
+            READ_ONLY,
+        ),
+        tool(
             "mem_search",
             "Search the memory vault by relevance: ranked entities with the best-matching fact text for each hit",
             &[

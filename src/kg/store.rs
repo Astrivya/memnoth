@@ -90,6 +90,18 @@ pub(crate) struct RefRow {
     pub container: Option<String>,
 }
 
+/// One recorded call edge touching a changed path.
+#[derive(Debug, Clone)]
+pub(crate) struct CallRow {
+    pub caller_name: String,
+    pub caller_path: String,
+    pub caller_line: usize,
+    pub callee_name: String,
+    pub callee_path: String,
+    pub callee_line: usize,
+    pub line: usize,
+}
+
 /// A ranked-name match from `search`.
 #[derive(Debug, Clone)]
 pub(crate) struct SearchRow {
@@ -734,6 +746,43 @@ impl Graph {
                 path: row.get(1)?,
                 line: row.get::<_, i64>(2)?.max(0) as usize,
                 container: empty_to_none(row.get(3)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Call edges whose caller or callee lives in one of `paths`.
+    pub fn call_edges_in_paths(&self, paths: &[String], limit: usize) -> Result<Vec<CallRow>> {
+        if paths.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let clause = format!(
+            "caller_path IN ({0}) OR callee_path IN ({0})",
+            placeholders(paths.len())
+        );
+        let sql = format!(
+            "SELECT caller_name, caller_path, caller_line, callee_name, callee_path, callee_line, line
+             FROM calls WHERE {clause}
+             ORDER BY line, caller_path, caller_name, callee_path, callee_name LIMIT {}",
+            limit
+        );
+        let mut values: Vec<&String> = Vec::with_capacity(paths.len() * 2);
+        values.extend(paths.iter());
+        values.extend(paths.iter());
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), |row| {
+            Ok(CallRow {
+                caller_name: row.get(0)?,
+                caller_path: row.get(1)?,
+                caller_line: row.get::<_, i64>(2)?.max(0) as usize,
+                callee_name: row.get(3)?,
+                callee_path: row.get(4)?,
+                callee_line: row.get::<_, i64>(5)?.max(0) as usize,
+                line: row.get::<_, i64>(6)?.max(0) as usize,
             })
         })?;
         let mut out = Vec::new();

@@ -136,6 +136,52 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "Build a portable, token-budgeted task handoff packet: cited vault beliefs and code-graph hits from context_pack, the active goal/plan and recent session/checkpoint summary when local state is available, and an explicit open-questions/verify-next section. Deterministic Markdown and JSON, redacted, never exceeds budget_tokens. Read-only.",
+    "inputSchema": {
+      "properties": {
+        "as_of": {
+          "description": "Vault time-travel instant: epoch ms, YYYY-MM-DD, or RFC3339",
+          "type": "string"
+        },
+        "budget_tokens": {
+          "description": "Maximum packet token budget (default 1200, clamped to 32..20000)",
+          "type": "integer"
+        },
+        "limit": {
+          "description": "Maximum context candidates considered (default 20, clamped to 50)",
+          "type": "integer"
+        },
+        "scope": {
+          "description": "Which source to pack: all, vault or code (default all)",
+          "type": "string"
+        },
+        "session": {
+          "description": "Session name for goal/plan/session lookup (default latest)",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task the next agent is continuing",
+          "type": "string"
+        },
+        "type": {
+          "description": "Restrict to one belief or symbol type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "name": "context_handoff"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Build a token-budgeted, cited context bundle for a task or query from vault beliefs/facts plus code symbols. Candidates are ranked across both sources, packed deterministically until the token budget is spent, and returned with citations, provenance, token accounting, omitted items and exact source counts. Never exceeds budget_tokens.",
     "inputSchema": {
       "properties": {

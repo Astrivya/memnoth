@@ -1559,6 +1559,68 @@ pub(crate) fn pack(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) ->
     }))
 }
 
+/// `context_handoff` — portable, token-budgeted handoff packet for a task.
+///
+/// Wraps `context_pack` plus `context_stale` and the shared packet assembler
+/// (`memnoth_context::handoff`) so the CLI `mn handoff <task>` and this tool
+/// produce the same Markdown and token accounting. Goal/plan/session state is
+/// read from `$MEMNOTH_HOME` when present; absence degrades to explicit null
+/// sections rather than an error.
+pub(crate) fn handoff(engine: &MemoryEngine, vault: Option<&Path>, args: &Value) -> Result<Value> {
+    let task = string_arg(args, "task")
+        .or_else(|| string_arg(args, "query"))
+        .ok_or_else(|| anyhow::anyhow!("missing string argument: task"))?;
+    let budget = arg_usize(args, "budget_tokens", 0);
+    let budget = if budget == 0 {
+        arg_usize(args, "budget", 1200)
+    } else {
+        budget
+    };
+    let mut pack_args = args.clone();
+    if let Some(object) = pack_args.as_object_mut() {
+        object.insert("task".to_string(), json!(task));
+        object.insert("budget_tokens".to_string(), json!(budget));
+    }
+    let pack = pack(engine, vault, &pack_args)?;
+    let stale_value = stale(engine, vault, &json!({"limit": 100}))?;
+    let stale: Vec<Value> = stale_value
+        .get("stale")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let session_arg = string_arg(args, "session");
+    let home = crate::activity::home();
+    let session = home.as_deref().and_then(|home| {
+        memnoth_context::handoff::load_session_summary(home, session_arg.as_deref())
+    });
+    let session_name = session
+        .as_ref()
+        .and_then(|value| value["name"].as_str())
+        .map(str::to_owned);
+    let (goal, plan) = match home.as_deref() {
+        Some(home) => memnoth_context::handoff::load_goal_plan(
+            home,
+            session_arg.as_deref().or(session_name.as_deref()),
+        ),
+        None => (None, None),
+    };
+
+    let redacted_task = memnoth_engine::redact(&task);
+    let redacted_pack = memnoth_engine::audit::redact_value(&pack);
+    let (data, _markdown) =
+        memnoth_context::handoff::assemble(memnoth_context::handoff::HandoffInput {
+            task: &redacted_task,
+            budget_tokens: budget,
+            pack: &redacted_pack,
+            goal: goal.as_ref(),
+            plan: plan.as_ref(),
+            session: session.as_ref(),
+            stale: &stale,
+        });
+    Ok(memnoth_engine::audit::redact_value(&data))
+}
+
 const FILE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "h", "cpp", "hpp", "cc", "cs", "rb",
     "php", "swift", "kt", "kts", "md", "toml", "json", "yaml", "yml", "sql", "sh", "bash", "ps1",
@@ -2716,6 +2778,7 @@ mod tests {
             "context_supersede",
             "context_forget",
             "context_explain",
+            "context_handoff",
             "context_pack",
             "context_stale",
         ] {
@@ -2728,6 +2791,66 @@ mod tests {
         assert!(code.iter().any(|tool| tool == "context_search"));
         assert!(code.iter().any(|tool| tool == "context_pack"));
         assert!(code.iter().any(|tool| tool == "context_stale"));
+        assert!(code.iter().any(|tool| tool == "context_handoff"));
         assert!(!code.iter().any(|tool| tool == "context_remember"));
+    }
+
+    #[test]
+    fn context_handoff_returns_budgeted_cited_and_redacted_packet() {
+        let (root, db) = temp_workspace("handoff");
+        dispatch(
+            &db,
+            crate::Profile::Memory,
+            "context_remember",
+            json!({
+                "name": "RetryPolicy",
+                "content": "Retries are capped at 3; token API_KEY=sk-live-secretvalue1234 is not for handoff.",
+                "kind": "decision",
+                "scope": "project",
+            }),
+        )
+        .unwrap();
+        let out = dispatch(
+            &db,
+            crate::Profile::Memory,
+            "context_handoff",
+            json!({"task": "Retries capped", "budget_tokens": 220}),
+        )
+        .unwrap();
+        assert_eq!(out["tool"], "context_handoff");
+        assert_eq!(out["schema"], "mn-handoff-packet/1");
+        assert!(out["used_tokens"].as_u64().unwrap() <= 220, "{out}");
+        assert!(!out["markdown"].as_str().unwrap().is_empty(), "{out}");
+        let markdown = out["markdown"].as_str().unwrap();
+        assert!(markdown.contains("## Open questions / verify next"));
+        assert!(markdown.contains("RetryPolicy"), "{markdown}");
+        assert!(
+            !markdown.contains("secretvalue1234"),
+            "secret leaked into handoff: {markdown}"
+        );
+        assert!(
+            !out.to_string().contains("secretvalue1234"),
+            "secret leaked into JSON: {out}"
+        );
+        assert!(
+            out["citations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap_or("").starts_with("vault://")),
+            "{out}"
+        );
+        let code = dispatch(
+            &db,
+            crate::Profile::Code,
+            "context_handoff",
+            json!({"task": "Retries capped", "budget_tokens": 64}),
+        )
+        .unwrap();
+        assert!(code["used_tokens"].as_u64().unwrap() <= 64, "{code}");
+        let missing = dispatch(&db, crate::Profile::Memory, "context_handoff", json!({}));
+        assert!(missing.is_err());
+        assert!(crate::read_only_refusal("context_handoff", true).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

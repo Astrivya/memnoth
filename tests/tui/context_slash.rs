@@ -80,6 +80,57 @@ fn bare_context_keeps_the_overlay_and_subcommands_route_to_the_verb() {
         parse_line("/context nonsense"),
         Parsed::Unknown(_)
     ));
+
+    let Parsed::Run(Verb::Context(ContextArgs {
+        action: ContextCommand::Timeline { target, limit },
+    })) = parse_line("/context timeline RetryPolicy --limit 5")
+    else {
+        panic!("`/context timeline ...` must build Verb::Context::Timeline");
+    };
+    assert_eq!(target, "RetryPolicy");
+    assert_eq!(limit, 5);
+
+    let Parsed::Run(Verb::Context(ContextArgs {
+        action: ContextCommand::Diff { base, since_ms },
+    })) = parse_line("/context diff --base origin/main --since-ms 0")
+    else {
+        panic!("`/context diff` must build Verb::Context::Diff");
+    };
+    assert_eq!(base.as_deref(), Some("origin/main"));
+    assert_eq!(since_ms, Some(0));
+
+    let Parsed::Run(Verb::Context(ContextArgs {
+        action: ContextCommand::Distill { session, apply },
+    })) = parse_line("/context distill --session main --apply")
+    else {
+        panic!("`/context distill` must build Verb::Context::Distill");
+    };
+    assert_eq!(session.as_deref(), Some("main"));
+    assert!(apply);
+
+    let Parsed::Run(Verb::Handoff(handoff)) =
+        parse_line("/handoff retry backoff --budget 300 --output out.md")
+    else {
+        panic!("`/handoff <task>` must build Verb::Handoff");
+    };
+    assert_eq!(
+        handoff.task,
+        vec!["retry".to_string(), "backoff".to_string()]
+    );
+    assert_eq!(handoff.budget, 300);
+    assert_eq!(handoff.output.as_deref(), Some("out.md"));
+    let Parsed::Run(Verb::Handoff(bare)) = parse_line("/handoff") else {
+        panic!("bare `/handoff` keeps the bundle path");
+    };
+    assert!(bare.task.is_empty());
+    assert!(matches!(
+        parse_line("/handoff retry --budget nope"),
+        Parsed::Usage(_)
+    ));
+    assert!(matches!(
+        parse_line("/context diff --since-ms nope"),
+        Parsed::Usage(_)
+    ));
 }
 
 #[test]

@@ -2905,6 +2905,36 @@ pub enum ContextCommand {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Show bi-temporal revisions, supersessions, corrections and forget state
+    /// for one entity, with timestamps, actors/sources and changed values.
+    Timeline {
+        /// Vault entity id, citation (`vault://entity/<id>`), or name.
+        #[arg(value_name = "ENTITY_OR_ID")]
+        target: String,
+        /// Maximum history entries to show (most recent kept).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Summarize changed files/symbols/call edges and vault belief changes
+    /// since a git base or recorded watermark.
+    Diff {
+        /// Git ref to diff against (defaults to HEAD).
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// Epoch milliseconds to compare against instead of git (mtime + vault windows).
+        #[arg(long = "since-ms", value_name = "MS")]
+        since_ms: Option<i64>,
+    },
+    /// Propose 1-5 candidate beliefs from a session transcript and workspace
+    /// changes; dry run unless --apply is given.
+    Distill {
+        /// Session name (defaults to the most recent session).
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+        /// Store the proposed items in the vault (never implied).
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 /// Arguments for `mn sandbox`.
@@ -3619,10 +3649,22 @@ pub struct HandoffArgs {
     pub json: bool,
 }
 
-/// `mn handoff` — bundle a session for transfer to another machine.
+/// `mn handoff` - portable task handoff packet, or a session bundle when no
+/// task is given.
 #[derive(Debug, Args)]
 pub struct HandoffTopArgs {
-    /// Where to write the bundle.
+    /// Task to build a portable handoff packet for (vault beliefs, code graph,
+    /// goal/plan, session summary). Omit to write a session transfer bundle.
+    #[arg(value_name = "TASK")]
+    pub task: Vec<String>,
+    /// Token budget for the handoff packet.
+    #[arg(long, value_name = "N", default_value_t = 1200)]
+    pub budget: usize,
+    /// Write the Markdown handoff packet to this file (atomic-ish) and print
+    /// the path plus a summary.
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<String>,
+    /// Where to write the session bundle (legacy, only when no task is given).
     #[arg(long, value_name = "PATH")]
     pub path: Option<String>,
 }

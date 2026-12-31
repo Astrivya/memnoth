@@ -422,7 +422,7 @@ pub(crate) fn guide_markdown(profile: Profile) -> String {
 pub enum Profile {
     /// Minimal profile with 6 tools (for coding agents)
     Micro,
-    /// Memory profile with 32 tools: the vault surface, the unified context
+    /// Memory profile with 33 tools: the vault surface, the unified context
     /// layer, the **temporal quartet**, vault hygiene (`mem_duplicates` /
     /// `mem_merge`), the index-health verbs that let a host check its own
     /// index, and the clock.
@@ -430,12 +430,12 @@ pub enum Profile {
     /// Coordination profile with 16 tools
     Coord,
     /// Code-intelligence profile: the KG navigation verbs, the context reads
-    /// (search/explain/pack/stale), the same index health set, the
+    /// (search/explain/pack/stale/handoff), the same index health set, the
     /// filesystem/git toolbox, and (with `MEMNOTH_WEB_RESEARCH=1`) the two
     /// web-research egress tools.
     Code,
-    /// Full profile: every tool in `TOOL_PROFILES` (71 of them). `tools/list`
-    /// advertises 61 by default and 63 with `MEMNOTH_WEB_RESEARCH=1`; 9
+    /// Full profile: every tool in `TOOL_PROFILES` (72 of them). `tools/list`
+    /// advertises 62 by default and 64 with `MEMNOTH_WEB_RESEARCH=1`; 9
     /// secondary `kg_*` tools are reached through `kg_more` (`visible.rs`), so
     /// "defined" and "advertised" are different counts. There is deliberately
     /// NO allowlist for Full — `allows` is unconditional, so a new tool is
@@ -462,7 +462,7 @@ impl Profile {
     ///
     /// **Refuses an unrecognised value.** This process decides which tools a host
     /// is even told about, so a typo must not widen the surface: a machine whose
-    /// operator meant `memory` (32 tools) used to expose `full` (63 tools), and
+    /// operator meant `memory` (33 tools) used to expose `full` (64 tools), and
     /// the only signal was one stderr line nobody reads.
     pub fn from_env() -> anyhow::Result<Self> {
         let raw = std::env::var("MEMNOTH_MCP_PROFILE").ok();
@@ -572,7 +572,7 @@ impl Profile {
 /// applies: `memorix` ships micro 9 / lite 20 / team 28 / full 40+, `codegraph`
 /// advertises one tool by default, `codebase-memory-mcp` ships 15. `Memory` is
 /// what a memory-focused host loads *instead of* a bigger profile, so it is
-/// held at 32 — the ceiling covered the unified context layer's eight
+/// held at 33 — the ceiling covered the unified context layer's nine
 /// canonical tools as the single memory surface. The shape rule behind that
 /// ceiling outlived the number: code navigation stays in `code` rather than
 /// being absorbed, so `Memory` grows only when the memory category itself does.

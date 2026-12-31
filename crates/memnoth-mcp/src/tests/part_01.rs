@@ -181,11 +181,11 @@ async fn legacy_stdio_lifecycle_keeps_the_profile_tool_boundary() {
 }
 
 #[test]
-fn tools_list_full_surface_has_61() {
+fn tools_list_full_surface_has_62() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(2, "tools/list", json!({}))).unwrap();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 61);
+    assert_eq!(tools.len(), 62);
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn coord_task_dependency_complete_and_release_tools_work() {
 #[test]
 fn schemas_declare_required_and_descriptions() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 55);
+    assert_eq!(defs.len(), 56);
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         let s = &def["inputSchema"];
@@ -340,7 +340,7 @@ fn kg_index_advertises_the_embed_opt_out() {
 #[test]
 fn annotations_classify_all_tools() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 55);
+    assert_eq!(defs.len(), 56);
     let mut read_only = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap().to_string();
@@ -367,6 +367,7 @@ fn annotations_classify_all_tools() {
         read_only,
         vec![
             "context_explain",
+            "context_handoff",
             "context_pack",
             "context_search",
             "context_stale",
@@ -853,10 +854,10 @@ fn profile_filters_tool_list() {
             .len()
     };
     assert_eq!(count(Profile::Micro), 6);
-    assert_eq!(count(Profile::Memory), 32);
-    assert_eq!(count(Profile::Code), 26);
+    assert_eq!(count(Profile::Memory), 33);
+    assert_eq!(count(Profile::Code), 27);
     assert_eq!(count(Profile::Coord), 16);
-    assert_eq!(count(Profile::Full), 61);
+    assert_eq!(count(Profile::Full), 62);
 }
 
 /// The moat, asserted by name — with the docstring's own reason in the

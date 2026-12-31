@@ -19,6 +19,7 @@
 pub mod assemble;
 pub mod budget;
 pub mod compact;
+pub mod handoff;
 pub mod instruct;
 pub mod manifest;
 pub mod stable;
@@ -26,6 +27,7 @@ pub mod stable;
 pub use assemble::{Assembly, Layer, Piece, PieceReceipt, Receipt, assemble, prefix_hash};
 pub use budget::{Allocation, Budget, DropReason, Item, Slot, allocate, estimate_tokens};
 pub use compact::{Fact, FactKind, Selection, retention_ok, select};
+pub use handoff::{HANDOFF_SCHEMA, HandoffInput, assemble as assemble_handoff};
 pub use instruct::{
     DropReason as InstructionDropReason, Dropped, InstructionSet, Rule, RuleKind, Scope, load_from,
     merge, parse,

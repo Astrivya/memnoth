@@ -50,6 +50,12 @@ fn mcp_registry() -> Registry {
             crate::context::stale(surface.engine(), surface.workspace(), args)
         },
     });
+    registry.add(McpTool {
+        def: &TOOL_CONTEXT_HANDOFF,
+        call: |args, surface| {
+            crate::context::handoff(surface.engine(), surface.workspace(), args)
+        },
+    });
 
     // ── vault surface ────────────────────────────────────────────────────
     registry.add(McpTool {

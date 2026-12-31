@@ -405,8 +405,22 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             }))
         }
         "handoff" => {
-            let (flags, _) = split_flags(&args);
+            let (flags, positional) = split_flags(&args);
+            let budget = match flags.get("budget") {
+                Some(value) => match value.parse() {
+                    Ok(budget) => budget,
+                    Err(_) => {
+                        return Parsed::Usage(
+                            "--budget must be a whole number of tokens".to_string(),
+                        );
+                    }
+                },
+                None => 1200,
+            };
             Parsed::Run(Verb::Handoff(HandoffTopArgs {
+                task: positional,
+                budget,
+                output: flags.get("output").cloned(),
                 path: flags.get("path").cloned(),
             }))
         }

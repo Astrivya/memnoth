@@ -81,7 +81,7 @@ pub struct Call {
 }
 
 /// `$MEMNOTH_HOME`, else `$HOME/.memnoth` (or `%USERPROFILE%` on Windows).
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("MEMNOTH_HOME") {
         return Some(PathBuf::from(explicit));
     }

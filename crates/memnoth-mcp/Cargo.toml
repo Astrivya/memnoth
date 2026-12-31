@@ -32,6 +32,7 @@ anyhow = "1"
 # from one dataset instead of two lists that drift.
 memnoth-capability = { version = "0.3.2", path = "../memnoth-capability" }
 memnoth-engine = { version = "0.3.2", path = "../memnoth-engine" }
+memnoth-context = { version = "0.3.2", path = "../memnoth-context" }
 memnoth-ingest = { version = "0.3.2", path = "../memnoth-ingest" }
 memnoth-coord = { version = "0.3.2", path = "../memnoth-coord" }
 memnoth-codegraph = { version = "0.3.2", path = "../memnoth-codegraph", default-features = false }

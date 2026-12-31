@@ -2325,7 +2325,7 @@ mod tests {
             (
                 "full catalogue",
                 all.clone(),
-                "55 tools [context_correct,context_explain,context_forget,context_pack,context_remember,context_search,context_stale,context_supersede,coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_complete,coord_task_create,coord_task_list,coord_task_release,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,memnoth_status,search_all,web_fetch,web_search]: 33 read-only, 9 destructive".to_string(),
+                "56 tools [context_correct,context_explain,context_forget,context_handoff,context_pack,context_remember,context_search,context_stale,context_supersede,coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_complete,coord_task_create,coord_task_list,coord_task_release,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,memnoth_status,search_all,web_fetch,web_search]: 34 read-only, 9 destructive".to_string(),
             ),
         ];
         for (label, definitions, expected) in cases {

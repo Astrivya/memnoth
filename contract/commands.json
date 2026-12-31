@@ -1,5 +1,5 @@
 {
-  "command_count": 226,
+  "command_count": 229,
   "commands": [
     {
       "cli_path": [
@@ -13249,7 +13249,8 @@
       "json_output": true,
       "min_version": null,
       "related": [
-        "merge"
+        "merge",
+        "context.pack"
       ],
       "slash": {
         "aliases": [],
@@ -13259,9 +13260,9 @@
         ],
         "danger": "safe",
         "deprecated": null,
-        "description": "Bundle a session for transfer to another machine",
+        "description": "Build a portable task handoff packet, or bundle a session when no task is given",
         "examples": [
-          "handoff"
+          "handoff retry backoff --budget 1200 --output handoff.md"
         ],
         "hidden": true,
         "long_description": null,
@@ -13272,7 +13273,61 @@
           {
             "default": null,
             "deprecated": null,
-            "description": "Where to write the bundle",
+            "description": "Task to build a handoff packet for",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "task",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": true,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": 1200,
+            "deprecated": null,
+            "description": "Token budget for the handoff packet",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "budget",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Write the Markdown packet to this path",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "output",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Where to write the session bundle (no task)",
             "env": null,
             "hidden": false,
             "long": null,
@@ -15907,6 +15962,235 @@
               "max": null,
               "min": null,
               "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "context"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "context",
+        "timeline"
+      ],
+      "handler": "context_timeline",
+      "id": "context.timeline",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "context.search",
+        "context.explain",
+        "vault.history"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "session",
+        "categories": [
+          "context"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show bi-temporal revisions, supersessions, corrections and forget state for one entity",
+        "examples": [
+          "context timeline RetryPolicy --limit 20"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "timeline",
+        "overlay": "none",
+        "palette": "context timeline <entity-or-id>",
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Vault entity id, citation or name",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "target",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": 50,
+            "deprecated": null,
+            "description": "Maximum history entries to show",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "limit",
+            "param_type": {
+              "max": null,
+              "min": null,
+              "type": "integer"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "context"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "context",
+        "diff"
+      ],
+      "handler": "context_diff",
+      "id": "context.diff",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "context.timeline",
+        "context.stale",
+        "kg.review"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "session",
+        "categories": [
+          "context"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Summarize changed files/symbols/call edges and vault belief changes since a git base or watermark",
+        "examples": [
+          "context diff --base origin/main"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "diff",
+        "overlay": "none",
+        "palette": "context diff",
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Git ref to diff against (defaults to HEAD)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "base",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Epoch milliseconds to compare against instead of git",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "since-ms",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "context"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "context",
+        "distill"
+      ],
+      "handler": "context_distill",
+      "id": "context.distill",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "context.remember",
+        "context.timeline",
+        "session.status"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "session",
+        "categories": [
+          "context"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Propose 1-5 candidate beliefs from a session transcript and workspace changes; dry run unless --apply",
+        "examples": [
+          "context distill --session main"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "distill",
+        "overlay": "none",
+        "palette": "context distill",
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Session name (defaults to most recent)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "session",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Store the proposed items in the vault (default dry run)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "apply",
+            "param_type": {
+              "type": "boolean"
             },
             "position": null,
             "positional": false,

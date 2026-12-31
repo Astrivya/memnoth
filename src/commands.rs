@@ -1773,7 +1773,22 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Redo => crate::tui::commands::redo::run(ctx),
         Verb::Delegate(args) => crate::tui::commands::delegate::run(ctx, &args.name, &args.task),
         Verb::Merge(args) => crate::tui::commands::merge::run(ctx, &args.branch),
-        Verb::Handoff(args) => crate::tui::commands::handoff::run(ctx, args.path.as_deref()),
+        Verb::Handoff(args) => {
+            if args.task.is_empty() {
+                crate::tui::commands::handoff::run(
+                    ctx,
+                    args.path.as_deref().or(args.output.as_deref()),
+                )
+            } else {
+                crate::context::handoff::packet(
+                    ctx,
+                    &args.task,
+                    args.budget,
+                    args.output.as_deref(),
+                    ctx.json,
+                )
+            }
+        }
         Verb::Compact(args) => crate::tui::commands::compact::run(ctx, args.focus.as_deref()),
         Verb::Btw(args) => crate::tui::commands::btw::run(ctx, &args.question),
         Verb::Recap => crate::tui::commands::recap::run(ctx),
@@ -2028,6 +2043,15 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 *limit,
                 ctx.json,
             ),
+            ContextCommand::Timeline { target, limit } => {
+                crate::context::timeline::timeline(ctx, target, *limit, ctx.json)
+            }
+            ContextCommand::Diff { base, since_ms } => {
+                crate::context::diff::diff(ctx, base.as_deref(), *since_ms, ctx.json)
+            }
+            ContextCommand::Distill { session, apply } => {
+                crate::context::distill::distill(ctx, session.as_deref(), *apply, ctx.json)
+            }
         },
         Verb::ContextCompile(args) => {
             let data = crate::context_compile_verb::run(args)

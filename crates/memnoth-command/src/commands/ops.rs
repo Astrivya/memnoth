@@ -5819,15 +5819,25 @@ pub fn build_p0_registry() -> RegistryBuilder {
         cloud_spec(
             "handoff",
             &["handoff"],
-            "Bundle a session for transfer to another machine",
-            vec![ParamSpec {
-                required: false,
-                ..ParamSpec::string("path", "Where to write the bundle")
-            }],
+            "Build a portable task handoff packet, or bundle a session when no task is given",
+            vec![
+                ParamSpec {
+                    required: false,
+                    positional: true,
+                    ..ParamSpec::string("task", "Task to build a handoff packet for")
+                },
+                ParamSpec::integer_opt("budget", "Token budget for the handoff packet", 1200),
+                ParamSpec::string_opt("output", "Write the Markdown packet to this path", ""),
+                ParamSpec::string_opt(
+                    "path",
+                    "Where to write the session bundle (no task)",
+                    "",
+                ),
+            ],
             DangerLevel::Safe,
             AuthLevel::None,
-            "handoff",
-            &["merge"],
+            "handoff retry backoff --budget 1200 --output handoff.md",
+            &["merge", "context.pack"],
         ),
         cloud_spec(
             "compact",
@@ -6562,6 +6572,64 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 &["context.search", "kg.status"],
             );
             spec.slash.palette = Some("context stale".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec::string("target", "Vault entity id, citation or name").positional(0),
+                ParamSpec::integer_opt("limit", "Maximum history entries to show", 50),
+            ];
+            let mut spec = cloud_spec(
+                "context.timeline",
+                &["context", "timeline"],
+                "Show bi-temporal revisions, supersessions, corrections and forget state for one entity",
+                params,
+                DangerLevel::Safe,
+                AuthLevel::Session,
+                "context timeline RetryPolicy --limit 20",
+                &["context.search", "context.explain", "vault.history"],
+            );
+            spec.slash.palette = Some("context timeline <entity-or-id>".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec::string_opt("base", "Git ref to diff against (defaults to HEAD)", ""),
+                ParamSpec::string_opt(
+                    "since-ms",
+                    "Epoch milliseconds to compare against instead of git",
+                    "",
+                ),
+            ];
+            let mut spec = cloud_spec(
+                "context.diff",
+                &["context", "diff"],
+                "Summarize changed files/symbols/call edges and vault belief changes since a git base or watermark",
+                params,
+                DangerLevel::Safe,
+                AuthLevel::Session,
+                "context diff --base origin/main",
+                &["context.timeline", "context.stale", "kg.review"],
+            );
+            spec.slash.palette = Some("context diff".into());
+            spec
+        },
+        {
+            let params = vec![
+                ParamSpec::string_opt("session", "Session name (defaults to most recent)", ""),
+                ParamSpec::bool("apply", "Store the proposed items in the vault (default dry run)"),
+            ];
+            let mut spec = cloud_spec(
+                "context.distill",
+                &["context", "distill"],
+                "Propose 1-5 candidate beliefs from a session transcript and workspace changes; dry run unless --apply",
+                params,
+                DangerLevel::LocalWrite,
+                AuthLevel::Session,
+                "context distill --session main",
+                &["context.remember", "context.timeline", "session.status"],
+            );
+            spec.slash.palette = Some("context distill".into());
             spec
         },
     ];
