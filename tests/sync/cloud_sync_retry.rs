@@ -41,7 +41,13 @@ impl FakeCloud {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // The listener is non-blocking so the loop can poll the
+                        // stop flag; explicitly put each accepted stream back
+                        // into blocking mode. Windows can inherit the listener
+                        // mode, otherwise a partial request is answered early
+                        // and the client retries as a network error.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         read_request(&mut stream);
                         request_log.lock().unwrap().push(Instant::now());
                         let status = statuses.get(index).copied().unwrap_or(503);
