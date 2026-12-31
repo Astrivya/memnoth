@@ -252,6 +252,10 @@ name = "memory_compiler"
 path = "tests/context/memory_compiler.rs"
 
 [[test]]
+name = "context_verbs"
+path = "tests/context/context_verbs.rs"
+
+[[test]]
 name = "audit_chain"
 path = "tests/evidence/audit_chain.rs"
 
@@ -650,6 +654,10 @@ path = "tests/tui/first_run_ux.rs"
 [[test]]
 name = "slash_hierarchy"
 path = "tests/tui/slash_hierarchy.rs"
+
+[[test]]
+name = "context_slash"
+path = "tests/tui/context_slash.rs"
 
 [[test]]
 name = "surfaces"

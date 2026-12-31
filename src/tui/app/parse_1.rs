@@ -219,7 +219,11 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "usage" => Parsed::Usage("usage: /usage [--json]".to_string()),
         "diff" => Parsed::DiffOverlay,
         "rewind" => Parsed::RewindOverlay,
-        "context" => Parsed::ContextOverlay,
+        // Bare `/context` keeps the existing context-window surface; a
+        // subcommand (`search`, `remember`, `explain`, `pack`, `stale`) routes
+        // through the same unified context verb the CLI runs.
+        "context" if args.is_empty() => Parsed::ContextOverlay,
+        "context" => parse_context(&args),
         "checkpoints" => Parsed::CheckpointsOverlay,
         // The screen-backed receipt verbs: bare opens the picker (sessions for
         // context-verify, workspace files for exit-ramp); a typed path runs the

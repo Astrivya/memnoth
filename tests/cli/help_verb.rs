@@ -59,12 +59,16 @@ fn dash_help_lists_the_features_section() {
         "must lead with Commands:\n{text}"
     );
     assert!(
-        text.contains("Features (17):"),
+        text.contains("Features (18):"),
         "must list the remaining features under Features:\n{text}"
     );
     assert!(
         text.contains("team-pack"),
         "a feature verb must be discoverable without knowing help --all:\n{text}"
+    );
+    assert!(
+        text.contains("context"),
+        "the unified context verb must be discoverable in --help:\n{text}"
     );
 }
 
@@ -183,12 +187,16 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
     // discover them by browsing instead of knowing a name in advance.
     assert_eq!(
         features.len(),
-        17,
+        18,
         "feature count changed; update this pin deliberately"
     );
     assert!(
         features.contains(&"team-pack".to_string()),
         "a feature verb must be listed as a feature"
+    );
+    assert!(
+        features.contains(&"context".to_string()),
+        "the unified context verb must be listed as a feature"
     );
     // The hidden raw-JSON kernels and team-routing-check are gone from the
     // binary entirely.
@@ -208,7 +216,7 @@ fn twelve_core_verbs_head_the_help_and_tranche_verbs_follow_as_features_inner() 
         .find("Commands:")
         .expect("help must have a Commands section");
     let features_at = rendered
-        .find("Features (17):")
+        .find("Features (18):")
         .expect("help must have a Features section");
     assert!(
         commands_at < features_at,

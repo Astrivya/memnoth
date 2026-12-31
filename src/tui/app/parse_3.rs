@@ -487,6 +487,190 @@ fn parse_remember(rest: &[String]) -> Parsed {
         },
     }))
 }
+const CONTEXT_USAGE: &str = "usage: /context <search <query>|remember <kind> <text>|explain <id-or-query>|pack <task>|stale>";
+
+/// `/context search|remember|explain|pack|stale` — the same unified context
+/// verb the CLI exposes, built inline so the session parser and `mn context`
+/// cannot drift about flags or defaults.
+fn parse_context(args: &[String]) -> Parsed {
+    let Some(action) = args.first() else {
+        return Parsed::Usage(CONTEXT_USAGE.to_string());
+    };
+    let rest = &args[1..];
+    match action.as_str() {
+        "help" | "--help" | "-h" => Parsed::Usage(CONTEXT_USAGE.to_string()),
+        "search" => {
+            let (flags, positional) = split_flags(rest);
+            if positional.is_empty() {
+                return Parsed::Usage(
+                    "usage: /context search <query> [--scope all|vault|code] [--type TYPE] [--as-of WHEN]"
+                        .to_string(),
+                );
+            }
+            let limit = match flags.get("limit") {
+                Some(value) => match value.parse() {
+                    Ok(limit) => limit,
+                    Err(_) => {
+                        return Parsed::Usage(
+                            "usage: /context search <query> [--limit N]".to_string(),
+                        );
+                    }
+                },
+                None => 10,
+            };
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Search {
+                    query: positional,
+                    scope: flags
+                        .get("scope")
+                        .cloned()
+                        .unwrap_or_else(|| "all".to_string()),
+                    type_filter: flags
+                        .get("type")
+                        .or_else(|| flags.get("kind"))
+                        .cloned(),
+                    as_of: flags
+                        .get("as-of")
+                        .or_else(|| flags.get("as_of"))
+                        .cloned(),
+                    limit,
+                },
+            }))
+        }
+        "remember" => {
+            let (flags, positional) = split_flags(rest);
+            let Some((kind, text)) = positional.split_first() else {
+                return Parsed::Usage(
+                    "usage: /context remember <kind> <text> [--name NAME] [--scope SCOPE] [--confidence N]"
+                        .to_string(),
+                );
+            };
+            let lower = kind.to_ascii_lowercase();
+            if !crate::context::unified::ALLOWED_KINDS.contains(&lower.as_str()) {
+                return Parsed::Usage(format!(
+                    "unknown context kind {kind:?}; use one of {}",
+                    crate::context::unified::ALLOWED_KINDS.join(", ")
+                ));
+            }
+            if text.is_empty() {
+                return Parsed::Usage(
+                    "usage: /context remember <kind> <text> [--name NAME] [--scope SCOPE]".to_string(),
+                );
+            }
+            let confidence = match flags.get("confidence") {
+                Some(value) => match value.parse::<f64>() {
+                    Ok(confidence) => Some(confidence),
+                    Err(_) => {
+                        return Parsed::Usage(
+                            "--confidence must be between 0.0 and 1.0".to_string(),
+                        );
+                    }
+                },
+                None => None,
+            };
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Remember {
+                    kind: lower,
+                    text: text.to_vec(),
+                    name: flags.get("name").cloned(),
+                    scope: flags
+                        .get("scope")
+                        .cloned()
+                        .unwrap_or_else(|| "workspace".to_string()),
+                    confidence,
+                },
+            }))
+        }
+        "explain" => {
+            let (flags, positional) = split_flags(rest);
+            let id = match flags.get("id") {
+                Some(value) => match value.parse::<i64>() {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        return Parsed::Usage("--id must be a vault entity id".to_string());
+                    }
+                },
+                None => None,
+            };
+            let symbol = flags.get("symbol").cloned();
+            if positional.is_empty() && id.is_none() && symbol.is_none() {
+                return Parsed::Usage("usage: /context explain <id-or-query>".to_string());
+            }
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Explain {
+                    target: positional.join(" "),
+                    symbol,
+                    id,
+                    as_of: flags
+                        .get("as-of")
+                        .or_else(|| flags.get("as_of"))
+                        .cloned(),
+                },
+            }))
+        }
+        "pack" => {
+            let (flags, positional) = split_flags(rest);
+            if positional.is_empty() {
+                return Parsed::Usage(
+                    "usage: /context pack <task> [--budget N] [--scope all|vault|code]".to_string(),
+                );
+            }
+            let budget = match flags.get("budget") {
+                Some(value) => match value.parse() {
+                    Ok(budget) => budget,
+                    Err(_) => {
+                        return Parsed::Usage("--budget must be a whole number of tokens".to_string());
+                    }
+                },
+                None => 1200,
+            };
+            let limit = flags
+                .get("limit")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(20);
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Pack {
+                    task: positional,
+                    budget,
+                    scope: flags
+                        .get("scope")
+                        .cloned()
+                        .unwrap_or_else(|| "all".to_string()),
+                    type_filter: flags
+                        .get("type")
+                        .or_else(|| flags.get("kind"))
+                        .cloned(),
+                    as_of: flags
+                        .get("as-of")
+                        .or_else(|| flags.get("as_of"))
+                        .cloned(),
+                    limit,
+                },
+            }))
+        }
+        "stale" => {
+            let (flags, positional) = split_flags(rest);
+            let limit = flags
+                .get("limit")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(100);
+            Parsed::Run(Verb::Context(ContextArgs {
+                action: ContextCommand::Stale {
+                    name: flags
+                        .get("name")
+                        .cloned()
+                        .or_else(|| positional.first().cloned()),
+                    scope: flags.get("scope").cloned(),
+                    limit,
+                },
+            }))
+        }
+        other => Parsed::Unknown(format!(
+            "unknown context subcommand {other:?} — use search, remember, explain, pack or stale"
+        )),
+    }
+}
+
 fn parse_kg(args: &[String]) -> Parsed {
     let Some(action) = args.first() else {
         return Parsed::Usage(KG_USAGE.to_string());

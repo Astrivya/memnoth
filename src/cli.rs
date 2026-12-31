@@ -410,6 +410,9 @@ pub enum Verb {
     /// Propose-only watchdog evaluation of watch signals from a JSON file.
     #[command(display_order = 1000)]
     Watchdog(WatchdogArgs),
+    /// Unified cited context over vault beliefs and the code graph.
+    #[command(display_order = 1000)]
+    Context(ContextArgs),
     /// Compile a task-context manifest into shown and trimmed pieces.
     #[command(display_order = 1000)]
     ContextCompile(crate::context_compile_verb::CompileArgs),
@@ -2806,6 +2809,102 @@ pub struct GoalArgs {
     /// The completion condition to set, or omit to show it.
     #[arg(value_name = "CONDITION")]
     pub condition: Option<String>,
+}
+
+/// `memnoth context ...` — unified cited context over vault + code graph.
+#[derive(Debug, Args)]
+pub struct ContextArgs {
+    #[command(subcommand)]
+    pub action: ContextCommand,
+}
+
+/// Unified context subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ContextCommand {
+    /// Search vault beliefs and code symbols, with citations and provenance.
+    Search {
+        /// What to look for.
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        /// Which source to read: `all`, `vault` or `code`.
+        #[arg(long, value_name = "SCOPE", default_value = "all")]
+        scope: String,
+        /// Restrict to one belief or symbol type (for example `decision`, `fact`, `symbol`).
+        #[arg(long = "type", value_name = "TYPE")]
+        type_filter: Option<String>,
+        /// Answer as of this instant (RFC 3339, date, or epoch ms).
+        #[arg(long, value_name = "WHEN")]
+        as_of: Option<String>,
+        /// Maximum results to return.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Record a belief: `belief`, `fact`, `decision`, `lesson`, `gotcha` or `correction`.
+    Remember {
+        /// Belief kind: `belief`, `fact`, `decision`, `lesson`, `gotcha` or `correction`.
+        #[arg(value_name = "KIND")]
+        kind: String,
+        /// The belief itself.
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        /// Entity the belief is about; derived from the text when omitted.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Scope the belief applies to (for example `workspace`, `payments`).
+        #[arg(long, value_name = "SCOPE", default_value = "workspace")]
+        scope: String,
+        /// Confidence, 0.0–1.0.
+        #[arg(long)]
+        confidence: Option<f64>,
+    },
+    /// Explain the provenance and source chain for a belief id/name or code symbol.
+    Explain {
+        /// Vault entity id, citation, entity name, or code symbol.
+        #[arg(value_name = "ID_OR_QUERY")]
+        target: String,
+        /// Explain this code symbol directly.
+        #[arg(long, value_name = "SYMBOL")]
+        symbol: Option<String>,
+        /// Explain this vault entity id directly.
+        #[arg(long, value_name = "ID")]
+        id: Option<i64>,
+        /// Answer as of this instant (RFC 3339, date, or epoch ms).
+        #[arg(long, value_name = "WHEN")]
+        as_of: Option<String>,
+    },
+    /// Build a token-budgeted, cited context bundle for a task.
+    Pack {
+        /// The task to assemble context for.
+        #[arg(required = true, num_args = 1..)]
+        task: Vec<String>,
+        /// Token budget for the pack.
+        #[arg(long, value_name = "N", default_value_t = 1200)]
+        budget: usize,
+        /// Which source to read: `all`, `vault` or `code`.
+        #[arg(long, value_name = "SCOPE", default_value = "all")]
+        scope: String,
+        /// Restrict to one belief or symbol type.
+        #[arg(long = "type", value_name = "TYPE")]
+        type_filter: Option<String>,
+        /// Answer as of this instant (RFC 3339, date, or epoch ms).
+        #[arg(long, value_name = "WHEN")]
+        as_of: Option<String>,
+        /// Maximum candidates to consider.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List beliefs whose linked files or symbols are missing from workspace/graph.
+    Stale {
+        /// Restrict to entities whose name contains this filter.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Restrict to one belief scope.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Maximum stale rows to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
 }
 
 /// Arguments for `mn sandbox`.
