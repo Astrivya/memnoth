@@ -303,6 +303,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_metadata_does_not_release_a_snapshot_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        write_session(sessions.path(), "demo", 1);
+        let store = CheckpointStore::new(home.path());
+        let first = store
+            .create(sessions.path(), "demo", "first", None)
+            .unwrap();
+        let metadata = Path::new(&first.snapshot).with_extension("json");
+        std::fs::write(&metadata, b"bad metadata").unwrap();
+        let second = store
+            .create(sessions.path(), "demo", "second", None)
+            .unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(std::fs::read(metadata).unwrap(), b"bad metadata");
+    }
+
+    #[test]
     fn checkpoints_are_numbered_and_listed_in_order() {
         let home = tempfile::tempdir().unwrap();
         let sessions = tempfile::tempdir().unwrap();
