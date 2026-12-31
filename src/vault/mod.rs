@@ -16,7 +16,7 @@
 use anyhow::{Context, Result, bail};
 use memnoth_engine::{
     BeliefEvent, BeliefEventColumn, Entity, EntityKind, MemoryEngine, Relation, aliases_of,
-    belief_events_where, merge_entities, now_ms, vault_timeline,
+    belief_events_where, merge_entities, normalize_instant, now_ms, vault_timeline,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -2720,7 +2720,34 @@ pub fn import(
             .map_err(|e| vault_failure("import", "failed to look up an entity", e))?
             .into_iter()
             .next();
+        // A forgotten entry has no current version, so the current-only lookup
+        // above never sees it. Match a closed generation by name, kind and
+        // window so re-importing the same export is idempotent instead of
+        // adding another copy each time.
+        let existing_closed: Option<i64> = if existing.is_none() {
+            engine
+                .connection()
+                .query_row(
+                    "SELECT id FROM entities WHERE name = ?1 AND kind = ?2 AND valid_from = ?3 AND valid_to IS ?4 ORDER BY id LIMIT 1",
+                    params![
+                        entity.name,
+                        EntityKind::from_label(&entity.kind).as_str(),
+                        normalize_instant(entity.valid_from.unwrap_or(now)),
+                        entity.valid_to.map(normalize_instant)
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| vault_failure("import", "failed to look up a forgotten entity", e))?
+        } else {
+            None
+        };
         let entity_id = match existing {
+            None if existing_closed.is_some() => {
+                skipped += 1;
+                imported_ids.insert(entity.name.clone(), existing_closed.unwrap_or(0));
+                continue;
+            }
             Some(existing) => match on_conflict {
                 "skip" => {
                     skipped += 1;
@@ -2975,10 +3002,7 @@ pub fn gc(ctx: &AppContext, keep: usize, apply: bool) -> Result<Outcome, ErrorOu
     let now = now_ms();
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM (\
-                 SELECT id, ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY valid_from DESC, id DESC) AS rn\
-                 FROM observations WHERE valid_to IS NULL\
-             ) WHERE rn > ?1",
+            "SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY valid_from DESC, id DESC) AS rn FROM observations WHERE valid_to IS NULL) WHERE rn > ?1",
             params![keep as i64],
             |row| row.get(0),
         )
@@ -2989,12 +3013,7 @@ pub fn gc(ctx: &AppContext, keep: usize, apply: bool) -> Result<Outcome, ErrorOu
             .unchecked_transaction()
             .map_err(|e| vault_failure("gc", "failed to open a transaction", e))?;
         tx.execute(
-            "UPDATE observations SET valid_to = ?1 WHERE id IN (\
-                 SELECT id FROM (\
-                     SELECT id, ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY valid_from DESC, id DESC) AS rn\
-                     FROM observations WHERE valid_to IS NULL\
-                 ) WHERE rn > ?2\
-             )",
+            "UPDATE observations SET valid_to = ?1 WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY valid_from DESC, id DESC) AS rn FROM observations WHERE valid_to IS NULL) WHERE rn > ?2)",
             params![now, keep as i64],
         )
         .map_err(|e| vault_failure("gc", "failed to close stale observations", e))?;
