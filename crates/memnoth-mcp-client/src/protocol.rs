@@ -74,6 +74,16 @@ pub fn initialized() -> Value {
     notification("notifications/initialized", json!({}))
 }
 
+/// Tell the server nobody is waiting for request `id` any more, so it can stop
+/// working on it. Never sent for `initialize`, which the spec forbids
+/// cancelling.
+pub fn cancelled(id: u64) -> Value {
+    notification(
+        "notifications/cancelled",
+        json!({ "requestId": id, "reason": "the client stopped waiting" }),
+    )
+}
+
 /// A `ping`: does the server still answer? Any reply counts, including a
 /// method-not-found error, because either one proves somebody is reading.
 pub fn ping_version(id: u64, version: &str) -> Value {

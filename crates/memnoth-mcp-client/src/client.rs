@@ -385,6 +385,10 @@ pub enum ListenState {
 /// here and its failure degrades to [`ListenState::Unsupported`].
 const LISTEN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The most telling a server about an abandoned request may add to a call
+/// that already ran out of time.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Whether a discovery or `initialize` result advertises pushed tool-list
 /// changes (`capabilities.tools.listChanged`).
 fn tools_list_changed_advertised(result: &Value) -> bool {
@@ -939,6 +943,17 @@ impl Client {
                 }
                 Err(error) => {
                     let kind = classify_error(&error);
+                    // Giving up on a request does not stop it: the server
+                    // would keep working for nobody, and a retry would run
+                    // beside it.
+                    if kind == crate::recovery::ErrorKind::Timeout
+                        && let Some(id) = message.get("id").and_then(Value::as_u64)
+                    {
+                        drop(
+                            self.transport
+                                .notify(&protocol::cancelled(id), CANCEL_TIMEOUT),
+                        );
+                    }
                     let delay =
                         match retry_decision(&policy, kind, logical, retries_used, seed, None) {
                             RetryDecision::Retry(delay) => delay,
@@ -2322,6 +2337,74 @@ mod tests {
 
         assert_eq!(client.call("new", json!({})).unwrap().text(), "new");
         assert_eq!(*attempts.lock().unwrap(), 2);
+    }
+
+    /// Every attempt that timed out is cancelled, by its own id. One that was
+    /// answered is not, whether the answer was a result or an error.
+    #[test]
+    fn only_a_timed_out_attempt_is_cancelled() {
+        let cancelled = |seen: &SeenFrames| -> Vec<String> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame["method"] == "notifications/cancelled")
+                .map(|frame| frame["params"]["requestId"].to_string())
+                .collect()
+        };
+
+        let (mut client, seen, _) = connect(Scripted::probe_only(failing_calls(1)));
+        install_fake_clock_and_sleep(&mut client);
+        assert_eq!(
+            client.call_read_only("old", json!({})).unwrap().text(),
+            "ok"
+        );
+        let attempts = attempt_ids(&call_attempts(&seen));
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(cancelled(&seen), attempts[..1]);
+
+        let (mut client, seen, _) = connect(Scripted::probe_only(Box::new(|message| {
+            Ok(match message["method"].as_str() {
+                Some("server/discover") => discover_with(message, None, false),
+                _ => json!({ "jsonrpc": "2.0", "id": message["id"],
+                    "error": { "code": -32602, "message": "bad arguments" } }),
+            })
+        })));
+        assert!(client.call("old", json!({})).is_err());
+        assert!(cancelled(&seen).is_empty());
+    }
+
+    /// Over a real process: the server is told, and the call still fails with
+    /// the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_stdio_server_is_told_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("told");
+        let script = format!(
+            r#"read -r _; echo '{{"jsonrpc":"2.0","id":2,"result":{{"protocolVersions":["2026-07-28"]}}}}'
+            read -r _; read -r line; printf '%s' "$line" > '{0}.part'; mv '{0}.part' '{0}'; read -r _"#,
+            told.display()
+        );
+        let transport = crate::StdioTransport::spawn(
+            "sh",
+            &["-c".to_string(), script],
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let policy = RecoveryPolicy {
+            call_timeout: Duration::from_millis(200),
+            ..RecoveryPolicy::default()
+        };
+        let mut client = Client::connect_with_policy(Box::new(transport), policy).unwrap();
+        let error = format!("{:#}", client.call("slow", json!({})).unwrap_err());
+        assert!(error.contains("timed out"), "{error}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !told.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let line: Value = serde_json::from_str(&std::fs::read_to_string(told).unwrap()).unwrap();
+        assert_eq!(line, protocol::cancelled(3));
     }
 
     #[test]
