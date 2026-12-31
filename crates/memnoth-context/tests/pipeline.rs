@@ -82,7 +82,7 @@ fn a_turn_is_assembled_from_instructions_budget_and_memory() {
     assert!(first.tail.contains("vault writes go through the lease"));
     assert_eq!(
         first.receipt.total_tokens,
-        first.receipt.layer_tokens.iter().sum()
+        first.receipt.layer_tokens.iter().sum::<usize>()
     );
 
     // A tool result arrives. The tail changes; the cacheable prefix does not.
