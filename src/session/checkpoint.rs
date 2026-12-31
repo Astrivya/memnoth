@@ -88,17 +88,33 @@ impl CheckpointStore {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("cannot create {}", dir.display()))?;
 
-        let seq = self
-            .list(session)
-            .unwrap_or_default()
-            .last()
-            .map(|row| row.seq + 1)
-            .unwrap_or(1);
+        let mut highest = 0usize;
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("json" | "jsonl")
+            ) && let Some(seq) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                highest = highest.max(seq);
+            }
+        }
+        let seq = highest
+            .checked_add(1)
+            .context("checkpoint sequence exhausted")?;
         let snapshot = dir.join(format!("{seq}.jsonl"));
-        std::fs::copy(&source, &snapshot).with_context(|| {
-            format!("cannot copy {} to {}", source.display(), snapshot.display())
-        })?;
-
+        let mut input = std::fs::File::open(&source)?;
+        let mut output = std::fs::File::create_new(&snapshot)
+            .context("cannot reserve checkpoint; retry /checkpoint")?;
+        if let Err(error) = std::io::copy(&mut input, &mut output) {
+            drop(output);
+            let _ = std::fs::remove_file(&snapshot);
+            return Err(error).context("cannot copy session into checkpoint");
+        }
+        drop(output);
         let checkpoint = Checkpoint {
             seq,
             name: label.trim().chars().take(80).collect::<String>(),
