@@ -309,7 +309,7 @@ pub fn default_memnoth_help() -> KeyBindingHelp {
     let mut commands = KeyBindingGroup::new("commands");
     commands.add_binding(KeyBinding::new(
         "/",
-        "discover",
+        "commands",
         "open the command dropdown",
     ));
     commands.add_binding(KeyBinding::new("/search", "search", "vault and code graph"));
