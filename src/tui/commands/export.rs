@@ -26,10 +26,9 @@ fn export(ctx: &AppContext, path: Option<&str>) -> Result<Outcome> {
     let session = Session::load(&source)
         .with_context(|| format!("cannot read session {}", source.display()))?;
 
-    let output = path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{session_name}.md")));
+    let requested = path.map(PathBuf::from);
     let markdown = render(&session_name, &session);
+    let output = resolve_output_in(std::path::Path::new(""), requested, &session_name)?;
     std::fs::write(&output, &markdown)
         .with_context(|| format!("cannot write {}", output.display()))?;
 
@@ -56,6 +55,49 @@ fn export(ctx: &AppContext, path: Option<&str>) -> Result<Outcome> {
             "bytes": markdown.len(),
         }),
     ))
+}
+
+/// Choose where to write an export without silently replacing a file Memnoth
+/// did not write. A previous export of the same chat may be replaced; any other
+/// existing file is refused for an explicit path and gets a numbered sibling on
+/// the default path.
+fn resolve_output_in(
+    base: &std::path::Path,
+    requested: Option<PathBuf>,
+    session_name: &str,
+) -> std::result::Result<PathBuf, ErrorOutcome> {
+    let explicit = requested.is_some();
+    let mut output = requested.unwrap_or_else(|| base.join(format!("{session_name}.md")));
+    if !output.exists() {
+        return Ok(output);
+    }
+    if is_export_of(&output, session_name) {
+        return Ok(output);
+    }
+    if explicit {
+        return Err(ErrorOutcome::usage(format!(
+            "refusing to overwrite {}: it was not written by an export of {session_name}",
+            output.display()
+        ))
+        .with_fix("choose another path with --path or /export <path>"));
+    }
+    for number in 2.. {
+        let candidate = output.with_file_name(format!("{session_name}-{number}.md"));
+        if !candidate.exists() || is_export_of(&candidate, session_name) {
+            output = candidate;
+            break;
+        }
+    }
+    Ok(output)
+}
+
+/// Whether a path already holds a Memnoth transcript export of this session.
+fn is_export_of(path: &std::path::Path, session_name: &str) -> bool {
+    let Ok(existing) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    existing.starts_with(&format!("# Session {session_name}\n"))
+        || existing.starts_with(&format!("# Session {session_name}\r\n"))
 }
 
 /// The Markdown a transcript export is made of.
@@ -118,6 +160,25 @@ pub(crate) fn render(name: &str, session: &Session) -> String {
 mod tests {
     use super::*;
     use memnoth_session::Role;
+
+    #[test]
+    fn export_refuses_to_replace_a_file_memnoth_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let owned = dir.path().join("main.md");
+        std::fs::write(&owned, "MY NOTES\n").unwrap();
+
+        let chosen = resolve_output_in(dir.path(), None, "main").unwrap();
+        assert_ne!(chosen, owned);
+        assert_eq!(chosen, dir.path().join("main-2.md"));
+        assert_eq!(std::fs::read_to_string(&owned).unwrap(), "MY NOTES\n");
+
+        let explicit = resolve_output_in(dir.path(), Some(owned.clone()), "main");
+        assert!(explicit.is_err());
+        assert_eq!(std::fs::read_to_string(&owned).unwrap(), "MY NOTES\n");
+
+        std::fs::write(&owned, "# Session main\n\nold export\n").unwrap();
+        assert_eq!(resolve_output_in(dir.path(), None, "main").unwrap(), owned);
+    }
 
     #[test]
     fn the_transcript_names_every_role_and_counts_what_it_wrote() {
