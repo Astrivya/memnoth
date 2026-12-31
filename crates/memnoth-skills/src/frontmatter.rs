@@ -116,11 +116,28 @@ pub struct SkillExample {
 }
 
 /// Parse a SKILL.md file and extract frontmatter and content.
+///
+/// A file without a frontmatter header takes its skill name from its folder
+/// (the usual `skill-name/SKILL.md` layout) instead of a shared `unnamed` that
+/// would make every such skill collide on add.
 pub fn parse_skill_file(path: &Path) -> Result<SkillFrontmatter> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read skill file: {}", path.display()))?;
 
-    parse_skill_content(&content)
+    let mut parsed = parse_skill_content(&content)?;
+    let has_frontmatter = content.starts_with("---\n") || content.starts_with("---\r\n");
+    if !has_frontmatter && parsed.metadata.name == "unnamed" {
+        if let Some(folder) = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty() && *folder != "." && *folder != "..")
+        {
+            parsed.metadata.name = folder.to_string();
+        }
+    }
+    Ok(parsed)
 }
 
 /// Parse SKILL.md content from a string.

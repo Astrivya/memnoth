@@ -1,6 +1,6 @@
 //! Skill registry for managing installed skills.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -176,8 +176,17 @@ impl SkillRegistry {
 
         let name = frontmatter.metadata.name.clone();
 
-        // Create skill directory
+        // Create skill directory. An existing skill is never replaced silently:
+        // the person must remove it or choose another name first.
         let skill_dir = self.skills_dir.join(&name);
+        if skill_dir.exists() {
+            bail!(
+                "Skill '{}' already exists in {}. Remove it first with `mn skill remove {}` or choose another name with --name.",
+                name,
+                self.skills_dir.display(),
+                name
+            );
+        }
         std::fs::create_dir_all(&skill_dir).with_context(|| {
             format!("Failed to create skill directory: {}", skill_dir.display())
         })?;
@@ -406,6 +415,31 @@ Hello {{name}}!
 
         let rendered = registry.render_skill("greet", args).unwrap();
         assert_eq!(rendered, "Hello World!");
+    }
+
+    #[test]
+    fn two_headerless_skills_are_kept_separately() {
+        let skills_dir = TempDir::new().unwrap();
+        let source = TempDir::new().unwrap();
+        let mut registry = SkillRegistry::with_dir(skills_dir.path()).unwrap();
+        for folder in ["one", "two"] {
+            let dir = source.path().join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("SKILL.md");
+            std::fs::write(&file, format!("# {folder}\n\nSome instructions.\n")).unwrap();
+            let name = registry.add_skill(&file).unwrap();
+            assert_eq!(name, folder);
+        }
+        assert_eq!(registry.len(), 2);
+        assert!(registry.has_skill("one"));
+        assert!(registry.has_skill("two"));
+
+        let duplicate = source.path().join("one/SKILL.md");
+        assert!(
+            registry.add_skill(&duplicate).is_err(),
+            "adding an existing skill must refuse instead of replacing it"
+        );
+        assert_eq!(registry.len(), 2);
     }
 
     #[test]
