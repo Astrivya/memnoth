@@ -373,6 +373,33 @@ mod tests {
     }
 
     #[test]
+    fn renamed_session_can_restore_its_existing_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        write_session(&sessions, "demo", 1);
+        let store = CheckpointStore::new(home.path());
+        store.create(&sessions, "demo", "first", None).unwrap();
+        store.create(&sessions, "demo", "second", None).unwrap();
+        let cursor = store.cursor("demo");
+        SessionStore::new(&sessions)
+            .rename("demo", "renamed")
+            .unwrap();
+        assert!(store.list("demo").unwrap().is_empty());
+        assert_eq!(store.cursor("renamed"), cursor);
+        assert_eq!(
+            store
+                .create(&sessions, "renamed", "third", None)
+                .unwrap()
+                .seq,
+            3
+        );
+        let rows = store.list("renamed").unwrap();
+        let restored = store.restore(&sessions, "renamed", &rows[0]).unwrap();
+        assert_eq!(Session::load(&restored).unwrap().messages.len(), 2);
+    }
+
+    #[test]
     fn latest_session_is_the_newest_file() {
         let sessions = tempfile::tempdir().unwrap();
         write_session(sessions.path(), "older", 1);
