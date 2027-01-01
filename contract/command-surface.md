@@ -43,12 +43,12 @@ Run a headless agent task (not implemented in this build)
 **Examples:**
 
 ```bash
-memnoth agents run index the workspace
+memnoth agents run "index the workspace"
 ```
 
 **Required arguments:**
 
-- `--task` (string) — Task description
+- `task` (string) — Task description
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -66,7 +66,7 @@ memnoth agents result w-abc123
 
 **Required arguments:**
 
-- `--id` (string) — Worker id
+- `id` (string) — Worker id
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -84,7 +84,7 @@ memnoth agents unpack w-abc123
 
 **Required arguments:**
 
-- `--id` (string) — Worker id
+- `id` (string) — Worker id
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -383,7 +383,7 @@ memnoth btw <question>
 
 **Required arguments:**
 
-- `--question` (string) — The side question
+- `question` (string) — The side question
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -419,59 +419,13 @@ memnoth cd ../other
 
 **Optional arguments:**
 
-- `--directory` (string) — Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous
+- `directory` (string) — Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
 ---
 
 ## CLOUD
-
-### `memnoth cloud login`
-
-Authenticate with memnoth cloud
-
-**Examples:**
-
-```bash
-memnoth cloud login --provider github
-```
-
-**Optional arguments:**
-
-- `--provider` (enum) — Auth provider: github, zitadel, oidc (default: "github")
-
-**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
-
----
-
-### `memnoth cloud logout`
-
-Revoke cloud credentials and sign out
-
-**Examples:**
-
-```bash
-memnoth cloud logout
-```
-
-**Overlay:** `Confirm` | **Danger:** `LocalWrite` | **Auth:** `Cloud`
-
----
-
-### `memnoth cloud status`
-
-Show cloud authentication and sync status
-
-**Examples:**
-
-```bash
-memnoth cloud status
-```
-
-**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
-
----
 
 ### `memnoth cloud sync`
 
@@ -480,13 +434,13 @@ Sync local vault and graph to cloud
 **Examples:**
 
 ```bash
-memnoth cloud sync --direction up
+memnoth cloud sync --dry-run
 ```
 
 **Optional arguments:**
 
-- `--full` (bool) — Full sync including history (default: false)
-- `--direction` (enum) — Sync direction: up, down, both (default: "both")
+- `--dry_run` (bool) — Perform a dry run without sending data (default: false)
+- `--watch` (bool) — Continuous sync: watch for changes and sync automatically (default: false)
 
 **Overlay:** `Wizard` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -499,12 +453,12 @@ Manage cloud profile settings
 **Examples:**
 
 ```bash
-memnoth cloud profile default
+memnoth cloud profile show
 ```
 
 **Required arguments:**
 
-- `--name` (string) — Profile name
+- `name` (string) — Profile name
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
 
@@ -542,7 +496,7 @@ memnoth why rate_limit --at 2026-09-01
 
 **Required arguments:**
 
-- `--symbol` (string) — Symbol to explain
+- `symbol` (string) — Symbol to explain
 
 **Optional arguments:**
 
@@ -565,12 +519,12 @@ memnoth impact rate_limit
 ```
 
 ```bash
-memnoth impact --diff
+memnoth impact --diff rate_limit
 ```
 
 **Required arguments:**
 
-- `--symbol` (string) — Symbol or file whose blast radius to measure
+- `symbol` (string) — Symbol or file whose blast radius to measure
 
 **Optional arguments:**
 
@@ -652,7 +606,7 @@ memnoth config get provider.model
 
 **Required arguments:**
 
-- `--key` (string) — Configuration key (dot-notation)
+- `key` (string) — Configuration key (dot-notation)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -670,8 +624,8 @@ memnoth config set provider.model claude-sonnet-4-5
 
 **Required arguments:**
 
-- `--key` (string) — Configuration key (dot-notation)
-- `--value` (string) — Configuration value
+- `key` (string) — Configuration key (dot-notation)
+- `value` (string) — Configuration value
 
 **Overlay:** `Confirm` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -705,7 +659,7 @@ memnoth config explain provider.model
 
 **Required arguments:**
 
-- `--key` (string) — Configuration key (dot-notation)
+- `key` (string) — Configuration key (dot-notation)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -749,7 +703,7 @@ memnoth bench run --suite mts --json
 
 **Optional arguments:**
 
-- `--suite` (string) — Benchmark suite: mts, trs, kg (default: "mts")
+- `suite` (string) — Benchmark suite: mts, trs, kg (default: "mts")
 - `--json` (bool) — Output as JSON (default: false)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
@@ -778,7 +732,7 @@ memnoth help --all
 
 **Optional arguments:**
 
-- `--verb` (string) — Verb to describe (default: "")
+- `verb` (string) — Verb to describe (default: "")
 - `--all` (bool) — Include hidden verbs (default: false)
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
@@ -850,7 +804,7 @@ memnoth context-verify session.jsonl --turn 0
 
 **Required arguments:**
 
-- `--session` (string) — Path to the .jsonl session file holding the settled turn
+- `session` (string) — Path to the .jsonl session file holding the settled turn
 
 **Optional arguments:**
 
@@ -872,7 +826,7 @@ memnoth context search retry --scope all --type decision
 
 **Required arguments:**
 
-- `--query` (string) — What to look for
+- `query` (string) — What to look for
 
 **Optional arguments:**
 
@@ -897,8 +851,8 @@ memnoth context remember decision retries capped at 3 --name RetryPolicy --scope
 
 **Required arguments:**
 
-- `--kind` (enum) — Belief kind
-- `--text` (array) — The belief itself
+- `kind` (enum) — Belief kind
+- `text` (array) — The belief itself
 
 **Optional arguments:**
 
@@ -922,7 +876,7 @@ memnoth context explain RetryPolicy
 
 **Required arguments:**
 
-- `--target` (string) — Vault entity id, citation, name or code symbol
+- `target` (string) — Vault entity id, citation, name or code symbol
 
 **Optional arguments:**
 
@@ -946,7 +900,7 @@ memnoth context pack retry backoff --budget 1200
 
 **Required arguments:**
 
-- `--task` (string) — The task to assemble context for
+- `task` (string) — The task to assemble context for
 
 **Optional arguments:**
 
@@ -992,7 +946,7 @@ memnoth context timeline RetryPolicy --limit 20
 
 **Required arguments:**
 
-- `--target` (string) — Vault entity id, citation or name
+- `target` (string) — Vault entity id, citation or name
 
 **Optional arguments:**
 
@@ -1089,13 +1043,13 @@ Delegate a task to a scoped subagent (requires a configured provider)
 **Examples:**
 
 ```bash
-memnoth delegate scout map auth entry points
+memnoth delegate scout "map auth entry points"
 ```
 
 **Required arguments:**
 
-- `--name` (string) — Agent name
-- `--task` (string) — Task description
+- `name` (string) — Agent name
+- `task` (string) — Task description
 
 **Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1146,16 +1100,16 @@ Dry-run plan with zero writes
 **Examples:**
 
 ```bash
-memnoth simulate rename foo to bar
+memnoth simulate "rename foo to bar"
 ```
 
 ```bash
-memnoth simulate modify src/main.rs
+memnoth simulate "modify src/main.rs"
 ```
 
 **Required arguments:**
 
-- `--change` (string) — Change to simulate: file path, symbol, or description
+- `change` (string) — Change to simulate: file path, symbol, or description
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1227,7 +1181,7 @@ memnoth exit-ramp export.json
 
 **Required arguments:**
 
-- `--path` (string) — Code-index export file to read and receipt
+- `path` (string) — Code-index export file to read and receipt
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1293,7 +1247,7 @@ memnoth extension list
 
 **Optional arguments:**
 
-- `--action` (string) — Subcommand: new, list, uninstall, doctor
+- `action` (string) — Subcommand: new, list, uninstall, doctor
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1337,7 +1291,7 @@ memnoth glossary sync
 
 **Optional arguments:**
 
-- `--action` (enum) — sync, accept or decline (default: "sync")
+- `action` (enum) — sync, accept or decline (default: "sync")
 - `--term` (string) — Normalized term (accept/decline) (default: "")
 - `--scope` (string) — Team scope id; organization scope when omitted (default: "")
 - `--by` (string) — Who attests (accept) or decides (decline) (default: "")
@@ -1360,7 +1314,7 @@ memnoth goal
 
 **Optional arguments:**
 
-- `--condition` (string) — The completion condition to set
+- `condition` (string) — The completion condition to set
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1380,7 +1334,7 @@ memnoth handoff retry backoff --budget 1200 --output handoff.md
 
 **Optional arguments:**
 
-- `--task` (string) — Task to build a handoff packet for
+- `task` (string) — Task to build a handoff packet for
 - `--budget` (integer) — Token budget for the handoff packet (default: 1200)
 - `--output` (string) — Write the Markdown packet to this path (default: "")
 - `--path` (string) — Where to write the session bundle (no task) (default: "")
@@ -1502,7 +1456,7 @@ memnoth incognito
 
 **Optional arguments:**
 
-- `--name` (string) — Name of the in-memory session
+- `name` (string) — Name of the in-memory session
 - `--strict` (bool) — Use the strict incognito preset (default: false)
 - `--namespace` (string) — Vault namespace to probe (default: "default")
 
@@ -1576,7 +1530,7 @@ memnoth keys revoke key_123
 
 **Required arguments:**
 
-- `--id` (string) — Key id, as `mn keys list` reports it
+- `id` (string) — Key id, as `mn keys list` reports it
 
 **Optional arguments:**
 
@@ -1681,7 +1635,7 @@ memnoth kg impact PaymentRetrier --depth 3
 
 **Required arguments:**
 
-- `--symbol` (string) — Symbol name (e.g., PaymentRetrier, open_vault)
+- `symbol` (string) — Symbol name (e.g., PaymentRetrier, open_vault)
 
 **Optional arguments:**
 
@@ -1703,7 +1657,7 @@ memnoth kg search open_vault --limit 50
 
 **Required arguments:**
 
-- `--query` (string) — Name fragment
+- `query` (string) — Name fragment
 
 **Optional arguments:**
 
@@ -1731,8 +1685,8 @@ memnoth kg semdiff v1.0 v1.1
 
 **Required arguments:**
 
-- `--base` (string) — Base revision: a branch, tag, or sha
-- `--head` (string) — Head revision: a branch, tag, or sha
+- `base` (string) — Base revision: a branch, tag, or sha
+- `head` (string) — Head revision: a branch, tag, or sha
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -1820,7 +1774,7 @@ memnoth mcp call kg_status --args '{}'
 
 **Required arguments:**
 
-- `--tool` (string) — Tool name (e.g., kg_status, vault_asof)
+- `tool` (string) — Tool name (e.g., kg_status, vault_asof)
 
 **Optional arguments:**
 
@@ -1971,7 +1925,7 @@ memnoth mcp connect 'memnoth://connect?code=ABC123'
 
 **Optional arguments:**
 
-- `--code` (string) — Pairing code or memnoth://connect?code=... link from the web (default: "")
+- `code` (string) — Pairing code or memnoth://connect?code=... link from the web (default: "")
 - `--name` (string) — Friendly name shown on the web (defaults to this computer's OS) (default: "")
 - `--project` (string) — Project this computer reports to (defaults to this workspace's project) (default: "")
 - `--foreground` (bool) — Run the companion watcher in this process instead of in the background (does not write a background PID) (default: false)
@@ -2162,7 +2116,7 @@ memnoth mcp profile set code
 
 **Required arguments:**
 
-- `--profile` (enum) — Profile name
+- `profile` (enum) — Profile name
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -2221,7 +2175,7 @@ memnoth lineage rate_limit
 
 **Required arguments:**
 
-- `--entity` (string) — Entity whose provenance to trace
+- `entity` (string) — Entity whose provenance to trace
 
 **Optional arguments:**
 
@@ -2247,7 +2201,7 @@ memnoth why rate_limit --at 2026-09-01
 
 **Required arguments:**
 
-- `--symbol` (string) — Symbol to explain
+- `symbol` (string) — Symbol to explain
 
 **Optional arguments:**
 
@@ -2271,7 +2225,7 @@ memnoth evidence rate_limit
 
 **Required arguments:**
 
-- `--subject` (string) — Symbol or entity whose evidence chain to compose
+- `subject` (string) — Symbol or entity whose evidence chain to compose
 
 **Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -2291,7 +2245,7 @@ memnoth merge <branch>
 
 **Required arguments:**
 
-- `--branch` (string) — The branch to merge in
+- `branch` (string) — The branch to merge in
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -2341,7 +2295,7 @@ memnoth org rename Astrivya
 
 **Required arguments:**
 
-- `--name` (string) — The new display name
+- `name` (string) — The new display name
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -2373,7 +2327,7 @@ memnoth org add-member dev@example.com --role admin
 
 **Required arguments:**
 
-- `--email` (string) — The address of an account that already exists
+- `email` (string) — The address of an account that already exists
 
 **Optional arguments:**
 
@@ -2395,8 +2349,8 @@ memnoth org set-role usr_1 admin
 
 **Required arguments:**
 
-- `--user-id` (string) — The member's user id, as `mn org members` reports it
-- `--role` (enum) — The new role: owner, admin or member
+- `user-id` (string) — The member's user id, as `mn org members` reports it
+- `role` (enum) — The new role: owner, admin or member
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -2414,7 +2368,7 @@ memnoth org remove-member usr_1 --yes
 
 **Required arguments:**
 
-- `--user-id` (string) — The member's user id
+- `user-id` (string) — The member's user id
 
 **Optional arguments:**
 
@@ -2451,7 +2405,7 @@ memnoth org invite new@example.com
 
 **Required arguments:**
 
-- `--email` (string) — The invitee's email address
+- `email` (string) — The invitee's email address
 
 **Optional arguments:**
 
@@ -2475,7 +2429,7 @@ memnoth org withdraw inv_1
 
 **Required arguments:**
 
-- `--id` (string) — Invite id, as `mn org invites` reports it
+- `id` (string) — Invite id, as `mn org invites` reports it
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -2526,7 +2480,7 @@ memnoth org switch-org astrivya
 
 **Required arguments:**
 
-- `--slug` (string) — Organization slug, as `mn org orgs` reports it
+- `slug` (string) — Organization slug, as `mn org orgs` reports it
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -2683,7 +2637,7 @@ memnoth privacy mode metadata-only
 
 **Required arguments:**
 
-- `--mode` (enum) — Privacy mode: metadata-only, balanced, open
+- `mode` (enum) — Privacy mode: metadata-only, balanced, open
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -2797,7 +2751,7 @@ memnoth open usage
 
 **Optional arguments:**
 
-- `--page` (string) — Console page: dashboard, projects, sessions, settings, usage, org, teams, api-keys, workspaces (default: "dashboard")
+- `page` (string) — Console page: dashboard, projects, sessions, settings, usage, org, teams, api-keys, workspaces (default: "dashboard")
 - `--project-id` (string) — Project ID (for projects page) (default: "")
 - `--session-id` (string) — Session ID (for sessions page) (default: "")
 - `--no-browser` (bool) — Don't open the browser automatically (default: false)
@@ -2842,7 +2796,7 @@ memnoth batch "split the migration" --workers 4
 
 **Required arguments:**
 
-- `--task` (string) — Task description
+- `task` (string) — Task description
 
 **Optional arguments:**
 
@@ -2869,12 +2823,12 @@ memnoth parallel cargo test
 
 **Required arguments:**
 
-- `--command` (string) — Command to execute
+- `command` (string) — Command to execute
 
 **Optional arguments:**
 
-- `--targets` (string) — Target worktree names or branches (empty = all non-main worktrees) (default: "")
-- `--args` (string) — Arguments to pass to the command (default: "")
+- `targets` (string) — Target worktree names or branches (empty = all non-main worktrees) (default: "")
+- `args` (string) — Arguments to pass to the command (default: "")
 - `--max-concurrent` (integer) — Maximum concurrent executions (default: 4)
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
@@ -2893,7 +2847,7 @@ memnoth feedback send "the palette is hard to reach"
 
 **Required arguments:**
 
-- `--message` (string) — Feedback message
+- `message` (string) — Feedback message
 
 **Optional arguments:**
 
@@ -2967,7 +2921,7 @@ memnoth projects create payments
 
 **Required arguments:**
 
-- `--name` (string) — Project name
+- `name` (string) — Project name
 
 **Optional arguments:**
 
@@ -2989,8 +2943,8 @@ memnoth projects rename prj_123 payments-api
 
 **Required arguments:**
 
-- `--id` (string) — Project id
-- `--name` (string) — The new name
+- `id` (string) — Project id
+- `name` (string) — The new name
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -3008,7 +2962,7 @@ memnoth projects delete prj_123 --yes
 
 **Required arguments:**
 
-- `--id` (string) — Project id
+- `id` (string) — Project id
 
 **Optional arguments:**
 
@@ -3030,7 +2984,7 @@ memnoth projects use prj_123
 
 **Optional arguments:**
 
-- `--id` (string) — Project id to file sessions under (default: "")
+- `id` (string) — Project id to file sessions under (default: "")
 - `--clear` (bool) — Stop filing sessions under a project; they report as unassigned again (default: false)
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `Cloud`
@@ -3063,7 +3017,7 @@ memnoth projects file sess_123
 
 **Required arguments:**
 
-- `--session` (string) — Session id, as `mn projects unassigned` prints it
+- `session` (string) — Session id, as `mn projects unassigned` prints it
 
 **Optional arguments:**
 
@@ -3085,7 +3039,7 @@ memnoth projects access list prj_123
 
 **Required arguments:**
 
-- `--id` (string) — Project id, as `mn projects list` reports it
+- `id` (string) — Project id, as `mn projects list` reports it
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
 
@@ -3103,7 +3057,7 @@ memnoth projects access grant prj_123 --user user_1 --level developer
 
 **Required arguments:**
 
-- `--id` (string) — Project id, as `mn projects list` reports it
+- `id` (string) — Project id, as `mn projects list` reports it
 - `--level` (string) — Level to grant: viewer, developer or admin
 
 **Optional arguments:**
@@ -3127,7 +3081,7 @@ memnoth projects access revoke prj_123 --team team_1
 
 **Required arguments:**
 
-- `--id` (string) — Project id, as `mn projects list` reports it
+- `id` (string) — Project id, as `mn projects list` reports it
 
 **Optional arguments:**
 
@@ -3150,8 +3104,8 @@ memnoth projects set-visibility prj_123 restricted
 
 **Required arguments:**
 
-- `--id` (string) — Project id, as `mn projects list` reports it
-- `--visibility` (string) — New visibility: org or restricted
+- `id` (string) — Project id, as `mn projects list` reports it
+- `visibility` (string) — New visibility: org or restricted
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -3207,7 +3161,7 @@ memnoth connect remove openrouter
 
 **Required arguments:**
 
-- `--name` (string) — Provider name to remove
+- `name` (string) — Provider name to remove
 
 **Overlay:** `Confirm` | **Danger:** `Destructive` | **Auth:** `None`
 
@@ -3319,26 +3273,6 @@ memnoth receipt verify
 
 ---
 
-## RECEIPTS
-
-### `memnoth receipt`
-
-Show and verify a turn receipt
-
-**Examples:**
-
-```bash
-memnoth receipt --verify
-```
-
-**Optional arguments:**
-
-- `--turn` (string) — Turn number (default: "last")
-
-**Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
-
----
-
 ## REDO
 
 ### `memnoth redo`
@@ -3369,7 +3303,7 @@ memnoth rename <name>
 
 **Required arguments:**
 
-- `--name` (string) — The new session name
+- `name` (string) — The new session name
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -3410,7 +3344,7 @@ memnoth sandbox setup
 
 **Required arguments:**
 
-- `--command` (string) — Subcommand: test <cmd> or setup
+- `command` (string) — Subcommand: test <cmd> or setup
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -3443,12 +3377,12 @@ Resume a named session
 **Examples:**
 
 ```bash
-memnoth session resume --name payments
+memnoth session resume payments
 ```
 
 **Required arguments:**
 
-- `--name` (string) — Session name to resume
+- `name` (string) — Session name to resume
 
 **Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -3516,7 +3450,7 @@ memnoth ask "what changed in this repo?"
 ```
 
 ```bash
-memnoth printf 'hello\n' | ask --output-format json
+memnoth ask --output-format json hello
 ```
 
 **Optional arguments:**
@@ -3555,31 +3489,13 @@ Delegate a task to a scoped subagent (requires a configured provider)
 **Examples:**
 
 ```bash
-memnoth delegate scout map auth entry points
+memnoth delegate scout "map auth entry points"
 ```
 
 **Required arguments:**
 
-- `--name` (string) — Agent name
-- `--task` (string) — Task description
-
-**Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
-
----
-
-### `memnoth receipt`
-
-Show and verify a turn receipt
-
-**Examples:**
-
-```bash
-memnoth receipt --verify
-```
-
-**Optional arguments:**
-
-- `--turn` (string) — Turn number (default: "last")
+- `name` (string) — Agent name
+- `task` (string) — Task description
 
 **Overlay:** `Fullscreen` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -3613,7 +3529,7 @@ memnoth skill add ./SKILL.md
 
 **Required arguments:**
 
-- `--path` (string) — Path to the SKILL.md file to add
+- `path` (string) — Path to the SKILL.md file to add
 
 **Optional arguments:**
 
@@ -3654,7 +3570,7 @@ memnoth skill remove deploy-check
 
 **Required arguments:**
 
-- `--name` (string) — Name of the skill to remove
+- `name` (string) — Name of the skill to remove
 
 **Optional arguments:**
 
@@ -3678,11 +3594,11 @@ memnoth skill run deploy-check ENV=staging
 
 **Required arguments:**
 
-- `--name` (string) — Name of the skill to run
+- `name` (string) — Name of the skill to run
 
 **Optional arguments:**
 
-- `--args` (string) — KEY=VALUE arguments for the skill (default: "")
+- `args` (string) — KEY=VALUE arguments for the skill (default: "")
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -3700,7 +3616,7 @@ memnoth skill edit deploy-check
 
 **Required arguments:**
 
-- `--name` (string) — Name of the skill to edit
+- `name` (string) — Name of the skill to edit
 
 **Optional arguments:**
 
@@ -3924,7 +3840,7 @@ memnoth team-context-search exponential backoff --row repo-api=retry policy uses
 
 **Required arguments:**
 
-- `--query` (array) — The org-wide question
+- `query` (array) — The org-wide question
 
 **Optional arguments:**
 
@@ -3949,11 +3865,11 @@ memnoth team-pack build --name cohort --owner owner-1
 ```
 
 ```bash
-memnoth team-pack preview --pack <JSON>
+memnoth team-pack preview --pack '{"schema":"mn-pack/1","name":"demo","version":1,"owner":"me"}'
 ```
 
 ```bash
-memnoth team-pack apply --pack <JSON> --vault <PATH>
+memnoth team-pack apply --pack '{"schema":"mn-pack/1","name":"demo","version":1,"owner":"me"}' --vault team
 ```
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
@@ -3974,7 +3890,7 @@ memnoth teams join ABCD-EFGH
 
 **Required arguments:**
 
-- `--code` (string) — The invite code (XXXX-XXXX format, hyphen optional)
+- `code` (string) — The invite code (XXXX-XXXX format, hyphen optional)
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -4006,7 +3922,7 @@ memnoth teams create platform
 
 **Required arguments:**
 
-- `--name` (string) — Team name
+- `name` (string) — Team name
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -4024,7 +3940,7 @@ memnoth teams members team_1
 
 **Required arguments:**
 
-- `--id` (string) — Team id, as `mn teams list` reports it
+- `id` (string) — Team id, as `mn teams list` reports it
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
 
@@ -4042,8 +3958,8 @@ memnoth teams rename team_1 platform-infra
 
 **Required arguments:**
 
-- `--id` (string) — Team id, as `mn teams list` reports it
-- `--name` (string) — The new name
+- `id` (string) — Team id, as `mn teams list` reports it
+- `name` (string) — The new name
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -4061,7 +3977,7 @@ memnoth teams delete team_1 --yes
 
 **Required arguments:**
 
-- `--id` (string) — Team id, as `mn teams list` reports it
+- `id` (string) — Team id, as `mn teams list` reports it
 
 **Optional arguments:**
 
@@ -4084,8 +4000,8 @@ memnoth teams add-member team_1 new@example.com
 
 **Required arguments:**
 
-- `--id` (string) — Team id, as `mn teams list` reports it
-- `--email` (string) — Email of an account that is already a member of the org
+- `id` (string) — Team id, as `mn teams list` reports it
+- `email` (string) — Email of an account that is already a member of the org
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -4103,8 +4019,8 @@ memnoth teams remove-member team_1 user_1 --yes
 
 **Required arguments:**
 
-- `--id` (string) — Team id, as `mn teams list` reports it
-- `--user-id` (string) — User id of the member to remove, as `mn teams members` reports it
+- `id` (string) — Team id, as `mn teams list` reports it
+- `user-id` (string) — User id of the member to remove, as `mn teams members` reports it
 
 **Optional arguments:**
 
@@ -4127,7 +4043,7 @@ memnoth teams claim task_1
 
 **Required arguments:**
 
-- `--task-id` (string) — The task ID to claim
+- `task-id` (string) — The task ID to claim
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -4145,7 +4061,7 @@ memnoth teams release task_1
 
 **Required arguments:**
 
-- `--task-id` (string) — The task ID to release
+- `task-id` (string) — The task ID to release
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -4221,7 +4137,7 @@ memnoth teams lock src/pay/**
 
 **Required arguments:**
 
-- `--path` (string) — The file path glob to lock
+- `path` (string) — The file path glob to lock
 
 **Optional arguments:**
 
@@ -4243,8 +4159,8 @@ memnoth teams handoff task_1 sam
 
 **Required arguments:**
 
-- `--task-id` (string) — The task ID to hand off
-- `--target` (string) — The target session/user to hand off to
+- `task-id` (string) — The task ID to hand off
+- `target` (string) — The target session/user to hand off to
 
 **Optional arguments:**
 
@@ -4266,8 +4182,8 @@ memnoth teams review task_1 sam
 
 **Required arguments:**
 
-- `--task-id` (string) — The task ID to request review for
-- `--reviewer` (string) — The reviewer session/user
+- `task-id` (string) — The task ID to request review for
+- `reviewer` (string) — The reviewer session/user
 
 **Optional arguments:**
 
@@ -4310,7 +4226,7 @@ memnoth trust list
 
 **Optional arguments:**
 
-- `--action` (string) — Subcommand: list or forget <path>
+- `action` (string) — Subcommand: list or forget <path>
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -4334,7 +4250,7 @@ memnoth set-theme high-contrast
 
 **Required arguments:**
 
-- `--theme` (enum) — Palette id or label (see /theme); aliases: default, high-contrast, no-color
+- `theme` (enum) — Palette id or label (see /theme); aliases: default, high-contrast, no-color
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -4352,7 +4268,7 @@ memnoth set-screen-reader plain
 
 **Required arguments:**
 
-- `--mode` (enum) — Mode: off or plain
+- `mode` (enum) — Mode: off or plain
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
@@ -4450,8 +4366,8 @@ memnoth vault remember PaymentRetrier --kind decision --confidence 0.9 -- retrie
 
 **Required arguments:**
 
-- `--name` (string) — Entity the fact is about
-- `--text` (array) — The fact itself
+- `name` (string) — Entity the fact is about
+- `text` (array) — The fact itself
 
 **Optional arguments:**
 
@@ -4475,7 +4391,7 @@ memnoth vault recall retries --limit 20
 
 **Required arguments:**
 
-- `--query` (string) — What to look for
+- `query` (string) — What to look for
 
 **Optional arguments:**
 
@@ -4518,7 +4434,7 @@ memnoth vault history auth
 
 **Required arguments:**
 
-- `--name` (string) — Entity name
+- `name` (string) — Entity name
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Session`
 
@@ -4536,7 +4452,7 @@ memnoth vault affected auth --term session_ttl
 
 **Required arguments:**
 
-- `--name` (string) — Entity name
+- `name` (string) — Entity name
 
 **Optional arguments:**
 
@@ -4607,7 +4523,7 @@ memnoth worktree create spike --branch spike
 
 **Required arguments:**
 
-- `--name` (string) — Worktree name (directory name under .memnoth/worktrees/)
+- `name` (string) — Worktree name (directory name under .memnoth/worktrees/)
 
 **Optional arguments:**
 
@@ -4644,7 +4560,7 @@ memnoth worktree clean spike
 
 **Required arguments:**
 
-- `--name` (string) — Worktree name to remove
+- `name` (string) — Worktree name to remove
 
 **Optional arguments:**
 
@@ -4668,7 +4584,7 @@ memnoth worktree finish run-42 --outcome failed
 
 **Required arguments:**
 
-- `--run_id` (string) — Run id (the worktree directory name)
+- `run_id` (string) — Run id (the worktree directory name)
 
 **Optional arguments:**
 
@@ -4690,12 +4606,12 @@ memnoth worktree diff main spike
 
 **Required arguments:**
 
-- `--from` (string) — Source worktree/branch name
+- `from` (string) — Source worktree/branch name
 
 **Optional arguments:**
 
-- `--to` (string) — Target worktree/branch name (default: "")
-- `--paths` (string) — Paths to limit the diff to (default: "")
+- `to` (string) — Target worktree/branch name (default: "")
+- `paths` (string) — Paths to limit the diff to (default: "")
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 

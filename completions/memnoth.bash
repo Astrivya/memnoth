@@ -361,17 +361,8 @@ _memnoth() {
             memnoth__subcmd__cloud,billing)
                 cmd="memnoth__subcmd__cloud__subcmd__billing"
                 ;;
-            memnoth__subcmd__cloud,login)
-                cmd="memnoth__subcmd__cloud__subcmd__login"
-                ;;
-            memnoth__subcmd__cloud,logout)
-                cmd="memnoth__subcmd__cloud__subcmd__logout"
-                ;;
             memnoth__subcmd__cloud,profile)
                 cmd="memnoth__subcmd__cloud__subcmd__profile"
-                ;;
-            memnoth__subcmd__cloud,status)
-                cmd="memnoth__subcmd__cloud__subcmd__status"
                 ;;
             memnoth__subcmd__cloud,sync)
                 cmd="memnoth__subcmd__cloud__subcmd__sync"
@@ -1647,16 +1638,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__bench)
-            opts="-h --suite --json --root --vault --namespace --quiet --resume --help"
+            opts="-h --json --root --vault --namespace --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --suite)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -1831,16 +1818,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__btw)
-            opts="-h --question --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --question)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -1959,7 +1942,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__cloud)
-            opts="-h --root --vault --namespace --json --quiet --resume --help login logout status sync profile billing"
+            opts="-h --root --vault --namespace --json --quiet --resume --help sync profile billing"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1989,70 +1972,6 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__cloud__subcmd__billing)
-            opts="-h --root --vault --namespace --json --quiet --resume --help"
-            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
-                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-                return 0
-            fi
-            case "${prev}" in
-                --root)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --vault)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --namespace)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --resume)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                *)
-                    COMPREPLY=()
-                    ;;
-            esac
-            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-            return 0
-            ;;
-        memnoth__subcmd__cloud__subcmd__login)
-            opts="-h --provider --root --vault --namespace --json --quiet --resume --help"
-            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
-                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-                return 0
-            fi
-            case "${prev}" in
-                --provider)
-                    COMPREPLY=($(compgen -W "github zitadel oidc" -- "${cur}"))
-                    return 0
-                    ;;
-                --root)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --vault)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --namespace)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --resume)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                *)
-                    COMPREPLY=()
-                    ;;
-            esac
-            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-            return 0
-            ;;
-        memnoth__subcmd__cloud__subcmd__logout)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -2112,47 +2031,13 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
-        memnoth__subcmd__cloud__subcmd__status)
-            opts="-h --root --vault --namespace --json --quiet --resume --help"
-            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
-                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-                return 0
-            fi
-            case "${prev}" in
-                --root)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --vault)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --namespace)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --resume)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                *)
-                    COMPREPLY=()
-                    ;;
-            esac
-            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-            return 0
-            ;;
         memnoth__subcmd__cloud__subcmd__sync)
-            opts="-h --full --direction --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --dry-run --watch --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --direction)
-                    COMPREPLY=($(compgen -W "up down both" -- "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3169,24 +3054,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__delegate)
-            opts="-n -h --name --task --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --name)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                -n)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --task)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3377,16 +3250,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__evidence)
-            opts="-h --subject --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --subject)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3521,16 +3390,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__extension)
-            opts="-h --action --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --action)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3699,16 +3564,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__goal)
-            opts="-h --condition --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --condition)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3809,16 +3670,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__help)
-            opts="-h --verb --all --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --all --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --verb)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -3843,16 +3700,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__impact)
-            opts="-h --symbol --depth --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --depth --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --symbol)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --depth)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -4553,16 +4406,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__lineage)
-            opts="-h --entity --depth --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --depth --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --entity)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --depth)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -5427,16 +5276,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__merge)
-            opts="-h --branch --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --branch)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -5943,20 +5788,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__parallel)
-            opts="-j -h --targets --args --max-concurrent --root --vault --namespace --json --quiet --resume --help"
+            opts="-j -h --max-concurrent --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --targets)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                --args)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --max-concurrent)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -6747,16 +6584,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__receipt)
-            opts="-h --turn --root --vault --namespace --json --quiet --resume --help write show verify"
+            opts="-h --root --vault --namespace --json --quiet --resume --help write show verify"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --turn)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -6913,16 +6746,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__rename)
-            opts="-h --name --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --name)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -6985,16 +6814,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__sandbox)
-            opts="-h --command --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --command)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -7163,20 +6988,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__session__subcmd__resume)
-            opts="-n -h --name --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --name)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
-                -n)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -7401,16 +7218,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__simulate)
-            opts="-h --change --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --change)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -8749,16 +8562,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__trust)
-            opts="-h --action --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --action)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -9359,16 +9168,12 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__why)
-            opts="-h --symbol --at --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --at --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --symbol)
-                    COMPREPLY=($(compgen -f "${cur}"))
-                    return 0
-                    ;;
                 --at)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

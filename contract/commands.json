@@ -1,5 +1,5 @@
 {
-  "command_count": 229,
+  "command_count": 225,
   "commands": [
     {
       "cli_path": [
@@ -82,7 +82,7 @@
         "deprecated": null,
         "description": "Resume a named session",
         "examples": [
-          "session resume --name payments"
+          "session resume payments"
         ],
         "hidden": false,
         "long_description": null,
@@ -103,10 +103,10 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
-            "short": "n"
+            "short": null
           }
         ],
         "profile": null
@@ -3325,8 +3325,8 @@
         "deprecated": null,
         "description": "Dry-run plan with zero writes",
         "examples": [
-          "simulate rename foo to bar",
-          "simulate modify src/main.rs"
+          "simulate \"rename foo to bar\"",
+          "simulate \"modify src/main.rs\""
         ],
         "hidden": true,
         "long_description": null,
@@ -3347,8 +3347,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -3407,8 +3407,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           },
@@ -3486,8 +3486,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           },
@@ -3545,7 +3545,7 @@
         "description": "What breaks if this changes: exact and likely callers, tests",
         "examples": [
           "impact rate_limit",
-          "impact --diff"
+          "impact --diff rate_limit"
         ],
         "hidden": true,
         "long_description": null,
@@ -3566,8 +3566,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           },
@@ -3644,8 +3644,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -3679,8 +3679,8 @@
         "description": "Build, preview or apply a team context pack",
         "examples": [
           "team-pack build --name cohort --owner owner-1",
-          "team-pack preview --pack <JSON>",
-          "team-pack apply --pack <JSON> --vault <PATH>"
+          "team-pack preview --pack '{\"schema\":\"mn-pack/1\",\"name\":\"demo\",\"version\":1,\"owner\":\"me\"}'",
+          "team-pack apply --pack '{\"schema\":\"mn-pack/1\",\"name\":\"demo\",\"version\":1,\"owner\":\"me\"}' --vault team"
         ],
         "hidden": true,
         "long_description": "Build validates a pack manifest and returns its canonical hash. Preview trims for one viewer and returns counts by reason only. Apply plans first and is a dry run unless --apply is given.",
@@ -4218,145 +4218,6 @@
     {
       "cli_path": [
         "cloud",
-        "login"
-      ],
-      "handler": "cloud_login",
-      "id": "cloud.login",
-      "json_output": true,
-      "min_version": null,
-      "related": [
-        "cloud.logout",
-        "cloud.status"
-      ],
-      "slash": {
-        "aliases": [],
-        "auth": "none",
-        "categories": [
-          "cloud"
-        ],
-        "danger": "safe",
-        "deprecated": null,
-        "description": "Authenticate with memnoth cloud",
-        "examples": [
-          "cloud login --provider github"
-        ],
-        "hidden": true,
-        "long_description": null,
-        "name": "login",
-        "overlay": "none",
-        "palette": "login",
-        "params": [
-          {
-            "default": "github",
-            "deprecated": null,
-            "description": "Auth provider: github, zitadel, oidc",
-            "env": null,
-            "hidden": false,
-            "long": null,
-            "name": "provider",
-            "param_type": {
-              "choices": [
-                "github",
-                "zitadel",
-                "oidc"
-              ],
-              "type": "enum"
-            },
-            "position": null,
-            "positional": false,
-            "required": false,
-            "short": null
-          }
-        ],
-        "profile": null
-      },
-      "streaming": false,
-      "tags": [
-        "cloud",
-        "auth"
-      ],
-      "timeout_secs": null
-    },
-    {
-      "cli_path": [
-        "cloud",
-        "logout"
-      ],
-      "handler": "cloud_logout",
-      "id": "cloud.logout",
-      "json_output": true,
-      "min_version": null,
-      "related": [
-        "cloud.login"
-      ],
-      "slash": {
-        "aliases": [],
-        "auth": "cloud",
-        "categories": [
-          "cloud"
-        ],
-        "danger": "local_write",
-        "deprecated": null,
-        "description": "Revoke cloud credentials and sign out",
-        "examples": [
-          "cloud logout"
-        ],
-        "hidden": true,
-        "long_description": null,
-        "name": "logout",
-        "overlay": "confirm",
-        "palette": "logout",
-        "params": [],
-        "profile": null
-      },
-      "streaming": false,
-      "tags": [
-        "cloud",
-        "auth"
-      ],
-      "timeout_secs": null
-    },
-    {
-      "cli_path": [
-        "cloud",
-        "status"
-      ],
-      "handler": "cloud_status",
-      "id": "cloud.status",
-      "json_output": true,
-      "min_version": null,
-      "related": [
-        "cloud.sync"
-      ],
-      "slash": {
-        "aliases": [],
-        "auth": "cloud",
-        "categories": [
-          "cloud"
-        ],
-        "danger": "safe",
-        "deprecated": null,
-        "description": "Show cloud authentication and sync status",
-        "examples": [
-          "cloud status"
-        ],
-        "hidden": true,
-        "long_description": null,
-        "name": "status",
-        "overlay": "none",
-        "palette": null,
-        "params": [],
-        "profile": null
-      },
-      "streaming": false,
-      "tags": [
-        "cloud"
-      ],
-      "timeout_secs": null
-    },
-    {
-      "cli_path": [
-        "cloud",
         "sync"
       ],
       "handler": "cloud_sync",
@@ -4364,7 +4225,7 @@
       "json_output": true,
       "min_version": null,
       "related": [
-        "cloud.status"
+        "auth.status"
       ],
       "slash": {
         "aliases": [],
@@ -4376,7 +4237,7 @@
         "deprecated": null,
         "description": "Sync local vault and graph to cloud",
         "examples": [
-          "cloud sync --direction up"
+          "cloud sync --dry-run"
         ],
         "hidden": true,
         "long_description": null,
@@ -4387,11 +4248,11 @@
           {
             "default": false,
             "deprecated": null,
-            "description": "Full sync including history",
+            "description": "Perform a dry run without sending data",
             "env": null,
             "hidden": false,
             "long": null,
-            "name": "full",
+            "name": "dry_run",
             "param_type": {
               "type": "boolean"
             },
@@ -4401,20 +4262,15 @@
             "short": null
           },
           {
-            "default": "both",
+            "default": false,
             "deprecated": null,
-            "description": "Sync direction: up, down, both",
+            "description": "Continuous sync: watch for changes and sync automatically",
             "env": null,
             "hidden": false,
             "long": null,
-            "name": "direction",
+            "name": "watch",
             "param_type": {
-              "choices": [
-                "up",
-                "down",
-                "both"
-              ],
-              "type": "enum"
+              "type": "boolean"
             },
             "position": null,
             "positional": false,
@@ -4440,7 +4296,7 @@
       "json_output": true,
       "min_version": null,
       "related": [
-        "cloud.status"
+        "auth.status"
       ],
       "slash": {
         "aliases": [],
@@ -4452,7 +4308,7 @@
         "deprecated": null,
         "description": "Manage cloud profile settings",
         "examples": [
-          "cloud profile default"
+          "cloud profile show"
         ],
         "hidden": true,
         "long_description": null,
@@ -5102,7 +4958,7 @@
         "description": "Ask one question and print the answer",
         "examples": [
           "ask \"what changed in this repo?\"",
-          "printf 'hello\\n' | ask --output-format json"
+          "ask --output-format json hello"
         ],
         "hidden": false,
         "long_description": "One provider turn without the screen: the prompt comes from the argument, `-p`, or stdin; output is text, one JSON envelope, or one event per line.",
@@ -5255,8 +5111,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": false,
             "short": null
           },
@@ -5329,8 +5185,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": false,
             "short": null
           },
@@ -6470,8 +6326,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 1,
+            "positional": true,
             "required": false,
             "short": null
           },
@@ -6488,8 +6344,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 2,
+            "positional": true,
             "required": false,
             "short": null
           },
@@ -6583,7 +6439,7 @@
         "deprecated": null,
         "description": "Run a headless agent task (not implemented in this build)",
         "examples": [
-          "agents run index the workspace"
+          "agents run \"index the workspace\""
         ],
         "hidden": true,
         "long_description": null,
@@ -9658,7 +9514,7 @@
         "deprecated": null,
         "description": "Delegate a task to a scoped subagent (requires a configured provider)",
         "examples": [
-          "delegate scout map auth entry points"
+          "delegate scout \"map auth entry points\""
         ],
         "hidden": true,
         "long_description": null,
@@ -9679,10 +9535,10 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
-            "short": "n"
+            "short": null
           },
           {
             "default": null,
@@ -9697,8 +9553,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 1,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -9709,65 +9565,6 @@
       "tags": [
         "signature",
         "delegate"
-      ],
-      "timeout_secs": null
-    },
-    {
-      "cli_path": [
-        "receipt"
-      ],
-      "handler": "receipt",
-      "id": "receipt",
-      "json_output": true,
-      "min_version": null,
-      "related": [
-        "lineage",
-        "audit"
-      ],
-      "slash": {
-        "aliases": [],
-        "auth": "none",
-        "categories": [
-          "signature",
-          "receipts"
-        ],
-        "danger": "safe",
-        "deprecated": null,
-        "description": "Show and verify a turn receipt",
-        "examples": [
-          "receipt --verify"
-        ],
-        "hidden": true,
-        "long_description": null,
-        "name": "receipt",
-        "overlay": "fullscreen",
-        "palette": null,
-        "params": [
-          {
-            "default": "last",
-            "deprecated": null,
-            "description": "Turn number",
-            "env": null,
-            "hidden": false,
-            "long": null,
-            "name": "turn",
-            "param_type": {
-              "completions": null,
-              "pattern": null,
-              "type": "string"
-            },
-            "position": null,
-            "positional": false,
-            "required": false,
-            "short": null
-          }
-        ],
-        "profile": null
-      },
-      "streaming": false,
-      "tags": [
-        "signature",
-        "receipt"
       ],
       "timeout_secs": null
     },
@@ -13226,8 +13023,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -13449,8 +13246,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -13598,8 +13395,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -13765,8 +13562,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": false,
             "short": null
           }
@@ -13925,8 +13722,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": false,
             "short": null
           }
@@ -13981,8 +13778,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": true,
             "short": null
           }
@@ -14074,8 +13871,8 @@
               "pattern": null,
               "type": "string"
             },
-            "position": null,
-            "positional": false,
+            "position": 0,
+            "positional": true,
             "required": false,
             "short": null
           }
