@@ -281,8 +281,16 @@ pub fn run() -> ExitCode {
     // "no text form" answer there.
     let tour = matches!(cli.verb, Some(Verb::Onboarding));
     if interactive && (tour || matches!(cli.verb, None | Some(Verb::Session(_)))) {
+        let explicit_resume = matches!((&cli.verb, &cli.resume), (None, Some(_)))
+            || matches!(
+                &cli.verb,
+                Some(Verb::Session(args))
+                    if matches!(&args.action, cli::SessionCommand::Start(start) if start.resume.is_some())
+            );
         let result = if tour {
             tui::run_tour(&ctx, &session_name)
+        } else if explicit_resume {
+            tui::run_resume(&ctx, &session_name)
         } else {
             tui::run(&ctx, &session_name)
         };

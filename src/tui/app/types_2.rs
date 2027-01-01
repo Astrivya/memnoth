@@ -217,6 +217,8 @@ pub struct App {
     pub name: String,
     /// Whether the file already existed when the session opened.
     pub resumed: bool,
+    /// This launch was explicitly asked to resume a named session.
+    pub resume_requested: bool,
     /// A session to open as soon as the loop can swap the file it records.
     pub pending_session: Option<SessionSwitch>,
     /// A sent message that `/rewind`'s `e` put back in the composer. The next

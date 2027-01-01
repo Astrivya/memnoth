@@ -263,11 +263,27 @@ impl State {
             self.note_written(&report);
         }
         self.last_verdict = report.verdict.clone();
-        self.push_log(&format!(
-            "apply dry_run={dry_run} selected={} verdict={}",
-            selected.len(),
-            report.verdict
-        ));
+        if report.results.is_empty() {
+            self.push_log(if dry_run {
+                "dry run: no hosts selected, nothing would change"
+            } else {
+                "apply: no hosts selected, nothing changed"
+            });
+        } else {
+            for result in &report.results {
+                let line = if dry_run {
+                    format!("dry run: {} — {}", result.client, result.detail)
+                } else {
+                    format!("{}: {} [{}]", result.client, result.detail, result.verdict)
+                };
+                self.push_log(&line);
+            }
+            self.push_log(&format!(
+                "apply dry_run={dry_run} selected={} verdict={}",
+                selected.len(),
+                report.verdict
+            ));
+        }
         Ok(redact_value(serde_json::to_value(&report)?))
     }
 
@@ -628,6 +644,7 @@ fn page_html() -> String {
     <button id="clear" type="button">Clear selection</button>
     <button id="done" type="button">Done</button>
   </div>
+  <div id="result" class="notice" hidden></div>
   <h2>Event log</h2>
   <pre id="log" aria-live="polite"></pre>
   <footer>Applied hosts use the local read-only stdio server — no token, no remote endpoint. Restart an agent to load its new tools. Verify with <code>mn mcp doctor</code>.</footer>
@@ -661,15 +678,50 @@ fn page_html() -> String {
     return Array.prototype.slice.call(document.querySelectorAll('#hosts input[type="checkbox"]'))
       .filter(function(c){return c.checked;}).map(function(c){return rows[Number(c.dataset.i)].name;});
   }
+  function appendLine(line){
+    clientLog.push(line);
+    var pre=byId("log");
+    pre.textContent+=(pre.textContent?"\n":"")+line;
+  }
+  function reportLines(data){
+    var lines=[];
+    var results=(data&&data.results)||[];
+    if(data&&data.dry_run){
+      lines.push(results.length?"dry run — nothing was written:":"dry run — no hosts selected, nothing would change");
+      results.forEach(function(r){
+        lines.push("  "+r.client+": "+(r.detail||("would update "+r.path)));
+      });
+    }else if(results.length){
+      lines.push("apply result:");
+      results.forEach(function(r){
+        lines.push("  "+r.client+": "+(r.detail||"")+" ["+(r.verdict||"ready")+"]");
+      });
+    }
+    if(data&&data.server_detail){lines.push("  "+data.server_detail);}
+    return lines;
+  }
+  function disableActions(){
+    ["apply","dry","clear","done"].forEach(function(id){var b=byId(id);if(b){b.disabled=true;}});
+  }
   function post(path,payload){
     fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload||{})})
       .then(function(r){return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,data:d};});})
       .then(function(out){
-        if(!out.ok){clientLog.push("error: "+(out.data.error||"request failed"));var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: "+(out.data.error||"request failed");return;}
-        if(out.data&&out.data.verdict){clientLog.push("verdict: "+out.data.verdict);var p=byId("log");p.textContent+=(p.textContent?"\n":"")+"verdict: "+out.data.verdict;}
+        if(!out.ok){appendLine("error: "+(out.data.error||"request failed"));return;}
+        if(path==="/api/apply"){
+          reportLines(out.data).forEach(appendLine);
+          if(!out.data.results||!out.data.results.length){appendLine(out.data.dry_run?"dry run: no hosts selected, nothing would change":"apply: no hosts selected, nothing changed");}
+          if(!out.data.dry_run&&out.data.results&&out.data.results.length){appendLine("verdict: "+out.data.verdict);}
+        }else if(out.data&&out.data.verdict){appendLine("verdict: "+out.data.verdict);}
         if(path==="/api/clear"){hostsRendered=false;clientLog=[];}
+        if(path==="/api/shutdown"){
+          var result=byId("result");
+          if(result){result.hidden=false;result.textContent="Setup finished — you can close this page.";}
+          disableActions();
+          appendLine("Setup finished — you can close this page.");
+        }
         refresh();
-      }).catch(function(){clientLog.push("error: request did not reach the console");var pre=byId("log");pre.textContent+=(pre.textContent?"\n":"")+"error: request did not reach the console";});
+      }).catch(function(){appendLine("error: request did not reach the console");});
   }
   byId("apply").onclick=function(){post("/api/apply",{names:selected(),dry_run:false});};
   byId("dry").onclick=function(){post("/api/apply",{names:selected(),dry_run:true});};

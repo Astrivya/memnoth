@@ -42,7 +42,7 @@ fn clipboard_image() -> Result<Vec<u8>> {
 /// never to the file standing behind it. An empty conversation is already
 /// fresh; switching there would create a second empty file for no reason.
 fn prompt_wants_fresh_chat(app: &App) -> bool {
-    app.home_showing() && !app.entries.is_empty()
+    app.home_showing() && !app.entries.is_empty() && !app.resume_requested
 }
 /// Cut the session back to just before the message `/rewind`'s `e` put in the
 /// composer, so the edited line is sent in its place.

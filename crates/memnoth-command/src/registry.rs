@@ -654,9 +654,13 @@ impl CommandRegistry {
                 if !required_params.is_empty() {
                     md.push_str("**Required arguments:**\n\n");
                     for param in required_params {
+                        let label = if param.positional {
+                            format!("`{}`", param.name)
+                        } else {
+                            format!("`--{}`", param.long.as_ref().unwrap_or(&param.name))
+                        };
                         md.push_str(&format!(
-                            "- `--{}` ({}) — {}\n",
-                            param.long.as_ref().unwrap_or(&param.name),
+                            "- {label} ({}) — {}\n",
                             Self::param_type_short(&param.param_type),
                             param.description
                         ));
@@ -672,9 +676,13 @@ impl CommandRegistry {
                             .as_ref()
                             .map(|d| format!(" (default: {})", d))
                             .unwrap_or_default();
+                        let label = if param.positional {
+                            format!("`{}`", param.name)
+                        } else {
+                            format!("`--{}`", param.long.as_ref().unwrap_or(&param.name))
+                        };
                         md.push_str(&format!(
-                            "- `--{}` ({}) — {}{}\n",
-                            param.long.as_ref().unwrap_or(&param.name),
+                            "- {label} ({}) — {}{}\n",
                             Self::param_type_short(&param.param_type),
                             param.description,
                             default

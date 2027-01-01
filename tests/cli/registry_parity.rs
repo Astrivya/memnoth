@@ -10,7 +10,7 @@
 //! `help` is not exempt any more: the builtin help subcommand is disabled and
 //! `Verb::Help` is a real command, so it must have a row like every other verb.
 
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use memnoth::cli::Cli;
 
 /// Top-level verb names the binary actually parses.
@@ -154,4 +154,115 @@ fn registry_walk_resolves_every_command() {
         unknown.is_empty(),
         "registry commands that do not parse: {unknown:?}"
     );
+}
+
+/// Split one rendered command example into shell-like words: single and double
+/// quotes group text, backslash escapes the next character outside quotes, and
+/// backticks/dollar signs are ordinary characters here.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('\'') => word.push(ch),
+            Some(_) if ch == '\\' => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            Some(_) => word.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '\\' => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            None if ch.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(ch),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn clap_at<'a>(mut cmd: &'a clap::Command, path: &[String]) -> Option<&'a clap::Command> {
+    for segment in path {
+        cmd = cmd
+            .get_subcommands()
+            .find(|sub| sub.get_name() == segment.as_str())?;
+    }
+    Some(cmd)
+}
+
+#[test]
+fn command_reference_matches_the_program() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let root = Cli::command();
+            let registry = memnoth_command::build_p0_registry().build();
+            let global_long: Vec<String> = root
+                .get_arguments()
+                .filter_map(|arg| arg.get_long().map(str::to_string))
+                .collect();
+            let mut missing_paths = Vec::new();
+            let mut missing_options = Vec::new();
+            let mut bad_examples = Vec::new();
+            for spec in registry.all() {
+                if spec.cli_path.is_empty() {
+                    continue;
+                }
+                let Some(command) = clap_at(&root, &spec.cli_path) else {
+                    missing_paths.push(spec.cli_path.join(" "));
+                    continue;
+                };
+                for param in spec.slash.params.iter().filter(|p| !p.hidden) {
+                    if param.positional {
+                        continue;
+                    }
+                    let long = param
+                        .long
+                        .clone()
+                        .unwrap_or_else(|| param.name.replace('_', "-"));
+                    let exists = command
+                        .get_arguments()
+                        .any(|arg| arg.get_long() == Some(long.as_str()))
+                        || global_long.contains(&long);
+                    if !exists {
+                        missing_options.push(format!("{} --{}", spec.cli_path.join(" "), long));
+                    }
+                }
+                for example in &spec.slash.examples {
+                    let mut words = vec!["memnoth".to_string()];
+                    words.extend(shell_words(example));
+                    if let Err(error) = Cli::try_parse_from(&words) {
+                        bad_examples.push(format!("{example}: {error}"));
+                    }
+                }
+            }
+            assert!(
+                missing_paths.is_empty(),
+                "reference commands not in clap: {missing_paths:?}"
+            );
+            assert!(
+                missing_options.is_empty(),
+                "reference options not in clap: {missing_options:?}"
+            );
+            assert!(
+                bad_examples.is_empty(),
+                "reference examples that fail to parse: {bad_examples:#?}"
+            );
+        })
+        .expect("failed to spawn large-stack test thread")
+        .join()
+        .expect("test thread panicked");
 }

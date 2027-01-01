@@ -220,6 +220,24 @@ const PRESET_EXTRAS: &[PresetExtras] = &[
         headers: COMMAND_CODE_HEADERS,
         usage_endpoint: None,
     },
+    PresetExtras {
+        name: "meta",
+        aliases: &["muse"],
+        credential_slot: "meta",
+        billing: Billing::Payg,
+        plans: &[],
+        headers: &[],
+        usage_endpoint: None,
+    },
+    PresetExtras {
+        name: "nvidia",
+        aliases: &["nim"],
+        credential_slot: "nvidia",
+        billing: Billing::Payg,
+        plans: &[],
+        headers: &[],
+        usage_endpoint: None,
+    },
 ];
 /// Old model ids that are still served by a stale catalogue but must not be
 /// offered as working routes. Matching is exact so `mistral-small-latest`

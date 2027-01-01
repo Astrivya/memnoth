@@ -4091,6 +4091,7 @@ pub fn graph(
     let mut visited: HashSet<i64> = HashSet::new();
     let mut names: BTreeMap<i64, String> = BTreeMap::new();
     let mut edges: Vec<Value> = Vec::new();
+    let mut seen_edges: HashSet<(i64, i64, String)> = HashSet::new();
     let mut queue: VecDeque<(i64, usize)> = VecDeque::new();
     let mut truncated = false;
 
@@ -4122,6 +4123,9 @@ pub fn graph(
         local_edges.extend(incoming_edges(&engine, entity_id, at)?);
 
         for (source_id, target_id, kind_name, confidence) in local_edges {
+            if !seen_edges.insert((source_id, target_id, kind_name.clone())) {
+                continue;
+            }
             let source_name = names
                 .get(&source_id)
                 .cloned()

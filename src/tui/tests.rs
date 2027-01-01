@@ -1986,6 +1986,19 @@ fn a_prompt_typed_on_the_brief_is_a_new_conversation_not_the_old_one() {
     );
 }
 
+#[test]
+fn an_explicit_resume_continues_the_named_session() {
+    let mut app = App::new("main", true);
+    app.resume_requested = true;
+    app.home = Some(Home::default());
+    app.push(EntryRole::User, "earlier question");
+    app.home_visible = true;
+    assert!(
+        !prompt_wants_fresh_chat(&app),
+        "an explicit --resume NAME must append the first prompt to NAME"
+    );
+}
+
 /// A verb answers from its own thread, and the screen is usable until it does.
 ///
 /// `/stats` used to run inline with two cloud calls at a 30-second timeout

@@ -329,13 +329,12 @@ fn start_turn(
     app.stream_reasoning_boundary = None;
     app.busy = true;
 
-    // A window of the conversation, not all of it: eight exchanges are enough
-    // for follow-ups, and a resume of a long session must not hammer the model
-    // with the whole file.
+    // Send the whole conversation history; the provider's budget compaction
+    // decides what to keep and emits a visible notice when older narrative is
+    // dropped, so a short chat is never quietly cut down to four exchanges.
     // The compacted summary is the one System row that must reach the
-    // provider; it rides as the first user context turn, with the last eight
-    // exchanges after it, so compaction survives the following turns instead
-    // of falling out of the window.
+    // provider; it rides as the first user context turn so compaction survives
+    // the following turns.
     let mut history: Vec<provider::Exchange> = Vec::new();
     if let Some(summary) = session.messages.iter().find(|message| {
         message.role == Role::System && message.content.starts_with("Compacted summary of ")
@@ -345,19 +344,16 @@ fn start_turn(
             text: summary.content.clone(),
         });
     }
-    let mut tail: Vec<provider::Exchange> = session
+    for message in session
         .messages
         .iter()
         .filter(|message| matches!(message.role, Role::User | Role::Assistant))
-        .map(|message| provider::Exchange {
+    {
+        history.push(provider::Exchange {
             role: message.role,
             text: message.content.clone(),
-        })
-        .collect();
-    tail.reverse();
-    tail.truncate(8);
-    tail.reverse();
-    history.extend(tail);
+        });
+    }
 
     let model = settings.model.clone();
     // The preset name is the telemetry identity: `opencode-console` and

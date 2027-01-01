@@ -150,7 +150,7 @@ fn test_provider_display_names() {
 fn test_expected_provider_count() {
     // The standard catalogue: hosted providers plus the local routers people
     // actually run. Adding a preset is a deliberate change to this number.
-    assert_eq!(KNOWN_PROVIDERS.len(), 23);
+    assert_eq!(KNOWN_PROVIDERS.len(), 25);
 }
 
 #[test]
@@ -278,6 +278,34 @@ fn deprecated_mistral_ids_are_filtered_but_current_ones_are_not() {
     assert!(!is_deprecated_model("mistral-large-4-0"));
     assert!(!is_deprecated_model("mistral-small-latest"));
     assert!(!is_deprecated_model("ministral-8b-latest"));
+}
+
+#[test]
+fn meta_and_nvidia_presets_have_the_documented_shapes() {
+    let meta = resolve_alias("muse").expect("muse alias");
+    assert_eq!(meta.name, "meta");
+    assert_eq!(meta.display_name, "Meta Model API");
+    assert_eq!(meta.base_url, "https://api.meta.ai/v1");
+    assert_eq!(meta.models_endpoint, "/models");
+    assert_eq!(meta.wire_format, WireFormat::OpenAi);
+    assert_eq!(meta.auth_header_format, AuthHeaderFormat::Bearer);
+    assert_eq!(meta.api_key_env_var, "MODEL_API_KEY");
+    assert_eq!(meta.context_window, 1_048_576);
+    assert_eq!(meta.default_models[0], "muse-wonder-1.0");
+    assert!(meta.has_capability(Capability::Vision));
+    assert!(meta.has_capability(Capability::ToolCalling));
+    assert!(meta.has_capability(Capability::OpenAICompatible));
+    let nvidia = resolve_alias("nim").expect("nim alias");
+    assert_eq!(nvidia.name, "nvidia");
+    assert_eq!(nvidia.display_name, "NVIDIA NIM");
+    assert_eq!(nvidia.base_url, "https://integrate.api.nvidia.com/v1");
+    assert_eq!(nvidia.models_endpoint, "/models");
+    assert_eq!(nvidia.api_key_env_var, "NVIDIA_API_KEY");
+    assert_eq!(nvidia.wire_format, WireFormat::OpenAi);
+    assert!(nvidia.has_capability(Capability::Embeddings));
+    assert!(nvidia.has_capability(Capability::ToolCalling));
+    assert!(nvidia.has_capability(Capability::Streaming));
+    assert!(nvidia.has_capability(Capability::OpenAICompatible));
 }
 
 #[test]

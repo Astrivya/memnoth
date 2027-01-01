@@ -549,6 +549,11 @@ const PHONE_JS: &str = r##"
     statusEl.className = isError ? "status error" : "status";
   }
 
+  function clearStatus() {
+    statusEl.textContent = "";
+    statusEl.className = "status";
+  }
+
   function fmtTime(ms) {
     if (!ms) { return ""; }
     var date = new Date(Number(ms));
@@ -588,6 +593,7 @@ const PHONE_JS: &str = r##"
 
   function loadSessions() {
     api("/session/list").then(function (data) {
+      clearStatus();
       clear(sessionsEl);
       var sessions = (data && data.sessions) || [];
       if (!sessions.length) {

@@ -103,9 +103,6 @@ pub(crate) const MAX_REFS: usize = 500_000;
 /// is short.
 const MIN_REF_NAME_LEN: usize = 3;
 
-/// Indexed rows one `status` call compares before reporting a bounded count.
-const MAX_STALENESS_STATS: usize = 4000;
-
 /// References returned by one `explore` call before it truncates.
 const MAX_EXPLORE_REFS: usize = 50;
 
@@ -4188,13 +4185,8 @@ fn stale_files(ctx: &AppContext, graph: &Graph) -> Result<(usize, bool)> {
     }
 
     let mut stale = 0usize;
-    let mut truncated = false;
     let mut known: BTreeSet<String> = BTreeSet::new();
-    for (checked, row) in graph.existing_files()?.into_iter().enumerate() {
-        if checked >= MAX_STALENESS_STATS {
-            truncated = true;
-            break;
-        }
+    for row in graph.existing_files()? {
         known.insert(row.path.clone());
         match on_disk.get(&row.path) {
             // A second of slack keeps a file written in the same second it was
@@ -4214,7 +4206,7 @@ fn stale_files(ctx: &AppContext, graph: &Graph) -> Result<(usize, bool)> {
             stale += 1;
         }
     }
-    Ok((stale, truncated))
+    Ok((stale, false))
 }
 
 fn root_label(root: &Path) -> String {

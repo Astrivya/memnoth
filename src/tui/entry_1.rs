@@ -2,7 +2,14 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
     // The TUI owns a mutable copy: `/cd` retargets it in place. The process cwd
     // and the caller's context stay untouched.
     let mut ctx = ctx.clone();
-    run_inner(&mut ctx, name, false)
+    run_inner(&mut ctx, name, false, false)
+}
+
+/// Launch into an explicitly named session (`memnoth --resume NAME`). The
+/// first prompt continues that session instead of opening a fresh chat.
+pub fn run_resume(ctx: &AppContext, name: &str) -> Result<()> {
+    let mut ctx = ctx.clone();
+    run_inner(&mut ctx, name, false, true)
 }
 /// `mn onboarding`: the same launch, with the tour open over the brief.
 ///
@@ -11,7 +18,7 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
 /// already opening and a second copy would stack two of them.
 pub fn run_tour(ctx: &AppContext, name: &str) -> Result<()> {
     let mut ctx = ctx.clone();
-    run_inner(&mut ctx, name, true)
+    run_inner(&mut ctx, name, true, false)
 }
 /// Which work may run at each point of a launch.
 ///

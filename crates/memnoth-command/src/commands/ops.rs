@@ -43,7 +43,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 palette: None,
                 description: "Resume a named session".into(),
                 long_description: None,
-                params: vec![ParamSpec::string("name", "Session name to resume").short('n')],
+                params: vec![ParamSpec::string("name", "Session name to resume").positional(0)],
                 overlay: OverlayType::Fullscreen,
                 danger: DangerLevel::Safe,
                 auth: AuthLevel::None,
@@ -52,7 +52,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: false,
                 deprecated: None,
-                examples: vec!["session resume --name payments".into()],
+                examples: vec!["session resume payments".into()],
             },
             handler: "session_resume".into(),
             json_output: false,
@@ -1626,7 +1626,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 params: vec![ParamSpec::string(
                     "change",
                     "Change to simulate: file path, symbol, or description",
-                )],
+                )
+                .positional(0)],
                 overlay: OverlayType::None,
                 danger: DangerLevel::Safe,
                 auth: AuthLevel::None,
@@ -1660,7 +1661,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 description: "Trace source to belief to decision to code, every edge dated".into(),
                 long_description: None,
                 params: vec![
-                    ParamSpec::string("entity", "Entity whose provenance to trace"),
+                    ParamSpec::string("entity", "Entity whose provenance to trace").positional(0),
                     ParamSpec::string_opt("depth", "How many relation hops to follow", "3"),
                 ],
                 overlay: OverlayType::None,
@@ -1694,7 +1695,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     .into(),
                 long_description: None,
                 params: vec![
-                    ParamSpec::string("symbol", "Symbol to explain"),
+                    ParamSpec::string("symbol", "Symbol to explain").positional(0),
                     ParamSpec::string_opt("at", "Read the vault as it stood at WHEN", ""),
                 ],
                 overlay: OverlayType::None,
@@ -1734,7 +1735,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 description: "What breaks if this changes: exact and likely callers, tests".into(),
                 long_description: None,
                 params: vec![
-                    ParamSpec::string("symbol", "Symbol or file whose blast radius to measure"),
+                    ParamSpec::string("symbol", "Symbol or file whose blast radius to measure").positional(0),
                     ParamSpec::string_opt("depth", "How many reference hops to follow", "2"),
                 ],
                 overlay: OverlayType::None,
@@ -1779,7 +1780,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 params: vec![ParamSpec::string(
                     "subject",
                     "Symbol or entity whose evidence chain to compose",
-                )],
+                )
+                .positional(0)],
                 overlay: OverlayType::Fullscreen,
                 danger: DangerLevel::Safe,
                 auth: AuthLevel::None,
@@ -2141,100 +2143,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
 
     // ── Cloud commands ──────────────────────────────────────────────
 
-    builder = builder
-        .command(CommandSpec {
-            id: "cloud.login".into(),
-            cli_path: vec!["cloud".into(), "login".into()],
-            slash: SlashSpec {
-                name: "login".into(),
-                palette: Some("login".into()),
-                description: "Authenticate with memnoth cloud".into(),
-                long_description: None,
-                params: vec![ParamSpec::enum_opt(
-                    "provider",
-                    "Auth provider: github, zitadel, oidc",
-                    vec!["github".into(), "zitadel".into(), "oidc".into()],
-                    "github",
-                )],
-                overlay: OverlayType::None,
-                danger: DangerLevel::Safe,
-                auth: AuthLevel::None,
-                profile: None,
-                categories: vec!["cloud".into()],
-                aliases: vec![],
-                hidden: false,
-                deprecated: None,
-                examples: vec!["cloud login --provider github".into()],
-            },
-            handler: "cloud_login".into(),
-            json_output: true,
-            streaming: false,
-            timeout_secs: None,
-            min_version: None,
-            tags: vec!["cloud".into(), "auth".into()],
-            related: vec!["cloud.logout".into(), "cloud.status".into()],
-        })
-        .unwrap();
 
-    builder = builder
-        .command(CommandSpec {
-            id: "cloud.logout".into(),
-            cli_path: vec!["cloud".into(), "logout".into()],
-            slash: SlashSpec {
-                name: "logout".into(),
-                palette: Some("logout".into()),
-                description: "Revoke cloud credentials and sign out".into(),
-                long_description: None,
-                params: vec![],
-                overlay: OverlayType::Confirm,
-                danger: DangerLevel::LocalWrite,
-                auth: AuthLevel::Cloud,
-                profile: None,
-                categories: vec!["cloud".into()],
-                aliases: vec![],
-                hidden: false,
-                deprecated: None,
-                examples: vec!["cloud logout".into()],
-            },
-            handler: "cloud_logout".into(),
-            json_output: true,
-            streaming: false,
-            timeout_secs: None,
-            min_version: None,
-            tags: vec!["cloud".into(), "auth".into()],
-            related: vec!["cloud.login".into()],
-        })
-        .unwrap();
 
-    builder = builder
-        .command(CommandSpec {
-            id: "cloud.status".into(),
-            cli_path: vec!["cloud".into(), "status".into()],
-            slash: SlashSpec {
-                name: "status".into(),
-                palette: None,
-                description: "Show cloud authentication and sync status".into(),
-                long_description: None,
-                params: vec![],
-                overlay: OverlayType::None,
-                danger: DangerLevel::Safe,
-                auth: AuthLevel::Cloud,
-                profile: None,
-                categories: vec!["cloud".into()],
-                aliases: vec![],
-                hidden: false,
-                deprecated: None,
-                examples: vec!["cloud status".into()],
-            },
-            handler: "cloud_status".into(),
-            json_output: true,
-            streaming: false,
-            timeout_secs: None,
-            min_version: None,
-            tags: vec!["cloud".into()],
-            related: vec!["cloud.sync".into()],
-        })
-        .unwrap();
 
     builder = builder
         .command(CommandSpec {
@@ -2246,13 +2156,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 description: "Sync local vault and graph to cloud".into(),
                 long_description: None,
                 params: vec![
-                    ParamSpec::bool("full", "Full sync including history"),
-                    ParamSpec::enum_opt(
-                        "direction",
-                        "Sync direction: up, down, both",
-                        vec!["up".into(), "down".into(), "both".into()],
-                        "both",
-                    ),
+                    ParamSpec::bool("dry_run", "Perform a dry run without sending data"),
+                    ParamSpec::bool("watch", "Continuous sync: watch for changes and sync automatically"),
                 ],
                 overlay: OverlayType::Wizard,
                 danger: DangerLevel::CloudWrite,
@@ -2262,7 +2167,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: false,
                 deprecated: None,
-                examples: vec!["cloud sync --direction up".into()],
+                examples: vec!["cloud sync --dry-run".into()],
             },
             handler: "cloud_sync".into(),
             json_output: true,
@@ -2270,7 +2175,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             timeout_secs: Some(300),
             min_version: None,
             tags: vec!["cloud".into()],
-            related: vec!["cloud.status".into()],
+            related: vec!["auth.status".into()],
         })
         .unwrap();
 
@@ -2300,7 +2205,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             timeout_secs: None,
             min_version: None,
             tags: vec!["cloud".into()],
-            related: vec!["cloud.status".into()],
+            related: vec!["auth.status".into()],
         })
         .unwrap();
 
@@ -2691,7 +2596,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 deprecated: None,
                 examples: vec![
                     "ask \"what changed in this repo?\"".into(),
-                    "printf 'hello\\n' | ask --output-format json".into(),
+                    "ask --output-format json hello".into(),
                 ],
             },
             handler: "ask".into(),
@@ -2748,7 +2653,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "Run a pinned model against a committed task suite N times and report a 95% bootstrap confidence interval. Outputs a scoreboard JSON and an ablation matrix.".into(),
                 ),
                 params: vec![
-                    ParamSpec::string_opt("suite", "Benchmark suite: mts, trs, kg", "mts"),
+                    ParamSpec::string_opt("suite", "Benchmark suite: mts, trs, kg", "mts").positional(0),
                     ParamSpec::bool("json", "Output as JSON"),
                 ],
                 overlay: OverlayType::None,
@@ -2783,7 +2688,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "`help` renders the visible surface, `help <verb>` renders one verb, and `help --all` lists every verb the build accepts, marking the hidden ones.".into(),
                 ),
                 params: vec![
-                    ParamSpec::string_opt("verb", "Verb to describe", ""),
+                    ParamSpec::string_opt("verb", "Verb to describe", "").positional(0),
                     ParamSpec::bool("all", "Include hidden verbs"),
                 ],
                 overlay: OverlayType::None,
@@ -3295,8 +3200,10 @@ pub fn build_p0_registry() -> RegistryBuilder {
                         "targets",
                         "Target worktree names or branches (empty = all non-main worktrees)",
                         "",
-                    ),
-                    ParamSpec::string_opt("args", "Arguments to pass to the command", ""),
+                    )
+                    .positional(1),
+                    ParamSpec::string_opt("args", "Arguments to pass to the command", "")
+                        .positional(2),
                     ParamSpec::integer_opt("max-concurrent", "Maximum concurrent executions", 4)
                         .short('j'),
                 ],
@@ -5645,8 +5552,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     "Delegate a task to a scoped subagent (requires a configured provider)".into(),
                 long_description: None,
                 params: vec![
-                    ParamSpec::string("name", "Agent name").short('n'),
-                    ParamSpec::string("task", "Task description"),
+                    ParamSpec::string("name", "Agent name").positional(0),
+                    ParamSpec::string("task", "Task description").positional(1),
                 ],
                 overlay: OverlayType::Fullscreen,
                 danger: DangerLevel::Safe,
@@ -5668,35 +5575,6 @@ pub fn build_p0_registry() -> RegistryBuilder {
         })
         .unwrap();
 
-    builder = builder
-        .command(CommandSpec {
-            id: "receipt".into(),
-            cli_path: vec!["receipt".into()],
-            slash: SlashSpec {
-                name: "receipt".into(),
-                palette: None,
-                description: "Show and verify a turn receipt".into(),
-                long_description: None,
-                params: vec![ParamSpec::string_opt("turn", "Turn number", "last")],
-                overlay: OverlayType::Fullscreen,
-                danger: DangerLevel::Safe,
-                auth: AuthLevel::None,
-                profile: None,
-                categories: vec!["signature".into(), "receipts".into()],
-                aliases: vec![],
-                hidden: false,
-                deprecated: None,
-                examples: vec!["receipt --verify".into()],
-            },
-            handler: "receipt".into(),
-            json_output: true,
-            streaming: false,
-            timeout_secs: None,
-            min_version: None,
-            tags: vec!["signature".into(), "receipt".into()],
-            related: vec!["lineage".into(), "audit".into()],
-        })
-        .unwrap();
 
     builder = builder
         .command(CommandSpec {
@@ -5810,7 +5688,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "merge",
             &["merge"],
             "Merge a child branch, surfacing belief conflicts",
-            vec![ParamSpec::string("branch", "The branch to merge in")],
+            vec![ParamSpec::string("branch", "The branch to merge in").positional(0)],
             DangerLevel::Safe,
             AuthLevel::None,
             "merge <branch>",
@@ -5856,7 +5734,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "btw",
             &["btw"],
             "Side question; not persisted in the transcript",
-            vec![ParamSpec::string("question", "The side question")],
+            vec![ParamSpec::string("question", "The side question").positional(0)],
             DangerLevel::Safe,
             AuthLevel::None,
             "btw <question>",
@@ -5889,7 +5767,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "rename",
             &["rename"],
             "Rename the current session, keeping its id and path",
-            vec![ParamSpec::string("name", "The new session name")],
+            vec![ParamSpec::string("name", "The new session name").positional(0)],
             DangerLevel::Safe,
             AuthLevel::None,
             "rename <name>",
@@ -5931,7 +5809,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "Extension management: new, list, uninstall, doctor",
             vec![ParamSpec {
                 required: false,
-                ..ParamSpec::string("action", "Subcommand: new, list, uninstall, doctor")
+                ..ParamSpec::string("action", "Subcommand: new, list, uninstall, doctor").positional(0)
             }],
             DangerLevel::Safe,
             AuthLevel::None,
@@ -5962,7 +5840,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "Set or show the session goal condition",
             vec![ParamSpec {
                 required: false,
-                ..ParamSpec::string("condition", "The completion condition to set")
+                ..ParamSpec::string("condition", "The completion condition to set").positional(0)
             }],
             DangerLevel::Safe,
             AuthLevel::None,
@@ -5977,7 +5855,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 vec![ParamSpec::string(
                     "command",
                     "Subcommand: test <cmd> or setup",
-                )],
+                )
+                .positional(0)],
                 DangerLevel::Safe,
                 AuthLevel::None,
                 "sandbox setup",
@@ -6002,7 +5881,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "Trust: list trusted folders, or forget one",
             vec![ParamSpec {
                 required: false,
-                ..ParamSpec::string("action", "Subcommand: list or forget <path>")
+                ..ParamSpec::string("action", "Subcommand: list or forget <path>").positional(0)
             }],
             DangerLevel::Safe,
             AuthLevel::None,

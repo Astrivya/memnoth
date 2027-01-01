@@ -1,4 +1,4 @@
-fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
+fn run_inner(ctx: &mut AppContext, name: &str, tour: bool, resume_requested: bool) -> Result<()> {
     let store = SessionStore::new(ctx.sessions_dir.clone());
     let (mut session, resumed) = store.load_or_create(name)?;
 
@@ -9,6 +9,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     // after the first draw. Each of them can read a file, a keyring or a host;
     // none of them may decide how fast `mn` opens.
     let mut app = App::new(name, resumed);
+    app.resume_requested = resume_requested;
     app.config = ctx.config.clone();
     app.config_path = ctx.config_path.clone();
     // Overlays that talk to the cloud (`/teams members`, `/keys create`,
@@ -273,6 +274,12 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                             } => {
                                 let scoped_id = format!("{}:{call_id}", current.turn_id);
                                 app.finish_tool_call(&scoped_id, &output, error.as_deref());
+                            }
+                            memnoth_harness_api::ApiEvent::Compacted => {
+                                app.push(
+                                    EntryRole::Info,
+                                    "older conversation was compacted to fit the model context; the full transcript is kept in the session file".to_string(),
+                                );
                             }
                             _ => {}
                         }
