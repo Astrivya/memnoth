@@ -295,3 +295,107 @@ fn import_translates_lineage_links_into_the_destination_vaults_ids() {
         String::from_utf8_lossy(&gate.stdout)
     );
 }
+
+#[test]
+fn importing_a_forgotten_entry_twice_creates_nothing_the_second_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let dest = dir.path().join("dest");
+    assert!(run(&["vault", "init"], &source).status.success());
+    assert!(run(&["vault", "init"], &dest).status.success());
+
+    assert!(
+        run(&["vault", "remember", "Old API", "--", "legacydb"], &source)
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            &["vault", "forget", "Old API", "--reason", "gone", "--apply"],
+            &source
+        )
+        .status
+        .success()
+    );
+
+    for format in ["json", "markdown"] {
+        let file = dir.path().join(format!("backup.{format}"));
+        let file_arg = file.to_string_lossy().to_string();
+        assert!(
+            run(
+                &[
+                    "vault",
+                    "export",
+                    "--format",
+                    format,
+                    "--include-history",
+                    "--output",
+                    &file_arg,
+                ],
+                &source,
+            )
+            .status
+            .success()
+        );
+        let fresh = dir.path().join(format!("dest-{format}"));
+        assert!(run(&["vault", "init"], &fresh).status.success());
+        let first = answer(
+            &[
+                "--json", "vault", "import", "--format", format, "--input", &file_arg,
+            ],
+            &fresh,
+        );
+        assert_eq!(first["data"]["created"], 1, "{first}");
+        let second = answer(
+            &[
+                "--json", "vault", "import", "--format", format, "--input", &file_arg,
+            ],
+            &fresh,
+        );
+        assert_eq!(second["data"]["created"], 0, "{second}");
+        assert_eq!(second["data"]["skipped"], 1, "{second}");
+        let history = answer(&["--json", "vault", "history", "Old API"], &fresh);
+        assert_eq!(
+            history["data"]["versions"].as_array().unwrap().len(),
+            1,
+            "{history}"
+        );
+    }
+}
+
+#[test]
+fn vault_gc_closes_stale_observations_without_sql_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    assert!(run(&["vault", "init"], &vault).status.success());
+    let conn = rusqlite::Connection::open(vault.join("vault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO entities (kind, name, summary, confidence, valid_from, valid_to, metadata, created_at, generation)
+         VALUES ('concept', 'Cache', 'ttl', 0.9, 1, NULL, '{}', 1, 0)",
+        [],
+    )
+    .unwrap();
+    for (content, at) in [("old fact", 1000i64), ("new fact", 2000i64)] {
+        conn.execute(
+            "INSERT INTO observations (entity_id, content, kind, confidence, valid_from, valid_to, recorded_at, provenance)
+             VALUES (1, ?1, 'fact', 0.9, ?2, NULL, ?2, '{}')",
+            rusqlite::params![content, at],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let dry = answer(&["--json", "vault", "gc", "--keep", "1"], &vault);
+    assert_eq!(dry["data"]["would_close"], 1, "{dry}");
+    let applied = answer(&["--json", "vault", "gc", "--keep", "1", "--apply"], &vault);
+    assert_eq!(applied["data"]["closed"], 1, "{applied}");
+    let conn = rusqlite::Connection::open(vault.join("vault.db")).unwrap();
+    let open: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM observations WHERE valid_to IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 1);
+}

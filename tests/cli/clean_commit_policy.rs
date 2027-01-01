@@ -370,20 +370,49 @@ fn strict_mode_refuses_and_leaves_the_message_untouched() {
 
 #[cfg(unix)]
 #[test]
-fn an_existing_pre_commit_hook_is_backed_up_under_a_predictable_name() {
+fn an_existing_pre_commit_hook_is_preserved_and_chained() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repo();
     init_repo(&repo);
 
     let hooks = repo.join(".git").join("hooks");
     std::fs::create_dir_all(&hooks).expect("hooks dir");
-    std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\necho mine\n").expect("pre-commit");
+    let original = "#!/bin/sh\necho mine\nexit 1\n";
+    std::fs::write(hooks.join("pre-commit"), original).expect("pre-commit");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            hooks.join("pre-commit"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+    }
 
+    let installed = install_hooks(&sandbox, &repo);
+    assert!(installed.status.success());
+    let output = String::from_utf8_lossy(&installed.stdout);
+    assert!(
+        output.contains("pre-commit.local") || output.contains("chained"),
+        "{output}"
+    );
+
+    let preserved = hooks.join("pre-commit.local");
+    assert!(preserved.exists(), "pre-commit.local was not written");
+    assert!(read(&preserved).contains("echo mine"));
+
+    // The project's own hook still stops commits.
+    std::fs::write(repo.join("a.txt"), "x").expect("write file");
+    git(&repo, &["add", "a.txt"]);
+    let outcome = commit_with_message(&sandbox, &repo, "feat: should stop");
+    assert!(
+        !outcome.status.success(),
+        "the preserved pre-commit hook no longer blocks the commit"
+    );
+
+    // Installing again keeps the original preserved hook.
     assert!(install_hooks(&sandbox, &repo).status.success());
-
-    let backup = hooks.join("pre-commit.backup");
-    assert!(backup.exists(), "pre-commit.backup was not written");
-    assert!(read(&backup).contains("echo mine"));
+    assert!(read(&preserved).contains("echo mine"));
 }
 
 #[cfg(unix)]

@@ -3296,94 +3296,61 @@ fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool>
 }
 
 /// Remove `[mcp_servers.<name>]` (and any sub-table) from a Codex TOML file
-/// by deleting its lines, so comments and peer tables survive byte-for-byte.
-/// An inline `memnoth = {...}` entry under `[mcp_servers]` has no table to
-/// delete surgically and falls back to a reserializing remove.
+/// with `toml_edit`, so comments, formatting, trailing notes and peer tables
+/// survive unchanged. Works for table syntax and inline tables alike.
 fn remove_codex(path: &Path, name: &str, dry_run: bool) -> Result<bool> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
     };
-    if let Some(out) = remove_codex_table_lines(&text, name) {
-        toml::from_str::<toml::Value>(&out).with_context(|| {
-            format!(
-                "{} would no longer be valid TOML; refusing to rewrite it",
-                path.display()
-            )
-        })?;
-        if dry_run {
-            return Ok(true);
-        }
-        atomic_write(path, &out, false)?;
-        return Ok(true);
-    }
-    // No such table header: the entry may be an inline table, or absent.
-    let mut root: toml::Value = toml::from_str(&text).with_context(|| {
+    let had_bom = raw.starts_with('\u{feff}');
+    let had_crlf = raw.contains("\r\n");
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut doc = body.parse::<toml_edit::DocumentMut>().with_context(|| {
         format!(
             "{} is not valid TOML; refusing to rewrite it",
             path.display()
         )
     })?;
-    let servers = root
+    let Some(servers) = doc
         .as_table_mut()
-        .and_then(|table| table.get_mut("mcp_servers"))
-        .and_then(toml::Value::as_table_mut);
-    let Some(servers) = servers else {
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
         return Ok(false);
     };
     let key = servers
-        .keys()
-        .find(|existing| existing.eq_ignore_ascii_case(name))
-        .cloned();
+        .iter()
+        .map(|(key, _)| key.to_string())
+        .find(|key| key.eq_ignore_ascii_case(name));
     let Some(key) = key else {
         return Ok(false);
     };
     servers.remove(&key);
+    // Drop `mcp_servers` too when nothing else remains, so add then remove is a
+    // true round trip rather than leaving an empty header behind.
+    if doc
+        .as_table_mut()
+        .get("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|servers| servers.is_empty())
+    {
+        doc.as_table_mut().remove("mcp_servers");
+    }
     if dry_run {
         return Ok(true);
     }
-    let out = toml::to_string_pretty(&root).context("cannot serialize the Codex config")?;
+    let mut out = doc.to_string();
+    if had_crlf && !out.contains("\r\n") {
+        out = out.replace('\n', "\r\n");
+    }
+    if had_bom {
+        out.insert(0, '\u{feff}');
+    }
     atomic_write(path, &out, false)?;
     Ok(true)
-}
-
-/// The TOML text with one server table's lines deleted, or `None` when no
-/// such table header exists. Pure, so the shape is testable without a file.
-fn remove_codex_table_lines(text: &str, name: &str) -> Option<String> {
-    let targets = [
-        format!("[mcp_servers.{name}]"),
-        format!("[mcp_servers.\"{name}\"]"),
-    ];
-    let sub_prefix = format!("[mcp_servers.{name}.");
-    let sub_prefix_quoted = format!("[mcp_servers.\"{name}\".");
-    let is_target = |trimmed: &str| {
-        targets.iter().any(|target| trimmed == target.as_str())
-            || trimmed.starts_with(&sub_prefix)
-            || trimmed.starts_with(&sub_prefix_quoted)
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut skipping = false;
-    let mut removed_any = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            skipping = is_target(trimmed);
-            if skipping {
-                removed_any = true;
-            }
-        }
-        if !skipping {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if !removed_any {
-        return None;
-    }
-    // Preserve a missing trailing newline distinction is not worth bytes:
-    // TOML writers in this module always terminate the file with one.
-    Some(out)
 }
 
 #[cfg(test)]
@@ -5096,6 +5063,37 @@ mod tests {
         // Idempotent: a second remove is "not configured", still ok.
         let again = remove_for_workspace(ClientKind::Codex, dir.path(), None, false);
         assert!(again.ok && !again.registered, "{}", again.detail);
+    }
+
+    #[test]
+    fn codex_remove_keeps_trailing_comments_and_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "model = \"m\"\n\n[mcp_servers.other]\ncommand = \"o\"\n\n[mcp_servers.memnoth]\ncommand = \"memnoth\"\n\n# my notes, keep\n",
+        )
+        .unwrap();
+        let status = remove_for_workspace(ClientKind::Codex, dir.path(), None, false);
+        assert!(status.ok, "{}", status.detail);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my notes, keep"), "{text}");
+        assert!(!text.contains("mcp_servers.memnoth"), "{text}");
+        assert!(text.contains("[mcp_servers.other]"), "{text}");
+
+        let inline = dir.path().join("inline.toml");
+        std::fs::write(
+            &inline,
+            "# inline comment\nmcp_servers = { memnoth = { command = \"m\" }, other = { command = \"o\" } } # keep\n",
+        )
+        .unwrap();
+        assert!(remove_codex(&inline, "memnoth", false).unwrap());
+        let text = std::fs::read_to_string(&inline).unwrap();
+        assert!(text.contains("# inline comment"), "{text}");
+        assert!(text.contains("# keep"), "{text}");
+        assert!(!text.contains("memnoth"), "{text}");
+        assert!(text.contains("other"), "{text}");
     }
 
     #[test]

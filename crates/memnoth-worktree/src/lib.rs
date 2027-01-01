@@ -318,6 +318,10 @@ pub async fn execute_batch(
     config: BatchConfig,
     room_db: Option<&Path>,
 ) -> Result<Vec<BatchResult>> {
+    if config.command.is_empty() {
+        bail!("batch requires a command: pass --command <CMD>");
+    }
+    let base_commit = full_head_commit(repo_root).ok();
     let mut pool = match room_db {
         Some(path) => memnoth_coord::join_workspace_at(repo_root, path)?,
         None => join_workspace(repo_root)?,
@@ -431,7 +435,8 @@ pub async fn execute_batch(
         }
     }
 
-    // Hygiene: clean worktrees for successful runs, keep on failure.
+    // Hygiene: remove only worktrees the worker left untouched. A worker that
+    // changed files or made commits keeps its worktree so no work is lost.
     for result in &results {
         if let Some(path) = worktree_by_worker.get(&result.worker_id) {
             let name = path
@@ -439,9 +444,12 @@ pub async fn execute_batch(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let succeeded = result.exit_code == Some(0) && result.error.is_none();
-            if succeeded {
-                let _ = clean_worktree(repo_root, &name, true);
+            if worktree_is_untouched(path, base_commit.as_deref()) {
+                if base_commit.is_some() {
+                    let _ = clean_worktree(repo_root, &name, false);
+                } else {
+                    let _ = std::fs::remove_dir_all(path);
+                }
             }
         }
     }
@@ -450,6 +458,45 @@ pub async fn execute_batch(
     pool.shutdown()?;
 
     Ok(results)
+}
+
+/// The full HEAD commit of a Git repository, or an error outside Git.
+fn full_head_commit(path: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .context("failed to read HEAD")?;
+    if !output.status.success() {
+        bail!("not a git repository or no HEAD");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Whether a worker left its worktree exactly as it found it: no uncommitted
+/// changes and no new commits beyond the base commit.
+fn worktree_is_untouched(path: &Path, base_commit: Option<&str>) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    let status = Command::new("git")
+        .current_dir(path)
+        .args(["status", "--porcelain"])
+        .output();
+    match status {
+        Ok(output) if output.status.success() => {
+            if !output.stdout.is_empty() {
+                return false;
+            }
+            match (base_commit, full_head_commit(path).ok()) {
+                (Some(base), Some(head)) => head == base,
+                _ => false,
+            }
+        }
+        _ => std::fs::read_dir(path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false),
+    }
 }
 
 /// Configuration for parallel command execution.
@@ -510,10 +557,8 @@ pub async fn execute_parallel(
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(config.max_concurrent));
     let mut handles = Vec::new();
-    let mut worktree_by_index: HashMap<usize, PathBuf> = HashMap::new();
 
-    for (idx, wt) in targets.into_iter().enumerate() {
-        worktree_by_index.insert(idx, wt.path.clone());
+    for wt in targets {
         let permit = semaphore.clone().acquire_owned().await.unwrap();
         let worktree_path = wt.path.clone();
         let branch = wt.branch.clone();
@@ -571,21 +616,9 @@ pub async fn execute_parallel(
         }
     }
 
-    // Hygiene: clean worktrees for successful runs, keep on failure.
-    for (idx, result) in results.iter().enumerate() {
-        if let Some(path) = worktree_by_index.get(&idx) {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let succeeded = result.exit_code == Some(0) && result.error.is_none();
-            if succeeded {
-                let _ = clean_worktree(repo_root, &name, true);
-            }
-        }
-    }
-
+    // `mn parallel` runs commands in worktrees the user made. It never removes
+    // them: a successful command is not permission to delete uncommitted or
+    // unmerged work.
     Ok(results)
 }
 

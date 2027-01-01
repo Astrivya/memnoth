@@ -84,7 +84,28 @@ impl WorkerPool {
             .join(".memnoth")
             .join("worktrees")
             .join(&worker_row.id);
-        std::fs::create_dir_all(&worktree)?;
+        if let Some(parent) = worktree.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // A worker gets its own Git worktree when the workspace is a repository
+        // with a commit. Outside Git (or before the first commit) it keeps an
+        // empty folder so coordination still works.
+        let added = std::process::Command::new("git")
+            .current_dir(&self.workspace)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                &format!("memnoth/{}", worker_row.id),
+                &worktree.to_string_lossy(),
+                "HEAD",
+            ])
+            .output();
+        let has_worktree = matches!(added, Ok(ref out) if out.status.success());
+        if !has_worktree {
+            let _ = std::fs::remove_dir(&worktree);
+            std::fs::create_dir_all(&worktree)?;
+        }
         let worker = Worker {
             id: worker_row.id.clone(),
             worktree,
