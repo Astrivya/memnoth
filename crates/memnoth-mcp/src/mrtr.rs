@@ -167,7 +167,7 @@ pub fn decision_with_legacy(
         // initialize handshake is asked through the legacy server-initiated
         // request pattern; the change happens only when the user accepts.
         if let Some(legacy) = legacy {
-            let asked = legacy.elicit(&elicitation_params(args));
+            let asked = legacy.elicit(&elicitation_params(tool, args));
             return if asked {
                 Decision::Proceed
             } else {
@@ -285,27 +285,74 @@ pub fn render_mrtr_batch(rows: &[(bool, &str)]) -> String {
 }
 
 /// The `elicitation/create` params shared by the modern MRTR ask and the
-/// legacy server-initiated request.
-fn elicitation_params(args: &Value) -> Value {
-    let target = args
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("<path missing>");
-
-    // The message is the product here. A prompt that says "confirm?" gets
-    // rubber-stamped; one that names the target, the destination and the
-    // irreversibility gets read.
-    let message = format!(
-        "Approve ingesting '{target}' into the memnoth vault? This writes every file it finds into \
-         the shared memory vault. Facts are invalidated rather than deleted, so this cannot be \
-         undone by calling something else."
-    );
+/// legacy server-initiated request. The message, target, new text and checkbox
+/// label are built from the tool and its arguments, never from a fixed ingest
+/// template.
+fn elicitation_params(tool: &str, args: &Value) -> Value {
+    let field = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let name = field("name")
+        .or_else(|| field("new_name"))
+        .unwrap_or("(unnamed entry)");
+    let reason = field("reason").unwrap_or("(no reason given)");
+    let new_text = field("content")
+        .or_else(|| field("summary"))
+        .or_else(|| field("new_name"))
+        .unwrap_or("(no new text given)");
+    let (message, confirm_label) = match tool {
+        "mem_ingest" => {
+            let target = field("path").unwrap_or("(no path given)");
+            (
+                format!(
+                    "Approve ingesting '{target}' into the memnoth vault? This writes every file it \
+                     finds into the shared memory vault. Facts are invalidated rather than deleted, \
+                     so this cannot be undone by calling something else."
+                ),
+                "Set true to perform the ingest, false to skip it".to_string(),
+            )
+        }
+        "mem_forget" | "context_forget" => (
+            format!(
+                "Approve forgetting '{name}' from the memnoth vault? The entry will be retracted \
+                 with reason: {reason}. It stays in history but is no longer returned as current."
+            ),
+            format!("Set true to forget '{name}', false to keep it"),
+        ),
+        "mem_merge" => {
+            let keeper = args
+                .get("keeper_id")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "(missing keeper)".to_string());
+            let merge = args
+                .get("merge_id")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "(missing duplicate)".to_string());
+            (
+                format!(
+                    "Approve merging entity #{merge} into keeper #{keeper} in the memnoth vault? \
+                     The duplicate is closed with reason: {reason}. History stays readable."
+                ),
+                format!("Set true to merge #{merge} into #{keeper}, false to cancel"),
+            )
+        }
+        _ => (
+            format!(
+                "Approve changing '{name}' in the memnoth vault? The new text is: {new_text}. \
+                 Reason: {reason}. The previous version stays in history."
+            ),
+            format!("Set true to save this change to '{name}', false to keep the current text"),
+        ),
+    };
     let requested_schema = json!({
         "type": "object",
         "properties": {
             "confirm": {
                 "type": "boolean",
-                "description": "Set true to perform the ingest, false to skip it",
+                "description": confirm_label,
             }
         },
         "required": ["confirm"],
@@ -329,10 +376,10 @@ fn ask(tool: &str, args: &Value, principal: Option<&str>) -> Decision {
 
     Decision::Ask(json!({
         "resultType": INPUT_REQUIRED,
-        "inputRequests": {
+                    "inputRequests": {
             CONFIRM_KEY: {
                 "method": ELICIT_METHOD,
-                "params": elicitation_params(args),
+                "params": elicitation_params(tool, args),
             }
         },
         "requestState": request_state,

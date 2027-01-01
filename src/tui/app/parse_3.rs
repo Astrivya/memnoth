@@ -123,15 +123,23 @@ fn parse_vault(args: &[String]) -> Parsed {
             let (flags, positional) = split_flags(rest);
             if positional.is_empty() {
                 return Parsed::Usage(
-                    "usage: /vault correct <name> [--summary ...] [--reason ...]".to_string(),
+                    "usage: /vault correct <name> --summary <text> [--new-name <name>] [--reason ...]".to_string(),
+                );
+            }
+            let summary = flags.get("summary").cloned();
+            let new_name = flags.get("new-name").cloned();
+            let confidence = flags.get("confidence").and_then(|value| value.parse().ok());
+            if summary.is_none() && new_name.is_none() && confidence.is_none() {
+                return Parsed::Usage(
+                    "nothing to change: use `/vault correct <name> --summary <text>` (or --new-name / --confidence)".to_string(),
                 );
             }
             Parsed::Run(Verb::Vault(VaultArgs {
                 action: VaultCommand::Correct {
-                    name: positional[0].clone(),
-                    new_name: flags.get("new-name").cloned(),
-                    summary: flags.get("summary").cloned(),
-                    confidence: flags.get("confidence").and_then(|value| value.parse().ok()),
+                    name: positional.join(" "),
+                    new_name,
+                    summary,
+                    confidence,
                     reason: flags
                         .get("reason")
                         .cloned()

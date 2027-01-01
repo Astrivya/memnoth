@@ -95,3 +95,81 @@ fn ingest_report_default() {
     assert_eq!(report.calls_created, 0);
     assert_eq!(report.calls_unresolved, 0);
 }
+
+#[test]
+fn edited_file_replaces_current_content_and_keeps_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "memnoth-ingest-edit-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let file = dir.join("docs").join("guide.md");
+    std::fs::write(&file, "The service listens on port 8080.").unwrap();
+    let engine = memnoth_engine::open_in_memory().unwrap();
+    let first = ingest_dir_with_progress(&file, &engine, |_, _| {}).unwrap();
+    assert_eq!(first.files_ingested, 1);
+    assert_eq!(first.entities_created, 1);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    std::fs::write(&file, "The service listens on port 9443.").unwrap();
+    let second = ingest_dir_with_progress(&file, &engine, |_, _| {}).unwrap();
+    assert_eq!(second.files_ingested, 1, "edited file counts as ingested");
+    assert_eq!(second.files_unchanged, 0);
+    assert_eq!(second.entities_created, 0, "same entity reused");
+    let third = ingest_dir_with_progress(&file, &engine, |_, _| {}).unwrap();
+    assert_eq!(third.files_unchanged, 1);
+    assert_eq!(third.files_ingested, 0);
+    let now = memnoth_engine::now_ms();
+    let names: Vec<String> = engine
+        .entities_as_of(now)
+        .unwrap()
+        .into_iter()
+        .map(|entity| entity.name)
+        .collect();
+    assert_eq!(names.len(), 1, "one entry per file: {names:?}");
+    let id = engine.entities_as_of(now).unwrap()[0].id;
+    let current: Vec<String> = engine
+        .observations_for(id, now)
+        .unwrap()
+        .into_iter()
+        .map(|observation| observation.content)
+        .collect();
+    assert_eq!(current, vec!["The service listens on port 9443."]);
+    let total: i64 = engine
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM observations WHERE entity_id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, 2, "old text stays in history");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn path_spellings_share_one_file_entity() {
+    let dir = std::env::temp_dir().join(format!(
+        "memnoth-ingest-spellings-{}-{}",
+        std::process::id(),
+        memnoth_engine::now_ms()
+    ));
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let file = dir.join("docs").join("a.md");
+    std::fs::write(&file, "Redis cache note.").unwrap();
+    let engine = memnoth_engine::open_in_memory().unwrap();
+    let one = ingest_dir_with_progress(&file, &engine, |_, _| {}).unwrap();
+    assert_eq!(one.files_ingested, 1);
+    let other = dir.join("docs").join(".").join("a.md");
+    let two = ingest_dir_with_progress(&other, &engine, |_, _| {}).unwrap();
+    assert_eq!(two.files_unchanged, 1);
+    assert_eq!(two.entities_created, 0);
+    let dir_root = ingest_dir_with_progress(&dir.join("docs"), &engine, |_, _| {}).unwrap();
+    assert_eq!(dir_root.files_unchanged, 1);
+    let count = engine
+        .entities_as_of(memnoth_engine::now_ms())
+        .unwrap()
+        .len();
+    assert_eq!(count, 1, "all spellings use one entry");
+    let _ = std::fs::remove_dir_all(&dir);
+}

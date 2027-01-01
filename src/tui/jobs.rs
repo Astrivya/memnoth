@@ -113,6 +113,10 @@ impl Job {
 pub struct Jobs {
     next_id: u32,
     items: Vec<Job>,
+    /// Incremented whenever a job starts, is cancelled, or changes status.
+    /// Callers that cache observations of workspace state compare it to know
+    /// a background run changed something since the observation.
+    revision: u64,
 }
 
 impl Drop for Jobs {
@@ -251,6 +255,7 @@ impl Jobs {
             cwd: cwd.to_path_buf(),
             scrubbed,
         });
+        self.revision = self.revision.wrapping_add(1);
         Ok(id)
     }
 
@@ -266,6 +271,7 @@ impl Jobs {
     /// Reap finished children. Reader threads finish on EOF off the UI thread
     /// and must never be joined while the session is live.
     pub fn poll(&mut self) {
+        let mut changed = false;
         for job in &mut self.items {
             // A cancelled job is no longer live but still owns a child that has
             // to be reaped, so the presence of the child decides, not status.
@@ -286,6 +292,7 @@ impl Jobs {
                         };
                     }
                     job.child = None;
+                    changed = true;
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -293,8 +300,12 @@ impl Jobs {
                         job.status = JobStatus::Failed;
                     }
                     job.child = None;
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -338,7 +349,20 @@ impl Jobs {
         }
         job.cancelled = true;
         job.status = JobStatus::Cancelled;
+        self.revision = self.revision.wrapping_add(1);
         Ok(true)
+    }
+
+    /// Monotonic change counter for background activity.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether any background job still has a live child.
+    pub fn has_live(&self) -> bool {
+        self.items
+            .iter()
+            .any(|job| job.status.is_live() || job.child.is_some())
     }
 
     pub fn get(&self, id: &str) -> Option<&Job> {

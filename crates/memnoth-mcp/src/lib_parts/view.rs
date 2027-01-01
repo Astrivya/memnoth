@@ -161,42 +161,42 @@ pub(crate) fn handle_message_for_profile_with_legacy(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
-            let outcome = match tools_call(engine, coord, profile, &params, principal, vault, legacy)
-            {
-                // `input_required` is an *interim* result, not a tool result: the
-                // client gathers the answers and retries the same call. Wrapping
-                // it in `content` would hide the prompt from every host that
-                // looks for `resultType`, which is every host that implemented
-                // MRTR (SEP-2322). A `resultType: "task"` handle is likewise an
-                // *interim* result in place of the tool result, not a payload to
-                // serialize into `content` — the extension mandates the flat
-                // `CreateTaskResult`.
-                Ok(result)
-                    if result["resultType"].as_str() == Some(mrtr::INPUT_REQUIRED)
-                        || result["resultType"].as_str() == Some(tasks::TASK_RESULT_TYPE) =>
-                {
+            let outcome =
+                match tools_call(engine, coord, profile, &params, principal, vault, legacy) {
+                    // `input_required` is an *interim* result, not a tool result: the
+                    // client gathers the answers and retries the same call. Wrapping
+                    // it in `content` would hide the prompt from every host that
+                    // looks for `resultType`, which is every host that implemented
+                    // MRTR (SEP-2322). A `resultType: "task"` handle is likewise an
+                    // *interim* result in place of the tool result, not a payload to
+                    // serialize into `content` — the extension mandates the flat
+                    // `CreateTaskResult`.
                     Ok(result)
-                }
-                Ok(result) => {
-                    let receipt = memnoth_capability::Receipt::measured(
-                        params
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown"),
-                        profile.name(),
-                        // A tool answer is not the definition list: no cache class is claimed
-                        // here, because the server has none to claim on the tool's behalf.
-                        memnoth_capability::CacheClass::NoStore,
-                        result.to_string().len() as u64,
-                        started,
-                    );
-                    Ok(with_receipt(call_tool_result(result, typed), receipt))
-                }
-                Err(e) => Ok(json!({
-                    "content": [{"type": "text", "text": e.to_string()}],
-                    "isError": true,
-                })),
-            };
+                        if result["resultType"].as_str() == Some(mrtr::INPUT_REQUIRED)
+                            || result["resultType"].as_str() == Some(tasks::TASK_RESULT_TYPE) =>
+                    {
+                        Ok(result)
+                    }
+                    Ok(result) => {
+                        let receipt = memnoth_capability::Receipt::measured(
+                            params
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown"),
+                            profile.name(),
+                            // A tool answer is not the definition list: no cache class is claimed
+                            // here, because the server has none to claim on the tool's behalf.
+                            memnoth_capability::CacheClass::NoStore,
+                            result.to_string().len() as u64,
+                            started,
+                        );
+                        Ok(with_receipt(call_tool_result(result, typed), receipt))
+                    }
+                    Err(e) => Ok(json!({
+                        "content": [{"type": "text", "text": e.to_string()}],
+                        "isError": true,
+                    })),
+                };
             // Not every response is a *completion*. An `input_required` result is waiting for the
             // client to answer a question and a `resultType: "task"` handle means the work is still
             // running elsewhere — announcing either as "finished" would tell the host the opposite
@@ -292,10 +292,8 @@ pub(crate) fn handle_message_for_profile_with_legacy(
             json!({ "resourceTemplates": resource_templates::all() }),
             cache_ttl(CacheKind::Definitions),
         )),
-        "resources/read" => {
-            resources_read(engine, coord, profile, &params, vault)
-                .map(|(read, ttl)| cacheable(read, ttl))
-        }
+        "resources/read" => resources_read(engine, coord, profile, &params, vault)
+            .map(|(read, ttl)| cacheable(read, ttl)),
         // Tasks extension (`io.modelcontextprotocol/tasks`). Clients poll with
         // `tasks/get`; we never push `notifications/tasks`, which the extension
         // makes optional and gates behind `subscriptions/listen`.
@@ -424,55 +422,87 @@ fn store_document_text(
     let now = memnoth_engine::now_ms();
     let mut files = 0usize;
     let mut stored = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if root.is_file() {
+        candidates.push(root.to_path_buf());
+    } else {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if !TEXT_SKIP_DIRS.contains(&name.as_str()) {
+                        stack.push(path);
+                    }
+                } else {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+    for path in candidates {
+        if !is_text_document(&path) {
+            continue;
+        }
+        let meta = match path.metadata() {
+            Ok(m) => m,
             Err(_) => continue,
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
-                if !TEXT_SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(path);
-                }
-                continue;
-            }
-            if !is_text_document(&path) {
-                continue;
-            }
-            let meta = match path.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.len() > MAX_TEXT_FILE_BYTES {
-                continue;
-            }
-            let body = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            let text = String::from_utf8_lossy(&body);
-            let chunks = chunk_text(&text, TEXT_CHUNK_CHARS, TEXT_CHUNK_OVERLAP);
-            if chunks.is_empty() {
-                continue;
-            }
-            // The file node `ingest_dir` already created, so prose lands on the
-            // entity a host already sees for this document rather than beside it.
-            let rel = path
-                .strip_prefix(root)
+        if meta.len() > MAX_TEXT_FILE_BYTES {
+            continue;
+        }
+        let body = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let text = String::from_utf8_lossy(&body);
+        let chunks = chunk_text(&text, TEXT_CHUNK_CHARS, TEXT_CHUNK_OVERLAP);
+        // The file node `ingest_dir` already created, so prose lands on the
+        // entity a host already sees for this document rather than beside it.
+        // It is named by the canonical file entity name, not by a path relative
+        // to the ingest root, so single files and folders share one entry.
+        let rel = if root.is_file() {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string())
+        } else {
+            path.strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
-                .replace('\\', "/");
-            let entity_id = match engine.find_entities_by_name(&rel, now)?.first() {
-                Some(e) => e.id,
-                None => engine.add_entity(EntityKind::File, &rel, 1.0, now)?,
-            };
-            for (idx, chunk) in chunks.into_iter().take(MAX_CHUNKS_PER_FILE).enumerate() {
+                .replace('\\', "/")
+        };
+        let canonical = memnoth_ingest::file_entity_name(&path);
+        let entity_id = match engine.find_entities_by_name(&canonical, now)?.first() {
+            Some(e) => e.id,
+            None => engine.add_entity(EntityKind::File, &canonical, 1.0, now)?,
+        };
+        let desired: Vec<String> = chunks
+            .into_iter()
+            .take(MAX_CHUNKS_PER_FILE)
+            .enumerate()
+            .map(|(idx, chunk)| format!("{rel}#{idx}: {chunk}"))
+            .collect();
+        let current: Vec<String> = engine
+            .observations_for(entity_id, now)?
+            .into_iter()
+            .filter(|observation| observation.kind == "text" && observation.valid_to.is_none())
+            .map(|observation| observation.content)
+            .collect();
+        if current != desired {
+            engine.connection().execute(
+                "UPDATE observations SET valid_to = ?1
+                 WHERE entity_id = ?2 AND kind = 'text' AND valid_to IS NULL",
+                params![now, entity_id],
+            )?;
+            for content in &desired {
                 engine.ingest_observation_attributed(
                     entity_id,
-                    &format!("{rel}#{idx}: {chunk}"),
+                    content,
                     "text",
                     0.9,
                     now,
@@ -481,8 +511,8 @@ fn store_document_text(
                 )?;
                 stored += 1;
             }
-            files += 1;
         }
+        files += 1;
     }
     Ok((files, stored))
 }

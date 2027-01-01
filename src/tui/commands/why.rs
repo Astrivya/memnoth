@@ -43,11 +43,23 @@ pub fn run(ctx: &AppContext, symbol: &str, at: Option<&str>) -> Result<Outcome, 
     };
 
     // ── Code: the symbol in the graph ───────────────────────────────────
-    let explore = kg::explore(ctx, symbol).map_err(|e| {
-        ErrorOutcome::from_anyhow(&e)
-            .with_cause(format!("failed to explore symbol {symbol:?}"))
-            .with_fix("run `memnoth kg index` if the workspace changed since the graph was built")
-    })?;
+    // A missing or unreadable graph must not hide the vault answer: explain
+    // that code is unavailable and continue with belief/history.
+    let (explore, code_error) = match kg::explore(ctx, symbol) {
+        Ok(report) => (report, None),
+        Err(error) => (
+            kg::ExploreReport {
+                symbol: symbol.to_string(),
+                resolved: false,
+                definition: None,
+                references: Vec::new(),
+                callers: Vec::new(),
+                callees: Vec::new(),
+                truncated: false,
+            },
+            Some(error.to_string()),
+        ),
+    };
     let explore_data = serde_json::to_value(&explore)
         .context("serialize kg explore report")
         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -165,7 +177,11 @@ pub fn run(ctx: &AppContext, symbol: &str, at: Option<&str>) -> Result<Outcome, 
 
     // Code section
     text.push_str("\ncode\n");
-    if !explore.resolved {
+    if let Some(error) = &code_error {
+        text.push_str(&format!(
+            "  code graph unavailable: {error}\n  run `memnoth kg index` to build or refresh the graph\n"
+        ));
+    } else if !explore.resolved {
         text.push_str(&format!(
             "  no symbol named {symbol:?} in the graph\n  run `memnoth kg index` if the workspace changed since it was built\n"
         ));
@@ -343,15 +359,26 @@ pub fn run(ctx: &AppContext, symbol: &str, at: Option<&str>) -> Result<Outcome, 
         }
     }
 
+    let belief_empty = asof_data
+        .get("entities")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if belief_empty && code_error.is_some() {
+        text.push_str(&format!(
+            "\nno belief and no code found for {symbol}: the vault has no matching entry and the code graph is unavailable\n"
+        ));
+    }
+
     // Next commands
-    text.push_str(&format!("\nnext:\n  memnoth vault asof --name {symbol} --at {stamp}\n  memnoth vault history {symbol}\n  memnoth vault contradictions --name {symbol}\n  memnoth kg explore {symbol}\n"));
+    let quoted = vault::shell_quote_arg(symbol);
+    text.push_str(&format!("\nnext:\n  memnoth vault asof --name {quoted} --at {stamp}\n  memnoth vault history {quoted}\n  memnoth vault contradictions --name {quoted}\n  memnoth kg explore {quoted}\n"));
 
     // ── Compose the data envelope ───────────────────────────────────────
     let mut next_commands = vec![
-        format!("memnoth vault asof --name {symbol} --at {stamp}"),
-        format!("memnoth vault history {symbol}"),
-        format!("memnoth vault contradictions --name {symbol}"),
-        format!("memnoth kg explore {symbol}"),
+        format!("memnoth vault asof --name {quoted} --at {stamp}"),
+        format!("memnoth vault history {quoted}"),
+        format!("memnoth vault contradictions --name {quoted}"),
+        format!("memnoth kg explore {quoted}"),
     ];
     if !explore.resolved {
         next_commands.push("memnoth kg index".to_string());
@@ -362,6 +389,7 @@ pub fn run(ctx: &AppContext, symbol: &str, at: Option<&str>) -> Result<Outcome, 
         "at": instant,
         "at_iso": stamp,
         "code": explore_data,
+        "code_error": code_error,
         "belief": asof_data,
         "history": history_data,
         "superseded": contradictions_data,

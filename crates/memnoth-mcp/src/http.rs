@@ -20,7 +20,8 @@
 
 use crate::{
     Commit, EntryGuard, Profile, ProgressSink, Registered, RequestEntry, RequestId,
-    RequestRegistry, handle_message_for_profile, with_progress_sink, with_request_token,
+    RequestRegistry, handle_message_for_profile, handle_message_for_profile_with_legacy,
+    with_progress_sink, with_request_token,
 };
 use anyhow::{Context, Result};
 use memnoth_coord::Coord;
@@ -30,7 +31,7 @@ use memnoth_mcp_auth::metrics::{record_verify, render as render_metrics, set_jwk
 use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE, team_vault_tenant_key_for};
 use serde_json::{Value, json};
 use sha2::Digest;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};

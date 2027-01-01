@@ -553,6 +553,10 @@ pub struct Client {
     /// side of the dedupe contract: a key is claimed once, before the
     /// first attempt, and resent unchanged on every retry.
     idempotency_guard: IdempotencyGuard,
+    /// Optional cancellation check set by the host for the active turn. When
+    /// it returns true the transport stops waiting promptly and sends
+    /// `notifications/cancelled` to the server.
+    cancel_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Client {
@@ -601,6 +605,7 @@ impl Client {
             sleep_fn: Arc::new(std::thread::sleep),
             logical_call_seq: 0,
             idempotency_guard: IdempotencyGuard::new(),
+            cancel_check: None,
         };
         let id = client.next_id();
         // The fast path is deliberately permissive about *why* it failed: a
@@ -882,9 +887,10 @@ impl Client {
         what: &str,
         timeout: Duration,
     ) -> Result<Value> {
+        let cancel = self.cancel_check.clone();
         let reply = self
             .transport
-            .round_trip(&message, timeout)
+            .round_trip_cancellable(&message, timeout, cancel.as_deref())
             .with_context(|| format!("{what} failed"))?;
         self.last_reply_at = self.now();
         // Whatever rode beside the reply — a `progress` for this very call,
@@ -926,10 +932,18 @@ impl Client {
         let started = self.now();
         let mut retries_used: u32 = 0;
         loop {
+            if self
+                .cancel_check
+                .as_ref()
+                .is_some_and(|is_cancelled| is_cancelled())
+            {
+                bail!("{what} cancelled");
+            }
             let remaining = self.remaining_budget(started, budget);
+            let cancel = self.cancel_check.clone();
             let attempt = self
                 .transport
-                .round_trip(&message, remaining)
+                .round_trip_cancellable(&message, remaining, cancel.as_deref())
                 .with_context(|| format!("{what} failed"));
             match attempt {
                 Ok(reply) => {
@@ -938,6 +952,13 @@ impl Client {
                     return Ok(reply);
                 }
                 Err(error) => {
+                    if self
+                        .cancel_check
+                        .as_ref()
+                        .is_some_and(|is_cancelled| is_cancelled())
+                    {
+                        return Err(error);
+                    }
                     let kind = classify_error(&error);
                     let delay =
                         match retry_decision(&policy, kind, logical, retries_used, seed, None) {
@@ -1043,6 +1064,11 @@ impl Client {
     /// for the expiry resolved for the fetch currently cached.
     pub fn discover_ttl_ms(&self) -> Option<u64> {
         self.discover_ttl_ms
+    }
+
+    /// Install or clear the cancellation check used by subsequent requests.
+    pub fn set_cancel_check(&mut self, check: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+        self.cancel_check = check;
     }
 
     /// The recovery policy stored on this client.

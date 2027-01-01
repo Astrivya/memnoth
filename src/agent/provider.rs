@@ -1598,6 +1598,9 @@ struct CachedToolFailure {
 struct ToolCallCache {
     readonly_results: BTreeMap<String, String>,
     failures: BTreeMap<String, CachedToolFailure>,
+    /// Background-job revision when the current entries were observed. A
+    /// change means a run started or ended since the observation.
+    jobs_revision: u64,
 }
 
 impl ToolCallCache {
@@ -1629,6 +1632,19 @@ impl ToolCallCache {
     fn invalidate(&mut self) {
         self.readonly_results.clear();
         self.failures.clear();
+    }
+
+    /// Drop memoized entries while a background run is live or after its
+    /// lifecycle changed since they were saved. Returns true when entries can
+    /// still be served.
+    fn sync_jobs(&mut self, has_live_jobs: bool, jobs_revision: u64) -> bool {
+        if has_live_jobs || self.jobs_revision != jobs_revision {
+            self.invalidate();
+            self.jobs_revision = jobs_revision;
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -1783,6 +1799,12 @@ pub trait Tools {
     /// same provider/model/endpoint the parent turn is using, instead of
     /// reloading a stale startup config.
     fn bind_settings(&mut self, _settings: &Settings) {}
+
+    /// `(has_live_jobs, jobs_revision)` for the session's background runs.
+    /// The turn memo drops itself while a run is live or after one changes.
+    fn background_jobs_state(&self) -> (bool, u64) {
+        (false, 0)
+    }
 }
 /// How the policy layer classified a confirmable call before consent.
 ///
@@ -2075,8 +2097,8 @@ fn ctx_activatable(ctx: &crate::context::AppContext) -> bool {
     ctx.trust_folder || crate::trust::is_trusted(&ctx.root)
 }
 
-type McpClientPool =
-    Arc<Mutex<std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>>>;
+type McpPooledClient = Arc<Mutex<(String, memnoth_mcp_client::Client)>>;
+type McpClientPool = Arc<Mutex<std::collections::BTreeMap<String, McpPooledClient>>>;
 
 /// One shared MCP client pool per Memnoth home. A TUI session builds a fresh
 /// Toolbox each turn; reusing the pool keeps MCP servers alive and initialized
@@ -2706,21 +2728,54 @@ impl<'a> Toolbox<'a> {
             .map(|client| client.with_reconnect(move || config.transport_scrubbed()))
             .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
         };
-        let mut pool = self
-            .mcp_clients
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MCP client pool is poisoned"))?;
-        let entry = match pool.entry(server.name.clone()) {
-            Entry::Occupied(mut entry) => {
-                if entry.get().0 != fingerprint {
-                    let client = connect()?;
-                    entry.insert((fingerprint, client));
-                }
-                entry.into_mut()
+        // Hold the shared pool lock only while looking up the server's entry.
+        // The actual call holds a per-server lock, so a slow call to one server
+        // never blocks a call to another.
+        let existing = {
+            let mut pool = self
+                .mcp_clients
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MCP client pool is poisoned"))?;
+            match pool.entry(server.name.clone()) {
+                Entry::Occupied(entry) => Some(Arc::clone(entry.get())),
+                Entry::Vacant(_) => None,
             }
-            Entry::Vacant(entry) => entry.insert((fingerprint, connect()?)),
         };
-        Ok(use_client(&mut entry.1))
+        let entry = match existing {
+            Some(entry) => entry,
+            None => {
+                let client = connect()?;
+                let mut pool = self
+                    .mcp_clients
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("MCP client pool is poisoned"))?;
+                Arc::clone(
+                    pool.entry(server.name.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new((fingerprint.clone(), client)))),
+                )
+            }
+        };
+        let mut guard = entry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("MCP client lock is poisoned"))?;
+        if guard.0 != fingerprint {
+            let client = connect()?;
+            *guard = (fingerprint, client);
+        }
+        Ok(use_client(&mut guard.1))
+    }
+
+    /// Whether a failed call means the pooled connection is unusable and must
+    /// be recreated. A JSON-RPC error reply from a working server (bad
+    /// arguments, unknown tool) is not a transport failure.
+    fn mcp_error_needs_reconnect(error: &anyhow::Error) -> bool {
+        matches!(
+            memnoth_mcp_client::recovery::classify_error(error),
+            memnoth_mcp_client::recovery::ErrorKind::Timeout
+                | memnoth_mcp_client::recovery::ErrorKind::TransportClosed
+                | memnoth_mcp_client::recovery::ErrorKind::TransportUnreachable
+                | memnoth_mcp_client::recovery::ErrorKind::WriteFailed
+        )
     }
 
     /// Run one tool on one enabled server. The caller has already asked the
@@ -2749,14 +2804,25 @@ impl<'a> Toolbox<'a> {
             );
         }
         let started = std::time::Instant::now();
+        let cancel = self.cancel.clone();
         let outcome = self
-            .with_mcp_client(&server, |client| client.call(&tool, arguments))
+            .with_mcp_client(&server, |client| {
+                client.set_cancel_check(cancel.clone().map(|token| {
+                    Arc::new(move || token.is_cancelled()) as Arc<dyn Fn() -> bool + Send + Sync>
+                }));
+                let result = client.call(&tool, arguments);
+                client.set_cancel_check(None);
+                result
+            })
             .and_then(|outcome| outcome)
-            // A client that could not reach the server must not stay pooled:
-            // the next attempt should start a fresh process.
-            .inspect_err(|_| {
-                if let Ok(mut pool) = self.mcp_clients.lock() {
-                    pool.remove(&server_name);
+            // Only a transport-level failure drops the pooled connection. A
+            // server that answered with a JSON-RPC error is still alive and
+            // keeps its state.
+            .inspect_err(|error| {
+                if Self::mcp_error_needs_reconnect(error) {
+                    if let Ok(mut pool) = self.mcp_clients.lock() {
+                        pool.remove(&server_name);
+                    }
                 }
             })
             .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
@@ -4732,6 +4798,10 @@ impl ChildTools<'_, '_> {
 }
 
 impl Tools for ChildTools<'_, '_> {
+    fn background_jobs_state(&self) -> (bool, u64) {
+        self.inner.background_jobs_state()
+    }
+
     fn call(&mut self, name: &str, input: &Value) -> Result<String> {
         if !self.allowed.iter().any(|allowed| allowed == name) {
             bail!(
@@ -4837,6 +4907,14 @@ impl Tools for ChildTools<'_, '_> {
 }
 
 impl Tools for Toolbox<'_> {
+    fn background_jobs_state(&self) -> (bool, u64) {
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (jobs.has_live(), jobs.revision())
+    }
+
     /// The tool boundary: pre hooks, the tool, post hooks.
     ///
     /// The pre hook runs before the denial check inside the body, because a
@@ -7374,6 +7452,11 @@ pub(crate) fn run_turn_attached_activatable(
                     call.name
                 );
             }
+            // A live background run may still be writing files or bringing up
+            // a service, and a run that ended changed them. Drop the memo so
+            // repeated reads/checks run again instead of serving stale output.
+            let (jobs_live, jobs_revision) = tools.background_jobs_state();
+            tool_cache.sync_jobs(jobs_live, jobs_revision);
             // A consecutive run of calls that cannot ask questions and do not
             // mutate state runs together: two reads, two searches, or a pair
             // of read-only delegates no longer wait on each other. Events for
@@ -12486,6 +12569,25 @@ mod tests {
         cache.remember_failure("run_command:{}".into(), "out".into(), "exit 1".into());
         cache.clear_failure("run_command:{}");
         assert!(cache.failure("run_command:{}").is_none());
+    }
+
+    #[test]
+    fn tool_cache_is_dropped_while_a_background_run_is_live_or_changes() {
+        let mut cache = ToolCallCache::default();
+        let sig = call_signature("read_file", &json!({ "path": "job.log" }));
+        assert!(cache.sync_jobs(false, 0), "no jobs: reuse is allowed");
+        cache.remember_result(sig.clone(), "step 1\n".into());
+        assert!(!cache.sync_jobs(true, 1), "live run disables reuse");
+        assert!(!cache.contains(&sig));
+        cache.remember_result(sig.clone(), "step 1\nstep 2\n".into());
+        assert!(!cache.sync_jobs(false, 2), "ended run invalidates again");
+        assert!(!cache.contains(&sig));
+        cache.remember_result(sig.clone(), "ALL TESTS PASSED\n".into());
+        assert!(
+            cache.sync_jobs(false, 2),
+            "stable idle run reuses the fresh read"
+        );
+        assert_eq!(cache.result(&sig), Some("ALL TESTS PASSED\n"));
     }
 
     fn scripted_tool_call(id: &str, name: &str, args: Value) -> Value {

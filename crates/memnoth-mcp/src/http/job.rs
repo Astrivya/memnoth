@@ -24,6 +24,8 @@ struct EngineJob {
     /// sink for the duration of the call, so nothing it reports can reach
     /// another request's stream.
     progress: Box<ProgressSink>,
+    /// Legacy HTTP elicitation bridge, when this request may ask the client.
+    legacy: Option<Arc<dyn crate::mrtr::LegacyElicit>>,
     /// The answer, or a dropped sender when the request was cancelled first.
     answer: tokio::sync::oneshot::Sender<Value>,
     registry: Arc<HttpRegistry>,
@@ -95,10 +97,7 @@ fn run_engine_job(
     }
 
     let id = job.message.get("id").cloned().unwrap_or(Value::Null);
-    let token = job
-        .tracked
-        .as_ref()
-        .map(|(_, entry)| entry.token().clone());
+    let token = job.tracked.as_ref().map(|(_, entry)| entry.token().clone());
     let sink = *job.progress.clone();
 
     // Test-only barrier: lets a test hold this request inside the engine thread
@@ -107,10 +106,20 @@ fn run_engine_job(
     #[cfg(test)]
     crate::tests::part_07::gate::maybe_block(&job.message);
 
+    let legacy = job.legacy.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_progress_sink(Some(&sink), || {
-            with_request_token(token.as_ref(), || {
-                handle_message_for_profile(engine, coord, profile, job.message, None, vault)
+            with_request_token(token.as_ref(), || match legacy.as_deref() {
+                Some(legacy) => handle_message_for_profile_with_legacy(
+                    engine,
+                    coord,
+                    profile,
+                    job.message,
+                    None,
+                    vault,
+                    Some(legacy),
+                ),
+                None => handle_message_for_profile(engine, coord, profile, job.message, None, vault),
             })
         })
     }));
@@ -158,6 +167,7 @@ fn spawn_vault_job(
     message: Value,
     tracked: Option<(HttpKey, Arc<RequestEntry<HttpKey>>)>,
     sink: Option<ProgressSink>,
+    legacy: Option<Arc<dyn crate::mrtr::LegacyElicit>>,
     registry: Arc<HttpRegistry>,
     answer: tokio::sync::oneshot::Sender<Value>,
 ) -> tokio::task::JoinHandle<()> {
@@ -179,15 +189,24 @@ fn spawn_vault_job(
 
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_progress_sink(sink.as_ref(), || {
-                with_request_token(token.as_ref(), || {
-                    handle_message_for_profile(
+                with_request_token(token.as_ref(), || match legacy.as_deref() {
+                    Some(legacy) => handle_message_for_profile_with_legacy(
                         &engine,
                         &coord,
                         profile,
                         message,
                         None,
                         Some(vault.as_path()),
-                    )
+                        Some(legacy),
+                    ),
+                    None => handle_message_for_profile(
+                        &engine,
+                        &coord,
+                        profile,
+                        message,
+                        None,
+                        Some(vault.as_path()),
+                    ),
                 })
             })
         }));

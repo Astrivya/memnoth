@@ -64,6 +64,21 @@ pub trait Transport: Send {
     /// Send one message and wait at most `timeout` for its reply.
     fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value>;
 
+    /// Send one message and stop waiting when `cancel` reports cancellation.
+    /// The default keeps the plain deadline; transports that can interrupt a
+    /// wait override this and tell the server with `notifications/cancelled`.
+    fn round_trip_cancellable(
+        &mut self,
+        message: &Value,
+        timeout: Duration,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Value> {
+        if cancel.is_some_and(|is_cancelled| is_cancelled()) {
+            bail!("request cancelled");
+        }
+        self.round_trip(message, timeout)
+    }
+
     /// Send a JSON-RPC notification (no id, no reply) and return once it is on
     /// the wire. The default is a no-op for stateless transports that never
     /// need one; stdio and HTTP override it.
@@ -378,7 +393,70 @@ impl StdioTransport {
     }
 }
 
+fn cancelled_notification(id: u64, reason: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "requestId": id,
+            "reason": reason,
+        }
+    })
+}
+
 impl Transport for StdioTransport {
+    fn round_trip_cancellable(
+        &mut self,
+        message: &Value,
+        timeout: Duration,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Value> {
+        let Some(cancel) = cancel else {
+            return self.round_trip(message, timeout);
+        };
+        if cancel() {
+            bail!("request cancelled before it was sent");
+        }
+        let id = reply_id(message)?;
+        if let Some(reply) = self.stashed.remove(&id) {
+            return Ok(reply);
+        }
+        if let Some(line) = self.pending_error.take() {
+            bail!("`{}` wrote a line that is not JSON-RPC: {line}", self.label);
+        }
+        self.write_line(message)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel() {
+                let _ = self.write_line(&cancelled_notification(id, "cancelled by client"));
+                bail!("request {id} cancelled");
+            }
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => remaining,
+                _ => return Err(expired(id, timeout)),
+            };
+            let wait = remaining.min(Duration::from_millis(25));
+            match self.replies.recv_timeout(wait) {
+                Ok(Ok(value)) => match value.get("id").and_then(Value::as_u64) {
+                    Some(other) if other == id => return Ok(value),
+                    Some(other) => {
+                        self.stashed.insert(other, value);
+                    }
+                    None => {
+                        self.pending.push_back(value);
+                    }
+                },
+                Ok(Err(line)) => {
+                    bail!("`{}` wrote a line that is not JSON-RPC: {line}", self.label)
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    bail!("`{}` closed its stdout", self.label)
+                }
+            }
+        }
+    }
+
     fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value> {
         let id = reply_id(message)?;
         // A reply that arrived while another request was waiting is an answer, not noise.
@@ -630,54 +708,161 @@ impl HttpTransport {
     }
 }
 
+fn http_exchange(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    message: &Value,
+    timeout: Duration,
+    label: &str,
+    id: u64,
+) -> Result<(Value, Vec<Value>)> {
+    let request = client
+        .post(url)
+        .timeout(timeout)
+        .headers(headers)
+        .json(message);
+    let mut response = request
+        .send()
+        .with_context(|| format!("cannot reach `{label}`"))?;
+    let status = response.status();
+    let content_type = match response.headers().get("content-type") {
+        Some(value) => match value.to_str() {
+            Ok(value) => value.to_string(),
+            Err(_) => String::new(),
+        },
+        None => String::new(),
+    };
+    if status.is_redirection() {
+        bail!(
+            "`{label}` answered with a redirect ({status}); redirects are refused for MCP endpoints"
+        );
+    }
+    const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+    let mut body = String::new();
+    {
+        use std::io::Read as _;
+        response
+            .by_ref()
+            .take((MAX_HTTP_BODY + 1) as u64)
+            .read_to_string(&mut body)
+            .with_context(|| format!("cannot read the reply from `{label}`"))?;
+    }
+    if body.len() > MAX_HTTP_BODY {
+        bail!(
+            "`{label}` reply exceeds the {} MiB MCP response limit",
+            MAX_HTTP_BODY / (1024 * 1024)
+        );
+    }
+    if !status.is_success() {
+        bail!("`{label}` answered {status}: {}", first_line_of(&body));
+    }
+    parse_http_body_with_notifications(&body, &content_type, id)
+        .with_context(|| format!("`{label}` sent a reply this client cannot read"))
+}
+
+fn http_send_notification(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    message: &Value,
+    label: &str,
+) -> Result<()> {
+    let request = client
+        .post(url)
+        .timeout(Duration::from_secs(5))
+        .headers(headers)
+        .json(message);
+    let _ = request
+        .send()
+        .with_context(|| format!("cannot reach `{label}` to cancel"))?;
+    Ok(())
+}
+
 impl Transport for HttpTransport {
     fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value> {
         let id = reply_id(message)?;
-        let mut response = self.post(message, timeout)?;
-        let status = response.status();
-        let content_type = match response.headers().get("content-type") {
-            Some(value) => match value.to_str() {
-                Ok(value) => value.to_string(),
-                Err(_) => String::new(),
-            },
-            None => String::new(),
-        };
-        if status.is_redirection() {
-            bail!(
-                "`{}` answered with a redirect ({status}); redirects are refused for MCP endpoints",
-                self.label
-            );
-        }
-        const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
-        let mut body = String::new();
-        {
-            use std::io::Read as _;
-            response
-                .by_ref()
-                .take((MAX_HTTP_BODY + 1) as u64)
-                .read_to_string(&mut body)
-                .with_context(|| format!("cannot read the reply from `{}`", self.label))?;
-        }
-        if body.len() > MAX_HTTP_BODY {
-            bail!(
-                "`{}` reply exceeds the {} MiB MCP response limit",
-                self.label,
-                MAX_HTTP_BODY / (1024 * 1024)
-            );
-        }
-        if !status.is_success() {
-            bail!(
-                "`{}` answered {status}: {}",
-                self.label,
-                first_line_of(&body)
-            );
-        }
-        let (reply, notifications) = parse_http_body_with_notifications(&body, &content_type, id)
-            .with_context(|| {
-            format!("`{}` sent a reply this client cannot read", self.label)
-        })?;
+        let headers = self.request_headers()?;
+        let (reply, notifications) = http_exchange(
+            &self.client,
+            &self.url,
+            headers,
+            message,
+            timeout,
+            &self.label,
+            id,
+        )?;
         self.pending.extend(notifications);
         Ok(reply)
+    }
+
+    fn round_trip_cancellable(
+        &mut self,
+        message: &Value,
+        timeout: Duration,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Value> {
+        let Some(cancel) = cancel else {
+            return self.round_trip(message, timeout);
+        };
+        if cancel() {
+            bail!("request cancelled before it was sent");
+        }
+        let id = reply_id(message)?;
+        let headers = self.request_headers()?;
+        let message = message.clone();
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let label = self.label.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let exchange_headers = headers.clone();
+        std::thread::spawn(move || {
+            let result = http_exchange(
+                &client,
+                &url,
+                exchange_headers,
+                &message,
+                timeout,
+                &label,
+                id,
+            );
+            let _ = tx.send(result);
+        });
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel() {
+                let cancel_client = self.client.clone();
+                let cancel_url = self.url.clone();
+                let cancel_label = self.label.clone();
+                let cancel_headers = headers.clone();
+                let notification = cancelled_notification(id, "cancelled by client");
+                std::thread::spawn(move || {
+                    let _ = http_send_notification(
+                        &cancel_client,
+                        &cancel_url,
+                        cancel_headers,
+                        &notification,
+                        &cancel_label,
+                    );
+                });
+                bail!("request {id} cancelled");
+            }
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => remaining,
+                _ => return Err(expired(id, timeout)),
+            };
+            match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(Ok((reply, notifications))) => {
+                    self.pending.extend(notifications);
+                    return Ok(reply);
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("`{}` closed before answering request {id}", self.label)
+                }
+            }
+        }
     }
 
     fn take_notifications(&mut self) -> Vec<Value> {

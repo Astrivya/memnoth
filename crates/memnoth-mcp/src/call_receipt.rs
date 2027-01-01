@@ -400,13 +400,23 @@ fn rotate_locked(path: &Path, max_lines: usize) -> Result<Option<RotationPlan>> 
     if lines.len() <= max_lines {
         return Ok(None);
     }
-    let archive_name = next_archive_name(path);
-    let plan = plan_rotation(lines.len(), max_lines, &archive_name);
-    let Some(archive_name) = plan.archive.clone() else {
+    // Fill the newest archive up to the same line cap before creating a new
+    // one, so rotation does not produce one-line archive files on every append
+    // past the cap. If a large backlog spans more room than one archive has,
+    // continue into further numbered archives.
+    let latest_with_room = latest_archive_with_room(path, max_lines);
+    let archive_name = match &latest_with_room {
+        Some((_, latest)) => latest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("mcp-call-receipts-0001.jsonl")
+            .to_string(),
+        None => next_archive_name(path),
+    };
+    let mut plan = plan_rotation(lines.len(), max_lines, &archive_name);
+    let Some(selected) = plan.archive.clone() else {
         return Ok(None);
     };
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let archive_path = parent.join(&archive_name);
     let keep_tail = plan.keep_tail;
     let split = lines.len().saturating_sub(keep_tail);
     let archived: Vec<&str> = if split > 1 {
@@ -414,10 +424,10 @@ fn rotate_locked(path: &Path, max_lines: usize) -> Result<Option<RotationPlan>> 
     } else {
         Vec::new()
     };
-    let mut archive_text = archived.join("\n");
-    if !archive_text.is_empty() {
-        archive_text.push('\n');
-    }
+    write_archives(path, &archived, max_lines, latest_with_room, &mut plan)?;
+    plan.archive = Some(selected);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let archive_path = parent.join(&archive_name);
     let mut kept_text = String::new();
     if let Some(anchor) = lines.first() {
         kept_text.push_str(anchor);
@@ -427,7 +437,6 @@ fn rotate_locked(path: &Path, max_lines: usize) -> Result<Option<RotationPlan>> 
             kept_text.push('\n');
         }
     }
-    write_replacing(&archive_path, &archive_text)?;
     write_replacing(path, &kept_text)?;
     eprintln!(
         "memnoth-mcp: rotated call receipt log {} to {} (kept {} lines)",
@@ -462,6 +471,89 @@ fn next_archive_name(path: &Path) -> String {
         }
     }
     format!("{stem}-9999.jsonl")
+}
+
+/// The newest numbered archive beside `path` that still has room under
+/// `max_lines`, with its line count already read.
+fn latest_archive_with_room(path: &Path, max_lines: usize) -> Option<(u32, PathBuf)> {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("mcp-call-receipts");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for serial in (1..=9999u32).rev() {
+        let name = format!("{stem}-{serial:04}.jsonl");
+        let candidate = parent.join(&name);
+        if candidate.is_file() {
+            let lines = read_nonempty_lines(&candidate)
+                .map(|lines| lines.len())
+                .unwrap_or(usize::MAX);
+            return (lines < max_lines).then_some((serial, candidate));
+        }
+    }
+    None
+}
+
+/// Append `archived` lines across numbered archive files, filling the latest
+/// archive with room first and then creating new archives. Every archive is
+/// kept at or under `max_lines` lines.
+fn write_archives(
+    active_path: &Path,
+    archived: &[&str],
+    max_lines: usize,
+    mut latest_with_room: Option<(u32, PathBuf)>,
+    plan: &mut RotationPlan,
+) -> Result<()> {
+    if archived.is_empty() {
+        return Ok(());
+    }
+    let parent = active_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = active_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("mcp-call-receipts");
+    let mut remaining = archived;
+    let mut next_serial = 1u32;
+    while !remaining.is_empty() {
+        let (archive_path, mut existing) = match latest_with_room.take() {
+            Some((serial, candidate)) => {
+                next_serial = serial.saturating_add(1);
+                let lines = read_nonempty_lines(&candidate)?;
+                (candidate, lines)
+            }
+            None => loop {
+                let name = format!("{stem}-{next_serial:04}.jsonl");
+                let candidate = parent.join(&name);
+                if !candidate.exists() {
+                    next_serial = next_serial.saturating_add(1);
+                    break (candidate, Vec::new());
+                }
+                let lines = read_nonempty_lines(&candidate)?;
+                if lines.len() < max_lines {
+                    next_serial = next_serial.saturating_add(1);
+                    break (candidate, lines);
+                }
+                next_serial = next_serial.saturating_add(1);
+            },
+        };
+        let room = max_lines.saturating_sub(existing.len());
+        let take = room.min(remaining.len());
+        if take == 0 {
+            continue;
+        }
+        existing.extend(remaining[..take].iter().map(|line| (*line).to_string()));
+        let mut text = existing.join("\n");
+        text.push('\n');
+        write_replacing(&archive_path, &text)?;
+        remaining = &remaining[take..];
+        if plan.archive.is_none() {
+            plan.archive = archive_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string);
+        }
+    }
+    Ok(())
 }
 
 fn write_replacing(path: &Path, text: &str) -> Result<()> {
