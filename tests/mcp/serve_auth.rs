@@ -814,6 +814,40 @@ fn history_newest_version_shows_the_corrected_summary() {
     );
 }
 
+/// A non-loopback bind must ask before exposing the server; with no terminal to
+/// ask, it must refuse with a usage error rather than binding silently.
+#[test]
+fn non_loopback_bind_without_yes_refuses_in_noninteractive_run() {
+    let dir = tempfile::tempdir().expect("a temp home");
+    let output = Command::new(BINARY)
+        .arg("--trust-folder")
+        .args([
+            "serve", "--host", "0.0.0.0", "--token", "tok", "--port", "0",
+        ])
+        .current_dir(dir.path())
+        .env("MEMNOTH_HOME", dir.path())
+        .env_remove("MEMNOTH_VAULT")
+        .env_remove("MEMNOTH_GRAPH")
+        .env_remove("MEMNOTH_SERVE_TOKEN")
+        .env_remove("MEMNOTH_INCOGNITO")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn memnoth serve");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "non-interactive exposure refusal must be a usage error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot ask for confirmation") && stderr.contains("--yes"),
+        "stderr must name the refusal and the --yes escape hatch:\n{stderr}"
+    );
+}
+
 /// Needs a real LAN address and live network access. Run with `--ignored`.
 #[test]
 #[ignore = "needs a real LAN address and live network access"]
@@ -823,7 +857,7 @@ fn phone_mode_binds_lan_and_never_reuses_the_saved_token_file() {
     std::fs::write(dir.path().join("serve.token"), format!("{saved}\n"))
         .expect("write saved token file");
 
-    let server = ServeGuard::start_in(dir, &["--phone"], &[], None);
+    let server = ServeGuard::start_in(dir, &["--phone", "--yes"], &[], None);
     let deadline = Instant::now() + Duration::from_secs(3);
     let banner = loop {
         let text = server.stderr();

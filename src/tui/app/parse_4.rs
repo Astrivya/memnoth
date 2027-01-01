@@ -31,6 +31,9 @@ fn parse_serve(args: &[String]) -> Parsed {
         host,
         phone,
         allow_prompts: flags.contains_key("allow-prompts"),
+        // The TUI already asked the person to type this command; reading a
+        // prompt from raw-mode stdin here would hang the session.
+        yes: flags.contains_key("yes") || phone,
         cors: flags.contains_key("cors"),
         token,
         graph_path: flags.get("graph-path").cloned(),

@@ -4630,7 +4630,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__mcp__subcmd__connect)
-            opts="-h --name --project --foreground --interval --json --root --vault --namespace --quiet --resume --help"
+            opts="-h --name --project --foreground --no-watch --yes --interval --json --root --vault --namespace --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6878,7 +6878,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__serve)
-            opts="-p -h --port --host --phone --allow-prompts --cors --token --graph-path --root --vault --namespace --json --quiet --resume --help"
+            opts="-p -h --port --host --phone --allow-prompts --yes --cors --token --graph-path --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

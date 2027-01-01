@@ -6181,6 +6181,12 @@ pub enum McpCommand {
         /// Run the companion watcher in this process instead of in the background.
         #[arg(long)]
         foreground: bool,
+        /// Pair only; do not start the background companion watcher.
+        #[arg(long, conflicts_with = "foreground")]
+        no_watch: bool,
+        /// Skip the interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
         /// Seconds between polls for web-queued changes.
         #[arg(long, default_value_t = 2)]
         interval: u64,
@@ -6517,6 +6523,10 @@ pub struct ServeArgs {
     /// commands. Uses your model provider; off by default.
     #[arg(long)]
     pub allow_prompts: bool,
+
+    /// Skip the interactive exposure confirmation for --phone or a non-loopback --host.
+    #[arg(long)]
+    pub yes: bool,
 
     /// Enable CORS for all origins.
     #[arg(long)]
