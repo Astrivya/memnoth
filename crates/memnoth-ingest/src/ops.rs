@@ -14,12 +14,12 @@ pub fn file_entity_name(path: &std::path::Path) -> String {
     let canonical = path
         .canonicalize()
         .unwrap_or_else(|_| path.to_path_buf());
-    if let Ok(base) = std::env::current_dir().and_then(|dir| dir.canonicalize()) {
-        if let Ok(rel) = canonical.strip_prefix(&base) {
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            if !rel.is_empty() {
-                return format!("file:{rel}");
-            }
+    if let Ok(base) = std::env::current_dir().and_then(|dir| dir.canonicalize())
+        && let Ok(rel) = canonical.strip_prefix(&base)
+    {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !rel.is_empty() {
+            return format!("file:{rel}");
         }
     }
     format!(
@@ -42,10 +42,10 @@ fn find_file_entity(
         names.push(format!("file:{}", raw.replace('\\', "/")));
     }
     for name in &names {
-        if let Ok(found) = engine.find_entities_by_name(name, now) {
-            if let Some(entity) = found.into_iter().next() {
-                return Some(entity);
-            }
+        if let Ok(found) = engine.find_entities_by_name(name, now)
+            && let Some(entity) = found.into_iter().next()
+        {
+            return Some(entity);
         }
     }
     // Legacy rows may have been stored under another spelling of the same

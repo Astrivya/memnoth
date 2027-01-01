@@ -2914,11 +2914,12 @@ pub fn review(ctx: &AppContext, staged: bool, base: Option<&str>) -> Result<Revi
             // deleted even when its old span only partly overlaps the hunk.
             for row in &old_symbols {
                 let key = symbol_key(&row.name, &row.kind, row.container.as_deref());
-                if !new_keys.contains(&key) && old_keys.contains(&key) && seen_changes.insert(key) {
-                    if range_overlaps_span(&hunks.removed_old, row.line, row.end_line.max(row.line))
-                    {
-                        affected.push((row.name.clone(), row.kind.clone(), row.line));
-                    }
+                if !new_keys.contains(&key)
+                    && old_keys.contains(&key)
+                    && seen_changes.insert(key)
+                    && range_overlaps_span(&hunks.removed_old, row.line, row.end_line.max(row.line))
+                {
+                    affected.push((row.name.clone(), row.kind.clone(), row.line));
                 }
             }
         }

@@ -245,22 +245,20 @@ fn strip_yaml_comment(line: &str) -> String {
         if let Some(active) = quote {
             out.push(ch);
             if ch == active {
-                // A doubled single quote is an escaped quote inside '...'.
-                if active == '\'' && chars.peek() == Some(&'\'') {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
-                } else if active == '"' && chars.peek() == Some(&'"') {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
+                // A doubled quote is an escaped quote inside a quoted string.
+                if (active == '\'' || active == '"')
+                    && chars.peek() == Some(&active)
+                    && let Some(next) = chars.next()
+                {
+                    out.push(next);
                 } else {
                     quote = None;
                 }
-            } else if ch == '\\' && active == '"' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
+            } else if ch == '\\'
+                && active == '"'
+                && let Some(next) = chars.next()
+            {
+                out.push(next);
             }
         } else if ch == '#' && (out.is_empty() || out.ends_with(' ')) {
             break;

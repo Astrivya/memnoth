@@ -353,10 +353,10 @@ fn parse_color_entries(body: &str, prefix: &str, out: &mut BTreeMap<String, Stri
                 };
                 parse_color_entries(inner, &child_prefix, out);
             }
-        } else if let Some(hex) = find_hex_colors(value).into_iter().next() {
-            if !full.is_empty() {
-                out.insert(full, hex);
-            }
+        } else if let Some(hex) = find_hex_colors(value).into_iter().next()
+            && !full.is_empty()
+        {
+            out.insert(full, hex);
         }
     }
 }

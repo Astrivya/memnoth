@@ -616,7 +616,7 @@ async fn run_request(
             answer: answer_tx,
             registry: std::sync::Arc::clone(&context.registry),
         };
-        if let Err(job) = context.engines.try_admit(job) {
+        if let Some(job) = context.engines.try_admit(job) {
             drop(job);
             if let Some(key) = key.as_ref() {
                 context.registry.unregister(key);

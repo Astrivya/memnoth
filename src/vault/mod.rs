@@ -1394,6 +1394,10 @@ pub fn recall(
             cmds.push(format!("memnoth vault asof --name {quoted}"));
             cmds.push(format!("memnoth vault history {quoted}"));
         }
+        text.push_str("\n  next:\n");
+        for cmd in &cmds {
+            text.push_str(&format!("    {cmd}\n"));
+        }
         cmds
     };
 
@@ -1405,12 +1409,11 @@ pub fn recall(
             "at": instant,
             "hits": hits.iter().map(|(entity, score)| {
                 let mut value = entity_json(entity);
-                if value["summary"].is_null()
-                    || value["summary"].as_str().is_some_and(|text| text.trim().is_empty())
+                if (value["summary"].is_null()
+                    || value["summary"].as_str().is_some_and(|text| text.trim().is_empty()))
+                    && let Some(summary) = recall_fallback_summary(&engine, entity.id, instant)
                 {
-                    if let Some(summary) = recall_fallback_summary(&engine, entity.id, instant) {
-                        value["summary"] = json!(summary);
-                    }
+                    value["summary"] = json!(summary);
                 }
                 value["score"] = json!(score);
                 value

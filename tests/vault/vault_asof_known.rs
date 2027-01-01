@@ -91,7 +91,7 @@ fn knew_filters_by_recorded_time_without_touching_valid_time() {
     // The entity was created at today's clock; move it into the fixture's
     // validity window so the as-of query can see it at all.
     conn.execute(
-        "UPDATE entities SET valid_from = ?1 WHERE name = 'clock'",
+        "UPDATE entities SET valid_from = ?1, created_at = ?1 WHERE name = 'clock'",
         [EARLY],
     )
     .unwrap();

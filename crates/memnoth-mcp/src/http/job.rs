@@ -55,17 +55,17 @@ impl EngineQueue {
         Ok(Self { jobs })
     }
 
-    /// Admit one job without blocking. `Err` hands the job back, so the caller
-    /// can refuse the request and release the id it claimed.
+    /// Admit one job without blocking. `Some(job)` hands the job back, so the
+    /// caller can refuse the request and release the id it claimed.
     ///
     /// A blocking send would be wrong here: the caller is a connection task that
     /// still has to answer, and an unbounded channel would turn a busy server
     /// into unbounded memory.
-    fn try_admit(&self, job: EngineJob) -> std::result::Result<(), EngineJob> {
+    fn try_admit(&self, job: EngineJob) -> Option<EngineJob> {
         match self.jobs.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(job)) => Err(job),
-            Err(std::sync::mpsc::TrySendError::Disconnected(job)) => Err(job),
+            Ok(()) => None,
+            Err(std::sync::mpsc::TrySendError::Full(job)) => Some(job),
+            Err(std::sync::mpsc::TrySendError::Disconnected(job)) => Some(job),
         }
     }
 }
