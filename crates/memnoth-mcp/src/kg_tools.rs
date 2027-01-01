@@ -9,7 +9,7 @@
 //! Nothing in this module knows about the transport, the profile gate or the
 //! task machinery — a name that arrives here has already been authorised.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -827,6 +827,90 @@ fn semdiff_via_cli(root: &Path, base: &str, head: &str) -> Option<Value> {
     Some(value)
 }
 
+#[derive(Debug, Default)]
+struct KgHunks {
+    added: Vec<(usize, usize)>,
+    removed: Vec<(usize, usize)>,
+}
+
+fn kg_span_overlaps(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let end = end.max(start);
+    ranges.iter().any(|(range_start, count)| {
+        if *count == 0 {
+            return false;
+        }
+        let range_end = range_start.saturating_add(*count).saturating_sub(1);
+        start <= range_end && *range_start <= end
+    })
+}
+
+/// Parse a `--unified=0` diff into per-file changed ranges and deleted paths.
+fn parse_kg_diff(diff: &str) -> (HashMap<String, KgHunks>, HashSet<String>) {
+    let mut hunks: HashMap<String, KgHunks> = HashMap::new();
+    let mut deleted: HashSet<String> = HashSet::new();
+    let mut current: Option<String> = None;
+    let mut old_path: Option<String> = None;
+    let clean = |raw: &str| -> Option<String> {
+        let raw = raw.trim().trim_matches('"');
+        if raw == "/dev/null" {
+            return None;
+        }
+        let raw = raw
+            .strip_prefix("a/")
+            .or_else(|| raw.strip_prefix("b/"))
+            .unwrap_or(raw);
+        Some(raw.to_string())
+    };
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            current = None;
+            old_path = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = clean(rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let raw = rest.trim();
+            if raw == "/dev/null" {
+                if let Some(old) = old_path.take() {
+                    deleted.insert(old);
+                }
+                current = None;
+            } else {
+                current = clean(raw);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            let Some(path) = &current else { continue };
+            let mut parts = rest.split_whitespace();
+            let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let parse_range = |token: &str| -> Option<(usize, usize)> {
+                let (start, count) = token.split_once(',').unwrap_or((token, "1"));
+                Some((start.parse().ok()?, count.parse().ok()?))
+            };
+            let (Some((old_start, old_count)), Some((new_start, new_count))) = (
+                parse_range(old.trim_start_matches('-')),
+                parse_range(new.trim_start_matches('+')),
+            ) else {
+                continue;
+            };
+            let entry = hunks.entry(path.clone()).or_default();
+            if old_count > 0 {
+                entry.removed.push((old_start, old_count));
+            }
+            if new_count > 0 {
+                entry.added.push((new_start, new_count));
+            }
+        }
+    }
+    (hunks, deleted)
+}
+
 fn dispatch(name: &str, args: &Value) -> Result<Value> {
     match name {
         "kg_index" => crate::kg_index::run_kg_index(args, None),
@@ -978,7 +1062,7 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 let explored = graph.explore(&symbol)?;
                 let definitions: Vec<Value> = explored["definitions"]
                     .as_array()
-                    .and_then(|definitions| definitions.first().cloned().map(|first| vec![first]))
+                    .cloned()
                     .unwrap_or_default();
                 let resolved = !definitions.is_empty();
                 return Ok(json!({
@@ -1106,13 +1190,18 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                     .iter()
                     .map(|key| stale[key].as_u64().unwrap_or(0))
                     .sum::<u64>();
+                let truncated = status["truncated"].as_bool().unwrap_or(false)
+                    || stale["truncated"].as_bool().unwrap_or(false);
                 return Ok(json!({
                     "workspace": workspace,
                     "files_indexed": status["files"].clone(),
                     "symbols": status["symbols"].clone(),
                     "references": status["references"].clone(),
                     "stale_files": stale_files,
-                    "truncated": stale["truncated"].clone(),
+                    "truncated": truncated,
+                    "refs_truncated": status["refs_truncated"].clone(),
+                    "skipped_oversized_files": status["skipped_oversized_files"].clone(),
+                    "skipped_oversized": status["skipped_oversized"].clone(),
                     "wrong_root": stale["wrong_root"].clone(),
                     "precision": graph_precision(),
                 }));
@@ -1471,27 +1560,54 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let depth = arg_usize(args, "depth", 1) as u32;
             let root = std::path::Path::new(&workspace);
 
-            // changed files via git
+            // changed files and the exact lines the diff touched
             let out = std::process::Command::new("git")
-                .args(["diff", "--name-only", base])
+                .args([
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--unified=0",
+                    "--no-color",
+                    "--no-ext-diff",
+                    base,
+                ])
                 .current_dir(root)
                 .output()
                 .map_err(|e| anyhow::anyhow!("git diff failed: {e}"))?;
             if !out.status.success() {
                 anyhow::bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr));
             }
-            let files_raw = String::from_utf8_lossy(&out.stdout);
-            let files: Vec<&str> = files_raw
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
+            let (hunks, deleted) = parse_kg_diff(&String::from_utf8_lossy(&out.stdout));
+            let mut files: Vec<String> = hunks
+                .keys()
+                .cloned()
+                .chain(deleted.iter().cloned())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect();
+            files.sort();
 
-            let paths: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+            let paths: Vec<String> = files.clone();
             // One graph: the declarations in the files git just named come from
             // the same rows `memnoth kg diff-impact` reads.
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
-                let symbols = graph.symbols_in(&paths)?;
+                let all_symbols = graph.symbols_in(&paths)?;
+                let symbols: Vec<Value> = all_symbols
+                    .into_iter()
+                    .filter(|symbol| {
+                        let path = symbol["path"].as_str().unwrap_or_default();
+                        if deleted.contains(path) {
+                            return true;
+                        }
+                        let Some(file_hunks) = hunks.get(path) else {
+                            return false;
+                        };
+                        let start = symbol["line"].as_u64().unwrap_or(0) as usize;
+                        let end = symbol["end_line"].as_u64().unwrap_or(start as u64) as usize;
+                        kg_span_overlaps(&file_hunks.added, start, end)
+                            || kg_span_overlaps(&file_hunks.removed, start, end)
+                    })
+                    .collect();
                 let mut impacts = Vec::new();
                 for symbol in symbols.iter().take(30) {
                     let name = symbol["name"].as_str().unwrap_or_default();

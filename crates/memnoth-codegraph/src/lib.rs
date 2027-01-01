@@ -67,11 +67,17 @@ pub struct IndexReport {
     pub symbols_extracted: usize,
     /// Number of relations created.
     pub relations_created: usize,
-    /// Whether the index was truncated due to budget.
+    /// Whether the index was truncated due to budget or skipped files.
     ///
     /// True means `files_processed < files_total`: the graph is a prefix of
     /// the tree, and the answer says so rather than reporting a short tree.
     pub truncated: bool,
+    /// Source files the walker excluded because they exceed the size cap.
+    pub skipped_oversized_files: usize,
+    /// Total bytes of the excluded oversized files.
+    pub skipped_oversized_bytes: u64,
+    /// Workspace-relative paths of the excluded oversized files.
+    pub skipped_oversized: Vec<String>,
 }
 
 /// Progress information during indexing.
@@ -594,6 +600,9 @@ pub fn update_file(store: &mut Store, root: &Path, file: &str) -> Result<IndexRe
         symbols_extracted: 0,
         relations_created: 0,
         truncated: false,
+        skipped_oversized_files: 0,
+        skipped_oversized_bytes: 0,
+        skipped_oversized: Vec::new(),
     };
 
     let symbols = extract_symbols(&content, file);
@@ -660,7 +669,7 @@ where
     if scope.is_all() {
         store.clear_index()?;
     }
-    let files = collect_source_files(root, scope);
+    let (files, skipped) = collect_source_files(root, scope);
     let total = files.len();
 
     progress(&IndexProgress {
@@ -681,7 +690,10 @@ where
         files_processed: 0,
         symbols_extracted: 0,
         relations_created: 0,
-        truncated: false,
+        truncated: !skipped.is_empty(),
+        skipped_oversized_files: skipped.len(),
+        skipped_oversized_bytes: skipped.iter().map(|file| file.bytes).sum(),
+        skipped_oversized: skipped.iter().map(|file| file.path.clone()).collect(),
     };
 
     for file in &files {
@@ -807,8 +819,20 @@ pub fn skipped_path(relative: &str) -> bool {
 /// are relative to `root` with `/` separators — exactly the spelling stored in
 /// the graph's `files.path` — so a status check and an index cannot disagree
 /// about what exists.
-fn walk_indexable(base: &Path, root: &Path) -> Vec<String> {
+/// A source file the walker refused for size, named so a report can say so.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedFile {
+    /// Workspace-relative path with `/` separators.
+    pub path: String,
+    /// Size on disk, in bytes.
+    pub bytes: u64,
+    /// Why the file was excluded.
+    pub reason: &'static str,
+}
+
+fn walk_indexable_report(base: &Path, root: &Path) -> (Vec<String>, Vec<SkippedFile>) {
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
     let mut builder = ignore::WalkBuilder::new(base);
     // A scratch checkout (or a worktree without `.git`) still has its ignore
     // rules; a status answer must not change with the presence of git metadata.
@@ -833,7 +857,21 @@ fn walk_indexable(base: &Path, root: &Path) -> Vec<String> {
         let Ok(metadata) = std::fs::metadata(path) else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() > MAX_INDEX_FILE_BYTES {
+        if !metadata.is_file() {
+            continue;
+        }
+        if metadata.len() > MAX_INDEX_FILE_BYTES {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(is_source_extension)
+            {
+                skipped.push(SkippedFile {
+                    path: relative,
+                    bytes: metadata.len(),
+                    reason: "over_size_limit",
+                });
+            }
             continue;
         }
         // A binary file has no declarations. Skipping it here means a new
@@ -848,13 +886,24 @@ fn walk_indexable(base: &Path, root: &Path) -> Vec<String> {
     }
     files.sort();
     files.dedup();
-    files
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    (files, skipped)
+}
+
+fn walk_indexable(base: &Path, root: &Path) -> Vec<String> {
+    walk_indexable_report(base, root).0
 }
 
 /// Every file this build would index under `root`, as workspace-relative `/`
 /// paths. `kg index`, stale-file checks and both MCP readers share this answer.
 pub fn indexable_files(root: &Path) -> Vec<String> {
     walk_indexable(root, root)
+}
+
+/// The indexed files plus the oversized files the walker refused, so a caller
+/// can report what was left out instead of claiming a complete index.
+pub fn indexable_files_report(root: &Path) -> (Vec<String>, Vec<SkippedFile>) {
+    walk_indexable_report(root, root)
 }
 
 /// Whether a file's extension is one the indexer extracts declarations from.
@@ -890,14 +939,16 @@ pub fn is_source_extension(ext: &str) -> bool {
     )
 }
 
-fn collect_source_files(root: &Path, scope: &IndexScope) -> Vec<PathBuf> {
+fn collect_source_files(root: &Path, scope: &IndexScope) -> (Vec<PathBuf>, Vec<SkippedFile>) {
     let dirs = match scope {
         IndexScope::All => vec![root.to_path_buf()],
         IndexScope::Dirs(dirs) => dirs.clone(),
     };
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
     for dir in dirs {
-        for relative in walk_indexable(&dir, root) {
+        let (found, refused) = walk_indexable_report(&dir, root);
+        for relative in found {
             let path = root.join(&relative);
             if path
                 .extension()
@@ -907,10 +958,21 @@ fn collect_source_files(root: &Path, scope: &IndexScope) -> Vec<PathBuf> {
                 files.push(path);
             }
         }
+        for file in refused {
+            if Path::new(&file.path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(is_source_extension)
+            {
+                skipped.push(file);
+            }
+        }
     }
     files.sort();
     files.dedup();
-    files
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.dedup_by(|a, b| a.path == b.path);
+    (files, skipped)
 }
 
 /// Source files a full scan would include, as workspace-relative `/` paths.

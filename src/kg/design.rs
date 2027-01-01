@@ -164,41 +164,47 @@ pub(crate) fn extract(root: &Path) -> Vec<ExtractedSymbol> {
         }
         if name_lower.contains("tailwind.config") {
             for (index, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                let lower = trimmed.to_ascii_lowercase();
+                let lower = line.trim().to_ascii_lowercase();
                 if lower.contains("fontfamily") || lower.contains("font-family") {
                     category("typography", index + 1);
                 }
-                for word in trimmed.split_whitespace() {
-                    let cleaned =
-                        word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '#');
-                    if cleaned.starts_with('#') && cleaned.len() >= 4 {
-                        category("brand colors", index + 1);
-                        let name = format!("brand colors {cleaned}");
-                        tokens.entry(name.clone()).or_insert_with(|| {
-                            token(name, "design_token", index + 1, Some("brand colors"))
-                        });
-                    }
+            }
+            // Parse the colors object properly: flat hex values and nested
+            // shade scales are different token shapes, and a flat color must not
+            // masquerade as `name-500`.
+            for (key, hex) in parse_tailwind_colors(&text) {
+                category("brand colors", 1);
+                let is_shade = key
+                    .rsplit_once('-')
+                    .is_some_and(|(_, shade)| shade.chars().all(|ch| ch.is_ascii_digit()));
+                let kind = if is_shade {
+                    "design_shade"
+                } else {
+                    "design_token"
+                };
+                let name = format!("brand colors {key}");
+                tokens
+                    .entry(name.clone())
+                    .or_insert_with(|| token(name, kind, 1, Some("brand colors")));
+                let hex_name = format!("brand colors {hex}");
+                tokens
+                    .entry(hex_name.clone())
+                    .or_insert_with(|| token(hex_name, "design_token", 1, Some("brand colors")));
+            }
+        }
+        if name_lower.ends_with(".css") {
+            // Manual CSS color overrides are design facts too: record the hex
+            // so the graph can point out duplication against the theme.
+            for (index, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("--") {
+                    continue;
                 }
-                // `primary: "#22c55e"` style keys become named color tokens.
-                if (lower.contains("color") || lower.contains('#'))
-                    && let Some((key, _)) = trimmed.split_once(':')
-                {
-                    let key = key.trim().trim_matches(|ch: char| {
-                        !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-'
+                for hex in find_hex_colors(line) {
+                    category("brand colors", index + 1);
+                    let name = format!("brand colors {hex}");
+                    tokens.entry(name.clone()).or_insert_with(|| {
+                        token(name, "design_token", index + 1, Some("brand colors"))
                     });
-                    if key.len() >= 2
-                        && key
-                            .chars()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-                        && !matches!(key.to_ascii_lowercase().as_str(), "colors" | "color")
-                    {
-                        category("brand colors", index + 1);
-                        let name = format!("brand colors {key}");
-                        tokens.entry(name.clone()).or_insert_with(|| {
-                            token(name, "design_token", index + 1, Some("brand colors"))
-                        });
-                    }
                 }
             }
         }
@@ -215,6 +221,175 @@ pub(crate) fn extract(root: &Path) -> Vec<ExtractedSymbol> {
     symbols.extend(categories.values().cloned());
     symbols.extend(tokens.into_values());
     symbols
+}
+
+/// Hex colors in a line, e.g. `#22c55e` or `#8B5A2B`.
+fn find_hex_colors(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            let len = i - start - 1;
+            if matches!(len, 3 | 4 | 6 | 8) {
+                out.push(line[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Index just past a `{` at `open`, matching nested braces and skipping strings.
+fn matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = open;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = quote {
+            if byte == b'\\' {
+                i += 2;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'"' | b'\'' | b'`' => quote = Some(byte),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split an object body on top-level commas, keeping nested braces/strings intact.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = quote {
+            if byte == b'\\' {
+                i += 2;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'"' | b'\'' | b'`' => quote = Some(byte),
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    out.push(&text[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+fn parse_color_entries(body: &str, prefix: &str, out: &mut BTreeMap<String, String>) {
+    for entry in split_top_level(body) {
+        let Some((key, value)) = entry.split_once(':') else {
+            continue;
+        };
+        let key = key
+            .trim()
+            .trim_matches(|ch: char| ch == '"' || ch == '\'' || ch == '`');
+        if key.is_empty()
+            || key.contains('/')
+            || key.contains(' ')
+            || key.starts_with("//")
+            || key.starts_with('*')
+        {
+            continue;
+        }
+        let value = value.trim().trim_end_matches(',').trim();
+        let full = if key.eq_ignore_ascii_case("DEFAULT") {
+            prefix.to_string()
+        } else if prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{prefix}-{key}")
+        };
+        if value.starts_with('{') {
+            if let Some(end) = matching_brace(value.as_bytes(), 0) {
+                let inner = &value[1..end];
+                let child_prefix = if prefix.is_empty() {
+                    key.to_string()
+                } else if key.eq_ignore_ascii_case("DEFAULT") {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}-{key}")
+                };
+                parse_color_entries(inner, &child_prefix, out);
+            }
+        } else if let Some(hex) = find_hex_colors(value).into_iter().next() {
+            if !full.is_empty() {
+                out.insert(full, hex);
+            }
+        }
+    }
+}
+
+/// Every `colors: { ... }` object in a Tailwind config, flat and nested.
+fn parse_tailwind_colors(text: &str) -> BTreeMap<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = BTreeMap::new();
+    let mut search = 0usize;
+    while let Some(found) = text[search..].find("colors") {
+        let index = search + found;
+        let boundary_before =
+            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+        let mut cursor = index + "colors".len();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let mut ok = boundary_before && bytes.get(cursor) == Some(&b':');
+        if ok {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            ok = bytes.get(cursor) == Some(&b'{');
+        }
+        if ok && let Some(end) = matching_brace(bytes, cursor) {
+            parse_color_entries(&text[cursor + 1..end], "", &mut out);
+            search = end + 1;
+        } else {
+            search = index + "colors".len();
+        }
+    }
+    out
 }
 
 fn collect_design_files(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
@@ -303,5 +478,37 @@ mod tests {
             names.iter().any(|name| name.contains("#22c55e")),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn tailwind_flat_and_nested_shade_tokens_are_distinct_and_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tailwind.config.ts"),
+            "export default {\n  theme: {\n    extend: {\n      colors: {\n        primary: { 500: \"#8B5A2B\" },\n        secondary: \"#6B8E23\",\n      },\n    },\n  },\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("globals.css"),
+            ":root {\n  --color-primary: #8B5A2B;\n}\nh1-h6 { color: #8B5A2B; }\n",
+        )
+        .unwrap();
+        let symbols = extract(dir.path());
+        let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert!(names.contains(&"brand colors primary-500"), "{names:?}");
+        assert!(names.contains(&"brand colors secondary"), "{names:?}");
+        assert!(
+            !names.contains(&"brand colors secondary-500"),
+            "a flat hex color has no shade scale: {names:?}"
+        );
+        assert!(names.contains(&"brand colors #8B5A2B"), "{names:?}");
+        assert!(names.contains(&"brand colors #6B8E23"), "{names:?}");
+        assert!(names.contains(&"var --color-primary"), "{names:?}");
+        let shade = symbols
+            .iter()
+            .find(|symbol| symbol.name == "brand colors primary-500")
+            .unwrap();
+        assert_eq!(shade.kind, "design_shade");
+        assert_eq!(shade.container.as_deref(), Some("brand colors"));
     }
 }

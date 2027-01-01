@@ -55,6 +55,21 @@ pub fn render_index(report: &IndexReport) -> String {
             human_count(MAX_REFS)
         ));
     }
+    if report.skipped_oversized_files > 0 {
+        out.push_str(&format!(
+            "\nskipped {} source file(s) over the size cap (index is incomplete):\n",
+            report.skipped_oversized_files
+        ));
+        for path in report.skipped_oversized.iter().take(10) {
+            out.push_str(&format!("  {path}\n"));
+        }
+        if report.skipped_oversized.len() > 10 {
+            out.push_str(&format!(
+                "  ... and {} more\n",
+                report.skipped_oversized.len() - 10
+            ));
+        }
+    }
     out.push_str(
         "\nsearch is lexical: this build has no embedding step, so `kg search` matches names, not meaning.\n",
     );
@@ -90,8 +105,20 @@ pub fn render_status(status: &IndexStatus) -> String {
     }
     if status.truncated {
         out.push_str(
+            "  incomplete  the index is partial (capped references, skipped files, or a capped stale check)\n",
+        );
+        out.push_str(
             "  checked     capped — the stale count names only the files inspected; re-run with a wider check\n",
         );
+    }
+    if status.skipped_oversized_files > 0 {
+        out.push_str(&format!(
+            "  skipped     {} source file(s) over the size cap:\n",
+            status.skipped_oversized_files
+        ));
+        for path in status.skipped_oversized.iter().take(10) {
+            out.push_str(&format!("    {path}\n"));
+        }
     }
     if status.wrong_root {
         out.push_str(&format!(
@@ -143,7 +170,7 @@ pub fn render_impact(report: &ImpactReport) -> String {
     ));
     if report.references_transitive > 0 {
         out.push_str(&format!(
-            "  plus {} row(s) at depth 2 (symbols declared in the files above, not this name)\n",
+            "  plus {} row(s) at deeper hops (callers of callers, not this name)\n",
             report.references_transitive
         ));
     }
@@ -188,7 +215,7 @@ pub fn render_impact(report: &ImpactReport) -> String {
     }
 
     if report.truncated {
-        out.push_str("\nreference list truncated; narrow the name or the change set.\n");
+        out.push_str("\nreference list truncated or the index is incomplete; narrow the name or rebuild with `memnoth kg index --full`.\n");
     }
     out.push_str(
         "\nreferences are textual: a shadowed local with the same name is counted. Treat this as blast-radius evidence, not a resolved call graph.\n",
@@ -232,26 +259,33 @@ pub fn render_explore(report: &ExploreReport) -> String {
 
     let mut out = format!("explore · {}\n", report.symbol);
 
-    if let Some(def) = &report.definition {
-        out.push_str("\ndefinition\n");
-        out.push_str(&format!("  {}:{}  [{}]\n", def.path, def.line, def.kind));
-        if let Some(container) = &def.container {
-            out.push_str(&format!("  in {container}\n"));
-        }
-        out.push_str("  snippet:\n");
-        for (i, line) in def.snippet.iter().enumerate() {
-            let line_num = def.line.saturating_sub(3) + i + 1;
-            let marker = if line_num == def.line { "→" } else { " " };
-            out.push_str(&format!(
-                "  {}{} {:>4} | {}\n",
-                marker,
-                if marker == "→" { "" } else { " " },
-                line_num,
-                line
-            ));
-        }
+    let definitions = if report.definitions.is_empty() {
+        report.definition.iter().collect::<Vec<_>>()
     } else {
+        report.definitions.iter().collect::<Vec<_>>()
+    };
+    if definitions.is_empty() {
         out.push_str("\n(no declaration found in the graph)\n");
+    } else {
+        out.push_str(&format!("\ndefinition ({} found)\n", definitions.len()));
+        for def in definitions {
+            out.push_str(&format!("  {}:{}  [{}]\n", def.path, def.line, def.kind));
+            if let Some(container) = &def.container {
+                out.push_str(&format!("  in {container}\n"));
+            }
+            out.push_str("  snippet:\n");
+            for (i, line) in def.snippet.iter().enumerate() {
+                let line_num = def.line.saturating_sub(3) + i + 1;
+                let marker = if line_num == def.line { "→" } else { " " };
+                out.push_str(&format!(
+                    "  {}{} {:>4} | {}\n",
+                    marker,
+                    if marker == "→" { "" } else { " " },
+                    line_num,
+                    line
+                ));
+            }
+        }
     }
 
     if !report.references.is_empty() {
@@ -396,26 +430,37 @@ pub fn render_def(report: &DefReport) -> String {
         );
     }
 
-    let Some(def) = &report.definition else {
+    let definitions = if report.definitions.is_empty() {
+        report.definition.iter().collect::<Vec<_>>()
+    } else {
+        report.definitions.iter().collect::<Vec<_>>()
+    };
+    let Some(_) = definitions.first() else {
         return format!("no definition for {:?} in the graph\n", report.symbol);
     };
 
-    let mut out = format!("def · {}\n", report.symbol);
-    out.push_str(&format!("  {}:{}  [{}]\n", def.path, def.line, def.kind));
-    if let Some(container) = &def.container {
-        out.push_str(&format!("  in {container}\n"));
-    }
-    out.push_str("  snippet:\n");
-    for (i, line) in def.snippet.iter().enumerate() {
-        let line_num = def.line.saturating_sub(3) + i + 1;
-        let marker = if line_num == def.line { "→" } else { " " };
-        out.push_str(&format!(
-            "  {}{} {:>4} | {}\n",
-            marker,
-            if marker == "→" { "" } else { " " },
-            line_num,
-            line
-        ));
+    let mut out = format!(
+        "def · {} ({} definition(s))\n",
+        report.symbol,
+        definitions.len()
+    );
+    for def in definitions {
+        out.push_str(&format!("  {}:{}  [{}]\n", def.path, def.line, def.kind));
+        if let Some(container) = &def.container {
+            out.push_str(&format!("  in {container}\n"));
+        }
+        out.push_str("  snippet:\n");
+        for (i, line) in def.snippet.iter().enumerate() {
+            let line_num = def.line.saturating_sub(3) + i + 1;
+            let marker = if line_num == def.line { "→" } else { " " };
+            out.push_str(&format!(
+                "  {}{} {:>4} | {}\n",
+                marker,
+                if marker == "→" { "" } else { " " },
+                line_num,
+                line
+            ));
+        }
     }
     out
 }
@@ -662,6 +707,9 @@ pub fn render_owners(report: &OwnersReport) -> String {
 
 /// The report `kg dead-code` prints.
 pub fn render_dead_code(report: &DeadCodeReport) -> String {
+    if report.truncated && report.exports.is_empty() {
+        return "dead-code - incomplete: the reference index was truncated, so unused cannot be decided; re-run `memnoth kg index --full`\n".to_string();
+    }
     if report.exports.is_empty() {
         return "dead-code - no unreferenced exports found\n".to_string();
     }

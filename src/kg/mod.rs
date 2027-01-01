@@ -112,8 +112,14 @@ const MAX_EXPLORE_REFS: usize = 50;
 /// References returned by one `impact` call before it truncates.
 const MAX_IMPACT_REFS: usize = 500;
 
-/// References added by the second hop.
+/// References added by each additional hop.
 const MAX_IMPACT_DEPTH_REFS: usize = 400;
+
+/// Maximum hop count accepted by `kg impact`.
+const MAX_IMPACT_DEPTH: u32 = 8;
+
+/// Total extra rows the hop walk may add before it stops.
+const MAX_IMPACT_TRANSITIVE: usize = 2_000;
 
 /// Maximum ranked name matches returned from storage.
 const MAX_SEARCH_SCAN: usize = 5_000;
@@ -157,6 +163,12 @@ pub struct IndexReport {
     pub embedded: bool,
     /// When the graph was written (ms since epoch).
     pub built_at_ms: i64,
+    /// Source files excluded because they exceed the size cap.
+    pub skipped_oversized_files: usize,
+    /// Paths of the excluded oversized files.
+    pub skipped_oversized: Vec<String>,
+    /// Whether the index is incomplete (reference cap reached or files skipped).
+    pub truncated: bool,
 }
 
 /// The graph as it stands, without changing it.
@@ -180,9 +192,14 @@ pub struct IndexStatus {
     pub built_at_ms: i64,
     /// Files that changed, appeared or disappeared since the index.
     pub stale_files: usize,
-    /// Whether the staleness sweep stopped at its cap before checking every
-    /// indexed row. A bounded count must say it is bounded.
+    /// Whether the staleness sweep stopped at its cap, the reference pass hit
+    /// its limit, or source files were skipped for size. A partial graph must
+    /// say it is partial.
     pub truncated: bool,
+    /// Source files excluded because they exceed the size cap.
+    pub skipped_oversized_files: usize,
+    /// Paths of the excluded oversized files.
+    pub skipped_oversized: Vec<String>,
     /// Whether the graph was built from a different root than this workspace.
     /// Its relative paths then describe another tree, so a miss says nothing.
     pub wrong_root: bool,
@@ -274,6 +291,8 @@ pub struct ExploreReport {
     pub resolved: bool,
     /// Definition with snippet.
     pub definition: Option<ExploreDefinition>,
+    /// Every definition of the name, in path/line order.
+    pub definitions: Vec<ExploreDefinition>,
     /// References to the symbol.
     pub references: Vec<ImpactHit>,
     /// Callers (functions that call this symbol).
@@ -345,8 +364,10 @@ pub struct DefReport {
     pub symbol: String,
     /// Whether a declaration was found.
     pub resolved: bool,
-    /// Definition with snippet.
+    /// Definition with snippet (the first of `definitions`).
     pub definition: Option<ExploreDefinition>,
+    /// Every definition of the name, in path/line order.
+    pub definitions: Vec<ExploreDefinition>,
 }
 
 /// Diff-impact report.
@@ -501,6 +522,8 @@ pub struct TestsForReport {
     pub tests: Vec<TestCoverage>,
     /// How many test files were found.
     pub total_coverage: usize,
+    /// Whether the reference index was truncated, so the list is a lower bound.
+    pub truncated: bool,
 }
 
 /// One test covering the symbol.
@@ -542,6 +565,8 @@ pub struct BlameEntry {
 pub struct DeadCodeReport {
     pub exports: Vec<DeadExport>,
     pub total: usize,
+    /// Whether the reference index was truncated, so "dead" cannot be decided.
+    pub truncated: bool,
 }
 
 /// One unreferenced export.
@@ -674,12 +699,20 @@ fn index_at(
     let now = memnoth_engine::now_ms();
 
     progress(&format!("walking {}", root.display()));
-    let files = walk(root);
+    let (files, skipped_oversized) = walk(root);
     progress(&format!(
         "walked {} file(s) in {:.2}s",
         files.len(),
         started.elapsed().as_secs_f64()
     ));
+    if !skipped_oversized.is_empty() {
+        progress(&format!(
+            "skipped {} source file(s) over {} bytes: {}",
+            skipped_oversized.len(),
+            MAX_FILE_BYTES,
+            skipped_oversized.join(", ")
+        ));
+    }
     let mut phase = Instant::now();
 
     // Detect an unusable existing graph *before* opening it for writing: opening
@@ -726,6 +759,7 @@ fn index_at(
         graph.rebuild_calls()?;
         progress("no changes: the graph is already current");
         let counts = graph.counts()?;
+        let refs_truncated = graph.refs_truncated()?;
         return Ok(IndexReport {
             root: root_label,
             files: counts.files,
@@ -736,6 +770,9 @@ fn index_at(
             full: false,
             embedded: false,
             built_at_ms: now,
+            skipped_oversized_files: skipped_oversized.len(),
+            truncated: refs_truncated || !skipped_oversized.is_empty(),
+            skipped_oversized,
         });
     }
 
@@ -879,6 +916,10 @@ fn index_at(
         graph.set_meta("root", &root_label)?;
         graph.set_meta("built_at_ms", &now.to_string())?;
         graph.set_meta("refs_truncated", if truncated { "1" } else { "0" })?;
+        graph.set_meta(
+            "skipped_oversized",
+            &serde_json::to_string(&skipped_oversized).unwrap_or_else(|_| "[]".to_string()),
+        )?;
         Ok(())
     })?;
 
@@ -897,6 +938,9 @@ fn index_at(
         full: rebuild,
         embedded: false,
         built_at_ms: now,
+        skipped_oversized_files: skipped_oversized.len(),
+        truncated: graph.refs_truncated()? || !skipped_oversized.is_empty(),
+        skipped_oversized,
     })
 }
 
@@ -1253,7 +1297,13 @@ pub fn status(ctx: &AppContext) -> Result<IndexStatus> {
     let recorded_root = PathBuf::from(&root);
     let current_root = ctx.root.canonicalize().unwrap_or_else(|_| ctx.root.clone());
     let recorded_root = recorded_root.canonicalize().unwrap_or(recorded_root);
-    let (stale_files, truncated) = stale_files(ctx, &graph)?;
+    let (stale_files, stale_truncated) = stale_files(ctx, &graph)?;
+    let refs_truncated = graph.refs_truncated()?;
+    let skipped_oversized: Vec<String> = graph
+        .get_meta("skipped_oversized")?
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default();
+    let truncated = stale_truncated || refs_truncated || !skipped_oversized.is_empty();
     Ok(IndexStatus {
         indexed: true,
         workspace: root_label(&ctx.root),
@@ -1265,6 +1315,8 @@ pub fn status(ctx: &AppContext) -> Result<IndexStatus> {
         built_at_ms,
         stale_files,
         truncated,
+        skipped_oversized_files: skipped_oversized.len(),
+        skipped_oversized,
         // A graph of the parent directory is not a graph of this workspace:
         // every path in it is relative to the wrong root.
         wrong_root: recorded_root != current_root,
@@ -1287,6 +1339,8 @@ fn no_graph_status(ctx: &AppContext, path: &str) -> IndexStatus {
         built_at_ms: 0,
         stale_files: 0,
         truncated: false,
+        skipped_oversized_files: 0,
+        skipped_oversized: Vec::new(),
         wrong_root: false,
         languages: Vec::new(),
         embed_model: None,
@@ -1299,7 +1353,13 @@ pub fn impact(ctx: &AppContext, symbol: &str, depth: u32) -> Result<ImpactReport
     if symbol.is_empty() {
         bail!("the symbol name is empty");
     }
+    if depth == 0 {
+        bail!("--depth must be at least 1: 1 shows direct references; 0 would show none");
+    }
     let graph = open_for_read(ctx)?;
+    let refs_incomplete = graph.refs_truncated()?;
+    let requested_depth = depth.min(MAX_IMPACT_DEPTH);
+    let depth_capped = depth > MAX_IMPACT_DEPTH;
 
     let mut names = exact_names(&graph, symbol)?;
     if names.is_empty()
@@ -1361,8 +1421,18 @@ pub fn impact(ctx: &AppContext, symbol: &str, depth: u32) -> Result<ImpactReport
         })
         .collect();
 
-    let mut references: Vec<ImpactHit> = graph
-        .refs_for(&names, MAX_IMPACT_REFS)?
+    let direct_rows = graph.refs_for(&names, MAX_IMPACT_REFS)?;
+    let mut frontier: BTreeSet<String> = BTreeSet::new();
+    for row in &direct_rows {
+        if let Some(container) = &row.container
+            && !names.contains(container)
+            && container.len() >= MIN_REF_NAME_LEN
+            && !KEYWORDS.contains(&container.as_str())
+        {
+            frontier.insert(container.clone());
+        }
+    }
+    let mut references: Vec<ImpactHit> = direct_rows
         .into_iter()
         .map(|row| {
             let context =
@@ -1384,39 +1454,42 @@ pub fn impact(ctx: &AppContext, symbol: &str, depth: u32) -> Result<ImpactReport
             }
         })
         .collect();
-    let mut truncated = references.len() >= MAX_IMPACT_REFS;
-    // Everything built so far names the symbol itself; the hop below does not.
+    let mut truncated = references.len() >= MAX_IMPACT_REFS || refs_incomplete || depth_capped;
+    // Everything built so far names the symbol itself; the hops below do not.
     let direct = references.len();
 
-    // One extra hop: symbols declared in the files that mention this one, then
-    // whoever mentions *those*. It is what turns "who calls me" into "what else
-    // moves when I change" without pretending to resolve call edges.
-    if depth > 1 && !references.is_empty() {
-        let mut paths: Vec<String> = Vec::new();
-        for hit in &references {
-            if !paths.contains(&hit.path) {
-                paths.push(hit.path.clone());
-            }
+    // Walk the requested number of reverse hops: the first hop is direct
+    // mentions; each further hop follows the declaration (`container`) that
+    // mentioned the previous frontier. This is a true step-by-step walk, not a
+    // file-level co-occurrence expansion, and each row carries its own depth.
+    let mut seen: HashSet<(String, usize)> = references
+        .iter()
+        .map(|hit| (hit.path.clone(), hit.line))
+        .collect();
+    let mut expanded: HashSet<String> = names.iter().cloned().collect();
+    let mut frontier_names: Vec<String> = frontier.into_iter().collect();
+    for hop in 2..=requested_depth {
+        frontier_names.retain(|name| expanded.insert(name.clone()));
+        if frontier_names.is_empty() {
+            break;
         }
-        paths.truncate(200);
-        let mut second_hop: Vec<String> = graph
-            .names_in_files(&paths)?
-            .into_iter()
-            .filter(|name| !names.contains(name))
-            .filter(|name| name.len() >= MIN_REF_NAME_LEN)
-            .filter(|name| !KEYWORDS.contains(&name.as_str()))
-            .collect();
-        second_hop.sort();
-        second_hop.dedup();
-        let mut seen: HashSet<(String, usize)> = references
-            .iter()
-            .map(|hit| (hit.path.clone(), hit.line))
-            .collect();
-        let extra = graph.refs_for(&second_hop, MAX_IMPACT_DEPTH_REFS)?;
-        if extra.len() >= MAX_IMPACT_DEPTH_REFS {
+        if references.len() >= MAX_IMPACT_REFS + MAX_IMPACT_TRANSITIVE {
+            truncated = true;
+            break;
+        }
+        let rows = graph.refs_for(&frontier_names, MAX_IMPACT_DEPTH_REFS)?;
+        if rows.len() >= MAX_IMPACT_DEPTH_REFS {
             truncated = true;
         }
-        for row in extra {
+        let mut next_frontier: BTreeSet<String> = BTreeSet::new();
+        for row in rows {
+            if let Some(container) = &row.container
+                && !expanded.contains(container)
+                && container.len() >= MIN_REF_NAME_LEN
+                && !KEYWORDS.contains(&container.as_str())
+            {
+                next_frontier.insert(container.clone());
+            }
             if !seen.insert((row.path.clone(), row.line)) {
                 continue;
             }
@@ -1426,18 +1499,22 @@ pub fn impact(ctx: &AppContext, symbol: &str, depth: u32) -> Result<ImpactReport
             references.push(ImpactHit {
                 context: lines
                     .get(&row.path, row.line)
-                    .map(|source| format!("depth 2 · {source}"))
-                    .unwrap_or_else(|| format!("depth 2 · {} mentioned", row.name)),
+                    .map(|source| format!("depth {hop} · {source}"))
+                    .unwrap_or_else(|| format!("depth {hop} · {} mentioned", row.name)),
                 path: row.path,
                 line: row.line,
-                // A second-hop row is a mention of some *other* declaration, so
+                // A later-hop row is a mention of some *other* declaration, so
                 // it stays `reference`; `call_shaped` still describes the line,
-                // and a caller reading it must keep both hops apart by index
-                // (the first `references_direct` rows are this symbol's own).
+                // and the first `references_direct` rows are this symbol's own.
                 kind: "reference".to_string(),
                 call_shaped: call,
             });
+            if references.len() >= MAX_IMPACT_REFS + MAX_IMPACT_TRANSITIVE {
+                truncated = true;
+                break;
+            }
         }
+        frontier_names = next_frontier.into_iter().collect();
     }
 
     let mut files: BTreeSet<String> = BTreeSet::new();
@@ -1606,6 +1683,7 @@ pub fn explore(ctx: &AppContext, symbol: &str) -> Result<ExploreReport> {
             symbol: symbol.to_string(),
             resolved: false,
             definition: None,
+            definitions: Vec::new(),
             references: Vec::new(),
             callers: Vec::new(),
             callees: Vec::new(),
@@ -1631,25 +1709,28 @@ pub fn explore(ctx: &AppContext, symbol: &str) -> Result<ExploreReport> {
         }
     }
 
-    // Build definition with snippet
-    let definition = if let Some(def) = definitions.first() {
-        let snippet_lines = get_snippet(&ctx.root, &def.path, def.line, def.end_line)?;
-        Some(ExploreDefinition {
-            path: def.path.clone(),
-            line: def.line,
-            kind: def.kind.clone(),
-            snippet: snippet_lines,
-            container: def.container.clone(),
+    // Build every definition with its snippet
+    let all_definitions: Vec<ExploreDefinition> = definitions
+        .iter()
+        .map(|def| {
+            let snippet = get_snippet(&ctx.root, &def.path, def.line, def.end_line)?;
+            Ok(ExploreDefinition {
+                path: def.path.clone(),
+                line: def.line,
+                kind: def.kind.clone(),
+                snippet,
+                container: def.container.clone(),
+            })
         })
-    } else {
-        None
-    };
+        .collect::<Result<Vec<_>>>()?;
+    let definition = all_definitions.first().cloned();
 
     // `explore` is one tool result: cap every list well inside
     // `TOOL_RESULT_CHARS` and say when a cap applied. `impact` keeps its wider
     // budget for a report whose whole purpose is enumeration.
+    let refs_incomplete = graph.refs_truncated()?;
     let all_references = graph.refs_for(&names, MAX_IMPACT_REFS)?;
-    let mut truncated = all_references.len() > MAX_EXPLORE_REFS;
+    let mut truncated = all_references.len() > MAX_EXPLORE_REFS || refs_incomplete;
     let references: Vec<ImpactHit> = all_references
         .into_iter()
         .take(MAX_EXPLORE_REFS)
@@ -1691,6 +1772,7 @@ pub fn explore(ctx: &AppContext, symbol: &str) -> Result<ExploreReport> {
         symbol: symbol.to_string(),
         resolved: true,
         definition,
+        definitions: all_definitions,
         references,
         callers,
         callees,
@@ -1727,7 +1809,7 @@ pub fn refs(ctx: &AppContext, symbol: &str, limit: usize) -> Result<RefsReport> 
 
     let mut lines = LineCache::new(&ctx.root);
     let rows = graph.refs_for(&names, limit.saturating_add(1))?;
-    let truncated = rows.len() > limit;
+    let truncated = rows.len() > limit || graph.refs_truncated()?;
     let references: Vec<ImpactHit> =
         rows.into_iter()
             .take(limit)
@@ -1788,7 +1870,7 @@ pub fn callers(ctx: &AppContext, symbol: &str, limit: usize) -> Result<CallersRe
 
     let mut lines = LineCache::new(&ctx.root);
     let mut callers = find_callers(&graph, &names, &mut lines, limit.saturating_add(1))?;
-    let truncated = callers.len() > limit;
+    let truncated = callers.len() > limit || graph.refs_truncated()?;
     callers.truncate(limit);
 
     Ok(CallersReport {
@@ -1828,7 +1910,7 @@ pub fn callees(ctx: &AppContext, symbol: &str, limit: usize) -> Result<CalleesRe
 
     let mut lines = LineCache::new(&ctx.root);
     let mut callees = find_callees(&graph, &names, &mut lines, limit.saturating_add(1))?;
-    let truncated = callees.len() > limit;
+    let truncated = callees.len() > limit || graph.refs_truncated()?;
     callees.truncate(limit);
 
     Ok(CalleesReport {
@@ -1862,26 +1944,31 @@ pub fn def(ctx: &AppContext, symbol: &str) -> Result<DefReport> {
             symbol: symbol.to_string(),
             resolved: false,
             definition: None,
+            definitions: Vec::new(),
         });
     }
 
     let definitions = graph.definitions_for(&names)?;
-    let mut definition = None;
-    if let Some(def) = definitions.first() {
-        let snippet_lines = get_snippet(&ctx.root, &def.path, def.line, def.end_line)?;
-        definition = Some(ExploreDefinition {
-            path: def.path.clone(),
-            line: def.line,
-            kind: def.kind.clone(),
-            snippet: snippet_lines,
-            container: def.container.clone(),
-        });
-    }
+    let all_definitions: Vec<ExploreDefinition> = definitions
+        .iter()
+        .map(|def| {
+            let snippet = get_snippet(&ctx.root, &def.path, def.line, def.end_line)?;
+            Ok(ExploreDefinition {
+                path: def.path.clone(),
+                line: def.line,
+                kind: def.kind.clone(),
+                snippet,
+                container: def.container.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let definition = all_definitions.first().cloned();
 
     Ok(DefReport {
         symbol: symbol.to_string(),
         resolved: true,
         definition,
+        definitions: all_definitions,
     })
 }
 
@@ -1906,19 +1993,162 @@ fn git_diff_error(root: &Path, stderr: &[u8]) -> anyhow::Error {
     }
 }
 
+/// Line ranges a unified diff touched, split by which side they describe.
+#[derive(Debug, Default, Clone)]
+struct DiffHunks {
+    /// `(start, count)` in the new file for added/replaced lines.
+    added_new: Vec<(usize, usize)>,
+    /// `(start, count)` in the old file for removed/replaced lines.
+    removed_old: Vec<(usize, usize)>,
+}
+
+/// A parsed unified diff: hunks per new path plus deleted paths.
+#[derive(Debug, Default)]
+struct UnifiedDiff {
+    hunks: HashMap<String, DiffHunks>,
+    deleted: HashSet<String>,
+}
+
+fn patch_git_args(staged: bool, base: Option<&str>) -> Result<Vec<String>> {
+    if staged && base.is_some() {
+        bail!("--staged and --base ask different questions");
+    }
+    match base.map(str::trim) {
+        Some("") => bail!("--base needs a revision, e.g. `memnoth kg review --base main`"),
+        Some(rev) => Ok(vec![
+            "diff".to_string(),
+            "--unified=0".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            format!("{rev}...HEAD"),
+        ]),
+        None if staged => Ok(vec![
+            "diff".to_string(),
+            "--cached".to_string(),
+            "--unified=0".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+        ]),
+        None => Ok(vec![
+            "diff".to_string(),
+            "--unified=0".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+        ]),
+    }
+}
+
+fn clean_diff_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "/dev/null" {
+        return None;
+    }
+    let raw = raw.trim_matches('"');
+    let raw = raw
+        .strip_prefix("a/")
+        .or_else(|| raw.strip_prefix("b/"))
+        .unwrap_or(raw);
+    Some(raw.to_string())
+}
+
+fn parse_diff_range(token: &str) -> Option<(usize, usize)> {
+    let (start, count) = token.split_once(',').unwrap_or((token, "1"));
+    Some((start.parse().ok()?, count.parse().ok()?))
+}
+
+fn parse_unified_diff(diff: &str) -> UnifiedDiff {
+    let mut parsed = UnifiedDiff::default();
+    let mut current: Option<String> = None;
+    let mut old_path: Option<String> = None;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            current = None;
+            old_path = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = clean_diff_path(rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let raw = rest.trim();
+            if raw == "/dev/null" {
+                if let Some(old) = old_path.take() {
+                    parsed.deleted.insert(old);
+                }
+                current = None;
+            } else {
+                current = clean_diff_path(raw);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            let Some(path) = &current else { continue };
+            let mut parts = rest.split_whitespace();
+            let Some(old) = parts.next() else { continue };
+            let Some(new) = parts.next() else { continue };
+            let Some((old_start, old_count)) = parse_diff_range(old.trim_start_matches('-')) else {
+                continue;
+            };
+            let Some((new_start, new_count)) = parse_diff_range(new.trim_start_matches('+')) else {
+                continue;
+            };
+            let entry = parsed.hunks.entry(path.clone()).or_default();
+            if old_count > 0 {
+                entry.removed_old.push((old_start, old_count));
+            }
+            if new_count > 0 {
+                entry.added_new.push((new_start, new_count));
+            }
+        }
+    }
+    parsed
+}
+
+fn range_overlaps_span(ranges: &[(usize, usize)], span_start: usize, span_end: usize) -> bool {
+    let span_end = span_end.max(span_start);
+    ranges.iter().any(|(start, count)| {
+        if *count == 0 {
+            return false;
+        }
+        let range_end = start.saturating_add(*count).saturating_sub(1);
+        span_start <= range_end && *start <= span_end
+    })
+}
+
+fn symbol_key(name: &str, kind: &str, container: Option<&str>) -> String {
+    format!("{name}\u{1f}{kind}\u{1f}{}", container.unwrap_or(""))
+}
+
+fn run_patch_diff(root: &Path, staged: bool, base: Option<&str>) -> Result<UnifiedDiff> {
+    use std::process::Command;
+    let args = patch_git_args(staged, base)?;
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["-c", "core.quotepath=false"])
+        .args(&args)
+        .output()
+        .context("running git diff")?;
+    if !output.status.success() {
+        return Err(git_diff_error(root, &output.stderr));
+    }
+    Ok(parse_unified_diff(&String::from_utf8_lossy(&output.stdout)))
+}
+
 /// `memnoth kg diff-impact`.
 pub fn diff_impact(ctx: &AppContext, staged: bool) -> Result<DiffImpactReport> {
     use std::process::Command;
 
     let git_args = if staged {
-        vec!["diff", "--cached", "--name-only"]
+        vec!["diff", "--cached", "--name-status"]
     } else {
-        vec!["diff", "--name-only"]
+        vec!["diff", "--name-status"]
     };
 
     let output = Command::new("git")
-        .args(&git_args)
         .current_dir(&ctx.root)
+        .args(["-c", "core.quotepath=false"])
+        .args(&git_args)
         .output()
         .context("running git diff")?;
 
@@ -1926,13 +2156,12 @@ pub fn diff_impact(ctx: &AppContext, staged: bool) -> Result<DiffImpactReport> {
         return Err(git_diff_error(&ctx.root, &output.stderr));
     }
 
-    let changed_files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    let changed: Vec<(String, String)> = String::from_utf8_lossy(&output.stdout)
         .lines()
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
+        .filter_map(parse_name_status)
         .collect();
 
-    if changed_files.is_empty() {
+    if changed.is_empty() {
         return Ok(DiffImpactReport {
             staged,
             changes: Vec::new(),
@@ -1940,24 +2169,90 @@ pub fn diff_impact(ctx: &AppContext, staged: bool) -> Result<DiffImpactReport> {
         });
     }
 
+    let unified = run_patch_diff(&ctx.root, staged, None)?;
     let graph = open_for_read(ctx)?;
     let mut lines = LineCache::new(&ctx.root);
     let mut changes = Vec::new();
     let mut total_refs = 0;
 
-    for file in &changed_files {
-        let language = extract::language_for(file);
-        let text = match std::fs::read_to_string(ctx.root.join(file)) {
-            Ok(t) => t,
-            Err(_) => continue,
+    for (status, file) in &changed {
+        let status_ch = status.chars().next().unwrap_or('M');
+        let old_symbols = graph
+            .symbols_in_paths(std::slice::from_ref(file))
+            .unwrap_or_default();
+        let new_text = if status_ch == 'D' {
+            None
+        } else {
+            std::fs::read_to_string(ctx.root.join(file)).ok()
         };
-        let symbols = extract::extract(language, &text);
+        let new_symbols: Vec<ExtractedSymbol> = new_text
+            .as_deref()
+            .map(|text| extract::extract(extract::language_for(file), text))
+            .unwrap_or_default();
+        let hunks = unified.hunks.get(file).cloned().unwrap_or_default();
+        let mut affected: Vec<(String, String, usize)> = Vec::new();
 
-        for symbol in &symbols {
-            let names = exact_names(&graph, &symbol.name)?;
-            if names.is_empty() {
-                continue;
+        if status_ch == 'D' || unified.deleted.contains(file) {
+            for symbol in &old_symbols {
+                affected.push((symbol.name.clone(), "removed".to_string(), symbol.line));
             }
+        } else if status_ch == 'A' {
+            for symbol in &new_symbols {
+                affected.push((symbol.name.clone(), "added".to_string(), symbol.line));
+            }
+        } else {
+            let new_keys: HashSet<String> = new_symbols
+                .iter()
+                .map(|s| symbol_key(&s.name, s.kind, s.container.as_deref()))
+                .collect();
+            let old_keys: HashSet<String> = old_symbols
+                .iter()
+                .map(|r| symbol_key(&r.name, &r.kind, r.container.as_deref()))
+                .collect();
+            let mut seen_changes: HashSet<String> = HashSet::new();
+            for symbol in &new_symbols {
+                if !range_overlaps_span(
+                    &hunks.added_new,
+                    symbol.line,
+                    symbol.end_line.max(symbol.line),
+                ) {
+                    continue;
+                }
+                let key = symbol_key(&symbol.name, symbol.kind, symbol.container.as_deref());
+                if !seen_changes.insert(key.clone()) {
+                    continue;
+                }
+                let change_type = if old_keys.contains(&key) {
+                    "modified"
+                } else {
+                    "added"
+                };
+                affected.push((symbol.name.clone(), change_type.to_string(), symbol.line));
+            }
+            for row in &old_symbols {
+                if !range_overlaps_span(&hunks.removed_old, row.line, row.end_line.max(row.line)) {
+                    continue;
+                }
+                let key = symbol_key(&row.name, &row.kind, row.container.as_deref());
+                if !seen_changes.insert(key.clone()) {
+                    continue;
+                }
+                let change_type = if new_keys.contains(&key) {
+                    "modified"
+                } else {
+                    "removed"
+                };
+                affected.push((row.name.clone(), change_type.to_string(), row.line));
+            }
+        }
+
+        for (name, change_type, line) in affected {
+            let resolved = exact_names(&graph, &name)?;
+            let names = if resolved.is_empty() {
+                vec![name.clone()]
+            } else {
+                resolved
+            };
             let refs = graph.refs_for(&names, MAX_IMPACT_REFS)?;
             let references: Vec<ImpactHit> = refs
                 .into_iter()
@@ -1981,12 +2276,11 @@ pub fn diff_impact(ctx: &AppContext, staged: bool) -> Result<DiffImpactReport> {
                 })
                 .collect();
             total_refs += references.len();
-
             changes.push(DiffImpactChange {
-                symbol: symbol.name.clone(),
-                change_type: "modified".to_string(),
+                symbol: name,
+                change_type,
                 path: file.clone(),
-                line: symbol.line,
+                line,
                 references,
             });
         }
@@ -2024,15 +2318,37 @@ fn get_snippet(root: &Path, path: &str, start_line: usize, end_line: usize) -> R
 }
 
 /// Find callers: functions that reference the given symbol names.
+fn is_import_line(source: &str) -> bool {
+    let trimmed = source.trim_start();
+    trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("use ")
+        || trimmed.starts_with("pub use ")
+        || trimmed.starts_with("#include")
+        || trimmed.starts_with("include ")
+        || trimmed.starts_with("require ")
+        || trimmed.starts_with("require(")
+        || trimmed.starts_with("using ")
+        || trimmed.starts_with("package ")
+        || (trimmed.starts_with("export ") && trimmed.contains(" from "))
+        || (trimmed.starts_with("const ") && trimmed.contains("require("))
+}
+
 fn find_callers(
     graph: &Graph,
     names: &[String],
     lines: &mut LineCache<'_>,
     limit: usize,
 ) -> Result<Vec<ImpactHit>> {
-    let refs = graph.refs_for(names, limit)?;
+    let refs = graph.refs_for(names, limit.saturating_add(64))?;
     let mut out = Vec::new();
     for row in refs {
+        if lines
+            .raw(&row.path, row.line)
+            .is_some_and(|source| is_import_line(&source))
+        {
+            continue;
+        }
         let context =
             lines
                 .get(&row.path, row.line)
@@ -2050,6 +2366,9 @@ fn find_callers(
             kind: "caller".to_string(),
             call_shaped: call,
         });
+        if out.len() > limit {
+            break;
+        }
     }
     Ok(out)
 }
@@ -2523,27 +2842,100 @@ pub fn review(ctx: &AppContext, staged: bool, base: Option<&str>) -> Result<Revi
         });
     }
 
+    let unified = run_patch_diff(&ctx.root, staged, base.as_deref())?;
     let graph = open_for_read(ctx)?;
     let mut changes = Vec::new();
     let mut total_symbols = 0;
     let mut total_refs = 0;
 
     for (status, file) in &changed {
+        let status_ch = status.chars().next().unwrap_or('M');
         // By path: `file` is a path, and `definitions_for` looks names up, so
         // this answered "0 symbols" for every file that had any.
-        let symbols = graph
+        let old_symbols = graph
             .symbols_in_paths(std::slice::from_ref(file))
             .unwrap_or_default();
+        let new_text = if status_ch == 'D' || unified.deleted.contains(file) {
+            None
+        } else {
+            std::fs::read_to_string(ctx.root.join(file)).ok()
+        };
+        let new_symbols: Vec<ExtractedSymbol> = new_text
+            .as_deref()
+            .map(|text| extract::extract(extract::language_for(file), text))
+            .unwrap_or_default();
+        let hunks = unified.hunks.get(file).cloned().unwrap_or_default();
+        // (name, kind, line) for declarations whose span touches a changed line.
+        let mut affected: Vec<(String, String, usize)> = Vec::new();
+        if status_ch == 'D' || unified.deleted.contains(file) {
+            for symbol in &old_symbols {
+                affected.push((symbol.name.clone(), symbol.kind.clone(), symbol.line));
+            }
+        } else if status_ch == 'A' {
+            if new_symbols.is_empty() {
+                for symbol in &old_symbols {
+                    affected.push((symbol.name.clone(), symbol.kind.clone(), symbol.line));
+                }
+            } else {
+                for symbol in &new_symbols {
+                    affected.push((symbol.name.clone(), symbol.kind.to_string(), symbol.line));
+                }
+            }
+        } else {
+            let old_keys: HashSet<String> = old_symbols
+                .iter()
+                .map(|r| symbol_key(&r.name, &r.kind, r.container.as_deref()))
+                .collect();
+            let new_keys: HashSet<String> = new_symbols
+                .iter()
+                .map(|s| symbol_key(&s.name, s.kind, s.container.as_deref()))
+                .collect();
+            let mut seen_changes: HashSet<String> = HashSet::new();
+            for symbol in &new_symbols {
+                if !range_overlaps_span(
+                    &hunks.added_new,
+                    symbol.line,
+                    symbol.end_line.max(symbol.line),
+                ) {
+                    continue;
+                }
+                let key = symbol_key(&symbol.name, symbol.kind, symbol.container.as_deref());
+                if seen_changes.insert(key) {
+                    affected.push((symbol.name.clone(), symbol.kind.to_string(), symbol.line));
+                }
+            }
+            for row in &old_symbols {
+                if !range_overlaps_span(&hunks.removed_old, row.line, row.end_line.max(row.line)) {
+                    continue;
+                }
+                let key = symbol_key(&row.name, &row.kind, row.container.as_deref());
+                if seen_changes.insert(key) {
+                    affected.push((row.name.clone(), row.kind.clone(), row.line));
+                }
+            }
+            // A symbol present in the old graph but gone from the new file is
+            // deleted even when its old span only partly overlaps the hunk.
+            for row in &old_symbols {
+                let key = symbol_key(&row.name, &row.kind, row.container.as_deref());
+                if !new_keys.contains(&key) && old_keys.contains(&key) && seen_changes.insert(key) {
+                    if range_overlaps_span(&hunks.removed_old, row.line, row.end_line.max(row.line))
+                    {
+                        affected.push((row.name.clone(), row.kind.clone(), row.line));
+                    }
+                }
+            }
+        }
+        affected.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        affected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+
         let mut symbol_changes = Vec::new();
-
-        for symbol in &symbols {
-            let refs = graph.refs_for(std::slice::from_ref(&symbol.name), MAX_IMPACT_REFS)?;
+        for (name, kind, line) in &affected {
+            let refs = graph.refs_for(std::slice::from_ref(name), MAX_IMPACT_REFS)?;
             total_refs += refs.len();
-
             symbol_changes.push(ReviewSymbol {
-                name: symbol.name.clone(),
-                kind: symbol.kind.clone(),
-                line: symbol.line,
+                name: name.clone(),
+                kind: kind.clone(),
+                line: *line,
                 references: refs.len(),
             });
         }
@@ -2554,7 +2946,10 @@ pub fn review(ctx: &AppContext, staged: bool, base: Option<&str>) -> Result<Revi
         // mention these names. An empty list used to be written unconditionally,
         // which reads as "no tests affected" rather than "not computed" — a
         // false negative in the reassuring direction.
-        let names: Vec<String> = symbols.iter().map(|symbol| symbol.name.clone()).collect();
+        let names: Vec<String> = symbol_changes
+            .iter()
+            .map(|symbol| symbol.name.clone())
+            .collect();
         let mut impacted_tests = Vec::new();
         if !names.is_empty() {
             let mut seen = HashSet::new();
@@ -2608,10 +3003,12 @@ pub fn tests_for(ctx: &AppContext, symbol: &str) -> Result<TestsForReport> {
             precision: kg_precision(),
             total_coverage: 0,
             tests: Vec::new(),
+            truncated: false,
         });
     }
 
     let test_paths = graph.ref_paths_for(&names, MAX_TEST_REFS)?;
+    let test_paths_capped = test_paths.len() >= MAX_TEST_REFS;
     let mut tests = Vec::new();
     let mut seen: HashSet<(String, usize)> = HashSet::new();
 
@@ -2665,6 +3062,7 @@ pub fn tests_for(ctx: &AppContext, symbol: &str) -> Result<TestsForReport> {
         precision: kg_precision(),
         total_coverage: tests.len(),
         tests,
+        truncated: test_paths_capped || graph.refs_truncated()?,
     })
 }
 
@@ -2696,42 +3094,61 @@ pub fn owners(ctx: &AppContext, path: &str) -> Result<OwnersReport> {
         }
     }
 
-    // Run git blame
+    // Run git blame in porcelain mode: every field is on its own line, so an
+    // author with spaces or code with brackets cannot shift the parse.
     let output = Command::new("git")
         .current_dir(&ctx.root)
-        .args(["blame", "-L", "1,1000", path])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "blame",
+            "--line-porcelain",
+            "-L",
+            "1,1000",
+            "--",
+            path,
+        ])
         .output()
         .context("running git blame")?;
 
     let mut blame = Vec::new();
     if output.status.success() {
-        // `git blame` porcelain-free output is
-        // `<sha> (<author> <date> <line>) <content>`; the parenthesised group is
-        // the only place the date and the source line number appear.
-        for line in String::from_utf8(output.stdout).unwrap_or_default().lines() {
-            let Some(open) = line.find('(') else { continue };
-            let Some(close) = line.rfind(')') else {
-                continue;
-            };
-            let mut fields = line[open + 1..close].split_whitespace();
-            let author = fields.next().unwrap_or("").to_string();
-            let rest: Vec<&str> = fields.collect();
-            let number = rest
-                .last()
-                .and_then(|token| token.parse::<usize>().ok())
-                .unwrap_or(0);
-            let date = rest[..rest.len().saturating_sub(1)].join(" ");
-            blame.push(BlameEntry {
-                commit: line[..open]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_string(),
-                author,
-                date,
-                line: number,
-                content: line[close + 1..].trim().to_string(),
-            });
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut commit = String::new();
+        let mut author = String::new();
+        let mut author_time: i64 = 0;
+        let mut author_tz = String::from("+0000");
+        let mut final_line: usize = 0;
+        for line in text.lines() {
+            let header: Vec<&str> = line.split_whitespace().collect();
+            let is_header = header.len() >= 3
+                && header[0].len() >= 7
+                && header[0]
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit() || ch == '^')
+                && header[1].chars().all(|ch| ch.is_ascii_digit())
+                && header[2].chars().all(|ch| ch.is_ascii_digit());
+            if is_header {
+                commit = header[0].trim_start_matches('^').to_string();
+                final_line = header[2].parse().unwrap_or(0);
+                author.clear();
+                author_time = 0;
+                author_tz = String::from("+0000");
+            } else if let Some(rest) = line.strip_prefix("author ") {
+                author = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("author-time ") {
+                author_time = rest.trim().parse::<i64>().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("author-tz ") {
+                author_tz = rest.trim().to_string();
+            } else if let Some(content) = line.strip_prefix('\t') {
+                blame.push(BlameEntry {
+                    commit: commit.clone(),
+                    author: author.clone(),
+                    date: format_blame_date(author_time, &author_tz),
+                    line: final_line,
+                    content: content.to_string(),
+                });
+            }
         }
     }
 
@@ -2742,9 +3159,44 @@ pub fn owners(ctx: &AppContext, path: &str) -> Result<OwnersReport> {
     })
 }
 
+/// Format an epoch timestamp in the blame timezone the way `git blame` does.
+fn format_blame_date(seconds: i64, tz: &str) -> String {
+    let Some(utc) = chrono::DateTime::from_timestamp(seconds, 0) else {
+        return String::new();
+    };
+    let sign = if tz.starts_with('-') { -1 } else { 1 };
+    let digits: String = tz.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let (hours, minutes) = if digits.len() >= 4 {
+        (
+            digits[..2].parse::<i32>().unwrap_or(0),
+            digits[2..4].parse::<i32>().unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+    let offset_seconds = sign * (hours * 3600 + minutes * 60);
+    match chrono::FixedOffset::east_opt(offset_seconds) {
+        Some(offset) => utc
+            .with_timezone(&offset)
+            .format("%Y-%m-%d %H:%M:%S %z")
+            .to_string(),
+        None => utc.format("%Y-%m-%d %H:%M:%S +0000").to_string(),
+    }
+}
+
 /// `memnoth kg dead-code` — unreferenced exports (dead code).
 pub fn dead_code(ctx: &AppContext) -> Result<DeadCodeReport> {
     let graph = open_for_read(ctx)?;
+    if graph.refs_truncated()? {
+        // The reference pass hit its cap and left files out. A name with no
+        // stored mention may still be used in one of those files, so listing
+        // it as dead would be a false claim.
+        return Ok(DeadCodeReport {
+            exports: Vec::new(),
+            total: 0,
+            truncated: true,
+        });
+    }
 
     // Every declaration. `definitions_for(&[])` answers nothing by contract (an
     // empty name set is not a wildcard), so asking a whole-graph question that
@@ -2815,23 +3267,18 @@ pub fn dead_code(ctx: &AppContext) -> Result<DeadCodeReport> {
             // that defines one turned this report into noise (737 rows on this
             // repository).
             && symbol.container.is_none()
-            && matches!(
-                symbol.kind.as_str(),
-                // The extractor stores Rust/C-family functions as `fn`; this
-                // filter used to accept only `function`, so no Rust function
-                // could ever be reported dead and the report always said
-                // "no unreferenced exports found" for a Rust repository.
-                "fn" | "function"
-                    | "class"
-                    | "interface"
-                    | "struct"
-                    | "enum"
-                    | "trait"
-                    | "type"
-                    | "const"
-                    | "static"
-                    | "mod"
-            )
+            && (extract::is_function_kind(symbol.kind.as_str())
+                || matches!(
+                    symbol.kind.as_str(),
+                    "class" | "interface"
+                        | "struct"
+                        | "enum"
+                        | "trait"
+                        | "type"
+                        | "const"
+                        | "static"
+                        | "mod"
+                ))
             && !referenced.contains(&symbol.name)
             && !module_used.contains(&symbol.name)
             && symbol.name.len() >= MIN_REF_NAME_LEN
@@ -2853,6 +3300,7 @@ pub fn dead_code(ctx: &AppContext) -> Result<DeadCodeReport> {
     Ok(DeadCodeReport {
         exports: dead,
         total,
+        truncated: false,
     })
 }
 
@@ -3500,7 +3948,7 @@ fn scan_refs(
         return Vec::new();
     }
     static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("identifier pattern is valid")
+        Regex::new(r"[\p{L}_][\p{L}\p{N}_]*").expect("identifier pattern is valid")
     });
 
     let declared: HashSet<(usize, &str)> = symbols
@@ -3626,9 +4074,12 @@ fn workspace_relative(root: &Path, given: &str) -> String {
 /// `CliGraph::staleness` and this function all call `indexable_files`. The
 /// walker already applies the hidden rule, `.gitignore`, the skip segments and
 /// the size cap, so there is no second filter here to drift from those.
-fn walk(root: &Path) -> Vec<SourceFile> {
+fn walk(root: &Path) -> (Vec<SourceFile>, Vec<String>) {
     let mut files = Vec::new();
-    for relative in memnoth_codegraph::indexable_files(root) {
+    let (indexable, reported_skipped) = memnoth_codegraph::indexable_files_report(root);
+    let mut skipped_oversized: Vec<String> =
+        reported_skipped.into_iter().map(|file| file.path).collect();
+    for relative in indexable {
         if should_skip(&relative) {
             continue;
         }
@@ -3636,7 +4087,11 @@ fn walk(root: &Path) -> Vec<SourceFile> {
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        if !metadata.is_file() {
+            continue;
+        }
+        if metadata.len() > MAX_FILE_BYTES {
+            skipped_oversized.push(relative);
             continue;
         }
         files.push(SourceFile {
@@ -3648,7 +4103,9 @@ fn walk(root: &Path) -> Vec<SourceFile> {
         });
     }
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
-    files
+    skipped_oversized.sort();
+    skipped_oversized.dedup();
+    (files, skipped_oversized)
 }
 
 /// Whether a path is machine output rather than something a person wrote.
@@ -4873,5 +5330,430 @@ mod tests {
             paths.push(path.clone());
             outline_paths(&symbol.children, &path, paths);
         }
+    }
+
+    fn commit_all(root: &std::path::Path, message: &str) {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["add", "-A"])
+            .status()
+            .expect("git is installed");
+        assert!(output.success());
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                message,
+            ])
+            .status()
+            .expect("git is installed");
+        assert!(output.success());
+    }
+
+    #[test]
+    fn impact_walks_the_requested_hops_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/chain.rs"),
+            "pub fn leaf() -> u32 { 1 }\npub fn middle() -> u32 { leaf() }\npub fn top() -> u32 { middle() }\npub fn main() -> u32 { top() }\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        assert!(impact(&ctx, "leaf", 0).is_err());
+        let one = impact(&ctx, "leaf", 1).unwrap();
+        assert!(
+            one.references
+                .iter()
+                .all(|hit| !hit.context.contains("depth ")),
+            "{:?}",
+            one.references
+        );
+        assert!(one.references.iter().any(|hit| hit.line == 2));
+        assert!(!one.references.iter().any(|hit| hit.line == 3));
+        let two = impact(&ctx, "leaf", 2).unwrap();
+        assert!(
+            two.references
+                .iter()
+                .any(|hit| hit.line == 3 && hit.context.starts_with("depth 2 · ")),
+            "{:?}",
+            two.references
+        );
+        assert!(!two.references.iter().any(|hit| hit.line == 4));
+        let three = impact(&ctx, "leaf", 3).unwrap();
+        assert!(
+            three
+                .references
+                .iter()
+                .any(|hit| { hit.line == 4 && hit.context.starts_with("depth 3 · ") }),
+            "{:?}",
+            three.references
+        );
+        assert!(three.references.len() > two.references.len());
+    }
+
+    #[test]
+    fn quote_char_does_not_assign_later_calls_to_the_wrong_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn is_open(c: char) -> bool {\n    c == '\"'\n}\n\npub fn helper() -> u32 {\n    1\n}\n\npub fn total() -> u32 {\n    helper() + 2\n}\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let report = callers(&ctx, "helper", 50).unwrap();
+        assert!(
+            report
+                .callers
+                .iter()
+                .any(|hit| hit.path == "src/a.rs" && hit.line == 10),
+            "{:?}",
+            report.callers
+        );
+        assert!(
+            report
+                .callers
+                .iter()
+                .all(|hit| !hit.context.contains("is_open")),
+            "{:?}",
+            report.callers
+        );
+        let path = callpath(&ctx, "total", "helper").unwrap();
+        assert!(path.resolved, "{path:?}");
+    }
+
+    #[test]
+    fn c_functions_are_indexed_and_callers_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/cart.c"),
+            "int cart_total(int x) {\n    return x;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/main.c"),
+            "int main(void) {\n    return cart_total(2);\n}\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let outline = outline(&ctx, "src/cart.c").unwrap();
+        assert!(
+            outline
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == "cart_total"),
+            "{:?}",
+            outline.symbols
+        );
+        let report = callers(&ctx, "cart_total", 50).unwrap();
+        assert!(
+            report
+                .callers
+                .iter()
+                .any(|hit| hit.path == "src/main.c" && hit.line == 2),
+            "{:?}",
+            report.callers
+        );
+    }
+
+    #[test]
+    fn oversized_source_files_are_reported_and_mark_the_index_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/many.rs"), "pub fn alpha_00() {}\n").unwrap();
+        let mut big = String::with_capacity(1_100_000);
+        big.push_str("// padding\n");
+        while big.len() < MAX_FILE_BYTES as usize + 1000 {
+            big.push_str("// filler line to cross the size cap\n");
+        }
+        big.push_str("pub fn bigfile_symbol() {}\n");
+        std::fs::write(dir.path().join("src/big.rs"), big).unwrap();
+
+        let report = index(&ctx, false, true, &mut |_| {}).unwrap();
+        assert_eq!(report.skipped_oversized_files, 1, "{report:?}");
+        assert!(report.skipped_oversized.contains(&"src/big.rs".to_string()));
+        assert!(report.truncated);
+        let rendered = render_index(&report);
+        assert!(rendered.contains("src/big.rs"), "{rendered}");
+        assert!(rendered.contains("incomplete"), "{rendered}");
+
+        let status = super::status(&ctx).unwrap();
+        assert_eq!(status.skipped_oversized_files, 1);
+        assert!(status.truncated);
+        let rendered = render_status(&status);
+        assert!(rendered.contains("src/big.rs"), "{rendered}");
+        assert!(rendered.contains("incomplete"), "{rendered}");
+        assert!(
+            search(&ctx, &["bigfile_symbol".to_string()], 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn truncated_reference_mark_propagates_to_answers() {
+        let (_dir, ctx) = fixture();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let conn = rusqlite::Connection::open(&ctx.graph_path).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('refs_truncated', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(super::status(&ctx).unwrap().truncated);
+        assert!(refs(&ctx, "callee", 50).unwrap().truncated);
+        assert!(callers(&ctx, "callee", 50).unwrap().truncated);
+        assert!(impact(&ctx, "callee", 1).unwrap().truncated);
+        assert!(explore(&ctx, "callee").unwrap().truncated);
+        assert!(tests_for(&ctx, "callee").unwrap().truncated);
+        let dead = dead_code(&ctx).unwrap();
+        assert!(dead.truncated);
+        assert!(dead.exports.is_empty());
+    }
+
+    #[test]
+    fn python_and_ruby_callers_exclude_import_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(
+            dir.path().join("app/mod.py"),
+            "def used():\n    return 1\n\ndef caller():\n    return used()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("app/user.py"),
+            "from mod import used\n\ndef run():\n    return used()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("app/ruby_mod.rb"),
+            "def used\n  1\nend\n\ndef caller\n  used()\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("app/ruby_user.rb"),
+            "require 'ruby_mod'\n\ndef run\n  used()\nend\n",
+        )
+        .unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let python = callers(&ctx, "used", 50).unwrap();
+        assert!(
+            python
+                .callers
+                .iter()
+                .any(|hit| hit.path == "app/user.py" && hit.line == 4),
+            "{:?}",
+            python.callers
+        );
+        assert!(
+            python.callers.iter().all(|hit| hit.line != 1),
+            "import line is not a caller: {:?}",
+            python.callers
+        );
+        assert!(
+            python
+                .callers
+                .iter()
+                .any(|hit| hit.path == "app/mod.py" && hit.line == 5),
+            "{:?}",
+            python.callers
+        );
+        let ruby = callers(&ctx, "used", 50).unwrap();
+        assert!(
+            ruby.callers
+                .iter()
+                .any(|hit| hit.path == "app/ruby_user.rb" && hit.line == 4),
+            "{:?}",
+            ruby.callers
+        );
+        assert!(
+            ruby.callers
+                .iter()
+                .all(|hit| !hit.context.contains("require")),
+            "{:?}",
+            ruby.callers
+        );
+        // The call-edge table now includes `def` kinds (Python and Ruby).
+        let conn = rusqlite::Connection::open(&ctx.graph_path).unwrap();
+        let edges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM calls WHERE callee_name = 'used'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(edges >= 2, "call edges for def functions: {edges}");
+    }
+
+    #[test]
+    fn diff_impact_and_review_list_only_the_changed_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::write(
+            root.join("m.py"),
+            "def alpha():\n    a = 1\n\ndef beta():\n    return 2\n\ndef gamma():\n    return 3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("use.py"),
+            "from m import beta\n\ndef use():\n    return beta()\n",
+        )
+        .unwrap();
+        commit_all(root, "base");
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        std::fs::write(
+            root.join("m.py"),
+            "def alpha():\n    a = 10\n\ndef beta():\n    return 2\n\ndef gamma():\n    return 3\n",
+        )
+        .unwrap();
+        let diff = diff_impact(&ctx, false).unwrap();
+        let changed: Vec<&str> = diff.changes.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(changed, vec!["alpha"], "{diff:?}");
+        let review_report = review(&ctx, false, None).unwrap();
+        let names: Vec<&str> = review_report
+            .changes
+            .iter()
+            .flat_map(|change| change.symbols.iter().map(|symbol| symbol.name.as_str()))
+            .collect();
+        assert_eq!(names, vec!["alpha"], "{review_report:?}");
+
+        // A change on a blank line between functions lists neither.
+        std::fs::write(
+            root.join("m.py"),
+            "def alpha():\n    a = 1\n\n\ndef beta():\n    return 2\n\ndef gamma():\n    return 3\n",
+        )
+        .unwrap();
+        let review_report = review(&ctx, false, None).unwrap();
+        let names: Vec<String> = review_report
+            .changes
+            .iter()
+            .flat_map(|change| change.symbols.iter().map(|symbol| symbol.name.clone()))
+            .collect();
+        assert!(
+            names.is_empty(),
+            "a blank line changed no function: {names:?}"
+        );
+    }
+
+    #[test]
+    fn diff_impact_lists_deleted_file_and_deleted_function_with_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(
+            root.join("app/mail.py"),
+            "def send(value):\n    return value\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("app/use.py"),
+            "from mail import send\n\ndef run():\n    return send(1)\n",
+        )
+        .unwrap();
+        commit_all(root, "base");
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+
+        std::fs::remove_file(root.join("app/mail.py")).unwrap();
+        let diff = diff_impact(&ctx, false).unwrap();
+        let send = diff
+            .changes
+            .iter()
+            .find(|change| change.symbol == "send")
+            .unwrap_or_else(|| panic!("deleted file symbol must be listed: {diff:?}"));
+        assert_eq!(send.change_type, "removed");
+        assert!(
+            send.references.iter().any(|hit| hit.path == "app/use.py"),
+            "deleted symbol keeps its callers: {:?}",
+            send.references
+        );
+
+        // Restore the file with only `send` deleted.
+        std::fs::write(root.join("app/mail.py"), "def render():\n    return 1\n").unwrap();
+        let diff = diff_impact(&ctx, false).unwrap();
+        let removed: Vec<&str> = diff
+            .changes
+            .iter()
+            .filter(|change| change.change_type == "removed")
+            .map(|change| change.symbol.as_str())
+            .collect();
+        assert_eq!(removed, vec!["send"], "{diff:?}");
+    }
+
+    #[test]
+    fn def_and_explore_list_every_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/one.py"), "def same():\n    pass\n").unwrap();
+        std::fs::write(dir.path().join("src/two.py"), "def same():\n    pass\n").unwrap();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let report = def(&ctx, "same").unwrap();
+        assert_eq!(report.definitions.len(), 2, "{report:?}");
+        assert_eq!(report.definition.as_ref().unwrap().path, "src/one.py");
+        let text = render_def(&report);
+        assert!(
+            text.contains("src/one.py") && text.contains("src/two.py"),
+            "{text}"
+        );
+        let explored = explore(&ctx, "same").unwrap();
+        assert_eq!(explored.definitions.len(), 2, "{explored:?}");
+    }
+
+    #[test]
+    fn owners_blame_uses_porcelain_fields_for_full_author_and_bracketed_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path().to_path_buf());
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["add", "a.py"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Maria Lopez",
+                "-c",
+                "user.email=maria@example.com",
+                "commit",
+                "-qm",
+                "add a",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let report = owners(&ctx, "a.py").unwrap();
+        assert_eq!(report.blame.len(), 2, "{report:?}");
+        assert_eq!(report.blame[0].line, 1);
+        assert_eq!(report.blame[0].author, "Maria Lopez");
+        assert_eq!(report.blame[0].content, "def alpha():");
+        assert!(!report.blame[0].date.is_empty());
+        assert_eq!(report.blame[1].line, 2);
+        assert_eq!(report.blame[1].content, "    return 1");
+        let text = render_owners(&report);
+        assert!(text.contains("Maria Lopez"), "{text}");
+        assert!(text.contains("def alpha():"), "{text}");
     }
 }

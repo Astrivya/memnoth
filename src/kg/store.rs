@@ -308,23 +308,35 @@ impl Graph {
     /// stay as one row per candidate and the consumer can report the residue.
     pub fn rebuild_calls(&self) -> Result<()> {
         self.conn.execute("DELETE FROM calls", [])?;
-        self.conn.execute(
+        // One shared function-kind list: a language whose functions use a new
+        // kind cannot be silently left out of the call-edge table.
+        let kinds = super::extract::FUNCTION_KINDS
+            .iter()
+            .map(|kind| format!("'{kind}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
             "INSERT OR IGNORE INTO calls
                 (caller_name, caller_path, caller_line, callee_name, callee_path, callee_line, line)
              SELECT r.container, caller.path, caller.line, r.name, callee.path, callee.line, r.line
              FROM refs r
              JOIN symbols caller
                ON caller.name = r.container AND caller.path = r.path
-              AND caller.kind IN ('fn','function','method','func','fun')
+              AND caller.kind IN ({kinds})
              JOIN symbols callee
                ON callee.name = r.name
-              AND callee.kind IN ('fn','function','method','func','fun')
+              AND callee.kind IN ({kinds})
              WHERE r.container IS NOT NULL AND r.container != ''
                AND r.name != r.container
-             GROUP BY r.id, callee.path",
-            [],
-        )?;
+             GROUP BY r.id, callee.path"
+        );
+        self.conn.execute(&sql, [])?;
         Ok(())
+    }
+
+    /// Whether the reference pass hit its cap and left mentions out.
+    pub fn refs_truncated(&self) -> Result<bool> {
+        Ok(self.get_meta("refs_truncated")?.as_deref() == Some("1"))
     }
 
     /// Every file row, for the incremental diff.
@@ -861,7 +873,9 @@ impl Graph {
         Ok(out)
     }
 
-    /// Names declared in the given files (for the second impact hop).
+    /// Names declared in the given files (kept for callers outside the impact
+    /// walk; the hop walk now follows declaration containers).
+    #[allow(dead_code)]
     pub fn names_in_files(&self, paths: &[String]) -> Result<Vec<String>> {
         if paths.is_empty() {
             return Ok(Vec::new());

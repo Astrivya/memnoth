@@ -299,6 +299,14 @@ impl CliGraph {
     /// The same status, with the staleness sweep capped at `max_checks` rows
     /// (0 checks every row).
     pub(crate) fn status_with_checks(&self, max_checks: usize) -> Value {
+        let stale = self.staleness(max_checks);
+        let skipped: Vec<String> = self
+            .meta("skipped_oversized")
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        let refs_truncated = self.meta("refs_truncated").as_deref() == Some("1");
+        let truncated =
+            refs_truncated || !skipped.is_empty() || stale["truncated"].as_bool().unwrap_or(false);
         json!({
             "graph": "memnoth kg",
             "path": self.path(),
@@ -312,7 +320,11 @@ impl CliGraph {
             // miss: names, not meaning, is why `search` can come back empty.
             "search": "lexical (name matching)",
             "indexed": self.provenance(),
-            "stale": self.staleness(max_checks),
+            "stale": stale,
+            "truncated": truncated,
+            "refs_truncated": refs_truncated,
+            "skipped_oversized_files": skipped.len(),
+            "skipped_oversized": skipped,
         })
     }
 
@@ -663,6 +675,14 @@ impl CliGraph {
     /// the files that mention this one, then whoever mentions *those*. It is
     /// counted separately because it is a much weaker claim.
     pub(crate) fn impact(&self, symbol: &str, depth: u32) -> Result<Value> {
+        if depth == 0 {
+            anyhow::bail!(
+                "--depth must be at least 1: 1 shows direct references; 0 would show none"
+            );
+        }
+        let requested_depth = depth.min(8);
+        let depth_capped = depth > 8;
+        let refs_incomplete = self.meta("refs_truncated").as_deref() == Some("1");
         let names = self.names(symbol)?;
         if names.is_empty() {
             return Ok(json!({
@@ -749,63 +769,96 @@ impl CliGraph {
         let truncated = references.len() >= MAX_REFERENCES;
         let direct = references.len();
 
-        // A second hop, off by default: on a component with two real mentions it
-        // produced 380 rows that shared no declaration with the symbol.
-        if depth > 1 && !references.is_empty() {
-            let mut paths: Vec<String> = Vec::new();
-            for row in &references {
-                if let Some(path) = row["path"].as_str()
-                    && !paths.contains(&path.to_string())
+        // Walk the requested number of reverse hops. Each hop queries the
+        // declarations that mentioned the previous frontier; every row carries
+        // its actual depth.
+        let mut truncated = truncated || refs_incomplete || depth_capped;
+        let mut seen: HashSet<(String, i64)> = references
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["path"].as_str()?.to_string(),
+                    row["line"].as_i64().unwrap_or(0),
+                ))
+            })
+            .collect();
+        let mut expanded: HashSet<String> = names.iter().cloned().collect();
+        let mut frontier: Vec<String> = references
+            .iter()
+            .filter_map(|row| row["container"].as_str().map(str::to_string))
+            .filter(|container| {
+                !container.is_empty() && container.len() >= 3 && !names.contains(container)
+            })
+            .collect();
+        frontier.sort();
+        frontier.dedup();
+        for hop in 2..=requested_depth {
+            frontier.retain(|name| expanded.insert(name.clone()));
+            if frontier.is_empty() {
+                break;
+            }
+            if references.len() >= MAX_REFERENCES + MAX_TRANSITIVE {
+                truncated = true;
+                break;
+            }
+            let sql = format!(
+                "SELECT name, path, line, {} FROM refs WHERE name IN ({}) ORDER BY path, line LIMIT {}",
+                self.container(),
+                Self::placeholders(frontier.len()),
+                MAX_TRANSITIVE
+            );
+            let mut statement = self.conn.prepare(&sql)?;
+            let rows: Vec<(String, String, i64, String)> = statement
+                .query_map(params_from_iter(frontier.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .flatten()
+                .collect();
+            if rows.len() >= MAX_TRANSITIVE {
+                truncated = true;
+            }
+            let mut next_frontier: HashSet<String> = HashSet::new();
+            for (name, path, line, container) in rows {
+                if !expanded.contains(&container)
+                    && container.len() >= 3
+                    && !names.contains(&container)
                 {
-                    paths.push(path.to_string());
+                    next_frontier.insert(container.clone());
+                }
+                if !seen.insert((path.clone(), line)) {
+                    continue;
+                }
+                let context = std::fs::read_to_string(self.root.join(&path))
+                    .ok()
+                    .and_then(|text| {
+                        text.lines()
+                            .nth(line.saturating_sub(1) as usize)
+                            .map(str::trim)
+                            .map(str::to_string)
+                    })
+                    .map(|source| format!("depth {hop} · {source}"))
+                    .unwrap_or_else(|| format!("depth {hop} · {name} mentioned"));
+                references.push(json!({
+                    "name": name,
+                    "path": path,
+                    "line": line,
+                    "container": container,
+                    "depth": hop,
+                    "context": context,
+                    "reference_kind": "transitive",
+                }));
+                if references.len() >= MAX_REFERENCES + MAX_TRANSITIVE {
+                    truncated = true;
+                    break;
                 }
             }
-            paths.truncate(200);
-            let mut second_hop: Vec<String> = Vec::new();
-            if !paths.is_empty() {
-                let sql = format!(
-                    "SELECT DISTINCT name FROM symbols WHERE path IN ({})",
-                    Self::placeholders(paths.len())
-                );
-                let mut statement = self.conn.prepare(&sql)?;
-                for name in statement
-                    .query_map(params_from_iter(paths.iter()), |row| {
-                        row.get::<_, String>(0)
-                    })?
-                    .flatten()
-                {
-                    if name.len() >= 3 && !names.contains(&name) {
-                        second_hop.push(name);
-                    }
-                }
-            }
-            second_hop.sort();
-            second_hop.dedup();
-            if !second_hop.is_empty() {
-                let sql = format!(
-                    "SELECT name, path, line FROM refs WHERE name IN ({}) LIMIT {}",
-                    Self::placeholders(second_hop.len()),
-                    MAX_TRANSITIVE
-                );
-                let mut statement = self.conn.prepare(&sql)?;
-                for row in statement
-                    .query_map(params_from_iter(second_hop.iter()), |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })?
-                    .flatten()
-                {
-                    references.push(json!({
-                        "name": row.0,
-                        "path": row.1,
-                        "line": row.2,
-                        "horn": "depth 2",
-                    }));
-                }
-            }
+            frontier = next_frontier.into_iter().collect();
+            frontier.sort();
         }
 
         // Source text for each row, read once per file.
@@ -824,9 +877,7 @@ impl CliGraph {
             if let Some(source) = lines.get(line.saturating_sub(1)) {
                 row["context"] = json!(source);
             }
-            if row.get("horn").is_some() {
-                row["reference_kind"] = json!("transitive");
-            } else if row.get("reference_kind").is_none() {
+            if row.get("reference_kind").is_none() {
                 row["reference_kind"] = json!("direct");
             }
         }
@@ -855,7 +906,7 @@ impl CliGraph {
             "references_transitive": references.len().saturating_sub(direct),
             "files": files.len(),
             "tests": tests,
-            "truncated": truncated || references.len() - direct >= MAX_TRANSITIVE,
+            "truncated": truncated || references.len().saturating_sub(direct) >= MAX_TRANSITIVE,
             // Same caveat the CLI prints: a mention is a name in a file, not a
             // resolved call edge.
             "note": "references are textual; a shadowed local with the same name is counted",
@@ -875,9 +926,10 @@ impl CliGraph {
                 "indexed": self.provenance(),
             }));
         }
+        let refs_incomplete = self.meta("refs_truncated").as_deref() == Some("1");
         let mut statement = self.conn.prepare(&format!(
             "SELECT name, kind, path, line, {}, {}
-             FROM symbols WHERE name IN ({}) ORDER BY path, line LIMIT 5",
+             FROM symbols WHERE name IN ({}) ORDER BY path, line",
             self.end_line(),
             self.container(),
             Self::placeholders(names.len())
@@ -910,7 +962,8 @@ impl CliGraph {
         let all_references: Vec<Value> =
             impact["references"].as_array().cloned().unwrap_or_default();
         let truncated = impact["truncated"].as_bool().unwrap_or(false)
-            || all_references.len() > MAX_EXPLORE_REFERENCES;
+            || all_references.len() > MAX_EXPLORE_REFERENCES
+            || refs_incomplete;
         let references: Vec<Value> = all_references
             .into_iter()
             .take(MAX_EXPLORE_REFERENCES)
@@ -947,9 +1000,13 @@ impl CliGraph {
         ///
         /// `fn` is the kind the extractor stores for Rust functions; without
         /// it no Rust function could ever be reported dead here.
-        const KINDS: [&str; 11] = [
+        const KINDS: [&str; 15] = [
             "fn",
             "function",
+            "method",
+            "def",
+            "func",
+            "fun",
             "class",
             "interface",
             "struct",
@@ -969,6 +1026,17 @@ impl CliGraph {
                 "supported": false,
                 "reason": "this graph was built before exports were recorded, so every function-local would read as dead",
                 "fix": "run `memnoth kg index` to rebuild it",
+                "indexed": self.provenance(),
+            }));
+        }
+        if self.meta("refs_truncated").as_deref() == Some("1") {
+            return Ok(json!({
+                "graph": "memnoth kg",
+                "dead_exports": [],
+                "total": 0,
+                "truncated": true,
+                "reason": "the reference index was truncated, so a name with no stored mention may still be used in a skipped file",
+                "fix": "run `memnoth kg index --full`",
                 "indexed": self.provenance(),
             }));
         }
@@ -1430,9 +1498,19 @@ fn looks_like_test(path: &str) -> bool {
 /// Whether a source line looks like it *uses* a symbol rather than mentioning it
 /// in prose: an import, a JSX tag, or a call.
 fn is_call_site(context: &str) -> bool {
-    context.starts_with("import ")
-        || context.contains("require(")
-        || context.contains("=> ")
+    let trimmed = context.trim_start();
+    if trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("use ")
+        || trimmed.starts_with("#include")
+        || trimmed.starts_with("require ")
+        || trimmed.starts_with("require(")
+        || trimmed.starts_with("package ")
+        || trimmed.starts_with("using ")
+    {
+        return false;
+    }
+    context.contains("=> ")
         || context.ends_with(')')
         || context.ends_with(");")
         || context.contains('<')

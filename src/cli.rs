@@ -5909,11 +5909,12 @@ pub enum KgCommand {
     Impact {
         /// Symbol name (`memnoth_engine::MemoryEngine`, `MemoryEngine`, or `open_vault`).
         symbol: String,
-        /// How many hops of references to follow.
+        /// How many hops of references to follow (1 to 8).
         ///
-        /// 1 is "who mentions this symbol". 2 adds a hop through symbols
-        /// declared in those files, which is a weak signal: on a real component
-        /// it turned 2 mentions into 380 rows. Ask for it deliberately.
+        /// 1 is "who mentions this symbol". Each further hop follows the
+        /// declaration that mentioned the previous one, and every row says its
+        /// depth. 0 is refused; values above 8 stop at 8 and mark the answer
+        /// truncated.
         #[arg(long, default_value_t = 1)]
         depth: u32,
     },
