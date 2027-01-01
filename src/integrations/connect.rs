@@ -1715,13 +1715,15 @@ mod tests {
     #[test]
     fn test_known_providers() {
         let providers = known_providers();
-        // Twenty-three standard presets plus the custom endpoint escape hatch.
-        assert_eq!(providers.len(), 24);
+        // Twenty-five standard presets plus the custom endpoint escape hatch.
+        assert_eq!(providers.len(), 26);
         assert!(providers.iter().any(|p| p.name == "anthropic"));
         assert!(providers.iter().any(|p| p.name == "openai"));
         assert!(providers.iter().any(|p| p.name == "kilo"));
         assert!(providers.iter().any(|p| p.name == "openrouter"));
         assert!(providers.iter().any(|p| p.name == "deepseek"));
+        assert!(providers.iter().any(|p| p.name == "meta"));
+        assert!(providers.iter().any(|p| p.name == "nvidia"));
         assert!(providers.iter().any(|p| p.name == "custom"));
         assert!(!providers.iter().any(|p| p.name == "memnoth"));
         let kilo = providers.iter().find(|p| p.name == "kilo").unwrap();
