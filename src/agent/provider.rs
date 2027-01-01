@@ -2819,10 +2819,10 @@ impl<'a> Toolbox<'a> {
             // server that answered with a JSON-RPC error is still alive and
             // keeps its state.
             .inspect_err(|error| {
-                if Self::mcp_error_needs_reconnect(error) {
-                    if let Ok(mut pool) = self.mcp_clients.lock() {
-                        pool.remove(&server_name);
-                    }
+                if Self::mcp_error_needs_reconnect(error)
+                    && let Ok(mut pool) = self.mcp_clients.lock()
+                {
+                    pool.remove(&server_name);
                 }
             })
             .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
@@ -7214,13 +7214,26 @@ pub(crate) fn run_turn_attached_activatable(
         emit(ApiEvent::Compacted);
     }
 
+    // A structured plan in the workspace is a contract for this turn: its
+    // constraints, unresolved assumptions, file manifest and checks go to the
+    // provider, and its verification feeds a bounded repair loop below.
+    let plan_contract = crate::agent::plan_gate::contract_for(root);
+    let prompt = match plan_contract.as_ref() {
+        Some(contract) => format!(
+            "{prompt}\n\n{}",
+            crate::agent::plan_gate::constraints_prompt(contract)
+        ),
+        None => prompt.to_string(),
+    };
+    let mut plan_repair_attempts = 0usize;
+
     let client = shared_http_client()?;
 
     let mut conversation = Conversation::new_with(
         settings,
         root,
         &history,
-        prompt,
+        &prompt,
         attachments,
         allowed_tools,
         session_id,
@@ -7414,11 +7427,41 @@ pub(crate) fn run_turn_attached_activatable(
             spoken = step.text.clone();
         }
         if step.calls.is_empty() {
+            // Closed-loop verification: a plan-backed generation turn does not
+            // report success on its first answer. Missing files, unresolved
+            // assumptions, failed checks, broken assets/forms/themes and absent
+            // interactive elements go back to the provider for bounded repair.
+            let verification = plan_contract
+                .as_ref()
+                .map(|contract| crate::agent::plan_gate::verify_workspace(root, contract));
+            let findings = verification
+                .as_ref()
+                .map(|report| report.findings())
+                .unwrap_or_default();
+            if !findings.is_empty()
+                && plan_repair_attempts < crate::agent::plan_gate::MAX_REPAIR_ATTEMPTS
+            {
+                plan_repair_attempts += 1;
+                conversation.add_instruction(&crate::agent::plan_gate::repair_prompt(
+                    plan_contract.as_ref().expect("verification implies a plan"),
+                    verification
+                        .as_ref()
+                        .expect("verification implies a report"),
+                ));
+                continue;
+            }
+            let mut text = step.text;
+            if !findings.is_empty() {
+                text.push_str("\n\nPlan verification still reports unmet criteria:\n");
+                for finding in &findings {
+                    text.push_str(&format!("- {finding}\n"));
+                }
+            }
             emit(ApiEvent::TurnDone {
                 session_id: session_id.to_string(),
             });
             return Ok(Answer {
-                text: step.text,
+                text,
                 input_tokens: conversation.input_tokens,
                 context_window_used: conversation.context_window_used,
                 output_tokens: conversation.output_tokens,
