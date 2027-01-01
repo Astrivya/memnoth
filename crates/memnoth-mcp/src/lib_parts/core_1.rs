@@ -1021,7 +1021,7 @@ impl ProgressSink {
     /// Queue one notification. `Full` means the client is not keeping up, so
     /// the newest intermediate update is dropped; the final answer never
     /// travels through this channel.
-    fn send(&self, notification: Value) {
+    pub(crate) fn send(&self, notification: Value) {
         if self
             .cancel
             .as_ref()

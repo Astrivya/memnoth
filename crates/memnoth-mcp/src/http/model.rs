@@ -225,7 +225,9 @@ struct LegacySessions {
 }
 struct LegacySessionState {
     order: VecDeque<String>,
-    live: HashSet<String>,
+    /// Live session ids mapped to whether that client declared
+    /// `capabilities.elicitation` during `initialize`.
+    live: std::collections::HashMap<String, bool>,
 }
 /// Most live legacy sessions one server process tracks. A legacy initialize
 /// beyond the cap evicts the oldest session rather than growing without bound.
@@ -235,7 +237,7 @@ impl LegacySessions {
         Self {
             state: std::sync::Mutex::new(LegacySessionState {
                 order: VecDeque::new(),
-                live: HashSet::new(),
+                live: std::collections::HashMap::new(),
             }),
         }
     }
@@ -245,11 +247,11 @@ impl LegacySessions {
     }
 
     /// Mint, record and return a fresh session id (128-bit digest, hex).
-    fn mint(&self) -> String {
+    fn mint(&self, elicitation: bool) -> String {
         let id = mint_legacy_session_id();
         self.with(|state| {
             state.order.push_back(id.clone());
-            state.live.insert(id.clone());
+            state.live.insert(id.clone(), elicitation);
             while state.live.len() > MAX_LEGACY_SESSIONS {
                 let Some(oldest) = state.order.pop_front() else {
                     break;
@@ -261,12 +263,116 @@ impl LegacySessions {
     }
 
     fn contains(&self, id: &str) -> bool {
-        self.with(|state| state.live.contains(id))
+        self.with(|state| state.live.contains_key(id))
+    }
+
+    fn declares_elicitation(&self, id: &str) -> bool {
+        self.with(|state| state.live.get(id).copied().unwrap_or(false))
     }
 
     /// Drop one session. `false` when the id was not live.
     fn remove(&self, id: &str) -> bool {
-        self.with(|state| state.live.remove(id))
+        self.with(|state| state.live.remove(id).is_some())
+    }
+}
+
+/// Pending server-initiated HTTP legacy elicitation requests.
+///
+/// The client receives `elicitation/create` on the request's SSE stream and
+/// posts its JSON-RPC response back to the same `/mcp` endpoint with the legacy
+/// session header; this map routes that response to the waiting worker.
+struct HttpElicitations {
+    next: std::sync::atomic::AtomicU64,
+    waiting:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::SyncSender<Value>>>,
+}
+
+impl HttpElicitations {
+    fn new() -> Self {
+        Self {
+            next: std::sync::atomic::AtomicU64::new(1),
+            waiting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn register(&self, id: String, tx: std::sync::mpsc::SyncSender<Value>) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, tx);
+    }
+
+    fn remove(&self, id: &str) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+    }
+
+    /// Route a client's response to a pending server request. `true` when the
+    /// id matched a waiting elicitation.
+    fn complete(&self, message: &Value) -> bool {
+        if message.get("method").is_some() {
+            return false;
+        }
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        let waiter = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+        match waiter {
+            Some(waiter) => {
+                let _ = waiter.send(message.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
+}
+
+/// Legacy HTTP elicitation bridge: sends the server-initiated request on the
+/// request's SSE stream and blocks the engine worker until the client posts its
+/// answer back.
+struct HttpLegacyElicit {
+    sink: ProgressSink,
+    pending: Arc<HttpElicitations>,
+}
+
+impl crate::mrtr::LegacyElicit for HttpLegacyElicit {
+    fn elicit(&self, params: &Value) -> bool {
+        let id = format!(
+            "memnoth-elicit-{}",
+            self.pending
+                .next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.pending.register(id.clone(), tx);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": crate::mrtr::ELICIT_METHOD,
+            "params": params,
+        });
+        self.sink.send(request);
+        let timeout = std::env::var(crate::legacy_elicit::TIMEOUT_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(std::time::Duration::from_secs(300));
+        let response = match rx.recv_timeout(timeout) {
+            Ok(response) => response,
+            Err(_) => {
+                self.pending.remove(&id);
+                return false;
+            }
+        };
+        crate::legacy_elicit::legacy_accepts(&response)
     }
 }
 /// The identity of one in-flight HTTP request.
@@ -405,9 +511,7 @@ impl HttpClock {
         if let Some(manual) = &self.manual {
             return manual.base
                 + std::time::Duration::from_millis(
-                    manual
-                        .elapsed_ms
-                        .load(std::sync::atomic::Ordering::Acquire),
+                    manual.elapsed_ms.load(std::sync::atomic::Ordering::Acquire),
                 );
         }
         tokio::time::Instant::now()
@@ -540,6 +644,7 @@ struct ServerContext {
     agent: Option<Arc<crate::AgentBridge>>,
     tenants: TenantVaults,
     legacy_sessions: LegacySessions,
+    http_elicitations: Arc<HttpElicitations>,
     /// In-flight request ids, keyed by client scope and JSON-RPC id.
     registry: Arc<HttpRegistry>,
     /// The thread that owns the shared vault, with its bounded queue.

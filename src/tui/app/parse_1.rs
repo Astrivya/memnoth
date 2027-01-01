@@ -378,9 +378,11 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             }
         }
         "checkpoint" => {
-            let (flags, _) = split_flags(&args);
+            let (flags, positional) = split_flags(&args);
             Parsed::Run(Verb::Checkpoint(CheckpointArgs {
-                name: flags.get("name").cloned(),
+                name: flags.get("name").cloned().or_else(|| {
+                    (!positional.is_empty()).then(|| positional.join(" "))
+                }),
             }))
         }
         "undo" => Parsed::Run(Verb::Undo),
@@ -441,9 +443,11 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         }
         "recap" => Parsed::Run(Verb::Recap),
         "export" => {
-            let (flags, _) = split_flags(&args);
+            let (flags, positional) = split_flags(&args);
             Parsed::Run(Verb::Export(ExportArgs {
-                path: flags.get("path").cloned(),
+                path: flags.get("path").cloned().or_else(|| {
+                    (!positional.is_empty()).then(|| positional.join(" "))
+                }),
             }))
         }
         "import" => parse_import(&args),

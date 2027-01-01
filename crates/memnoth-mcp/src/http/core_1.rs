@@ -168,6 +168,7 @@ async fn serve_http_with(
         agent,
         tenants,
         legacy_sessions: LegacySessions::new(),
+        http_elicitations: std::sync::Arc::new(HttpElicitations::new()),
         registry: std::sync::Arc::new(RequestRegistry::with_capacity(MAX_HTTP_IN_FLIGHT)),
         engines: EngineQueue::start(engine, coord, profile, vault)?,
         timing,
@@ -218,8 +219,8 @@ async fn serve_http_with(
             + context.timing.write_budget;
         tokio::spawn(async move {
             let _permit = permit;
-            let served = tokio::time::timeout_at(connection_cap, handle_connection(&context, stream))
-                .await;
+            let served =
+                tokio::time::timeout_at(connection_cap, handle_connection(&context, stream)).await;
             match served {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => eprintln!("memnoth-mcp: HTTP connection error: {e:#}"),
@@ -725,7 +726,10 @@ async fn handle_post(
         // validator like any other malformed modern request.
         if let Some(reply) = crate::legacy_initialize(&message, context.profile) {
             if reply.get("result").is_some() {
-                let session_id = legacy_sessions.mint();
+                let elicitation = message
+                    .pointer("/params/capabilities/elicitation")
+                    .is_some();
+                let session_id = legacy_sessions.mint(elicitation);
                 return respond(
                     writer,
                     200,
@@ -757,6 +761,19 @@ async fn handle_post(
                 "code": -32601,
                 "message": "unknown session: no live legacy session with this Mcp-Session-Id; send `initialize` to start a new one",
             },
+        });
+        return respond(writer, 404, "Not Found", &[], body.to_string().as_bytes()).await;
+    }
+    // A legacy client answers a server-initiated elicitation request by POSTing
+    // its JSON-RPC response to this same endpoint with its session header.
+    if legacy_session && message.get("method").is_none() && message.get("id").is_some() {
+        if context.http_elicitations.complete(&message) {
+            return respond(writer, 202, "Accepted", &[], b"").await;
+        }
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": message.get("id").cloned().unwrap_or(Value::Null),
+            "error": {"code": -32600, "message": "no pending server request has this id"},
         });
         return respond(writer, 404, "Not Found", &[], body.to_string().as_bytes()).await;
     }
@@ -898,7 +915,7 @@ async fn handle_post(
     // The response shape is decided before any work is admitted: a client that
     // cannot read the shape we would send is refused now, not after the engine
     // has done its work.
-    let mode = match response_mode(request, &message, legacy_session) {
+    let mut mode = match response_mode(request, &message, legacy_session) {
         Ok(mode) => mode,
         Err(reason) => {
             let body = serde_json::json!({
@@ -906,12 +923,46 @@ async fn handle_post(
                 "id": message.get("id").cloned().unwrap_or(Value::Null),
                 "error": {"code": -32600, "message": reason},
             });
-            return respond(writer, 406, "Not Acceptable", &[], body.to_string().as_bytes()).await;
+            return respond(
+                writer,
+                406,
+                "Not Acceptable",
+                &[],
+                body.to_string().as_bytes(),
+            )
+            .await;
         }
     };
+    let legacy_elicitation = legacy_session
+        && request
+            .session_id
+            .as_deref()
+            .is_some_and(|id| legacy_sessions.declares_elicitation(id));
+    if legacy_elicitation
+        && crate::mrtr::enabled()
+        && body_method == "tools/call"
+        && message
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::mrtr::is_confirmed_write)
+    {
+        // A server-initiated elicitation request must travel beside the answer
+        // on the request's SSE stream.
+        mode = ResponseMode::Sse;
+    }
 
     let scope = request_scope(principal, request.session_id.as_deref(), legacy_session);
-    run_request(context, writer, message, mode, scope, tenant, legacy_session).await
+    run_request(
+        context,
+        writer,
+        message,
+        mode,
+        scope,
+        tenant,
+        legacy_session,
+        legacy_elicitation,
+    )
+    .await
 }
 /// One `mcp_tool_call` report event: attribution ids only when the verified
 /// token carried them, never tool arguments, content, or credentials.

@@ -4,21 +4,15 @@ fn mcp_registry() -> Registry {
     // ── unified context surface ──────────────────────────────────────────
     registry.add(McpTool {
         def: &TOOL_CONTEXT_SEARCH,
-        call: |args, surface| {
-            crate::context::search(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::search(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_REMEMBER,
-        call: |args, surface| {
-            crate::context::remember(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::remember(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_CORRECT,
-        call: |args, surface| {
-            crate::context::correct(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::correct(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_SUPERSEDE,
@@ -28,27 +22,19 @@ fn mcp_registry() -> Registry {
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_FORGET,
-        call: |args, surface| {
-            crate::context::forget(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::forget(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_EXPLAIN,
-        call: |args, surface| {
-            crate::context::explain(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::explain(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_PACK,
-        call: |args, surface| {
-            crate::context::pack(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::pack(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_STALE,
-        call: |args, surface| {
-            crate::context::stale(surface.engine(), surface.workspace(), args)
-        },
+        call: |args, surface| crate::context::stale(surface.engine(), surface.workspace(), args),
     });
     registry.add(McpTool {
         def: &TOOL_CONTEXT_HANDOFF,
@@ -350,9 +336,24 @@ fn mcp_registry() -> Registry {
                 .first()
             {
                 Some(e) => e.id,
-                None => surface
-                    .engine()
-                    .add_entity(EntityKind::Other, &entity_name, 0.9, now)?,
+                None => {
+                    let summary: String = content
+                        .lines()
+                        .next()
+                        .unwrap_or(&content)
+                        .chars()
+                        .take(120)
+                        .collect();
+                    surface.engine().add_entity_full(
+                        EntityKind::Other,
+                        &entity_name,
+                        Some(&summary),
+                        0.9,
+                        now,
+                        None,
+                        "{}",
+                    )?
+                }
             };
             let provenance = provenance_json(author.as_deref(), &source, commit.as_deref());
             let observation_id = surface.engine().ingest_observation_attributed(

@@ -173,8 +173,18 @@ pub fn parse_skill_content(content: &str) -> Result<SkillFrontmatter> {
         });
     };
 
-    let mut frontmatter: SkillFrontmatter =
-        toml::from_str(frontmatter_str).with_context(|| "Failed to parse frontmatter as TOML")?;
+    let mut frontmatter: SkillFrontmatter = match toml::from_str(frontmatter_str) {
+        Ok(parsed) => parsed,
+        Err(toml_error) => {
+            let value = parse_yaml_frontmatter(frontmatter_str).map_err(|yaml_error| {
+                anyhow::anyhow!(
+                    "Failed to parse frontmatter as TOML ({toml_error}) or YAML ({yaml_error})"
+                )
+            })?;
+            serde_json::from_value(value)
+                .context("Failed to parse frontmatter as a SKILL.md header")?
+        }
+    };
 
     frontmatter.content = body.trim().to_string();
 
@@ -199,6 +209,279 @@ pub fn parse_skill_content(content: &str) -> Result<SkillFrontmatter> {
     }
 
     Ok(frontmatter)
+}
+
+/// Parse the YAML subset used by SKILL.md frontmatter: a mapping of keys to
+/// scalars, inline arrays, block lists, and nested mappings. TOML is tried
+/// first; this only runs when TOML rejects the header, as it does for the
+/// standard `name: ...` form.
+fn parse_yaml_frontmatter(source: &str) -> Result<serde_json::Value> {
+    let lines: Vec<(usize, String)> = source
+        .lines()
+        .filter_map(|line| {
+            let stripped = strip_yaml_comment(line);
+            if stripped.trim().is_empty() {
+                return None;
+            }
+            let indent = stripped.len() - stripped.trim_start_matches(' ').len();
+            Some((indent, stripped.trim().to_string()))
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let (value, next) = parse_yaml_block(&lines, 0, lines[0].0)?;
+    if next < lines.len() {
+        anyhow::bail!("unexpected indentation near: {}", lines[next].1);
+    }
+    Ok(value)
+}
+
+fn strip_yaml_comment(line: &str) -> String {
+    let mut quote = None;
+    let mut chars = line.chars().peekable();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            out.push(ch);
+            if ch == active {
+                // A doubled single quote is an escaped quote inside '...'.
+                if active == '\'' && chars.peek() == Some(&'\'') {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if active == '"' && chars.peek() == Some(&'"') {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    quote = None;
+                }
+            } else if ch == '\\' && active == '"' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+        } else if ch == '#' && (out.is_empty() || out.ends_with(' ')) {
+            break;
+        } else {
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_yaml_block(
+    lines: &[(usize, String)],
+    index: usize,
+    indent: usize,
+) -> Result<(serde_json::Value, usize)> {
+    if lines[index].1.starts_with("- ") || lines[index].1 == "-" {
+        parse_yaml_seq(lines, index, indent)
+    } else {
+        parse_yaml_map(lines, index, indent)
+    }
+}
+
+fn parse_yaml_map(
+    lines: &[(usize, String)],
+    mut index: usize,
+    indent: usize,
+) -> Result<(serde_json::Value, usize)> {
+    let mut map = serde_json::Map::new();
+    while index < lines.len() {
+        let (line_indent, line) = &lines[index];
+        if *line_indent < indent {
+            break;
+        }
+        if *line_indent > indent {
+            anyhow::bail!("unexpected indentation near: {line}");
+        }
+        if line.starts_with("- ") || line == "-" {
+            break;
+        }
+        let Some((key, raw_value)) = split_yaml_key(line) else {
+            anyhow::bail!("expected `key: value` near: {line}");
+        };
+        let key = unquote_yaml_key(key.trim())?;
+        let raw_value = raw_value.trim();
+        let value = if raw_value.is_empty() {
+            index += 1;
+            if index < lines.len() && lines[index].0 > indent {
+                let (child, next) = parse_yaml_block(lines, index, lines[index].0)?;
+                index = next;
+                child
+            } else {
+                serde_json::Value::Null
+            }
+        } else {
+            index += 1;
+            parse_yaml_scalar(raw_value)?
+        };
+        map.insert(key, value);
+    }
+    Ok((serde_json::Value::Object(map), index))
+}
+
+fn parse_yaml_seq(
+    lines: &[(usize, String)],
+    mut index: usize,
+    indent: usize,
+) -> Result<(serde_json::Value, usize)> {
+    let mut items = Vec::new();
+    while index < lines.len() {
+        let (line_indent, line) = &lines[index];
+        if *line_indent != indent || !(line.starts_with("- ") || line == "-") {
+            break;
+        }
+        let rest = line.strip_prefix("-").unwrap_or(line).trim();
+        if rest.is_empty() {
+            index += 1;
+            if index < lines.len() && lines[index].0 > indent {
+                let (child, next) = parse_yaml_block(lines, index, lines[index].0)?;
+                items.push(child);
+                index = next;
+            } else {
+                items.push(serde_json::Value::Null);
+            }
+            continue;
+        }
+        if let Some((key, raw_value)) = split_yaml_key(rest) {
+            // `- name: value` starts a mapping whose remaining keys sit at the
+            // next indentation level.
+            let mut map = serde_json::Map::new();
+            let key = unquote_yaml_key(key.trim())?;
+            let raw_value = raw_value.trim();
+            map.insert(
+                key,
+                if raw_value.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    parse_yaml_scalar(raw_value)?
+                },
+            );
+            index += 1;
+            while index < lines.len() && lines[index].0 > indent {
+                let child_indent = lines[index].0;
+                let (child, next) = parse_yaml_map(lines, index, child_indent)?;
+                if let serde_json::Value::Object(child_map) = child {
+                    for (k, v) in child_map {
+                        map.insert(k, v);
+                    }
+                }
+                index = next;
+            }
+            items.push(serde_json::Value::Object(map));
+        } else {
+            items.push(parse_yaml_scalar(rest)?);
+            index += 1;
+        }
+    }
+    Ok((serde_json::Value::Array(items), index))
+}
+
+fn split_yaml_key(line: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            ':' => {
+                let rest = &line[i + 1..];
+                if rest.is_empty() || rest.starts_with(' ') {
+                    return Some((&line[..i], rest));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unquote_yaml_key(key: &str) -> Result<String> {
+    let value = parse_yaml_scalar(key)?;
+    match value {
+        serde_json::Value::String(text) => Ok(text),
+        other => Ok(other.to_string()),
+    }
+}
+
+fn parse_yaml_scalar(raw: &str) -> Result<serde_json::Value> {
+    let raw = raw.trim();
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        return serde_json::from_str::<String>(raw)
+            .map(serde_json::Value::String)
+            .map_err(|error| anyhow::anyhow!("invalid quoted string: {error}"));
+    }
+    if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+        return Ok(serde_json::Value::String(
+            raw[1..raw.len() - 1].replace("''", "'"),
+        ));
+    }
+    if raw.starts_with('[') && raw.ends_with(']') {
+        let inner = raw[1..raw.len() - 1].trim();
+        if inner.is_empty() {
+            return Ok(serde_json::Value::Array(Vec::new()));
+        }
+        let mut items = Vec::new();
+        let mut start = 0usize;
+        let mut quote = None;
+        let mut escaped = false;
+        let mut depth = 0usize;
+        for (i, ch) in inner.char_indices() {
+            if let Some(active) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' && active == '"' {
+                    escaped = true;
+                } else if ch == active {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    items.push(parse_yaml_scalar(inner[start..i].trim())?);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            let _ = i;
+        }
+        items.push(parse_yaml_scalar(inner[start..].trim())?);
+        return Ok(serde_json::Value::Array(items));
+    }
+    match raw {
+        "true" | "True" | "TRUE" => return Ok(serde_json::Value::Bool(true)),
+        "false" | "False" | "FALSE" => return Ok(serde_json::Value::Bool(false)),
+        "null" | "Null" | "NULL" | "~" => return Ok(serde_json::Value::Null),
+        _ => {}
+    }
+    if let Ok(number) = raw.parse::<i64>() {
+        return Ok(serde_json::json!(number));
+    }
+    if let Ok(number) = raw.parse::<f64>()
+        && raw.contains('.')
+    {
+        return Ok(serde_json::json!(number));
+    }
+    Ok(serde_json::Value::String(raw.to_string()))
 }
 
 /// Validate a skill's frontmatter.
@@ -295,6 +578,50 @@ Skill content here.
         );
         assert_eq!(skill.arguments[2].arg_type, "enum");
         assert_eq!(skill.arguments[2].enum_values, vec!["fast", "slow"]);
+    }
+
+    #[test]
+    fn test_parse_repository_skill_yaml_header() {
+        let content = include_str!("../../../skills/memnoth/SKILL.md");
+        let skill = parse_skill_content(content).unwrap();
+        assert_eq!(skill.metadata.name, "memnoth");
+        assert!(
+            skill
+                .metadata
+                .description
+                .contains("Remember facts and decisions")
+        );
+        assert!(skill.content.contains("bi-temporal memory and code graph"));
+    }
+
+    #[test]
+    fn test_parse_yaml_header_with_lists_and_arguments() {
+        let content = r#"---
+name: yaml-skill
+description: A YAML described skill
+tags: [one, "two words"]
+arguments:
+  - name: input
+    description: Input file
+    type: string
+    required: true
+  - name: mode
+    description: Mode
+    type: enum
+    enum_values: [fast, slow]
+    required: false
+---
+
+Body.
+"#;
+        let skill = parse_skill_content(content).unwrap();
+        assert_eq!(skill.metadata.name, "yaml-skill");
+        assert_eq!(skill.metadata.tags, vec!["one", "two words"]);
+        assert_eq!(skill.arguments.len(), 2);
+        assert_eq!(skill.arguments[0].name, "input");
+        assert_eq!(skill.arguments[1].enum_values, vec!["fast", "slow"]);
+        assert!(!skill.arguments[1].required);
+        assert_eq!(skill.content, "Body.");
     }
 
     #[test]

@@ -42,6 +42,54 @@ pub mod cache_purge;
 /// typo would write a row nothing ever reads.
 const OBSERVATION_KINDS: [&str; 5] = ["fact", "decision", "lesson", "gotcha", "correction"];
 
+/// Quote one shell argument when it contains spaces or shell metacharacters.
+/// Simple names stay unquoted so hints stay readable.
+pub(crate) fn shell_quote_arg(value: &str) -> String {
+    if !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '+')
+        })
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// `--knew` filters entries by when the entity row was recorded as well as its
+/// facts. `created_at` is the row's recording instant.
+fn entity_recorded_at(engine: &MemoryEngine, entity_id: i64) -> Option<i64> {
+    engine
+        .connection()
+        .query_row(
+            "SELECT created_at FROM entities WHERE id = ?1",
+            params![entity_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+}
+
+/// Newest current fact text for an entry whose summary is empty, so an entry
+/// saved by an MCP tool (which leaves the entity summary empty) still shows its
+/// fact in recall and to the assistant.
+fn recall_fallback_summary(engine: &MemoryEngine, entity_id: i64, instant: i64) -> Option<String> {
+    let facts = memnoth_engine::vault_history::current_facts(engine, entity_id, instant).ok()?;
+    facts.iter().rev().find_map(|fact| {
+        fact.get("fact")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                text.lines()
+                    .next()
+                    .unwrap_or(text)
+                    .chars()
+                    .take(120)
+                    .collect()
+            })
+    })
+}
+
 /// Create or migrate the vault as part of starting a session.
 ///
 /// The vault is local state, not a decision the person should have to make
@@ -415,7 +463,7 @@ pub fn asof(
     name: Option<&str>,
     limit: usize,
 ) -> Result<Outcome, ErrorOutcome> {
-    let instant = match at {
+    let mut instant = match at {
         Some(when) => parse_when(when).map_err(|e| {
             ErrorOutcome::new(ExitCode::Unexpected, format!("invalid --at value: {e}"))
                 .with_cause("unrecognized date format")
@@ -436,6 +484,13 @@ pub fn asof(
             })
         })
         .transpose()?;
+    // With only `--knew`, reconstruct what the vault knew at that instant: the
+    // entity validity and its facts are both read at the knowledge boundary.
+    if at.is_none()
+        && let Some(known_ms) = known
+    {
+        instant = known_ms;
+    }
     let engine = ctx.open_vault().map_err(|e| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to open vault")
             .with_cause(e.to_string())
@@ -444,7 +499,7 @@ pub fn asof(
     })?;
 
     let mut asof_total = 0usize;
-    let entities: Vec<Entity> = match name {
+    let mut entities: Vec<Entity> = match name {
         Some(name) => {
             // Same lineage the MCP `vault_asof` uses. A correction writes its
             // `supersedes`/`superseded_by` stamps in metadata; finding only the
@@ -485,6 +540,16 @@ pub fn asof(
             all
         }
     };
+
+    if let Some(known_ms) = known {
+        entities.retain(|entity| {
+            entity_recorded_at(&engine, entity.id).is_none_or(|recorded| recorded <= known_ms)
+        });
+    }
+    if name.is_none() {
+        asof_total = entities.len();
+        entities.truncate(limit);
+    }
 
     let mut facts = Vec::new();
     for entity in &entities {
@@ -531,13 +596,14 @@ pub fn asof(
     if let Some(known_iso) = &known_iso {
         text.push_str(&format!("known by {known_iso}\n"));
     }
+    let safe_name = name.map(shell_quote_arg);
     let next_commands = if entities.is_empty() {
-        if let Some(name) = name {
+        if let Some(name) = safe_name.as_deref() {
             text.push_str("  nothing was believed about this at that instant\n");
             text.push_str(&format!(
                 "  (`memnoth vault history {name}` shows every version ever recorded)\n"
             ));
-            vec![format!("memnoth vault history {}", name)]
+            vec![format!("memnoth vault history {name}")]
         } else {
             text.push_str("  nothing was believed at that instant\n");
             vec!["memnoth vault status".to_string()]
@@ -579,8 +645,8 @@ pub fn asof(
             "memnoth vault history <entity>".to_string(),
             "memnoth vault contradictions --name <entity>".to_string(),
         ];
-        if let Some(name) = name {
-            cmds.push(format!("memnoth vault history {}", name));
+        if let Some(name) = safe_name.as_deref() {
+            cmds.push(format!("memnoth vault history {name}"));
         }
         cmds
     };
@@ -633,7 +699,7 @@ pub fn history(ctx: &AppContext, name: &str) -> Result<Outcome, ErrorOutcome> {
     let next_commands = if versions.is_empty() {
         text.push_str("  no entity by that name has ever been recorded\n");
         vec![
-            format!("memnoth vault recall {}", name),
+            format!("memnoth vault recall {}", shell_quote_arg(name)),
             "memnoth vault status".to_string(),
         ]
     } else {
@@ -1294,18 +1360,19 @@ pub fn recall(
         ]
     } else {
         for (entity, score) in &hits {
+            let summary = entity
+                .summary
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| recall_fallback_summary(&engine, entity.id, instant))
+                .unwrap_or_default();
             text.push_str(&format!(
                 "  {:<30} {:<9} {:.2}  {}\n",
                 ellipsize(&entity.name, 30),
                 entity.kind.as_str(),
                 score,
-                entity
-                    .summary
-                    .as_deref()
-                    .unwrap_or("")
-                    .lines()
-                    .next()
-                    .unwrap_or(""),
+                summary.lines().next().unwrap_or(""),
             ));
         }
         text.push_str(&format!(
@@ -1323,8 +1390,9 @@ pub fn recall(
             "memnoth vault history <entity>".to_string(),
         ];
         if let Some((entity, _)) = hits.first() {
-            cmds.push(format!("memnoth vault asof --name {}", entity.name));
-            cmds.push(format!("memnoth vault history {}", entity.name));
+            let quoted = shell_quote_arg(&entity.name);
+            cmds.push(format!("memnoth vault asof --name {quoted}"));
+            cmds.push(format!("memnoth vault history {quoted}"));
         }
         cmds
     };
@@ -1337,6 +1405,13 @@ pub fn recall(
             "at": instant,
             "hits": hits.iter().map(|(entity, score)| {
                 let mut value = entity_json(entity);
+                if value["summary"].is_null()
+                    || value["summary"].as_str().is_some_and(|text| text.trim().is_empty())
+                {
+                    if let Some(summary) = recall_fallback_summary(&engine, entity.id, instant) {
+                        value["summary"] = json!(summary);
+                    }
+                }
                 value["score"] = json!(score);
                 value
             }).collect::<Vec<_>>(),
@@ -5875,6 +5950,118 @@ mod tests {
             record
         );
         assert!(receipt["record"].get("content").is_none());
+    }
+    #[test]
+    fn asof_with_knew_excludes_later_entries_and_shows_then_text() {
+        let dir = temp("asof-knew");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        remember(
+            &ctx,
+            "Port",
+            "fact",
+            None,
+            "concept",
+            &["8080".into()],
+            None,
+        )
+        .unwrap();
+        let early = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        remember(
+            &ctx,
+            "Later",
+            "fact",
+            None,
+            "concept",
+            &["added later".into()],
+            None,
+        )
+        .unwrap();
+        let old = asof(&ctx, None, Some("2020-01-01"), None, 200).unwrap();
+        assert_eq!(
+            old.data["entities"].as_array().unwrap().len(),
+            0,
+            "{}",
+            old.text
+        );
+        let early_iso = rfc3339(early);
+        let before = asof(&ctx, None, Some(&early_iso), None, 200).unwrap();
+        let text = before.text;
+        assert!(text.contains("Port"), "{text}");
+        assert!(
+            !text.contains("Later"),
+            "later entry must not be listed: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        correct(&ctx, "Port", None, Some("9090"), None, "fix port").unwrap();
+        let before_correction = asof(&ctx, None, Some(&early_iso), None, 200).unwrap();
+        assert!(
+            before_correction.text.contains("8080"),
+            "{}",
+            before_correction.text
+        );
+        assert!(
+            !before_correction.text.contains("9090"),
+            "{}",
+            before_correction.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recall_shows_mcp_created_blank_summary_and_quotes_hint_names() {
+        let dir = temp("recall-fallback");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        let engine = ctx.open_vault().unwrap();
+        let now = now_ms();
+        let id = engine
+            .add_entity(memnoth_engine::EntityKind::Decision, "Queue", 0.9, now)
+            .unwrap();
+        engine
+            .ingest_observation_attributed(
+                id,
+                "We use RabbitMQ for the queue",
+                "decision",
+                0.9,
+                now,
+                "{}",
+                Some(now),
+            )
+            .unwrap();
+        let quoted = engine
+            .add_entity(memnoth_engine::EntityKind::Other, "Port Number", 0.9, now)
+            .unwrap();
+        engine
+            .ingest_observation_attributed(quoted, "8080", "fact", 0.9, now, "{}", Some(now))
+            .unwrap();
+        drop(engine);
+        let recalled = recall(&ctx, &["Queue".into()], 10, None).unwrap();
+        assert!(recalled.text.contains("RabbitMQ"), "{}", recalled.text);
+        assert_eq!(
+            recalled.data["hits"][0]["summary"],
+            serde_json::json!("We use RabbitMQ for the queue")
+        );
+        let spaced = recall(&ctx, &["Port".into()], 10, None).unwrap();
+        let hints = spaced.data["next_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.contains("--name 'Port Number'")),
+            "{hints:?}"
+        );
+        assert!(
+            spaced.text.contains("--name 'Port Number'"),
+            "{}",
+            spaced.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

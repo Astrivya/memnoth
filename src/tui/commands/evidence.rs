@@ -129,6 +129,13 @@ fn belief_page(input: &EvidenceInput) -> Value {
             json!([]),
         ),
         Some(data) => {
+            // `/why` returns the whole why envelope (`{belief: {entities, facts},
+            // ...}`); callers that pass just the asof page keep it top-level.
+            let data = if data.get("entities").is_none() && data.get("facts").is_none() {
+                data.get("belief").unwrap_or(data)
+            } else {
+                data
+            };
             let entities = data.get("entities").and_then(Value::as_array);
             let facts: Vec<&Value> = match entities {
                 Some(entities) if !entities.is_empty() => {

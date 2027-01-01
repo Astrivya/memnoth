@@ -9,6 +9,9 @@ pub struct IngestReport {
     pub files_unchanged: u64,
     /// Number of files skipped because they could not be read as text.
     pub files_skipped: u64,
+    /// Number of files whose vault write failed (a real error, not unchanged).
+    #[serde(default)]
+    pub files_failed: u64,
     /// Number of entities created.
     pub entities_created: u64,
     /// Number of relations created.

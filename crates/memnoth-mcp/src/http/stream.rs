@@ -477,6 +477,7 @@ async fn run_request(
     scope: String,
     tenant: Option<(MemoryEngine, Coord, PathBuf)>,
     legacy_session: bool,
+    legacy_elicitation: bool,
 ) -> Result<()> {
     let id_value = message.get("id").cloned().unwrap_or(Value::Null);
     let key = RequestId::parse(&id_value).map(|id| HttpKey { scope, id });
@@ -522,8 +523,22 @@ async fn run_request(
     let sink = ProgressSink::new(progress_tx);
     let clock = context.timing.clock.clone();
     let deadline = clock.now() + context.timing.request_budget;
+    let asks_legacy = legacy_session
+        && legacy_elicitation
+        && crate::mrtr::enabled()
+        && message.get("method").and_then(Value::as_str) == Some("tools/call")
+        && message
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::mrtr::is_confirmed_write);
+    let legacy_bridge: Option<Arc<dyn crate::mrtr::LegacyElicit>> = asks_legacy.then(|| {
+        Arc::new(HttpLegacyElicit {
+            sink: sink.clone(),
+            pending: Arc::clone(&context.http_elicitations),
+        }) as Arc<dyn crate::mrtr::LegacyElicit>
+    });
 
-    let work: AnswerFuture = if crate::is_agent_request(context.profile, &message) {
+    let mut work: AnswerFuture = if crate::is_agent_request(context.profile, &message) {
         // An agent call waits on the harness, so it must never sit in the engine
         // queue: one `agent_wait` would otherwise hold the shared vault for its
         // whole timeout. The cancellation arm drops the local wait; the harness
@@ -547,8 +562,8 @@ async fn run_request(
             };
             let call = async {
                 #[cfg(test)]
-                if let Some(canned) = crate::tests::part_07::gate::maybe_block_async(&call_message)
-                    .await
+                if let Some(canned) =
+                    crate::tests::part_07::gate::maybe_block_async(&call_message).await
                 {
                     return canned;
                 }
@@ -586,6 +601,7 @@ async fn run_request(
             message,
             key.zip(entry.clone()),
             Some(sink.clone()),
+            legacy_bridge.clone(),
             std::sync::Arc::clone(&context.registry),
             answer_tx,
         );
@@ -596,6 +612,7 @@ async fn run_request(
             message,
             tracked: key.clone().zip(entry.clone()),
             progress: Box::new(sink.clone()),
+            legacy: legacy_bridge,
             answer: answer_tx,
             registry: std::sync::Arc::clone(&context.registry),
         };
@@ -640,6 +657,12 @@ async fn run_request(
         },
     });
 
+    // Legacy clients have no MRTR shape; strip the modern envelope fields
+    // from the final response before it travels, JSON or SSE alike.
+    if legacy_session {
+        work = Box::pin(async move { work.await.map(crate::legacy_response) });
+    }
+
     match mode {
         ResponseMode::Json => {
             // No stream was promised, so the deadline is the only way this
@@ -661,11 +684,6 @@ async fn run_request(
                     .await;
                 }
             };
-            let reply = if legacy_session {
-                crate::legacy_response(reply)
-            } else {
-                reply
-            };
             // Safety net for the unknown-method pre-check: if the dispatcher
             // ever reports `-32601` for a method this transport let through, it
             // still travels as a 404, never as a 200 that looks like success.
@@ -685,13 +703,8 @@ async fn run_request(
             // after the peer has acknowledged the reset, so the keep-alive is
             // what notices a close while a tool reports nothing.
             let _ = socket.set_nodelay(true);
-            let sse = match SseStream::begin(
-                socket,
-                context.timing.write_budget,
-                clock,
-                deadline,
-            )
-            .await
+            let sse = match SseStream::begin(socket, context.timing.write_budget, clock, deadline)
+                .await
             {
                 Ok(sse) => sse,
                 // The client vanished before the head: the request is cancelled

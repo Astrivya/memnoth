@@ -3538,3 +3538,31 @@ fn compaction_stats_mark_estimates_with_a_tilde_and_agent_names_read_cleanly() {
     assert_eq!(format_agent_duration(4_200), "4.2s");
     assert_eq!(format_agent_duration(125_000), "2m 05s");
 }
+
+#[test]
+fn export_checkpoint_and_vault_correct_do_not_drop_extra_words() {
+    match parse_line("/export notes.md") {
+        Parsed::Run(Verb::Export(args)) => assert_eq!(args.path.as_deref(), Some("notes.md")),
+        other => panic!("{other:?}"),
+    }
+    match parse_line("/checkpoint before refactor") {
+        Parsed::Run(Verb::Checkpoint(args)) => {
+            assert_eq!(args.name.as_deref(), Some("before refactor"))
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        parse_line("/vault correct Port is now 9090"),
+        Parsed::Usage(ref message) if message.contains("--summary") || message.contains("nothing to change")
+    ));
+    match parse_line("/vault correct Port --summary 9090") {
+        Parsed::Run(Verb::Vault(args)) => match args.action {
+            VaultCommand::Correct { name, summary, .. } => {
+                assert_eq!(name, "Port");
+                assert_eq!(summary.as_deref(), Some("9090"));
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}

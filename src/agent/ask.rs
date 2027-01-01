@@ -23,6 +23,7 @@ use std::io::{IsTerminal, Read};
 
 use anyhow::Result;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::cli::AskArgs;
 use crate::context::AppContext;
@@ -245,25 +246,54 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
 /// Persist the resolved answer as a decision belief, best-effort. The question
 /// names the entity and the answer is its first decision fact, with provenance
 /// carrying the original question as the reason.
+/// True when a model reply says only that it found nothing. Such a reply is
+/// not a decision and must not enter the vault.
+fn answer_is_empty_reply(content: &str) -> bool {
+    let lower = content.trim().to_lowercase();
+    let lower = lower.trim_matches(|c: char| !c.is_alphanumeric());
+    const PREFIXES: &[&str] = &[
+        "i could not find",
+        "i couldn't find",
+        "i cannot find",
+        "i can't find",
+        "could not find",
+        "couldn't find",
+        "nothing was found",
+        "no information was found",
+        "there is no information",
+        "there's no information",
+        "i don't know",
+        "i do not know",
+        "i cannot answer",
+        "i can't answer",
+        "unable to find",
+        "not enough information",
+    ];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
 fn store_answer(ctx: &AppContext, prompt: &str, answer: &str) -> Option<serde_json::Value> {
     let content = answer.trim();
-    if content.is_empty() {
+    if content.is_empty() || answer_is_empty_reply(content) {
         return None;
     }
     let engine = ctx.open_vault().ok()?;
     let now = memnoth_engine::now_ms();
-    let name: String = prompt
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or("mn ask")
-        .chars()
-        .take(120)
-        .collect();
-    let name = if name.trim().is_empty() {
+    let trimmed_prompt = prompt.trim();
+    let first_line = trimmed_prompt.lines().next().unwrap_or("mn ask").trim();
+    let base: String = if first_line.is_empty() {
         "mn ask".to_string()
     } else {
-        name
+        first_line.chars().take(120).collect()
+    };
+    // Two questions that share a first line (for example `Explain this:` with
+    // different code) must not share one entry, so a multi-line or truncated
+    // prompt carries a short digest of the complete question in its name.
+    let name = if trimmed_prompt == base {
+        base
+    } else {
+        let digest = Sha256::digest(trimmed_prompt.as_bytes());
+        format!("{base} #{}", hex_prefix(&digest, 8))
     };
     let summary: String = content
         .lines()
@@ -278,7 +308,44 @@ fn store_answer(ctx: &AppContext, prompt: &str, answer: &str) -> Option<serde_js
         .into_iter()
         .next();
     let entity_id = match existing {
-        Some(entity) => entity.id,
+        Some(entity) => {
+            let facts = memnoth_engine::vault_history::current_facts(&engine, entity.id, now)
+                .unwrap_or_default();
+            if facts.iter().any(|fact| {
+                fact["fact"]
+                    .as_str()
+                    .is_some_and(|text| text.trim() == content)
+            }) {
+                let observation_id = engine
+                    .connection()
+                    .query_row(
+                        "SELECT id FROM observations WHERE entity_id = ?1 AND content = ?2 ORDER BY id DESC LIMIT 1",
+                        rusqlite::params![entity.id, content],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok();
+                return Some(json!({
+                    "entity": name,
+                    "entity_id": entity.id,
+                    "observation_id": observation_id,
+                    "kind": "decision",
+                }));
+            }
+            // A changed answer supersedes the old decision the same way
+            // `vault correct` does: close the old row, keep it as history, and
+            // write the new summary and answer on the successor.
+            engine
+                .supersede_entity(
+                    entity.id,
+                    Some(memnoth_engine::EntityKind::Decision),
+                    Some(&name),
+                    Some(&summary),
+                    Some(0.9),
+                    "ask answer changed",
+                    now,
+                )
+                .ok()?
+        }
         None => engine
             .add_entity_full(
                 memnoth_engine::EntityKind::Decision,
@@ -294,7 +361,7 @@ fn store_answer(ctx: &AppContext, prompt: &str, answer: &str) -> Option<serde_js
     let provenance = json!({
         "agent": "ask",
         "source": "mn ask",
-        "reason": format!("answer to: {}", prompt.trim()),
+        "reason": format!("answer to: {}", trimmed_prompt),
     })
     .to_string();
     let observation_id = engine
@@ -314,6 +381,14 @@ fn store_answer(ctx: &AppContext, prompt: &str, answer: &str) -> Option<serde_js
         "observation_id": observation_id,
         "kind": "decision",
     }))
+}
+
+fn hex_prefix(bytes: &[u8], count: usize) -> String {
+    bytes
+        .iter()
+        .flat_map(|byte| format!("{byte:02x}").chars().collect::<Vec<_>>())
+        .take(count)
+        .collect()
 }
 
 /// `--json` is the shared envelope switch and wins over the format, except for

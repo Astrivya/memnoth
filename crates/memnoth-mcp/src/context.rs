@@ -752,7 +752,22 @@ pub(crate) fn remember(engine: &MemoryEngine, vault: Option<&Path>, args: &Value
                 .unwrap_or_else(|| default_entity_kind(&stored_kind).to_string());
             let entity_kind = EntityKind::from_label(&label);
             let metadata = json!({"scope": scope, "created_by": "context_remember"}).to_string();
-            engine.add_entity_full(entity_kind, &name, None, confidence, now, None, &metadata)?
+            let summary: String = content
+                .lines()
+                .next()
+                .unwrap_or(&content)
+                .chars()
+                .take(120)
+                .collect();
+            engine.add_entity_full(
+                entity_kind,
+                &name,
+                Some(&summary),
+                confidence,
+                now,
+                None,
+                &metadata,
+            )?
         }
     };
     let observation_id = engine.ingest_observation_attributed(
