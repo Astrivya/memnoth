@@ -9,7 +9,7 @@ use crate::cli::{
 };
 use crate::completion::{install, parse_shell, render_completions, uninstall};
 use crate::context::AppContext;
-use crate::output::{ErrorOutcome, ExitCode, Outcome, confirm};
+use crate::output::{ErrorOutcome, ExitCode, Outcome, confirm, prompt_line};
 use serde_json::json;
 
 use crate::{
@@ -563,6 +563,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                         host: None,
                         phone: false,
                         allow_prompts: false,
+                        yes: false,
                         cors: false,
                         token: None,
                         graph_path: None,
@@ -844,13 +845,76 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 name,
                 project,
                 foreground,
+                no_watch,
+                yes,
                 interval,
                 json,
             } => {
                 ensure_mcp_signed_in(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                let device =
-                    mcp::pair_device(ctx, code.as_deref(), name.as_deref(), project.as_deref())
-                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let interactive =
+                    std::io::IsTerminal::is_terminal(&std::io::stdin()) && !*json && !ctx.json;
+                let mut raw_code = code.clone();
+                if raw_code.is_none() && interactive {
+                    eprintln!("Pair this computer with Memnoth Cloud");
+                    eprintln!(
+                        "  No inbound ports are opened; this computer connects outbound over HTTPS."
+                    );
+                    let pasted = prompt_line(
+                        "Paste a pairing code or link from your phone or console (leave blank to register directly): ",
+                    )?;
+                    if !pasted.is_empty() {
+                        raw_code = Some(pasted);
+                    }
+                }
+                let parsed_code = match raw_code.as_deref() {
+                    Some(raw) => Some(
+                        mcp::parse_connect_code(raw).map_err(|e| ErrorOutcome::from_anyhow(&e))?,
+                    ),
+                    None => None,
+                };
+                if interactive && !*yes {
+                    let device_label = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("this computer");
+                    let project_label = project
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("workspace default");
+                    let watcher = if *no_watch {
+                        "not started (--no-watch)".to_string()
+                    } else if *foreground {
+                        "runs in this terminal (foreground)".to_string()
+                    } else {
+                        format!(
+                            "starts in the background (polls every {}s)",
+                            (*interval).max(1)
+                        )
+                    };
+                    eprintln!("Pairing summary:");
+                    eprintln!("  device:    {device_label}");
+                    if let Some(code) = parsed_code.as_deref() {
+                        eprintln!("  code:      {code}");
+                    }
+                    eprintln!("  project:   {project_label}");
+                    eprintln!("  companion: {watcher}");
+                    if !confirm("Pair this computer and continue?", *yes)? {
+                        return Ok(Outcome::new(
+                            "mcp.connect",
+                            "Cancelled; this computer was not paired.",
+                            json!({ "cancelled": true }),
+                        ));
+                    }
+                }
+                let device = mcp::pair_device(
+                    ctx,
+                    parsed_code.as_deref(),
+                    name.as_deref(),
+                    project.as_deref(),
+                )
+                .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 let mut warnings: Vec<String> = Vec::new();
                 let mut snapshot_uploaded = false;
                 match mcp::upload_context_snapshot(ctx) {
@@ -863,15 +927,21 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 if let Err(error) = mcp::stop_companion(ctx) {
                     warnings.push(format!("old companion was not replaced cleanly: {error:#}"));
                 }
-                if !*foreground {
+                if !*foreground && !*no_watch {
                     let pid = mcp::spawn_companion(ctx, interval)
                         .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                     companion_pid = Some(pid);
                 }
+                let watch_started = !*no_watch;
                 let device_name = device.device_name.clone();
-                let mut text = format!(
-                    "Connected this computer ({device_name}). Memnoth will finish setting up your agents and apply changes automatically."
-                );
+                let mut text = format!("Connected this computer ({device_name}).");
+                if *no_watch {
+                    text.push_str(
+                        "\n  Paired without starting the background companion. Run `memnoth mcp watch` or `memnoth mcp connect` when you want background syncing.",
+                    );
+                } else {
+                    text.push_str(" Memnoth will finish setting up your agents and apply changes automatically.");
+                }
                 text.push_str(&format!("\n  device  {}", device.device_key));
                 if let Some(project) = &device.project {
                     text.push_str(&format!("\n  project {project}"));
@@ -880,6 +950,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     text.push_str(&format!(
                         "\n  companion running in the background (pid {pid})"
                     ));
+                } else if *no_watch {
+                    text.push_str("\n  companion not started (--no-watch)");
                 } else {
                     text.push_str("\n  companion running in this terminal");
                 }
@@ -890,6 +962,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     "device": device,
                     "companion_pid": companion_pid,
                     "foreground": *foreground,
+                    "no_watch": *no_watch,
+                    "watch_started": watch_started,
                     "interval_seconds": interval,
                     "snapshot_uploaded": snapshot_uploaded,
                     "warnings": warnings,

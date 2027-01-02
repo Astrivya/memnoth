@@ -1911,7 +1911,7 @@ memnoth mcp apply
 
 Pair this computer with your account and keep it in sync in the background
 
-Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage.
+Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage. With no code on a terminal it asks for a pasted code or link, shows a pairing summary, and asks before starting the background watcher; --yes skips the prompt and --no-watch pairs without starting it.
 
 **Examples:**
 
@@ -1923,12 +1923,18 @@ memnoth mcp connect ABC123
 memnoth mcp connect 'memnoth://connect?code=ABC123'
 ```
 
+```bash
+memnoth mcp connect --no-watch
+```
+
 **Optional arguments:**
 
 - `code` (string) — Pairing code or memnoth://connect?code=... link from the web (default: "")
 - `--name` (string) — Friendly name shown on the web (defaults to this computer's OS) (default: "")
 - `--project` (string) — Project this computer reports to (defaults to this workspace's project) (default: "")
 - `--foreground` (bool) — Run the companion watcher in this process instead of in the background (does not write a background PID) (default: false)
+- `--no-watch` (bool) — Pair only; do not start the background companion watcher (default: false)
+- `--yes` (bool) — Skip the interactive confirmation prompt (default: false)
 - `--interval` (integer) — Seconds between polls for web-queued changes (default: 2)
 - `--json` (bool) — Output as JSON (default: false)
 
@@ -2770,12 +2776,17 @@ Serve the graph and vault over a local HTTP API
 memnoth serve --port 3030
 ```
 
+```bash
+memnoth serve --phone
+```
+
 **Optional arguments:**
 
 - `--port` (integer) — Port to listen on (default: 3030)
 - `--host` (string) — Host to bind to (default: "127.0.0.1")
 - `--phone` (bool) — Bind to the LAN address with a fresh token and show a phone URL and QR code (default: false)
 - `--allow-prompts` (bool) — Let token holders send prompts to the model, with read-only vault and graph tools (default: false)
+- `--yes` (bool) — Skip the interactive exposure confirmation for --phone or a non-loopback --host (default: false)
 - `--cors` (bool) — Enable CORS for all origins (default: false)
 - `--token` (string) — Bearer token every request must present (default: "")
 - `--graph-path` (string) — Path to serve the kg index from (default: "")

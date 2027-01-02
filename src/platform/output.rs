@@ -84,6 +84,30 @@ pub fn confirm(prompt: &str, yes: bool) -> std::result::Result<bool, ErrorOutcom
     })
 }
 
+/// Prompt for one line of pasted input on a terminal.
+///
+/// Refuses rather than hanging when stdin is not a terminal, so a scripted run
+/// fails with a clear usage error instead of waiting forever for a code.
+pub fn prompt_line(prompt: &str) -> std::result::Result<String, ErrorOutcome> {
+    use std::io::{IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            ErrorOutcome::usage("cannot prompt for input: stdin is not a terminal")
+                .with_fix("pass the value as an argument, or run this in a terminal"),
+        );
+    }
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut input = String::new();
+    match std::io::stdin().read_line(&mut input) {
+        Ok(_) => Ok(input.trim().to_string()),
+        Err(error) => Err(ErrorOutcome::usage(format!(
+            "could not read input: {error}"
+        ))),
+    }
+}
+
 /// The decision behind [`confirm`], with the terminal and the read injected so
 /// the no-TTY refusal is testable without touching the harness's stdin.
 fn confirm_with(

@@ -91,7 +91,7 @@ jobs:
     environment: release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # KI-01: without the minisign key there is no manifest signature and
       # `mn update` refuses the release. The key content is never echoed.
@@ -322,7 +322,7 @@ jobs:
             os: windows-latest
             smoke: true
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
         with:
@@ -594,7 +594,7 @@ jobs:
           printf '%s  %s\n' "$digest" "$artifact" > "$artifact.sha256"
           printf '%s\n' "$digest  $artifact"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: memnoth-${{ matrix.target }}.*
@@ -613,7 +613,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Fetch the five build artifacts by name. `pattern` takes exactly one
       # glob: a newline-separated list is treated as one literal pattern that
@@ -621,23 +621,23 @@ jobs:
       # while reporting all five uploads. Downloading everything would instead
       # pick up the previous `memnoth-dist-<tag>` bundle on a re-run, so each
       # archive is named here.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-unknown-linux-gnu
           path: artifacts/x86_64-unknown-linux-gnu
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aarch64-unknown-linux-gnu
           path: artifacts/aarch64-unknown-linux-gnu
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-apple-darwin
           path: artifacts/x86_64-apple-darwin
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aarch64-apple-darwin
           path: artifacts/aarch64-apple-darwin
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-pc-windows-msvc
           path: artifacts/x86_64-pc-windows-msvc
@@ -742,7 +742,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -769,23 +769,23 @@ jobs:
       # `dist.sh` searches. `pattern` takes one glob, not a newline-separated
       # list, so name each artifact instead of trying to list five patterns at
       # once.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-unknown-linux-gnu
           path: artifacts/x86_64-unknown-linux-gnu
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aarch64-unknown-linux-gnu
           path: artifacts/aarch64-unknown-linux-gnu
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-apple-darwin
           path: artifacts/x86_64-apple-darwin
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aarch64-apple-darwin
           path: artifacts/aarch64-apple-darwin
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-pc-windows-msvc
           path: artifacts/x86_64-pc-windows-msvc
@@ -1157,7 +1157,7 @@ jobs:
             syft "$artifact" -o spdx-json="${base}.sbom.spdx.json" > /dev/null
           done
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memnoth-dist-${{ steps.layout.outputs.tag }}
           path: dist/
@@ -1174,7 +1174,7 @@ jobs:
       #
       # A tag push creates a draft. Publishing is a human action, so an
       # automated run can never make an unverified build "latest".
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ steps.layout.outputs.tag }}
           name: ${{ steps.layout.outputs.tag }}
@@ -1315,7 +1315,7 @@ jobs:
             smoke_bin: memnoth-mcp
             smoke_bins: "memnoth-mcp"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # npm trusted publishing requires Node >=22.14 and npm >=11.5.1.
       # Disable setup-node's package-manager cache in this publishing job so
@@ -1336,7 +1336,7 @@ jobs:
           node --version | grep -Fx 'v22.14.0'
           npm --version | grep -Fx '11.5.1'
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: memnoth-dist-${{ needs.dist.outputs.tag }}
           path: dist
@@ -1486,7 +1486,7 @@ jobs:
       attestations: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: memnoth-dist-${{ needs.dist.outputs.tag }}
           path: dist
@@ -1571,11 +1571,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The same dist artifact the release attached, so the check describes the
       # bytes users download rather than a rebuild.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: memnoth-dist-${{ needs.dist.outputs.tag }}
           path: dist

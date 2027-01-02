@@ -34,7 +34,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::context::AppContext;
 use crate::kg;
-use crate::output::{ErrorOutcome, ExitCode, Outcome};
+use crate::output::{ErrorOutcome, ExitCode, Outcome, confirm};
 use crate::provider::Exchange;
 use crate::session::SessionStore;
 
@@ -129,6 +129,43 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
                 .to_string(),
         )
         .with_fix("pass --token <secret> or set MEMNOTH_SERVE_TOKEN"));
+    }
+
+    let exposes_network = !binds_privately(&bind_host);
+    if args.phone || (args.host.is_some() && exposes_network) {
+        eprintln!();
+        if args.phone {
+            eprintln!("This starts a temporary Memnoth server on your local network.");
+            eprintln!("  Address: http://{bind_host}:{}/", args.port);
+            eprintln!("  Access:  requires a fresh token for this run");
+            eprintln!("  Risk:    plain HTTP - use only on a trusted Wi-Fi network");
+        } else {
+            eprintln!("This binds the Memnoth server to an address other machines can reach.");
+            eprintln!("  Host:    {bind_host}");
+            eprintln!("  Access:  requires the configured bearer token");
+            eprintln!(
+                "  Risk:    plain HTTP unless a TLS proxy is in front - publish only on a trusted network"
+            );
+        }
+        if args.allow_prompts {
+            eprintln!(
+                "  Prompts: enabled - anyone with the token can send prompts to your model and read your vault and code graph"
+            );
+        } else {
+            eprintln!("  Prompts: disabled (read-only vault and code graph)");
+        }
+        let question = if args.phone {
+            "Start local phone server?"
+        } else {
+            "Bind the server to this network address?"
+        };
+        if !confirm(question, args.yes)? {
+            return Ok(Outcome::new(
+                "serve",
+                "Cancelled; the server was not started.",
+                json!({ "served": false, "cancelled": true }),
+            ));
+        }
     }
 
     let guard = Guard {
@@ -1703,10 +1740,10 @@ struct RecallParams {
 /// The `qrcode` crate does the encoding (byte mode, chosen version and mask);
 /// this only turns its matrix into black-on-white terminal cells so the code
 /// scans regardless of the terminal's colour scheme.
-mod qr {
+pub(crate) mod qr {
     use qrcode::{Color, QrCode};
 
-    pub(super) fn render_terminal(text: &str) -> Result<Vec<String>, String> {
+    pub(crate) fn render_terminal(text: &str) -> Result<Vec<String>, String> {
         let code = QrCode::new(text.as_bytes()).map_err(|error| error.to_string())?;
         let size = code.width();
         let colors = code.to_colors();
@@ -1904,6 +1941,7 @@ mod tests {
             host: host.map(str::to_string),
             phone,
             allow_prompts: false,
+            yes: false,
             cors: false,
             token: token.map(str::to_string),
             graph_path: None,

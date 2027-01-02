@@ -1116,7 +1116,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 description: "Pair this computer with your account and keep it in sync in the background"
                     .into(),
                 long_description: Some(
-                    "Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage."
+                    "Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage. With no code on a terminal it asks for a pasted code or link, shows a pairing summary, and asks before starting the background watcher; --yes skips the prompt and --no-watch pairs without starting it."
                         .into(),
                 ),
                 params: vec![
@@ -1124,6 +1124,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     ParamSpec::string_opt("name", "Friendly name shown on the web (defaults to this computer's OS)", ""),
                     ParamSpec::string_opt("project", "Project this computer reports to (defaults to this workspace's project)", ""),
                     ParamSpec::bool("foreground", "Run the companion watcher in this process instead of in the background (does not write a background PID)"),
+                    ParamSpec::bool("no-watch", "Pair only; do not start the background companion watcher"),
+                    ParamSpec::bool("yes", "Skip the interactive confirmation prompt"),
                     ParamSpec::integer_opt("interval", "Seconds between polls for web-queued changes", 2),
                     ParamSpec::bool("json", "Output as JSON"),
                 ],
@@ -1138,6 +1140,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 examples: vec![
                     "mcp connect ABC123".into(),
                     "mcp connect 'memnoth://connect?code=ABC123'".into(),
+                    "mcp connect --no-watch".into(),
                 ],
             },
             handler: "mcp_connect".into(),
@@ -3110,6 +3113,10 @@ pub fn build_p0_registry() -> RegistryBuilder {
                         "allow-prompts",
                         "Let token holders send prompts to the model, with read-only vault and graph tools",
                     ),
+                    ParamSpec::bool(
+                        "yes",
+                        "Skip the interactive exposure confirmation for --phone or a non-loopback --host",
+                    ),
                     ParamSpec::bool("cors", "Enable CORS for all origins"),
                     ParamSpec::string_opt("token", "Bearer token every request must present", ""),
                     ParamSpec::string_opt("graph-path", "Path to serve the kg index from", ""),
@@ -3122,7 +3129,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 aliases: vec![],
                 hidden: false,
                 deprecated: None,
-                examples: vec!["serve --port 3030".into()],
+                examples: vec!["serve --port 3030".into(), "serve --phone".into()],
             },
             handler: "serve".into(),
             json_output: true,

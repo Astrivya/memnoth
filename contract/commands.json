@@ -2255,10 +2255,11 @@
         "description": "Pair this computer with your account and keep it in sync in the background",
         "examples": [
           "mcp connect ABC123",
-          "mcp connect 'memnoth://connect?code=ABC123'"
+          "mcp connect 'memnoth://connect?code=ABC123'",
+          "mcp connect --no-watch"
         ],
         "hidden": false,
-        "long_description": "Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage.",
+        "long_description": "Accepts a pairing code or memnoth://connect?code=... link, signs in when needed, registers this computer, uploads its first context snapshot, and starts the background companion that applies web-queued changes and refreshes presence and usage. With no code on a terminal it asks for a pasted code or link, shows a pairing summary, and asks before starting the background watcher; --yes skips the prompt and --no-watch pairs without starting it.",
         "name": "connect",
         "overlay": "none",
         "palette": null,
@@ -2325,6 +2326,38 @@
             "hidden": false,
             "long": null,
             "name": "foreground",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Pair only; do not start the background companion watcher",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "no-watch",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Skip the interactive confirmation prompt",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "yes",
             "param_type": {
               "type": "boolean"
             },
@@ -5960,7 +5993,8 @@
         "deprecated": null,
         "description": "Serve the graph and vault over a local HTTP API",
         "examples": [
-          "serve --port 3030"
+          "serve --port 3030",
+          "serve --phone"
         ],
         "hidden": true,
         "long_description": null,
@@ -6028,6 +6062,22 @@
             "hidden": false,
             "long": null,
             "name": "allow-prompts",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Skip the interactive exposure confirmation for --phone or a non-loopback --host",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "yes",
             "param_type": {
               "type": "boolean"
             },
