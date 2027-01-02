@@ -767,6 +767,34 @@ impl Graph {
         Ok(out)
     }
 
+    /// Every resolved call edge in the graph, bounded by `limit`.
+    pub fn all_call_edges(&self, limit: usize) -> Result<Vec<CallRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT caller_name, caller_path, caller_line, callee_name, callee_path, callee_line, line \
+             FROM calls ORDER BY line, caller_path, caller_name, callee_path, callee_name LIMIT {limit}"
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map([], |row| {
+            Ok(CallRow {
+                caller_name: row.get(0)?,
+                caller_path: row.get(1)?,
+                caller_line: row.get::<_, i64>(2)?.max(0) as usize,
+                callee_name: row.get(3)?,
+                callee_path: row.get(4)?,
+                callee_line: row.get::<_, i64>(5)?.max(0) as usize,
+                line: row.get::<_, i64>(6)?.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Call edges whose caller or callee lives in one of `paths`.
     pub fn call_edges_in_paths(&self, paths: &[String], limit: usize) -> Result<Vec<CallRow>> {
         if paths.is_empty() || limit == 0 {

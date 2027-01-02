@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Memnoth · Code Graph 3D</title>
+<style>
+:root{color-scheme:dark;--bg:#090d12;--panel:#0f151c;--line:#1e2933;--muted:#8494a3;--text:#e8eff5;--mint:#75e2c3;--amber:#ffb86b;--blue:#80bfff;--pink:#e9a6d5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+header{height:60px;display:flex;align-items:center;gap:16px;padding:0 20px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#111922,#0d1319)}
+.brand{font-weight:750;font-size:16px;letter-spacing:.02em}.brand i{font-style:normal;color:var(--mint)}.crumb{color:var(--muted)}.stats{margin-left:auto;color:#aab8c4;font-variant-numeric:tabular-nums;white-space:nowrap}.stats b{color:var(--text)}.workspace{max-width:28vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+main{height:calc(100vh - 60px);display:grid;grid-template-columns:minmax(0,1fr) 320px}
+.stage{position:relative;min-width:0;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#14212a 0%,#0b1117 55%,#070b0f 100%)}
+.stage:before{content:"";position:absolute;inset:0;pointer-events:none;background-image:radial-gradient(#75e2c310 1px,transparent 1px);background-size:28px 28px;mask-image:radial-gradient(ellipse at center,#000 25%,transparent 78%)}
+canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}canvas.drag{cursor:grabbing}
+.toolbar{position:absolute;top:16px;left:18px;display:flex;gap:8px;flex-wrap:wrap;z-index:2}
+.search{width:min(330px,38vw);height:38px;background:#111a22e8;border:1px solid #2b3a46;border-radius:9px;color:var(--text);padding:0 12px;font:inherit;outline:none;backdrop-filter:blur(8px)}
+.search:focus{border-color:#529b87;box-shadow:0 0 0 3px #75e2c322}
+.button{height:38px;padding:0 12px;background:#111a22e8;border:1px solid #2b3a46;border-radius:8px;color:#c5d2dc;font:inherit;cursor:pointer;backdrop-filter:blur(8px);transition:border-color .12s,color .12s}
+.button:hover,.button.on{border-color:#4b8e7d;color:var(--mint)}
+.legend{position:absolute;left:18px;bottom:16px;display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;z-index:2;background:#0d141bd0;padding:6px 10px;border-radius:8px;border:1px solid #1d2a34}
+.legend span{display:flex;align-items:center;gap:6px}.dot{width:8px;height:8px;border-radius:50%;display:inline-block}.line{width:14px;height:2px;display:inline-block;border-radius:2px}
+.hud{position:absolute;right:18px;bottom:16px;color:var(--muted);font-size:11px;z-index:2}.hud strong{color:var(--amber);font-weight:550}
+aside{min-width:0;border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;overflow:hidden}
+.side-head{padding:18px 18px 13px;border-bottom:1px solid var(--line)}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:10px;color:var(--muted);font-weight:700}.side-head h1{margin:5px 0 0;font-size:16px;font-weight:650}
+.filters{padding:12px 18px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}.filters select{width:100%;height:34px;background:#0d141b;border:1px solid #2a3640;border-radius:7px;color:#cbd6e0;padding:0 9px;font:inherit}
+.inspector{padding:18px;overflow:auto;flex:1}.empty{margin-top:28px;text-align:center;color:var(--muted);font-size:13px}.empty .glyph{font-size:28px;color:#3a5259;margin-bottom:9px}
+.name{font-size:19px;font-weight:680;line-height:1.25;overflow-wrap:anywhere}.kind{margin-top:7px;color:var(--mint);font-size:12px}.path{margin-top:12px;color:#aab7c2;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+.metrics{display:flex;gap:8px;margin-top:14px}.metric{flex:1;padding:9px;background:#0c1218;border:1px solid #1e2a34;border-radius:7px;color:var(--muted);font-size:11px}.metric b{display:block;color:var(--text);font-size:15px;font-weight:600}
+.section{margin-top:20px}.section h2{margin:0 0 8px;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.11em}
+.neighbor{display:block;width:100%;padding:8px 9px;margin:4px 0;text-align:left;background:#0d141b;border:1px solid transparent;border-radius:6px;color:#cbd6e0;font:12px ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}.neighbor:hover{border-color:#334946;color:var(--mint)}
+.foot{padding:12px 18px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}.foot kbd{font:inherit;color:#cad5de;background:#1b2630;border-radius:4px;padding:2px 5px}
+@media(max-width:760px){header{height:52px;padding:0 12px}.workspace,.crumb{display:none}.stats{font-size:12px}main{height:calc(100vh - 52px);grid-template-columns:minmax(0,1fr)}aside{position:absolute;right:0;top:52px;bottom:0;width:min(310px,84vw);transform:translateX(100%);transition:transform .18s ease;box-shadow:-15px 0 50px #0009}aside.open{transform:translateX(0)}.toolbar{top:10px;left:10px}.search{width:min(230px,55vw)}.legend{left:10px;bottom:10px}.hud{display:none}}
+</style></head><body>
+<header><div class="brand"><i>◈</i> memnoth</div><div class="crumb">/</div><div>Code graph · 3D</div><div class="stats"><b id="stat-nodes">—</b> symbols · <b id="stat-calls">—</b> calls · <b id="stat-edges">—</b> links</div><div class="workspace" id="workspace"></div></header>
+<main><section class="stage" id="stage"><canvas id="graph"></canvas>
+<div class="toolbar"><input id="search" class="search" placeholder="Find a symbol or file…  /" autocomplete="off"><button class="button" id="fit" title="Fit graph (F)">Fit</button><button class="button" id="reset" title="Reset camera (R)">Reset</button><button class="button" id="calls" title="Show resolved calls only (C)">Calls only</button><button class="button" id="png" title="Save a PNG snapshot">PNG</button><button class="button" id="details" title="Toggle details panel">Details</button></div>
+<div class="legend" id="legend"></div><div class="hud" id="notice"></div></section>
+<aside id="aside"><div class="side-head"><div class="eyebrow">Graph inspector</div><h1 id="inspector-title">Explore the workspace</h1></div><div class="filters"><select id="kind"><option value="">All symbol kinds</option></select></div><div class="inspector" id="inspector"><div class="empty"><div class="glyph">◌</div>Drag to orbit, scroll to zoom, select a node to inspect it.</div></div><div class="foot"><kbd>/</kbd> search　<kbd>F</kbd> fit　<kbd>R</kbd> reset　<kbd>C</kbd> calls only　drag orbit · shift+drag pan</div></aside></main>
+<script>
+const DATA={graph_data};
+const canvas=document.getElementById('graph'),ctx=canvas.getContext('2d'),stage=document.getElementById('stage');
+const nodes=DATA.nodes.map((n,i)=>({...n,id:i,x:0,y:0,z:0,sx:0,sy:0,k:1,depth:0})),edges=DATA.edges;
+document.getElementById('workspace').textContent=DATA.workspace;
+document.getElementById('stat-nodes').textContent=nodes.length.toLocaleString();
+document.getElementById('stat-edges').textContent=edges.length.toLocaleString();
+document.getElementById('stat-calls').textContent=edges.filter(e=>e.kind==='call').length.toLocaleString();
+const kinds=[...new Set(nodes.map(n=>n.kind))].sort();for(const k of kinds){const o=document.createElement('option');o.value=k;o.textContent=k;document.getElementById('kind').append(o)}
+const colors=['#75e2c3','#80bfff','#ffb86b','#e9a6d5','#b7a3ff','#e5d477','#71c9cf','#d58f8f'];const kindColor=Object.fromEntries(kinds.map((k,i)=>[k,colors[i%colors.length]]));
+document.getElementById('legend').innerHTML=kinds.slice(0,5).map(k=>'<span><i class="dot" style="background:'+kindColor[k]+'"></i>'+escapeHtml(k)+'</span>').join('')+'<span><i class="line" style="background:#75e2c3"></i>resolved call</span><span><i class="line" style="background:#5c7282"></i>mention</span>';
+const dirs=[...new Set(nodes.map(n=>n.path.split('/')[0]))].sort();const clusterCenters=[];
+function hash(s){let h=2166136261;for(let i=0;i<s.length;i++)h=Math.imul(h^s.charCodeAt(i),16777619);return h>>>0}
+function layout(){const R=Math.max(240,Math.min(920,Math.sqrt(nodes.length)*30)),golden=Math.PI*(3-Math.sqrt(5));const groups=new Map(dirs.map(d=>[d,[]]));for(const n of nodes)groups.get(n.path.split('/')[0]).push(n);
+ dirs.forEach((dir,ci)=>{const y=dirs.length===1?0:1-(ci/(dirs.length-1))*2,r=Math.sqrt(Math.max(0,1-y*y)),a=ci*golden;
+ const gx=Math.cos(a)*r*R,gy=y*R*.72,gz=Math.sin(a)*r*R;clusterCenters.push({label:dir,x:gx,y:gy,z:gz});
+ const list=groups.get(dir),ring=Math.max(34,Math.sqrt(list.length)*17);
+ list.forEach((n,j)=>{const seed=hash(n.path+n.name+n.line),t=(j/Math.max(1,list.length))*Math.PI*2+(seed%997)/997,p=Math.acos(1-2*(((j*.61803398875)+(seed%1000)/1000)%1)),rr=ring*(.5+(seed%100)/220);
+ n.x=gx+Math.cos(t)*Math.sin(p)*rr;n.y=gy+Math.cos(p)*rr;n.z=gz+Math.sin(t)*Math.sin(p)*rr});});}
+layout();
+let dpr=1,w=0,h=0,yaw=.55,pitch=-.28,zoom=1,panX=0,panY=0,selected=-1,hover=-1,query='',kindFilter='',focusOnly=false,callsOnly=false,drag=null;
+const DIST=1500,F=980;
+function rotate(n){const cy=Math.cos(yaw),sy=Math.sin(yaw),x1=n.x*cy-n.z*sy,z1=n.x*sy+n.z*cy,cp=Math.cos(pitch),sp=Math.sin(pitch);return{x:x1,y:n.y*cp-z1*sp,z:n.y*sp+z1*cp}}
+function projectPoint(x,y,z){const p=rotate({x,y,z}),d=Math.max(180,DIST-p.z),k=F/d*zoom;return{sx:w/2+panX+p.x*k,sy:h/2+panY+p.y*k,k,depth:p.z}}
+function project(n){const p=projectPoint(n.x,n.y,n.z);n.sx=p.sx;n.sy=p.sy;n.k=p.k;n.depth=p.depth}
+let adjacent=new Set();function neighbors(id){adjacent=new Set([id]);for(const e of edges)if(e.source===id)adjacent.add(e.target);else if(e.target===id)adjacent.add(e.source)}
+function visible(n){return(!kindFilter||n.kind===kindFilter)&&(!focusOnly||selected<0||n.id===selected||adjacent.has(n.id))&&(!query||`${n.name} ${n.path}`.toLowerCase().includes(query))}
+function resize(){const r=stage.getBoundingClientRect();dpr=Math.min(2,devicePixelRatio||1);w=r.width;h=r.height;canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);fit();draw()}
+new ResizeObserver(resize).observe(stage);
+function fit(){yaw=.55;pitch=-.28;panX=0;panY=0;zoom=1;if(!nodes.length)return;let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+ for(const n of nodes){const p=rotate(n),k=F/Math.max(180,DIST-p.z),bx=p.x*k,by=p.y*k;minX=Math.min(minX,bx);maxX=Math.max(maxX,bx);minY=Math.min(minY,by);maxY=Math.max(maxY,by)}
+ const pad=80,spanX=Math.max(1,maxX-minX),spanY=Math.max(1,maxY-minY);zoom=Math.max(.12,Math.min(2.4,Math.min((w-pad*2)/spanX,(h-pad*2)/spanY)));panX=-(minX+maxX)/2*zoom;panY=-(minY+maxY)/2*zoom;for(const n of nodes)project(n)}
+function focus(id){const n=nodes[id];for(let i=0;i<3;i++){project(n);panX+=w/2-n.sx;panY+=h/2-n.sy}for(const m of nodes)project(m)}
+function fog(depth){return Math.max(.28,Math.min(1,1-(depth+100)/1800))}
+function draw(){if(!w||!h)return;ctx.clearRect(0,0,w,h);for(const n of nodes)project(n);
+ const active=selected>=0||query||kindFilter||focusOnly||callsOnly;
+ const order=[...nodes].sort((a,b)=>a.depth-b.depth);
+ ctx.lineCap='round';
+ for(const e of edges){if(callsOnly&&e.kind!=='call')continue;const a=nodes[e.source],b=nodes[e.target];if(active&&!((visible(a)&&visible(b))||(selected>=0&&(a.id===selected||b.id===selected))))continue;
+  const near=selected>=0&&(a.id===selected||b.id===selected),depth=(a.depth+b.depth)/2,alpha=fog(depth)*(near?.72:active?.26:.14);
+  const mx=(a.sx+b.sx)/2+(b.sy-a.sy)*.08,my=(a.sy+b.sy)/2-(b.sx-a.sx)*.08;
+  ctx.strokeStyle=e.kind==='call'?`rgba(117,226,195,${alpha})`:`rgba(128,191,255,${alpha*.85})`;ctx.lineWidth=(near?1.8:e.kind==='call'?1.1:.75)*Math.min(1.7,(a.k+b.k)/2);
+  ctx.beginPath();ctx.moveTo(a.sx,a.sy);ctx.quadraticCurveTo(mx,my,b.sx,b.sy);ctx.stroke();
+  if(e.kind==='call'&&near){const ang=Math.atan2(b.sy-my,b.sx-mx),size=5;ctx.fillStyle=`rgba(117,226,195,${alpha+.15})`;ctx.beginPath();ctx.moveTo(b.sx,b.sy);ctx.lineTo(b.sx-Math.cos(ang-.4)*size,b.sy-Math.sin(ang-.4)*size);ctx.lineTo(b.sx-Math.cos(ang+.4)*size,b.sy-Math.sin(ang+.4)*size);ctx.closePath();ctx.fill()}}
+ for(const n of order){const vis=visible(n),related=selected>=0&&(n.id===selected||adjacent.has(n.id));if(active&&!vis&&!related)continue;
+  const r=Math.min(13,(2.4+Math.log2(1+n.degree)*.75)*n.k),alpha=fog(n.depth)*(active&&!vis?.14:related?.98:.82),color=kindColor[n.kind]||'#91a0ad';
+  if(n.id===selected||related){const glow=ctx.createRadialGradient(n.sx,n.sy,0,n.sx,n.sy,r*3.4);glow.addColorStop(0,color+'44');glow.addColorStop(1,color+'00');ctx.globalAlpha=alpha;ctx.fillStyle=glow;ctx.beginPath();ctx.arc(n.sx,n.sy,r*3.4,0,Math.PI*2);ctx.fill()}
+  ctx.globalAlpha=alpha;ctx.fillStyle=color;ctx.beginPath();ctx.arc(n.sx,n.sy,r,0,Math.PI*2);ctx.fill();
+  if(n.id===selected||n.name.toLowerCase()===query){ctx.globalAlpha=1;ctx.strokeStyle=n.id===selected?'#fff':'#ffb86b';ctx.lineWidth=1.6;ctx.beginPath();ctx.arc(n.sx,n.sy,r+4,0,Math.PI*2);ctx.stroke()}}
+ ctx.globalAlpha=.62;ctx.font='600 11px ui-sans-serif,system-ui';ctx.fillStyle='#8fa3af';
+ for(const c of clusterCenters){const p=projectPoint(c.x,c.y,c.z);if(p.k>0)ctx.fillText(c.label.toUpperCase(),p.sx,p.sy-18)}
+ ctx.globalAlpha=1}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function select(id){selected=id;neighbors(id);focusOnly=false;const n=nodes[id],near=edges.filter(e=>e.source===id||e.target===id);const links=near.slice(0,20).map(e=>{const other=nodes[e.source===id?e.target:e.source];const arrow=e.source===id?'calls →':'← called by ';return `<button class="neighbor" data-id="${other.id}">${e.kind==='call'?escapeHtml(arrow):escapeHtml(e.source===id?'mentions → ':'← mentioned by ')}${escapeHtml(other.name)}</button>`}).join('');
+ document.getElementById('inspector-title').textContent='Symbol details';
+ document.getElementById('inspector').innerHTML=`<div class="name">${escapeHtml(n.name)}</div><div class="kind">${escapeHtml(n.kind)}${n.exported?' · exported':''}</div><div class="path">${escapeHtml(n.path)}:${n.line}</div><div class="metrics"><div class="metric"><b>${n.degree}</b>connections</div><div class="metric"><b>${near.filter(e=>e.kind==='call').length}</b>resolved calls</div></div><div class="section"><h2>Nearby links</h2>${links||'<div style="color:#82909e;font-size:12px">No linked declarations in this view.</div>'}</div><div class="foot" style="padding:12px 0 0;border:0">Index snapshot · ${escapeHtml(DATA.built_at)}</div>`;
+ document.querySelectorAll('.neighbor').forEach(b=>b.onclick=()=>{select(+b.dataset.id);focus(+b.dataset.id)});draw()}
+canvas.addEventListener('pointerdown',e=>{canvas.setPointerCapture(e.pointerId);drag={px:e.clientX,py:e.clientY,moved:false,pan:e.shiftKey}});
+canvas.addEventListener('pointermove',e=>{if(drag){const dx=e.clientX-drag.px,dy=e.clientY-drag.py;if(Math.abs(dx)+Math.abs(dy)>2)drag.moved=true;if(drag.pan){panX+=dx;panY+=dy}else{yaw+=dx*.0065;pitch=Math.max(-1.25,Math.min(1.25,pitch+dy*.0065))}drag.px=e.clientX;drag.py=e.clientY;draw();return}
+ let id=-1,best=15;for(const n of nodes){if(!visible(n))continue;const d=Math.hypot(n.sx-e.offsetX,n.sy-e.offsetY);if(d<best){best=d;id=n.id}}if(id!==hover){hover=id;canvas.title=id>=0?`${nodes[id].name} · ${nodes[id].path}:${nodes[id].line}`:''}});
+canvas.addEventListener('pointerup',e=>{if(drag&&!drag.moved){let hit=-1,dist=16;for(const n of nodes){if(!visible(n))continue;const d=Math.hypot(n.sx-e.offsetX,n.sy-e.offsetY);if(d<dist){hit=n.id;dist=d}}if(hit>=0)select(hit)}drag=null;canvas.classList.remove('drag')});
+canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.12,Math.min(4,zoom*(e.deltaY<0?1.12:.89)));draw()},{passive:false});
+const search=document.getElementById('search');search.addEventListener('input',()=>{query=search.value.trim().toLowerCase();draw();if(query){const found=nodes.find(n=>n.name.toLowerCase()===query)||nodes.find(n=>`${n.name} ${n.path}`.toLowerCase().includes(query));if(found){select(found.id);focus(found.id)}}});
+document.getElementById('kind').onchange=e=>{kindFilter=e.target.value;draw()};document.getElementById('fit').onclick=()=>{panX=0;panY=0;fit();draw()};
+document.getElementById('reset').onclick=()=>{fit();draw()};
+document.getElementById('calls').onclick=e=>{callsOnly=!callsOnly;e.currentTarget.classList.toggle('on',callsOnly);draw()};
+document.getElementById('png').onclick=()=>{const a=document.createElement('a');a.download='memnoth-graph-3d.png';a.href=canvas.toDataURL('image/png');a.click()};
+document.getElementById('details').onclick=()=>document.getElementById('aside').classList.toggle('open');
+document.addEventListener('keydown',e=>{if(e.key==='/'&&document.activeElement!==search){e.preventDefault();search.focus()}else if(e.key==='Escape'){search.value='';query='';search.blur();draw()}else if(e.key.toLowerCase()==='f'&&document.activeElement!==search){panX=0;panY=0;fit();draw()}else if(e.key.toLowerCase()==='r'&&document.activeElement!==search){fit();draw()}else if(e.key.toLowerCase()==='c'&&document.activeElement!==search){callsOnly=!callsOnly;document.getElementById('calls').classList.toggle('on',callsOnly);draw()}});
+const notice=document.getElementById('notice');notice.innerHTML=`Index ${escapeHtml(DATA.built_at)}${DATA.total_symbols>nodes.length?` · <strong>${(DATA.total_symbols-nodes.length).toLocaleString()} lower-connected symbols omitted</strong>`:''}${DATA.total_references>=60000?' · link sample capped':''}`;
+if(nodes.length){const best=nodes.reduce((a,b)=>b.degree>a.degree?b:a,nodes[0]);document.getElementById('inspector-title').textContent='Explore the workspace';document.getElementById('inspector').innerHTML=`<div class="empty"><div class="glyph">◌</div>${nodes.length.toLocaleString()} symbols arranged in 3D by source folder.<br>Drag to orbit, scroll to zoom, select a node.</div><div class="section"><h2>Most connected</h2><button class="neighbor" id="hub">${escapeHtml(best.name)} · ${best.degree} links</button></div><div class="section"><h2>Snapshot</h2><div class="path">${escapeHtml(DATA.total_symbols.toLocaleString())} declarations<br>${escapeHtml(DATA.total_references.toLocaleString())} mention rows sampled<br>${escapeHtml(DATA.built_at)}</div></div>`;document.getElementById('hub').onclick=()=>{select(best.id);focus(best.id)}}
+</script></body></html>
