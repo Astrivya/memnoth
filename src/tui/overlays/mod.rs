@@ -602,4 +602,25 @@ mod reachability {
             }
         }
     }
+
+    #[test]
+    fn every_overlay_draws_in_a_small_window() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let _guard = crate::tui::theme::palette_test_guard();
+        // A size calculation that panics stops the whole program. The session
+        // asks for at least 40x10, so start there.
+        for &kind in ALL {
+            for (width, height) in [(40, 10), (45, 16), (60, 11), (80, 24)] {
+                let mut overlay = create_overlay(kind);
+                let app = App::new("s", false);
+                overlay.show();
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| overlay.render(frame, frame.area(), &app))
+                    .unwrap();
+            }
+        }
+    }
 }

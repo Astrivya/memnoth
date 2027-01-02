@@ -566,7 +566,10 @@ impl ConnectOverlay {
 impl ConnectOverlay {
     fn render_info(frame: &mut Frame, area: Rect, row: &ProviderRow, info_scroll: &mut usize) {
         let t = tokens();
-        let width = ((area.width as u32 * 2 / 3) as u16).clamp(52, area.width);
+        // Not `clamp`, which panics in a window narrower than the minimum.
+        let width = ((area.width as u32 * 2 / 3) as u16)
+            .max(52)
+            .min(area.width);
         // One row taller than the body: the pinned key row (scroll · esc/i/q)
         // gets its own line instead of squeezing the last body line out.
         let height = 16.min(area.height);

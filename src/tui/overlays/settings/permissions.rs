@@ -315,8 +315,14 @@ impl Overlay for PermissionsOverlay {
         // A popover, like the palette: the transcript behind it is context, and
         // a decision is made in a window over it rather than in a page of its
         // own.
-        let width = (area.width as u32 * 82 / 100).clamp(46, area.width as u32) as u16;
-        let height = (area.height as u32 * 78 / 100).clamp(12, area.height as u32) as u16;
+        // Grow to a readable minimum, then shrink to the window. `clamp` panics
+        // when the window is smaller than the minimum.
+        let width = ((area.width as u32 * 82 / 100) as u16)
+            .max(46)
+            .min(area.width);
+        let height = ((area.height as u32 * 78 / 100) as u16)
+            .max(12)
+            .min(area.height);
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
         let popup = Rect::new(x, y, width, height);

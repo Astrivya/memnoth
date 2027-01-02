@@ -93,3 +93,30 @@ fn the_detail_line_says_which_decision_belongs_to_whom() {
         "{text}"
     );
 }
+
+#[test]
+fn a_small_window_shrinks_the_screen_instead_of_stopping_the_program() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let app = App::new("t", false);
+    // The session asks for at least 40x10, so those are the smallest sizes.
+    for (width, height) in [(40, 10), (40, 24), (45, 11), (80, 10), (110, 36)] {
+        let mut overlay = overlay();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .expect("draw must not fail");
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            drawn.contains("permissions"),
+            "nothing was drawn in a {width}x{height} window"
+        );
+    }
+}

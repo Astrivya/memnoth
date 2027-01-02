@@ -426,3 +426,22 @@ fn info_shows_the_billing_lane_for_the_included_usage_preset() {
     assert!(text.contains("billing       included usage"), "{text}");
     assert!(text.contains("OPENCODE_API_KEY"), "{text}");
 }
+
+#[test]
+fn the_info_popup_fits_a_narrow_window_instead_of_stopping_the_program() {
+    let app = App::new("t", false);
+    // The session asks for at least 40x10, so those are the smallest sizes.
+    for (width, height) in [(40, 10), (45, 20), (51, 24), (52, 24)] {
+        let mut overlay = sample();
+        overlay.info = Some("kilo");
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(
+            text.contains("preset"),
+            "no info in a {width}x{height} window: {text}"
+        );
+    }
+}
