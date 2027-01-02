@@ -552,11 +552,7 @@ impl SessionStore {
         if target.exists() {
             bail!("session \"{to}\" already exists");
         }
-        let checkpoints = self
-            .dir
-            .parent()
-            .context("session directory has no parent")?
-            .join("checkpoints");
+        let checkpoints = self.checkpoint_root()?;
         let old = checkpoints.join(&from);
         let new = checkpoints.join(&to);
         if new.try_exists()? {
@@ -599,7 +595,15 @@ impl SessionStore {
         Ok(to)
     }
 
-    /// Delete a session file.
+    fn checkpoint_root(&self) -> Result<PathBuf> {
+        let home = self
+            .dir
+            .parent()
+            .context("session directory has no parent")?;
+        Ok(checkpoint::CheckpointStore::new(home).dir().to_owned())
+    }
+
+    /// Delete a session file and its checkpoint history.
     ///
     /// The name is validated first, so a stray `..` can never become a path
     /// outside the sessions directory.
@@ -609,7 +613,31 @@ impl SessionStore {
         if !path.exists() {
             bail!("no session named \"{name}\"");
         }
-        std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
+        // Detach the history before releasing the session name. If removing
+        // the transcript fails, put the history back with its conversation.
+        let checkpoints = self.checkpoint_root()?;
+        let history = checkpoints.join(&name);
+        let detached = checkpoints.join(format!(".deleted-{}", uuid::Uuid::new_v4()));
+        let has_history = match std::fs::rename(&history, &detached) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("cannot detach checkpoint history"),
+        };
+        if let Err(error) = std::fs::remove_file(&path) {
+            if has_history {
+                std::fs::rename(&detached, &history)
+                    .context("cannot restore checkpoint history after failed deletion")?;
+            }
+            return Err(error).with_context(|| format!("cannot delete {}", path.display()));
+        }
+        if has_history {
+            std::fs::remove_dir_all(&detached).with_context(|| {
+                format!(
+                    "session deleted; cannot remove checkpoint files at {}",
+                    detached.display()
+                )
+            })?;
+        }
         // The sidecar goes with the session: an orphaned one would hand this
         // session's last working directory to the next session that reuses
         // the name. Best-effort — the conversation itself is already gone.
