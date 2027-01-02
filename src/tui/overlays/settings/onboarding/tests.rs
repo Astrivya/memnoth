@@ -369,7 +369,7 @@ fn the_hairline_marks_the_stage_you_are_on() {
 fn eighty_columns_keeps_the_body_on_its_own_lines() {
     let text = frame_text(Stage::Trust, 80, 24);
     for line in [
-        "Mennoth remembers decisions across sessions. To do that it reads",
+        "Memnoth remembers decisions across sessions. To do that it reads",
         "the code in front of you, and keeps what it learns in one store",
     ] {
         assert!(text.contains(line), "80 columns split {line:?}:\n{text}");

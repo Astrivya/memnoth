@@ -276,3 +276,24 @@ fn plain_c_does_not_copy_and_the_help_names_ctrl_c() {
         help.help_text()
     );
 }
+
+/// The label lists the screens in the order their keys open them.
+#[test]
+fn the_screen_keys_are_labelled_with_the_screens_they_open() {
+    use crate::tui::surface::Surface;
+
+    let screens: Vec<String> = (1..)
+        .map_while(Surface::from_ctrl_key)
+        .map(|screen| screen.title().to_lowercase())
+        .collect();
+    let key = format!("Ctrl+1..{}", screens.len());
+    let help = HelpOverlay::new().global_help;
+    let binding = help
+        .groups
+        .iter()
+        .flat_map(|group| &group.bindings)
+        .find(|binding| binding.key.starts_with("Ctrl+1"))
+        .expect("help lists the screen keys");
+    assert_eq!(binding.key, key);
+    assert_eq!(binding.description, screens.join(", "));
+}

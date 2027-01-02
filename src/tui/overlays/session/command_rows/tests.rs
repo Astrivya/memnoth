@@ -371,3 +371,113 @@ fn building_the_projection_does_not_re_enter_it() {
     assert!(!built.is_empty(), "the session must offer commands");
     assert!(!menu.is_open(), "a fresh dropdown is closed");
 }
+
+/// Rows that do not run what they name yet, found by the audit in #347. Do not
+/// add a row to get a test to pass. Remove one when it is fixed.
+const KNOWN_MISMATCHES: &[&str] = &[
+    // Run a session sync whatever the second word is.
+    "/sync status",
+    "/sync now",
+    "/sync pause",
+    "/sync restore",
+    // Follows two hops here and one in the terminal.
+    "/kg impact",
+    // Only answer with a usage line for other commands.
+    "/mcp manifest",
+    "/mcp remove",
+    "/mcp sync",
+    "/mcp apply",
+    "/mcp connect",
+    "/mcp disconnect",
+    "/mcp watch",
+    "/mcp logs",
+    "/mcp profile show",
+    "/mcp exposes",
+    "/mcp restart",
+    "/worktree finish",
+];
+
+/// A row must run the command it names, with the same defaults as `mn` in a
+/// terminal. Every row is read by both parsers and the results are compared, so
+/// a new command is covered without being listed here.
+#[test]
+fn every_row_runs_the_same_command_as_the_terminal() {
+    use crate::tui::app::{Parsed, parse_line_quietly};
+    use clap::Parser as _;
+
+    let compare = || {
+        let mut compared = 0;
+        let mut different = Vec::new();
+        for row in rows() {
+            let picked = insertable(&row.command);
+            if KNOWN_MISMATCHES.contains(&picked.as_str()) {
+                continue;
+            }
+            // Fill each `<name>`; some of them only take a number.
+            let blanks = row.command.matches('<').count();
+            let Some((line, terminal)) = ["sample", "1"].iter().find_map(|value| {
+                let line = format!("{picked}{}", format!(" {value}").repeat(blanks));
+                let words = line.trim_start_matches('/').split_whitespace();
+                let cli = crate::cli::Cli::try_parse_from(std::iter::once("mn").chain(words));
+                Some((line.clone(), cli.ok()?.verb?))
+            }) else {
+                continue; // a command that exists only in the session
+            };
+            if let Parsed::Run(session) = parse_line_quietly(&line) {
+                compared += 1;
+                let (session, terminal) = (format!("{session:?}"), format!("{terminal:?}"));
+                if session != terminal {
+                    different.push(format!(
+                        "{line}\n  here:     {session}\n  terminal: {terminal}"
+                    ));
+                }
+            }
+        }
+        (compared, different)
+    };
+    // The command line's parser needs more stack than a test thread has.
+    let (compared, different) = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(compare)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(compared > 100, "only {compared} rows were compared");
+    assert!(different.is_empty(), "{}", different.join("\n"));
+}
+
+/// A usage line is a fair answer only when it explains the row that was picked.
+#[test]
+fn a_usage_answer_is_about_the_row_that_was_picked() {
+    use crate::tui::app::{Parsed, parse_line_quietly};
+
+    let unhelpful: Vec<String> = rows()
+        .iter()
+        .map(|row| insertable(&row.command))
+        .filter(|picked| !KNOWN_MISMATCHES.contains(&picked.as_str()))
+        .filter(|picked| match parse_line_quietly(picked) {
+            Parsed::Usage(usage) => {
+                usage.starts_with("unknown")
+                    || picked
+                        .split_whitespace()
+                        .skip(1)
+                        .any(|word| !usage.contains(word))
+            }
+            _ => false,
+        })
+        .collect();
+    assert!(
+        unhelpful.is_empty(),
+        "these rows only print help for other commands: {unhelpful:?}"
+    );
+}
+
+#[test]
+fn no_two_rows_describe_the_same_thing() {
+    let mut seen = std::collections::HashMap::new();
+    for row in rows() {
+        if let Some(other) = seen.insert(row.description.clone(), row.command.clone()) {
+            panic!("{other} and {} both say: {}", row.command, row.description);
+        }
+    }
+}

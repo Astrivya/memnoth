@@ -290,9 +290,9 @@ pub fn default_memnoth_help() -> KeyBindingHelp {
         "show or hide the task rail",
     ));
     panels.add_binding(KeyBinding::new(
-        "Ctrl+1..4",
-        "focus pane",
-        "transcript, context, tasks, diff",
+        "Ctrl+1..8",
+        "switch screen",
+        "chat, review, agents, memory, context, tasks, sessions, brief",
     ));
     panels.add_binding(KeyBinding::new("F1", "help", "show this list"));
     help.add_group(panels);

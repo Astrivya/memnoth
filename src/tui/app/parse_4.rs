@@ -725,7 +725,7 @@ fn parse_teams(args: &[String]) -> Parsed {
                         ttl: flags
                             .get("ttl")
                             .and_then(|value| value.parse().ok())
-                            .unwrap_or(3600),
+                            .unwrap_or(1800),
                         json: flags.contains_key("json"),
                     }),
                 }))
@@ -761,7 +761,7 @@ fn parse_teams(args: &[String]) -> Parsed {
                     range: flags
                         .get("range")
                         .cloned()
-                        .unwrap_or_else(|| "7d".to_string()),
+                        .unwrap_or_else(|| "24h".to_string()),
                     session: flags.get("session").cloned(),
                     json: flags.contains_key("json"),
                 }),

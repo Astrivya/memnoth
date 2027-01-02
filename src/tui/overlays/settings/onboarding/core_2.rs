@@ -74,7 +74,7 @@ impl OnboardingOverlay {
                     eyebrow: "TRUST",
                     headline: "This folder, and nothing else.".to_string(),
                     body: vec![
-                        "Mennoth remembers decisions across sessions. To do that it reads"
+                        "Memnoth remembers decisions across sessions. To do that it reads"
                             .to_string(),
                         "the code in front of you, and keeps what it learns in one store"
                             .to_string(),

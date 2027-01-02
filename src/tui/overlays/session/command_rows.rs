@@ -550,12 +550,6 @@ fn session_actions() -> Vec<CommandRow> {
             "read-only",
         ),
         (
-            "/model",
-            "Browse and switch models",
-            "opens a surface",
-            "read-only",
-        ),
-        (
             "/models",
             "Browse and switch models",
             "opens a surface",
@@ -599,7 +593,7 @@ fn session_actions() -> Vec<CommandRow> {
             "writes",
         ),
         (
-            "/screen-reader off",
+            "/screen-reader plain",
             "Plain accessible output",
             "runs here",
             "writes",

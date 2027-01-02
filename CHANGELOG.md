@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup console closing summary remembers clients written during the session.** Later dry runs or Clear selection no longer overwrite the result with `not configured`/`no changes`; the summary names the written clients. (#230)
 - **`mn setup --yes` no longer reports MCP as ready without starting or registering it.** It prints the same "available but not started" note as a declined prompt and drops the misleading "starting MCP server" line. (#229)
 - **TUI `/vault history` shows each version's real end time and formats timestamps as dates.** Closed versions no longer look current and raw millisecond values are no longer printed. (#238)
+- **`/teams lock` and `/teams audit` use the documented defaults in a session.** A lock lasts 30 minutes, not 60, and the audit covers 24 hours, not 7 days.
+- **Help and the command dropdown describe their rows correctly.** `/help` names the screens that Ctrl+1 to Ctrl+8 open, `/screen-reader plain` replaces a row that turned plain output off, and `/models` is no longer listed twice.
 - **`vault history` labels facts as `fact:` and shows the recorded `source:` separately; unknown sources say `unknown`.** (#239)
 - **TUI `/vault` commands keep names with spaces together.** Quoted names and `/vault remember Name With Spaces -- fact` now save under the full name, and history/forget/asof accept quoted names too. (#208)
 - **TUI `/diff` loads the workspace's uncommitted Git changes.** Opening it no longer always shows an empty viewer; with nothing to review the header says so plainly. (#221)
