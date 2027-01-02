@@ -953,6 +953,29 @@ fn w1_expiry_staging_never_deletes() {
 }
 
 #[test]
+fn expiry_staging_rejects_an_instant_outside_a_closed_live_window() {
+    let eng = MemoryEngine::open_in_memory().unwrap();
+    let entity = eng
+        .add_entity(EntityKind::Concept, "closed", 1.0, T0)
+        .unwrap();
+    eng.connection()
+        .execute(
+            "UPDATE entities SET valid_to = ?1 WHERE id = ?2",
+            rusqlite::params![T0 + DAY, entity],
+        )
+        .unwrap();
+    let err = eng
+        .stage_expiry_entity(entity, T0 + 2 * DAY, "late", T0)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("does not overlap"),
+        "{err}"
+    );
+    eng.stage_expiry_entity(entity, T0 + DAY / 2, "inside", T0)
+        .unwrap();
+}
+
+#[test]
 fn w1_zero_destructive_overwrites_zero_omissions() {
     let eng = MemoryEngine::open_in_memory().unwrap();
     let e1 = eng.add_entity(EntityKind::Concept, "svc", 1.0, T0).unwrap();

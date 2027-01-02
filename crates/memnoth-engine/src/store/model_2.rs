@@ -301,7 +301,8 @@ impl MemoryEngine {
 
     /// W1 expiry staging: set `invalid_at`, never delete.
     /// Future-dated candidates expire the newcomer (still readable as-of past).
-    /// Interval-overlap guard runs before any expiry: non-overlapping windows reject.
+    /// The expiry instant must fall strictly inside the entity's live validity
+    /// window: non-overlapping windows reject before any expiry is staged.
     pub fn stage_expiry_entity(
         &self,
         entity_id: i64,
@@ -326,9 +327,15 @@ impl MemoryEngine {
                 old.0
             );
         }
-        // Overlap guard: expiry must intersect the live window, else it stages nothing.
-        if !intervals_overlap(old.0, old.1, old.0, Some(invalid_at)) {
-            anyhow::bail!("expiry window does not overlap live validity; refusing to stage");
+        // Overlap guard: `invalid_at > old.0` is already checked above; the
+        // remaining half is that a closed live window [valid_from, valid_to)
+        // actually contains the expiry instant.
+        if old.1.is_some_and(|valid_to| invalid_at >= valid_to) {
+            anyhow::bail!(
+                "expiry {invalid_at} does not overlap live validity window [{}, {:?})",
+                old.0,
+                old.1
+            );
         }
         self.conn.execute(
             "UPDATE entities SET invalid_at = ?1 WHERE id = ?2",
