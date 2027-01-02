@@ -48,7 +48,7 @@ fn terminal_bound_heads_are_skipped_not_offered() {
     // them. Each is recorded with the terminal-only reason.
     let projected = rows();
     let skipped = skipped_rows();
-    for command in ["/serve", "/watch", "/acp", "/mcp serve"] {
+    for command in ["/serve", "/watch", "/acp", "/setup", "/mcp serve"] {
         assert!(
             !projected.iter().any(|row| row.command == command),
             "{command} is offered but can only point at a terminal"

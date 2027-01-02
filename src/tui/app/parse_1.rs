@@ -829,20 +829,13 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 ),
             }
         }
-        "setup" => {
-            let (flags, _) = split_flags(&args);
-            Parsed::Run(Verb::Setup(SetupArgs {
-                skip: flags
-                    .get("skip")
-                    .map(|value| value.split(',').map(str::to_string).collect())
-                    .unwrap_or_default(),
-                yes: flags.contains_key("yes"),
-                json: flags.contains_key("json"),
-                wizard: false,
-                dry_run: false,
-                web: false,
-            }))
-        }
+        // Setup prints its steps and waits for typed answers. In a session both
+        // fail: the text lands on top of the screen, and the answers never
+        // arrive because this screen owns the keyboard.
+        "setup" => Parsed::Info(format!(
+            "`memnoth setup` asks questions, so it needs its own terminal — run: memnoth setup{}",
+            args.iter().map(|word| format!(" {word}")).collect::<String>()
+        )),
         "demo" => Parsed::Run(Verb::Demo),
         "status" => Parsed::Run(Verb::Session(SessionArgs {
             action: SessionCommand::Status(StatusArgs {

@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TUI `/status` reports the open chat instead of always `main`.** It passes the current session name to `session status` and shows an empty in-memory summary before a new chat is saved. (#233)
 - **Setup console closing summary remembers clients written during the session.** Later dry runs or Clear selection no longer overwrite the result with `not configured`/`no changes`; the summary names the written clients. (#230)
 - **`mn setup --yes` no longer reports MCP as ready without starting or registering it.** It prints the same "available but not started" note as a declined prompt and drops the misleading "starting MCP server" line. (#229)
+- **`/setup` no longer freezes the session.** Setup waits for typed answers, which a session cannot give it, so the command now says to run `memnoth setup` in a terminal.
 - **TUI `/vault history` shows each version's real end time and formats timestamps as dates.** Closed versions no longer look current and raw millisecond values are no longer printed. (#238)
 - **`vault history` labels facts as `fact:` and shows the recorded `source:` separately; unknown sources say `unknown`.** (#239)
 - **TUI `/vault` commands keep names with spaces together.** Quoted names and `/vault remember Name With Spaces -- fact` now save under the full name, and history/forget/asof accept quoted names too. (#208)

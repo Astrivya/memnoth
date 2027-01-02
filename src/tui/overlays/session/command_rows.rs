@@ -344,7 +344,7 @@ fn build_projection() -> Projection {
 ///
 /// - `Parsed::Info` — in this parser every `Info` is a pointer at a
 ///   terminal for a verb that runs until interrupted or needs a real
-///   terminal or pipe (`serve`, `watch` without `--once`, `acp`, the
+///   terminal or pipe (`serve`, `watch` without `--once`, `acp`, `setup`, the
 ///   `kg serve`/`kg watch` and `mcp` terminal forms, `sync --watch`).
 /// - `Parsed::TerminalVerb` — a registered verb this line could not build,
 ///   because the arguments it carries are missing or do not parse.
