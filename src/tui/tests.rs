@@ -2431,23 +2431,12 @@ fn wait_for_verb(app: &mut App) -> VerbDone {
 }
 
 fn context(root: &std::path::Path) -> AppContext {
-    AppContext {
-        root: root.to_path_buf(),
-        previous_root: None,
-        added_roots: Vec::new(),
-        trust_folder: false,
-        home: root.join(".memnoth"),
-        vault_path: root.join(".memnoth").join("vault.db"),
-        namespace: "default".into(),
-        graph_path: root.join(".memnoth").join("graph.db"),
-        sessions_dir: root.join("sessions"),
-        config_path: root.join("config.toml"),
-        exe_path: std::path::PathBuf::from("memnoth"),
-        config: Config::default(),
-        json: false,
-        quiet: true,
-        progress_tx: None,
-    }
+    let mut ctx = crate::context::test_support::test_context(root);
+    ctx.home = root.join(".memnoth");
+    ctx.vault_path = ctx.home.join("vault.db");
+    ctx.sessions_dir = root.join("sessions");
+    ctx.config_path = root.join("config.toml");
+    ctx
 }
 
 #[test]

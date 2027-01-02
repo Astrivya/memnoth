@@ -967,10 +967,7 @@ fn expiry_staging_rejects_an_instant_outside_a_closed_live_window() {
     let err = eng
         .stage_expiry_entity(entity, T0 + 2 * DAY, "late", T0)
         .unwrap_err();
-    assert!(
-        err.to_string().contains("does not overlap"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("does not overlap"), "{err}");
     eng.stage_expiry_entity(entity, T0 + DAY / 2, "inside", T0)
         .unwrap();
 }

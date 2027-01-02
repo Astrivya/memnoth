@@ -1968,23 +1968,7 @@ mod bundle_tests {
     use super::*;
 
     fn context(root: &std::path::Path) -> AppContext {
-        AppContext {
-            root: root.to_path_buf(),
-            previous_root: None,
-            added_roots: Vec::new(),
-            trust_folder: false,
-            home: root.join("home"),
-            vault_path: root.join("home").join("vault.db"),
-            namespace: "default".to_string(),
-            graph_path: root.join(".memnoth").join("graph.db"),
-            sessions_dir: root.join("home").join("sessions"),
-            config_path: root.join("home").join("config.toml"),
-            config: crate::context::Config::default(),
-            json: false,
-            quiet: true,
-            progress_tx: None,
-            exe_path: std::path::PathBuf::from("memnoth"),
-        }
+        crate::context::test_support::test_context(root)
     }
 
     #[test]
@@ -2052,23 +2036,7 @@ mod checks_tests {
     }
 
     fn context(root: &std::path::Path) -> AppContext {
-        AppContext {
-            root: root.to_path_buf(),
-            previous_root: None,
-            added_roots: Vec::new(),
-            trust_folder: false,
-            home: root.join("home"),
-            vault_path: root.join("home").join("vault.db"),
-            namespace: "default".to_string(),
-            graph_path: root.join(".memnoth").join("graph.db"),
-            sessions_dir: root.join("home").join("sessions"),
-            config_path: root.join("home").join("config.toml"),
-            config: crate::context::Config::default(),
-            json: false,
-            quiet: true,
-            progress_tx: None,
-            exe_path: std::path::PathBuf::from("memnoth"),
-        }
+        crate::context::test_support::test_context(root)
     }
 
     fn status(

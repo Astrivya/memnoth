@@ -755,6 +755,54 @@ fn vault_write_commands_refuse_invalid_options() {
 }
 
 #[test]
+fn free_text_slash_commands_keep_multi_word_and_quoted_arguments() {
+    use crate::cli::{GoalArgs, PlanArgs, VaultArgs, VaultCommand, Verb};
+
+    let Parsed::Run(Verb::Goal(GoalArgs { condition })) = parse_line("/goal ship the docs") else {
+        panic!("expected a goal verb");
+    };
+    assert_eq!(condition.as_deref(), Some("ship the docs"));
+    let Parsed::Run(Verb::Goal(GoalArgs { condition })) =
+        parse_line("/goal \"ship the docs before Friday\"")
+    else {
+        panic!("expected a goal verb");
+    };
+    assert_eq!(condition.as_deref(), Some("ship the docs before Friday"));
+
+    let Parsed::Run(Verb::Plan(PlanArgs { name, step, .. })) = parse_line("/plan release wave 14")
+    else {
+        panic!("expected a plan verb");
+    };
+    assert_eq!(name.as_deref(), Some("release wave 14"));
+    assert!(step.is_none());
+    let Parsed::Run(Verb::Plan(PlanArgs { step, .. })) =
+        parse_line("/plan step \"fix auth and tests\"")
+    else {
+        panic!("expected a plan verb");
+    };
+    assert_eq!(step.as_deref(), Some("fix auth and tests"));
+
+    let Parsed::Run(Verb::Vault(VaultArgs {
+        action: VaultCommand::Remember {
+            name, kind, text, ..
+        },
+    })) = parse_line("/vault remember deploy --decision \"use blue green\"")
+    else {
+        panic!("expected a remember verb");
+    };
+    assert_eq!(name, "deploy");
+    assert_eq!(kind, "decision");
+    assert_eq!(text.join(" "), "use blue green");
+
+    for line in ["/vault history", "/vault recall", "/vault forget"] {
+        assert!(
+            matches!(parse_line(line), Parsed::Usage(_)),
+            "{line:?} must ask for its missing argument"
+        );
+    }
+}
+
+#[test]
 fn remember_refuses_a_line_with_no_fact() {
     assert!(matches!(
         parse_line("/vault remember auth --kind decision"),

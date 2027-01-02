@@ -2057,5 +2057,7 @@ pub mod local_wiki;
 pub mod memory_admin;
 pub mod memory_compiler;
 pub mod pdf_text;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod timeline;
 pub mod unified;

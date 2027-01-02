@@ -4405,23 +4405,7 @@ mod tests {
     }
 
     fn context(root: PathBuf) -> AppContext {
-        AppContext {
-            previous_root: None,
-            added_roots: Vec::new(),
-            trust_folder: false,
-            graph_path: root.join(".memnoth").join("graph.db"),
-            home: root.join("home"),
-            vault_path: root.join("home").join("vault.db"),
-            namespace: "default".to_string(),
-            sessions_dir: root.join("home").join("sessions"),
-            config_path: root.join("home").join("config.toml"),
-            exe_path: PathBuf::from("memnoth"),
-            config: crate::context::Config::default(),
-            json: false,
-            quiet: true,
-            progress_tx: None,
-            root,
-        }
+        crate::context::test_support::test_context(&root)
     }
 
     fn fixture() -> (tempfile::TempDir, AppContext) {

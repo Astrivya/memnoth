@@ -290,6 +290,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_supported_shell_renders_public_verbs_and_install_round_trips() {
+        let shells = [
+            Shell::Bash,
+            Shell::Zsh,
+            Shell::Fish,
+            Shell::PowerShell,
+            Shell::Elvish,
+        ];
+        let verbs = [
+            "session",
+            "ask",
+            "vault",
+            "kg",
+            "mcp",
+            "auth",
+            "config",
+            "update",
+            "completion",
+            "doctor",
+            "version",
+            "skills",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("MEMNOTH_COMPLETION_HOME");
+        // One test owns the env var so parallel tests cannot observe a swapped home.
+        unsafe { std::env::set_var("MEMNOTH_COMPLETION_HOME", dir.path()) };
+        for shell in shells {
+            let script = render_completions(shell).expect("render completions");
+            let text = String::from_utf8_lossy(&script);
+            assert!(
+                !text.trim().is_empty(),
+                "{shell:?} rendered an empty script"
+            );
+            for verb in verbs {
+                assert!(
+                    text.contains(verb),
+                    "{shell:?} completion is missing public verb {verb:?}"
+                );
+            }
+            let path = install_completions(shell).expect("install completions");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                script,
+                "installed {shell:?} script must match render_completions"
+            );
+            let removed = uninstall_completions(shell).expect("uninstall completions");
+            assert_eq!(removed, path);
+            assert!(!path.exists(), "{shell:?} completion was not removed");
+        }
+        match previous {
+            Some(value) => unsafe { std::env::set_var("MEMNOTH_COMPLETION_HOME", value) },
+            None => unsafe { std::env::remove_var("MEMNOTH_COMPLETION_HOME") },
+        }
+    }
+
+    #[test]
     fn test_detect_shell_from_env() {
         // This test just ensures the function exists and compiles
         let _ = detect_shell();

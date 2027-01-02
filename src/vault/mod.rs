@@ -5341,23 +5341,9 @@ mod tests {
     use super::*;
 
     fn context(dir: &std::path::Path) -> AppContext {
-        AppContext {
-            root: dir.to_path_buf(),
-            previous_root: None,
-            added_roots: Vec::new(),
-            trust_folder: false,
-            home: dir.join("home"),
-            vault_path: dir.join("home").join("vault.db"),
-            namespace: "default".into(),
-            graph_path: dir.join("graph.db"),
-            sessions_dir: dir.join("home").join("sessions"),
-            config_path: dir.join("home").join("config.toml"),
-            exe_path: std::path::PathBuf::from("memnoth"),
-            config: crate::context::Config::default(),
-            json: false,
-            quiet: true,
-            progress_tx: None,
-        }
+        let mut ctx = crate::context::test_support::test_context(dir);
+        ctx.graph_path = dir.join("graph.db");
+        ctx
     }
 
     fn temp(tag: &str) -> std::path::PathBuf {
@@ -6336,23 +6322,9 @@ mod sync_cloud_tests {
     use std::time::{Duration, Instant};
 
     fn context(dir: &std::path::Path) -> AppContext {
-        AppContext {
-            root: dir.to_path_buf(),
-            previous_root: None,
-            added_roots: Vec::new(),
-            trust_folder: false,
-            home: dir.join("home"),
-            vault_path: dir.join("home").join("vault.db"),
-            namespace: "default".into(),
-            graph_path: dir.join("graph.db"),
-            sessions_dir: dir.join("home").join("sessions"),
-            config_path: dir.join("home").join("config.toml"),
-            exe_path: std::path::PathBuf::from("memnoth"),
-            config: crate::context::Config::default(),
-            json: false,
-            quiet: true,
-            progress_tx: None,
-        }
+        let mut ctx = crate::context::test_support::test_context(dir);
+        ctx.graph_path = dir.join("graph.db");
+        ctx
     }
 
     fn belief_json(id: &str, status: &str, content: &str) -> serde_json::Value {

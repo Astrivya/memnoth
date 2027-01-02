@@ -56,6 +56,55 @@ fn every_verb_the_binary_parses_has_a_registry_row() {
 }
 
 #[test]
+fn readme_command_examples_use_real_verbs() {
+    use std::fs;
+    use std::path::Path;
+
+    // Commands in fenced README blocks must name a verb the binary accepts.
+    // Bare `mn` / `memnoth` starts an interactive session and has no verb.
+    const ALLOWED: &[(&str, &str)] = &[];
+    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .expect("read repository README.md");
+    let verbs = cli_verbs();
+    let mut in_fence = false;
+    let mut checked = 0usize;
+    let mut stale = Vec::new();
+    for line in readme.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            continue;
+        }
+        let Some(rest) = line
+            .trim()
+            .strip_prefix("mn ")
+            .or_else(|| line.trim().strip_prefix("memnoth "))
+        else {
+            continue;
+        };
+        let verb = rest.split_whitespace().next().unwrap_or_default();
+        if verb.is_empty()
+            || verb.starts_with('<')
+            || verb.starts_with('#')
+            || ALLOWED.iter().any(|(name, _)| *name == verb)
+        {
+            continue;
+        }
+        checked += 1;
+        if !verbs.iter().any(|known| known == verb) {
+            stale.push(format!("{} (unknown verb {verb:?})", line.trim()));
+        }
+    }
+    assert!(checked > 0, "no README command examples were checked");
+    assert!(
+        stale.is_empty(),
+        "README examples with nonexistent first-level verbs: {stale:#?}"
+    );
+}
+
+#[test]
 fn every_registry_row_names_a_verb_the_binary_parses() {
     // See the note above: `build_clap()` needs a larger stack than the test
     // harness gives by default, and `join().expect` preserves panic behavior.
