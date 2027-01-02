@@ -321,7 +321,9 @@ impl SessionsOverlay {
             return "type a name · enter renames · esc cancels".to_string();
         }
         if let Some(name) = &self.confirm_delete {
-            return format!("press d again to delete \"{name}\" · any other key cancels");
+            return format!(
+                "press d again to delete \"{name}\" and its checkpoints · any other key cancels"
+            );
         }
         if self.filtering {
             return "type to filter · enter opens · esc clears the filter".to_string();

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Delete a conversation’s checkpoints with the conversation so reusing its name starts with an empty history.
 - Preserve saved sessions during checkpoint restore.
 - Carry checkpoint history across session renames.
 - Skip occupied checkpoint slots when metadata is damaged.
