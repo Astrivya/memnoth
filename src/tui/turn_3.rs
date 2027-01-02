@@ -78,6 +78,11 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
     let directory = directory_tab(&verb);
     std::thread::spawn(move || {
         let mut ctx = ctx;
+        // `ctx.config` is from when the session opened. A command that saves it
+        // would undo a theme or model chosen since.
+        if let Some(saved) = saved_settings(&ctx.config_path) {
+            ctx.config = saved;
+        }
         ctx.progress_tx = Some(progress_tx);
         let result = crate::commands::execute(&ctx, &verb).map_err(|error| format!("{error:#}"));
         let _ = tx.send(crate::tui::app::VerbDone {
@@ -126,6 +131,7 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
         Ok(outcome) => {
             let text = answer_with_next(&outcome.text, &outcome.data);
             refresh_filing(app, &outcome);
+            refresh_settings(app);
 
             // A successful update makes the notice on the home screen stale in
             // this very session. The cache is written by the update itself;
@@ -230,6 +236,25 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
             }
             persist(app, store, session, &done.prompt, &format!("error: {text}"));
         }
+    }
+}
+/// The settings file as it is now, or `None` when there is no readable one.
+fn saved_settings(path: &std::path::Path) -> Option<crate::context::Config> {
+    path.exists()
+        .then(|| crate::context::Config::load(path).ok())
+        .flatten()
+}
+/// Pick up the settings a command just saved.
+///
+/// The session keeps its own copy and writes the whole file when the theme or
+/// mode changes, so without this `/privacy off` was undone by the next
+/// `/theme`. The provider stays: a model can be chosen for this session only.
+fn refresh_settings(app: &mut App) {
+    if let Some(saved) = saved_settings(&app.config_path) {
+        app.config = crate::context::Config {
+            provider: app.config.provider.take(),
+            ..saved
+        };
     }
 }
 /// Point the rail at what a projects verb just stored.

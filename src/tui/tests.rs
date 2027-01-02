@@ -2348,6 +2348,43 @@ fn a_failed_project_list_still_opens_the_directory() {
     assert!(text.contains("Ctrl+R"), "{text}");
 }
 
+/// A command saves the settings file from its own thread, and the session saves
+/// its own copy when the theme changes. Neither may undo the other.
+#[test]
+fn settings_saved_by_a_command_survive_a_theme_change() {
+    let _guard = crate::tui::theme::palette_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let store = SessionStore::new(ctx.sessions_dir.clone());
+    let (mut session, _) = store.load_or_create("s").unwrap();
+    let mut app = App::new("s", false);
+    app.config = ctx.config.clone();
+    app.config_path = ctx.config_path.clone();
+    let mut type_line = |line: &str| {
+        app.input = line.into();
+        app.cursor = app.input.chars().count();
+        let _ = submit(&mut app, &ctx, &store, &mut session);
+        if app.running_verb.is_some() {
+            let done = wait_for_verb(&mut app);
+            finish_verb(&mut app, &store, &mut session, done);
+        }
+        Config::load(&ctx.config_path).expect("the settings file must stay readable")
+    };
+    let theme = |config: &Config| config.ui.as_ref().and_then(|ui| ui.theme.clone());
+
+    type_line("/theme kanagawa");
+    let saved = type_line("/privacy off");
+    assert_eq!(theme(&saved).as_deref(), Some("kanagawa"));
+
+    let saved = type_line("/theme nord");
+    assert_eq!(theme(&saved).as_deref(), Some("nord"));
+    assert_eq!(
+        saved.privacy.and_then(|privacy| privacy.telemetry_enabled),
+        Some(false),
+        "changing the theme turned telemetry back on"
+    );
+}
+
 fn wait_for_verb(app: &mut App) -> VerbDone {
     for _ in 0..500 {
         if let Some(done) = app.try_recv_verb() {
