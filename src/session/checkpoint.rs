@@ -251,6 +251,10 @@ fn git_head(root: Option<&Path>) -> Option<String> {
 pub fn latest_session(sessions_dir: &Path) -> Result<String> {
     let mut rows = SessionStore::new(sessions_dir).list();
     rows.sort_by_key(|row| Reverse(row.modified_ms));
+    // `-rewind` files are derived restore snapshots, not the live conversation
+    // the prompt is appending to. Skipping them keeps commands like `/undo`
+    // on the original session across repeated runs.
+    rows.retain(|row| !row.name.ends_with("-rewind"));
     rows.first().map(|row| row.name.clone()).ok_or_else(|| {
         anyhow::anyhow!(
             "no conversations in {} yet — say something first, then /checkpoint",

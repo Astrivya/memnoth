@@ -700,6 +700,10 @@ name = "vault_export_roundtrip"
 path = "tests/vault/vault_export_roundtrip.rs"
 
 [[test]]
+name = "vault_persistence_e2e"
+path = "tests/vault/vault_persistence_e2e.rs"
+
+[[test]]
 name = "vault_history_windows"
 path = "tests/vault/vault_history_windows.rs"
 

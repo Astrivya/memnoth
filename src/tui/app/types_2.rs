@@ -219,6 +219,10 @@ pub struct App {
     pub resumed: bool,
     /// This launch was explicitly asked to resume a named session.
     pub resume_requested: bool,
+    /// `/config set provider.*` saved the provider to disk in this session, so
+    /// the persisted provider must survive the next settings refresh (a
+    /// `/models` pick is session-only and must not).
+    pub provider_persisted: bool,
     /// A session to open as soon as the loop can swap the file it records.
     pub pending_session: Option<SessionSwitch>,
     /// A sent message that `/rewind`'s `e` put back in the composer. The next

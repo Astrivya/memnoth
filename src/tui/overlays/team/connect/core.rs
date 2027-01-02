@@ -263,9 +263,13 @@ impl ConnectOverlay {
         let Some(row) = self.row().cloned() else {
             return;
         };
+        // Local/keyless presets (Ollama and friends) need no credential; asking
+        // for one made /connect refuse a provider the tour calls keyless.
+        let keyless = Self::preset(row.name)
+            .is_some_and(|info| !info.requires_key);
         // Using a provider with no key only moves the failure to the next turn,
         // where it reads as a model problem instead of a missing connection.
-        if !row.has_key {
+        if !row.has_key && !keyless {
             self.begin_key();
             self.say(
                 Tone::Info,

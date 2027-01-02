@@ -1,3 +1,62 @@
+/// Validate flags on vault write commands before any default is applied.
+///
+/// `split_flags` turns a bare `--apply` into `"true"` and `--apply=false` into
+/// `"false"`, so a boolean option is accepted only as the bare form. Numeric
+/// options must parse as whole numbers; positionals must match the command's
+/// documented shape (quoted names with spaces count as one argument).
+fn strict_vault_write_options(action: &str, rest: &[String]) -> Option<Parsed> {
+    let (allowed_values, allowed_bools): (&[&str], &[&str]) = match action {
+        "gc" => (&["keep"], &["apply"]),
+        "forget" => (&["reason"], &["apply"]),
+        "correct" => (&["summary", "new-name", "reason", "confidence"], &[]),
+        _ => return None,
+    };
+    let separator = rest.iter().position(|token| token == "--");
+    let (before, after) = match separator {
+        Some(index) => (&rest[..index], &rest[index + 1..]),
+        None => (rest, &[][..]),
+    };
+    let (flags, mut positional) = split_flags(before);
+    positional.extend(after.iter().cloned());
+    for (key, value) in &flags {
+        if allowed_bools.contains(&key.as_str()) {
+            if value != "true" {
+                return Some(Parsed::Usage(format!(
+                    "invalid --{key}={value}: use bare --{key} for /vault {action}"
+                )));
+            }
+        } else if !allowed_values.contains(&key.as_str()) {
+            return Some(Parsed::Usage(format!(
+                "unknown option --{key} for /vault {action} — run `mn vault {action} --help`"
+            )));
+        }
+    }
+    if let Some(value) = flags.get("keep")
+        && value.parse::<usize>().is_err()
+    {
+        return Some(Parsed::Usage(format!(
+            "invalid --keep {value:?}: expected a whole number"
+        )));
+    }
+    if let Some(value) = flags.get("confidence")
+        && value.parse::<f64>().is_err()
+    {
+        return Some(Parsed::Usage(format!(
+            "invalid --confidence {value:?}: expected a number"
+        )));
+    }
+    match action {
+        "gc" if !positional.is_empty() => Some(Parsed::Usage(
+            "usage: /vault gc [--keep N] [--apply]".to_string(),
+        )),
+        "forget" if positional.len() != 1 => Some(Parsed::Usage(
+            "usage: /vault forget \"<name>\" [--reason TEXT] [--apply] — quote names with spaces"
+                .to_string(),
+        )),
+        _ => None,
+    }
+}
+
 fn parse_vault(args: &[String]) -> Parsed {
     // No argument opens the surface. A usage dump under a key that is supposed
     // to be a place to look at beliefs is what made the vault feel like a
@@ -6,6 +65,13 @@ fn parse_vault(args: &[String]) -> Parsed {
         return Parsed::VaultOpen { subject: None };
     };
     let rest = &args[1..];
+    // Write commands refuse bad options instead of falling back to a default
+    // and quietly changing saved memory. Session conveniences (bare `--kind
+    // decision`, quoted names, `--` separator) still work, but unknown flags,
+    // `--apply=false`, non-numeric `--keep` and unquoted multi-word names fail.
+    if let Some(invalid) = strict_vault_write_options(action, rest) {
+        return invalid;
+    }
     match action.as_str() {
         "help" => Parsed::Usage(VAULT_USAGE.to_string()),
         "init" => {
@@ -466,7 +532,17 @@ fn parse_remember(rest: &[String]) -> Parsed {
     while let Some(token) = iter.next() {
         match token.as_str() {
             "--kind" => kind = iter.next().cloned().unwrap_or_else(|| "fact".into()),
-            "--confidence" => confidence = iter.next().and_then(|value| value.parse().ok()),
+            "--confidence" => match iter.next() {
+                Some(value) => match value.parse() {
+                    Ok(parsed) => confidence = Some(parsed),
+                    Err(_) => {
+                        return Parsed::Usage(format!(
+                            "invalid --confidence {value:?}: expected a number"
+                        ));
+                    }
+                },
+                None => return usage(),
+            },
             "--entity-kind" => {
                 entity_kind = iter.next().cloned().unwrap_or_else(|| "concept".into())
             }

@@ -5913,9 +5913,10 @@ pub enum KgCommand {
         ///
         /// 1 is "who mentions this symbol". Each further hop follows the
         /// declaration that mentioned the previous one, and every row says its
-        /// depth. 0 is refused; values above 8 stop at 8 and mark the answer
-        /// truncated.
-        #[arg(long, default_value_t = 1)]
+        /// depth. The default is 2, matching `mn impact` and `/kg impact` in a
+        /// session; 0 is refused and values above 8 stop at 8 and mark the
+        /// answer truncated.
+        #[arg(long, default_value_t = 2)]
         depth: u32,
     },
     /// Find symbols by name.

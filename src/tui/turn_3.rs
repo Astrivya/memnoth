@@ -130,6 +130,14 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
     match done.result {
         Ok(outcome) => {
             let text = answer_with_next(&outcome.text, &outcome.data);
+            if done
+                .prompt
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("/config set provider.")
+            {
+                app.provider_persisted = true;
+            }
             refresh_filing(app, &outcome);
             refresh_settings(app);
 
@@ -248,13 +256,16 @@ fn saved_settings(path: &std::path::Path) -> Option<crate::context::Config> {
 ///
 /// The session keeps its own copy and writes the whole file when the theme or
 /// mode changes, so without this `/privacy off` was undone by the next
-/// `/theme`. The provider stays: a model can be chosen for this session only.
+/// `/theme`. A `/models` pick stays session-only unless `/config set
+/// provider.*` explicitly saved the provider to disk.
 fn refresh_settings(app: &mut App) {
     if let Some(saved) = saved_settings(&app.config_path) {
-        app.config = crate::context::Config {
-            provider: app.config.provider.take(),
-            ..saved
+        let provider = if app.provider_persisted {
+            saved.provider.clone()
+        } else {
+            app.config.provider.take()
         };
+        app.config = crate::context::Config { provider, ..saved };
     }
 }
 /// Point the rail at what a projects verb just stored.

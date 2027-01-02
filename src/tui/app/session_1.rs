@@ -170,6 +170,7 @@ impl App {
             name: name.to_string(),
             resumed,
             resume_requested: false,
+            provider_persisted: false,
             pending_session: None,
             pending_edit: None,
             pending_fork: None,

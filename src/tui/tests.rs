@@ -950,6 +950,41 @@ fn composer_model_label_follows_the_app_config_after_a_switch() {
 }
 
 #[test]
+fn config_set_provider_survives_settings_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut saved = App::new("s", false).config;
+    saved.provider = Some(crate::provider::ProviderConfig {
+        kind: Some("kilo".to_string()),
+        name: Some("kilo".to_string()),
+        model: Some("kilo-auto/free".to_string()),
+        ..Default::default()
+    });
+    saved.save(&path).unwrap();
+
+    let mut app = App::new("s", false);
+    app.config_path = path;
+    app.config.provider = Some(crate::provider::ProviderConfig {
+        model: Some("session-only".to_string()),
+        ..Default::default()
+    });
+    app.provider_persisted = false;
+    refresh_settings(&mut app);
+    assert_eq!(
+        app.config.provider.as_ref().unwrap().model.as_deref(),
+        Some("session-only"),
+        "a /models pick must stay session-only"
+    );
+    app.provider_persisted = true;
+    refresh_settings(&mut app);
+    assert_eq!(
+        app.config.provider.as_ref().unwrap().model.as_deref(),
+        Some("kilo-auto/free"),
+        "/config set provider.model must survive the next /theme"
+    );
+}
+
+#[test]
 fn shift_tab_walks_every_mode_and_ctrl_dot_walks_autonomy() {
     let mut app = App::new("s", false);
     let root = tempfile::tempdir().unwrap();

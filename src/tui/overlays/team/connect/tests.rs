@@ -374,6 +374,37 @@ fn info_keeps_the_key_source_and_credential_store_wording_literal() {
 }
 
 #[test]
+fn a_keyless_local_provider_is_selected_without_asking_for_a_key() {
+    let mut overlay = connected();
+    overlay.rows = vec![ProviderRow {
+        name: "ollama",
+        display: "Ollama (local)",
+        kind: Kind::OpenAi,
+        base_url: "http://127.0.0.1:11434/v1".to_string(),
+        probe_model: "llama3.2".to_string(),
+        has_key: false,
+        key_source: "—".to_string(),
+        active: false,
+        testing: false,
+        last: None,
+        model_count: 0,
+    }];
+    overlay.selected = Some("ollama");
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = crate::tui::app::App::new("s", false);
+    app.config_path = dir.path().join("config.toml");
+    overlay.save_active(&mut app);
+    assert!(
+        overlay.key.is_none(),
+        "keyless local provider asked for a key"
+    );
+    assert_eq!(
+        app.config.provider.as_ref().and_then(|p| p.name.as_deref()),
+        Some("ollama")
+    );
+}
+
+#[test]
 fn the_new_presets_have_distinct_rows_env_vars_and_billing() {
     for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
         assert!(

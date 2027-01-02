@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Delete a conversation’s checkpoints with the conversation so reusing its name starts with an empty history.
 - **An MCP server that fails to start now says why.** `mn mcp call`, `mn mcp test` and the agent showed only `Broken pipe` or `closed its stdout`. The error now ends with the server's last stderr lines, with the credentials it was given masked.
+- **`/kg viz` opens an offline 3D code-graph explorer.** Drag to orbit, scroll to zoom, toggle resolved calls only, export PNG, and inspect links by kind; no third-party JS or CDN requests. (#345)
+- **Vault persistence has an end-to-end acceptance test** covering SQLite rows and every CLI read surface. (#346)
+- **`/undo` twice stays on the original session.** Derived `-rewind` snapshots are no longer mistaken for the live conversation. (#353)
+- **`/brief` counts every qualifying session.** The 50-file scan limit no longer truncates the weekly session count. (#355)
+- **`/vault` write commands refuse bad options instead of changing memory.** Invalid `--keep`, `--apply=false`, unknown flags and unquoted multi-word names now return a usage error. (#356)
+- **`/config set provider.model` survives the next theme change**, and `/connect` selects keyless local providers without asking for an API key. (#357)
+- **The command dropdown no longer offers rows that only print usage**, and bare `/vault` and `/audit` rows open their screens ahead of their subcommands. (#358)
+- **`/inbox` describes its pasted-JSON input honestly**, and `/kg impact` uses the same default depth as `mn impact`. (#359)
 - Preserve saved sessions during checkpoint restore.
 - Carry checkpoint history across session renames.
 - Skip occupied checkpoint slots when metadata is damaged.

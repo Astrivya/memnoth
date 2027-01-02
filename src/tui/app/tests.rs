@@ -738,6 +738,23 @@ fn vault_name_commands_accept_quoted_names() {
 }
 
 #[test]
+fn vault_write_commands_refuse_invalid_options() {
+    for line in [
+        "/vault gc --keep 1k --apply",
+        "/vault gc --apply=false",
+        "/vault gc --unknown 3",
+        "/vault forget auth --apply=false",
+        "/vault forget Big Cafe --apply",
+        "/vault correct Port --confidence nope --summary 9090",
+    ] {
+        assert!(
+            matches!(parse_line(line), Parsed::Usage(_)),
+            "{line:?} must refuse with a usage error instead of changing memory"
+        );
+    }
+}
+
+#[test]
 fn remember_refuses_a_line_with_no_fact() {
     assert!(matches!(
         parse_line("/vault remember auth --kind decision"),

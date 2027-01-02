@@ -330,9 +330,22 @@ fn build_projection() -> Projection {
         rows.push(row);
     }
 
+    // Keep bare screen-openers ahead of their subcommands so a dropdown pick
+    // on `/vault` or `/audit` opens the screen instead of running a write verb.
+    let mut ordered = Vec::with_capacity(rows.len());
+    for bare in ["/vault", "/audit"] {
+        if let Some(index) = rows.iter().position(|row| row.command == bare) {
+            ordered.push(rows.remove(index));
+        }
+    }
+    ordered.extend(rows);
+
     // Registry order, not alphabetical: the help page shows the first screen
     // only, and `/vault` reaching that screen matters more than `!cmd` first.
-    Projection { rows, skipped }
+    Projection {
+        rows: ordered,
+        skipped,
+    }
 }
 
 /// Why this line must not be offered, or `None` when it may be.
@@ -349,20 +362,16 @@ fn build_projection() -> Projection {
 /// - `Parsed::TerminalVerb` — a registered verb this line could not build,
 ///   because the arguments it carries are missing or do not parse.
 /// - `Parsed::Unknown` — the parser does not know the line at all.
+/// - `Parsed::Usage` for a different command — a pick only prints usage for
+///   the parent, such as `/mcp logs` or `/worktree finish`, so the row cannot
+///   run. Usage for the picked command itself stays offered: it is asking for
+///   the arguments a pick leaves the person to type.
 ///
 /// The line is first reduced to what a dropdown pick inserts, with its usage
 /// placeholder stripped. Testing the full registry line is not enough:
 /// `/team-rules <rules>` parses only because clap accepts the literal
 /// `<rules>` as the required string argument, while a pick leaves
 /// `/team-rules ` in the prompt, which can only point at a terminal.
-///
-/// `Parsed::Usage` stays offered: it is the in-session answer of a known
-/// command that is waiting for the arguments a pick leaves the person to
-/// type, the same completion the placeholder rows ask for. It never points
-/// at a terminal. The long-running heads the parser refuses to park on its
-/// worker (`Serve`, `Watch`, `Acp`, `Session` in the clap fallback) arrive
-/// only as the `Info`/`Unknown` answers above, so they are covered here
-/// without a second list.
 fn offer_skip_reason(command: &str) -> Option<&'static str> {
     use crate::tui::app::Parsed;
     // `/cd` and `/pwd` are answered inline by the session loop, not by the
@@ -376,6 +385,10 @@ fn offer_skip_reason(command: &str) -> Option<&'static str> {
         Parsed::Unknown(_) => Some(REASON_PARSER_UNKNOWN),
         Parsed::TerminalVerb(_) => Some(REASON_NEEDS_ARGUMENTS),
         Parsed::Info(_) => Some(REASON_TERMINAL_ONLY),
+        Parsed::Usage(usage) => {
+            let needle = picked.trim().to_ascii_lowercase();
+            (!usage.to_ascii_lowercase().contains(&needle)).then_some(REASON_PARSER_UNKNOWN)
+        }
         _ => None,
     }
 }
@@ -514,7 +527,7 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/inbox",
-            "Review pending memories, drafts and consents",
+            "Review a pasted inbox JSON array (Memories, Drafts, Consents)",
             "opens a surface",
             "read-only",
         ),
@@ -608,12 +621,33 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         ("@file", "Fuzzy path completion", "runs here", "read-only"),
     ];
-    ACTIONS
+    let mut rows: Vec<CommandRow> = ACTIONS
         .iter()
         .map(|(command, description, availability, risk)| {
             CommandRow::session(command, description, availability, risk)
         })
-        .collect()
+        .collect();
+    // Commands whose bare form opens their own screen get an explicit "open"
+    // row ahead of their subcommands, so Enter never lands on a write verb.
+    rows.insert(
+        0,
+        CommandRow::session(
+            "/vault",
+            "Open the vault screen (beliefs and facts)",
+            "opens a surface",
+            "read-only",
+        ),
+    );
+    rows.insert(
+        1,
+        CommandRow::session(
+            "/audit",
+            "Open the audit status screen",
+            "opens a surface",
+            "read-only",
+        ),
+    );
+    rows
 }
 
 #[cfg(test)]

@@ -105,12 +105,17 @@ pub fn now_ms() -> u64 {
 
 /// Read the sessions on disk into their counters.
 pub fn collect(ctx: &AppContext) -> Vec<SessionWeek> {
-    SessionStore::new(&ctx.sessions_dir)
-        .list()
-        .into_iter()
-        .take(MAX_SCANNED)
-        .map(|summary| {
-            let loaded = Session::load(Path::new(&summary.path)).ok();
+    let mut rows = SessionStore::new(&ctx.sessions_dir).list();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.modified_ms));
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, summary)| {
+            // `summarize` counts every qualifying session and samples at most
+            // MAX_SCANNED for detailed counters. Only read the files that can
+            // be in that sample; listing every session keeps the count honest.
+            let loaded = (index < MAX_SCANNED)
+                .then(|| Session::load(Path::new(&summary.path)).ok())
+                .flatten();
             SessionWeek {
                 modified_ms: u64::try_from(summary.modified_ms).unwrap_or(0),
                 messages: u64::try_from(summary.messages).unwrap_or(0),
