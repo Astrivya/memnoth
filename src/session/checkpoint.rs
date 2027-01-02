@@ -408,6 +408,31 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_session_frees_its_checkpoint_history_for_name_reuse() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let checkpoints = CheckpointStore::new(home.path());
+        for name in ["demo", "other"] {
+            write_session(&sessions, name, 1);
+            checkpoints
+                .create(&sessions, name, "original", None)
+                .unwrap();
+        }
+
+        SessionStore::new(&sessions).delete("demo").unwrap();
+        write_session(&sessions, "demo", 0);
+        assert!(checkpoints.list("demo").unwrap().is_empty());
+        assert_eq!(checkpoints.cursor("demo"), None);
+        let fresh = checkpoints
+            .create(&sessions, "demo", "fresh", None)
+            .unwrap();
+        assert_eq!(fresh.seq, 1);
+        assert_eq!(fresh.messages, 0);
+        assert_eq!(checkpoints.list("other").unwrap()[0].name, "original");
+    }
+
+    #[test]
     fn renamed_session_can_restore_its_existing_checkpoint() {
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
