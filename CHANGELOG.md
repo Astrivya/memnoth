@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`session start` refuses to overwrite an existing session, `--resume` requires the named session, and `--model` on resume updates the header.** Missing resume targets leave the session directory unchanged. (#242, #244, #245)
 - **`completion show`, `install` and `uninstall` reject an unknown `--shell` with a usage error** naming the supported shells instead of falling back to bash or auto-detection. (#248)
 - **TUI sidebar and brief vault counts refresh after local vault changes.** The cache key includes the SQLite `-wal`/`-shm` sidecars, so writes that have not checkpointed still update entities and facts. (#186)
+- **`/sync pause`, `status`, `doctor`, `conflicts` and `resolve` run the command that was typed.** They all started a session sync. `/sync now` and `/sync restore` point at a terminal, because they can replace the vault a session is using.
 - **Changing the theme or mode no longer undoes `/privacy`, `/telemetry` or `/projects use`.** The session saved an old copy of its settings over theirs.
 - **TUI `/sessions` rename shows a clear editable field with the current name and a cursor.** Typing edits the visible field instead of seeming to do nothing. (#189)
 - **KG LSP framing distinguishes incomplete frames from malformed headers.** `decode_frame` returns `Complete`, `NeedMore` or `Malformed(reason)`; clients drop bad frames instead of waiting forever and the in-process server returns an error. (#159)

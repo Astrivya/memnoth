@@ -523,23 +523,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                     || words.iter().any(|word| word == "history"),
             }))
         }
-        "sync" => {
-            let (flags, _) = split_flags(&args);
-            if flags.contains_key("watch") {
-                Parsed::Info(
-                    "`memnoth cloud sync --watch` runs until interrupted — run it in another terminal"
-                        .to_string(),
-                )
-            } else {
-                Parsed::Run(Verb::Cloud(CloudArgs {
-                    action: CloudCommand::Sync(SyncArgs {
-                        dry_run: flags.contains_key("dry-run"),
-                        watch: false,
-                        json: false,
-                    }),
-                }))
-            }
-        }
+        "sync" => parse_sync(&args),
         "palette" => Parsed::PaletteOverlay,
         "commands" => Parsed::CommandsOverlay,
         "projects" => parse_projects(&args),
@@ -870,6 +854,38 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         } else {
             format!("unknown command /{other}")
         }),
+    }
+}
+/// Bare `/sync` sends this machine's sessions, like `mn cloud sync`. With a word
+/// it is the encrypted vault sync, like `mn sync <word>`.
+fn parse_sync(args: &[String]) -> Parsed {
+    let usage = || {
+        Parsed::Usage(
+            "usage: /sync [--dry-run] | /sync <status|doctor|pause|conflicts|resolve>".to_string(),
+        )
+    };
+    match args.first().map(String::as_str) {
+        // Both can replace the vault file, and a belief saved by this session
+        // at that moment would be lost. Typed options are not repeated here:
+        // one of them is the recovery phrase.
+        Some(word @ ("now" | "restore")) => Parsed::Info(format!(
+            "`memnoth sync {word}` can replace the vault this session is using — quit first, then run: memnoth sync {word}"
+        )),
+        Some(word) if !word.starts_with("--") => {
+            cli_fallback_verb("sync", args, "").map_or_else(usage, Parsed::Run)
+        }
+        Some(_) if args.iter().any(|arg| arg == "--watch") => Parsed::Info(
+            "`memnoth cloud sync --watch` runs until interrupted — run it in another terminal"
+                .to_string(),
+        ),
+        Some(_) if args.iter().any(|arg| arg != "--dry-run") => usage(),
+        flags => Parsed::Run(Verb::Cloud(CloudArgs {
+            action: CloudCommand::Sync(SyncArgs {
+                dry_run: flags.is_some(),
+                watch: false,
+                json: false,
+            }),
+        })),
     }
 }
 /// `/ask <prompt>` — one shot, printed in the transcript.
